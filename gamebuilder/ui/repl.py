@@ -82,7 +82,7 @@ class REPL:
         self.last_user = ""
         self.last_instruction = ""
         self.running = False
-        self._history_file = harness.cfg.state_dir / "shell_history"
+        self._history_file = harness.cfg.paths.state_dir / "shell_history"
         self._load_history()
 
     # ------------------------------------------------------------------ setup
@@ -106,7 +106,7 @@ class REPL:
         if not _HAVE_READLINE:
             return
         try:
-            self.h.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            self.h.cfg.paths.state_dir.mkdir(parents=True, exist_ok=True)
             readline.write_history_file(str(self._history_file))
         except Exception:                              # noqa: BLE001
             pass
