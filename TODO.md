@@ -101,6 +101,16 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       Acceptance: on this node, from a fresh shell, `gamebuilder` inside `cybersnake3d/project` reaches a
       green `validate` + a milestone commit with zero configuration written by the human.
 
+- [ ] **M-GUARD-TRUTH** **Reconcile the `allow_shell` default with what AGENTS.md claims (P1, security-relevant).**
+      AGENTS.md says *“never widen the shell lane: `allow_shell` defaults to `False`”*, and
+      `Guard.allow_shell` does default to `False` — but `SafetyConfig.allow_shell` defaults to **`True`**,
+      and `Harness.build` passes the config value into the guard, so every real session runs with the shell
+      tool enabled. Either the doc is wrong or the default is; pick one and make a test assert it, so the
+      claim and the code cannot drift apart again (`Guard` still denies the dangerous classes regardless —
+      this is about what the docs promise the operator).
+      Acceptance: one assertion in `tests/test_core.py` pins the shipped default, and AGENTS.md states the
+      same value verbatim.
+
 > **Honest scope note (do not let the README overclaim):** AAA in 2026 is hundreds of people, licensed
 > middleware and petabytes of hand-authored art. One GB10 node and an agent cannot ship AAA. What this
 > plan *can* deliver is a complete, polished, small-scope game — a vertical slice — built with AAA-*technique*
@@ -125,3 +135,17 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       SHA256 verification on every download; each dep re-probed after install.
       Acceptance: on *this* box, `gamebuilder init --dry-run` prints a correct, auditable plan;
       `gamebuilder init --only git-lfs,xvfb` then leaves `doctor` reporting those two `[ok]`.
+- [ ] **M-INSTALL** **`make install` must leave the box able to build a game, not just able to run `gamebuilder` (P1).**
+      Today `make install` builds the venv, installs the wheel and links `~/.local/bin/gamebuilder` — and
+      stops. The bootstrap already exists in the other lane (`cmd_init` + `DEPS`: `git-lfs`, `xvfb`,
+      `godot`, `godot-templates`, `blender`, `unity`, dry-run by default, SHA256-verifiable), but nothing
+      calls it, so a fresh install lands in a shell whose first engine pass fails with `[unavailable] godot`.
+      `make install` should chain `gamebuilder init --apply` for the deps `doctor` reports missing after the
+      wheel lands — or at minimum print that exact command and have `scripts/verify_install.py` fail the
+      audit while a *required* engine is absent (no fake green).
+      Must stay aarch64-honest and offline-safe: same rules as M8 — plan first, no silent `sudo`, SHA256 on
+      every download, re-probe each dep after install, Unity only from a verified arm64 build, and a clean
+      skip when there is no network.
+      Acceptance: `make install && cd any_folder && gamebuilder "<brief>"` reaches a green `godot_cli_validate`
+      with no human install step in between; `make install SKIP_TOOLCHAIN=1` keeps today's offline behaviour
+      for CI; `make verify` reports each installed engine by version or says precisely what is missing.

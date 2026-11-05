@@ -16,17 +16,19 @@ Zero-config: `gamebuilder` with no arguments lands here, in the current director
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Callable
 
 from ..caps import Caps
 from ..llm.models import StreamEvent
 from ..safety.guard import Tier
-from ..util.term import Theme, display_width, term_width, truncate_to
+from ..util.term import Theme, display_width, make_theme, term_width, truncate_to
 from .status import Renderer, StatusBar
 
 try:                                    # stdlib, but not always present on minimal installs
@@ -70,10 +72,13 @@ COMMANDS: dict[str, str] = {
 }
 
 
+log = logging.getLogger("gamebuilder.repl")
+
+
 class REPL:
     def __init__(self, harness, force_color: bool | None = None):
         self.h = harness
-        self.theme: Theme = harness.theme
+        self.theme: Theme = harness.theme if force_color is None else make_theme(force_color)
         self.t = self.theme
         self.status = StatusBar(harness, self.theme)
         self.renderer = Renderer(self.theme, show_reasoning=harness.cfg.llm.enable_thinking,
@@ -83,6 +88,18 @@ class REPL:
         self.last_instruction = ""
         self.running = False
         self._history_file = harness.cfg.paths.state_dir / "shell_history"
+        # The agent's stream sink is *installed*, not passed per turn: `Agent.run()` takes no
+        # event kwarg (`TypeError` was the old outcome), and a handler handed to
+        # `Harness.build(on_event=…)` would otherwise be dropped here. Register once, keep
+        # whatever was already installed — and when the previous sink was an earlier REPL's own
+        # handler, carry *its* chained handler forward instead of rendering twice through a
+        # renderer that belongs to a dead REPL.
+        outer = getattr(harness.agent, "on_event", None)
+        prev = getattr(outer, "__self__", None)
+        if getattr(outer, "__func__", None) is REPL._on_event and isinstance(prev, REPL):
+            outer = prev._outer_event
+        self._outer_event: Callable | None = outer
+        harness.agent.on_event = self._on_event
         self._load_history()
 
     # ------------------------------------------------------------------ setup
@@ -159,6 +176,8 @@ class REPL:
         if ev.kind == "delta" and self.status.enabled:
             self.status.update_live(f"thinking… {self.h.agent.stats['turns']} turns, "
                                     f"{self.h.agent.stats['completion_tokens']} tok")
+        if self._outer_event is not None:
+            self._outer_event(ev)          # Agent._emit already fences this handler
 
     # ------------------------------------------------------------------- main
     def run(self, brief: str = "") -> int:
@@ -221,7 +240,7 @@ class REPL:
         t0 = time.time()
         try:
             res = self.h.agent.run(text, max_turns=int(os.environ.get("GB_MAX_TURNS", 60)),
-                                   abort=self.abort, on_event=self._on_event)
+                                   abort=self.abort)
         except KeyboardInterrupt:
             self.abort.set()
             self.status.end_live()
@@ -232,6 +251,16 @@ class REPL:
             self.status.end_live()
             self.renderer.reset()
             print(f"\n  {self.t.red}fatal:{self.t.reset} {type(exc).__name__}: {exc}")
+            # "fatal: TypeError" with no location is how an API-drift bug cost a whole build
+            # session: the shell printed one line and the operator had nothing to act on.
+            frames = "".join(traceback.format_exception(exc)).rstrip().splitlines()
+            if frames and frames[-1].startswith(type(exc).__name__):
+                frames.pop()                       # already printed in red above
+            for sub in frames[-8:]:
+                print(f"  {self.t.muted}{sub}{self.t.reset}")
+            print(f"  {self.t.muted}the turn stopped; the session is intact — /retry or "
+                  f"/strategy <what to do instead>{self.t.reset}")
+            log.exception("chat lane crashed")
             self.running = False
             return
         self.running = False

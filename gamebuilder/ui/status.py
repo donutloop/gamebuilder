@@ -64,7 +64,7 @@ class StatusBar:
         if s["paused"]:
             parts.append(f"{t.yellow}PAUSED{t.reset}")
         line = " · ".join(parts)
-        return truncate_to(line, max(term_width(self.stream) - 1, 20))
+        return truncate_to(line, max(term_width(stream=self.stream) - 1, 20))
 
     def paint(self, force: bool = False) -> None:
         if not self.enabled:
@@ -89,8 +89,9 @@ class StatusBar:
         if not self.enabled:
             return
         self._live_line = label
-        self.stream.write("\r\x1b[2K" + self.theme.muted + truncate_to(label, term_width(self.stream) - 2)
-                          + self.theme.reset)
+        self.stream.write("\r\x1b[2K" + self.theme.muted + truncate_to(
+            label, term_width(stream=self.stream) - 2)
+            + self.theme.reset)
         self.stream.flush()
 
     def end_live(self) -> None:

@@ -44,8 +44,7 @@ class JailTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_writes_inside_root(self):
-        self.assertEqual(self.jail.check_write("Scene/x.gd"),
-                         str(self.root / "Scene" / "x.gd") if False else self.root / "Scene" / "x.gd")
+        self.assertEqual(self.jail.check_write("Scene/x.gd"), self.root / "Scene" / "x.gd")
 
     def test_dot_slash_is_normalised_not_mangled(self):
         """An earlier lstrip('./') bug turned '.git/config' into 'git/config', silently

@@ -31,7 +31,7 @@ PIP_WHEEL :=
 
 .DEFAULT_GOAL := help
 .PHONY: help venv install install-dev uninstall update test live doctor compile clean dist \
-        check-link verify
+        check-link verify test-installed
 
 help:
 	@echo "gamebuilder — targets:"
@@ -41,6 +41,7 @@ help:
 	@echo "  uninstall     remove the PATH entry point and both venvs"
 	@echo "  verify        audit the installed tree (isolation, modules, shipped harnesses)"
 	@echo "  test          run the offline test suite (no model endpoint needed)"
+	@echo "  test-installed  drive the installed console script through a real shell turn"
 	@echo "  live          run the endpoint tests against the real local model"
 	@echo "  doctor        capability report for this machine (engine, blender, memory, model)"
 	@echo "  compile       byte-compile every module (fast syntax gate)"
@@ -120,6 +121,13 @@ TESTPY := $(shell test -x $(BIN)/python && echo $(BIN)/python || echo $(PY))
 
 test:
 	@cd $(ROOT) && $(TESTPY) -m unittest discover -s tests -t . -p "test_*.py" 2>&1 | tail -5
+
+# The install is a *copy*, so the copy needs its own proof: this drives the console script that is
+# on PATH through the real `gamebuilder shell` against a stub endpoint. Catches "fixed in the
+# checkout, still broken in the shell" — which is exactly how the on_event crash reached an operator.
+test-installed: $(EXE)
+	@cd $(ROOT) && GAMEBUILDER_BIN=$(EXE) $(TESTPY) -m unittest \
+	   tests.test_ui_lane.ShellEndToEndTests -v
 
 live:
 	@cd $(ROOT) && GAMERBUILDER_LIVE=1 $(TESTPY) -m unittest tests.test_live_endpoint -v

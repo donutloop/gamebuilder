@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import typing
 import unittest
 from pathlib import Path
 
@@ -30,28 +31,67 @@ IGNORE: set[str] = {
 }
 
 
-def _chains(tree: ast.AST) -> list[tuple[str, list[str]]]:
-    """Yield (dotted_name, attribute_path) for every chain rooted at a `cfg` attribute."""
-    found: list[tuple[str, list[str]]] = []
+def _dotted(expr: ast.AST) -> list[str] | None:
+    """`self.cfg.unity` -> ['self','cfg','unity'], or None if it is not a plain name chain."""
+    parts: list[str] = []
+    cur: ast.AST = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    return parts
+
+
+def _local_sections(tree: ast.AST) -> dict[str, list[list[str]]]:
+    """Local aliases: `cfg = self.cfg.unity` binds `cfg` to the **unity section**.
+
+    Without this the scanner reads a bare `cfg.editor_path` in `caps.py`, assumes `AppConfig`,
+    and reports a field that has existed all along — which is how this net went red on code that
+    was fine. An alias may bind several sections in one module (unity, then blender): the chain
+    is accepted if *any* binding resolves, so a mistyped attribute is still caught."""
+    out: dict[str, list[list[str]]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        tgt = node.targets[0]
+        if not isinstance(tgt, ast.Name) or not tgt.id.endswith("cfg"):
+            continue
+        parts = _dotted(node.value)
+        if not parts or "cfg" not in parts:
+            continue
+        i = len(parts) - 1 - parts[::-1].index("cfg")
+        section = parts[i + 1:]
+        if section and section not in out.setdefault(tgt.id, []):
+            out[tgt.id].append(section)
+    return out
+
+
+def _chains(tree: ast.AST) -> list[tuple[str, int, list[list[str]]]]:
+    """Yield (dotted_name, lineno, candidate attribute paths) for `cfg`-rooted chains.
+
+    More than one candidate when the chain starts at a local alias: the plain reading and the
+    section reading are both offered and the checker requires at least one to resolve."""
+    aliases = _local_sections(tree)
+    found: list[tuple[str, int, list[list[str]]]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Attribute):
             continue
-        parts: list[str] = []
-        cur: ast.AST = node
-        while isinstance(cur, ast.Attribute):
-            parts.append(cur.attr)
-            cur = cur.value
-        if not isinstance(cur, ast.Name):
+        parts = _dotted(node)
+        if parts is None:
             continue
-        parts.append(cur.id)
-        parts.reverse()
         if parts[0] != "cfg" and "cfg" not in parts[:-1]:
             continue
         i = len(parts) - 1 - parts[::-1].index("cfg")     # last `.cfg` in the chain
         tail = parts[i + 1:]
         if not tail:
             continue
-        found.append((".".join(parts), tail))
+        cands: list[list[str]] = [tail]
+        if len(parts) == 2 and parts[0] in aliases:
+            cands += [sec + tail for sec in aliases[parts[0]]]
+        found.append((".".join(parts), node.lineno, cands))
     return found
 
 
@@ -61,6 +101,20 @@ def _members(cls: type) -> set[str]:
     version of this check produced 100% false positives."""
     names = {f.name for f in dataclasses.fields(cls)} if dataclasses.is_dataclass(cls) else set()
     return names | set(dir(cls))
+
+
+def _hints(cls: type) -> dict:
+    """Real annotation objects.
+
+    `gamebuilder/config.py` uses `from __future__ import annotations`, so
+    `cls.__annotations__` holds *strings* ('UnityConfig') and the naive check stopped at the
+    first step — `cfg.llm.base_url`, `cfg.paths.docs_dir` and every other section field was
+    waved through as "cannot prove it wrong". Resolving the strings is what gives the net depth.
+    """
+    try:
+        return dict(typing.get_type_hints(cls))
+    except Exception:                              # noqa: BLE001 - unresolvable forward ref
+        return {}
 
 
 def _root(parts_before_cfg: list[str], filename: str) -> type:
@@ -81,7 +135,7 @@ def _resolve(path: list[str], root: type = AppConfig) -> str | None:
     for step in path:
         if step not in _members(cls):
             return step
-        ann = getattr(cls, "__annotations__", {}).get(step)
+        ann = _hints(cls).get(step)
         nxt = ann if isinstance(ann, type) else None
         if nxt is None or not dataclasses.is_dataclass(nxt):
             # property / method / Path / non-dataclass: stop walking — we cannot prove it wrong
@@ -95,17 +149,51 @@ class ConfigSurfaceTests(unittest.TestCase):
         bad: list[str] = []
         checked = 0
         for f in sorted(PKG.rglob("*.py")):
+            rel = str(f.relative_to(PKG.parent))
             tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
-            for dotted, tail in _chains(tree):
+            for dotted, lineno, cands in _chains(tree):
                 if dotted in IGNORE:
                     continue
                 checked += 1
-                head = dotted.split(".")[:-len(tail)] if tail else []
-                missing = _resolve(tail, _root(head, str(f.relative_to(PKG.parent))))
-                if missing:
-                    bad.append(f"{f.relative_to(PKG.parent)}: {dotted}  ->  no '{missing}'")
+                head = dotted.split(".")[:-len(cands[0])]
+                misses: list[str] = []
+                for path in cands:
+                    missing = _resolve(path, _root(head, rel))
+                    if missing is None:
+                        misses = []
+                        break                         # some reading of it is real
+                    misses.append(missing)
+                if misses:
+                    bad.append(f"{rel}:{lineno}: {dotted}  ->  no '{misses[0]}'")
         self.assertEqual(bad, [], "config attributes that do not exist:\n" + "\n".join(bad))
         self.assertGreater(checked, 40, "the scanner stopped working — it should see real usage")
+
+    def test_local_section_alias_still_catches_a_wrong_attribute(self):
+        """The alias rule must not become a get-out-of-jail card for typos.
+
+        `caps.py` binds `cfg = self.cfg.unity` / `self.cfg.blender` and then writes
+        `cfg.editor_path`, `cfg.binary` — real fields the old scanner called missing. A name
+        that exists on *neither* section has to stay a failure."""
+        src = ("class C:\n"
+               "    def probe(self):\n"
+               "        cfg = self.cfg.unity\n"
+               "        a = cfg.editor_path\n"
+               "        cfg = self.cfg.blender\n"
+               "        b = cfg.binary\n"
+               "        c = cfg.editor_binary\n")
+        tree = ast.parse(src)
+        chains = {d: (lineno, cands) for d, lineno, cands in _chains(tree)}
+        self.assertIn("cfg.editor_path", chains)
+        self.assertIn("cfg.binary", chains)
+        self.assertIn("cfg.editor_binary", chains)
+        for dotted in ("cfg.editor_path", "cfg.binary"):
+            lineno, cands = chains[dotted]
+            self.assertTrue(any(_resolve(p, AppConfig) is None for p in cands),
+                            f"{dotted} must resolve against a real section")
+        lineno, cands = chains["cfg.editor_binary"]
+        self.assertTrue(cands, "the alias candidate list disappeared")
+        self.assertTrue(all(_resolve(p, AppConfig) is not None for p in cands),
+                        f"{dotted} resolved on no binding and must be reported")
 
     def test_paths_helpers_are_where_the_code_expects_them(self):
         """The exact regression: `cfg.state_dir` instead of `cfg.paths.state_dir`."""

@@ -23,8 +23,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (106 tests, no endpoint required). Live-endpoint tests are gated behind
-   `GAMERBUILDER_LIVE=1` so the suite still runs offline.
+   must be green (128 tests, no endpoint required). Live-endpoint tests are gated behind
+   `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
+   that constructs the REPL (and the only one that spawns the real `gamebuilder shell` against a
+   stub endpoint): the shell lane used to be the untested corner where an API-drift bug
+   (`Agent.run(on_event=…)`, a kwarg that never existed) reached a human instead of CI.
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
    symlink escapes and sibling-prefix escapes (see `tests/test_core.JailTests`). Guard decisions
    return `Decision`; raise with `guard.require(...)`. Never widen the shell lane:

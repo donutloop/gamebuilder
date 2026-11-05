@@ -1,0 +1,430 @@
+"""The shell lane, exercised for real.
+
+`gamebuilder/ui/*` and the `shell` command were the only files in the package that no test
+ever constructed — and that is exactly where `Agent.run() got an unexpected keyword argument
+'on_event'` survived to the operator's terminal: the REPL passed a per-turn event handler that
+the agent's signature has never had, so *every* prompt died before the first token. Tests that
+only drive `agent.run()` cannot see that class of drift.
+
+Two nets here, deliberately different kinds:
+
+1. **Dynamic** — build a real Harness, install a streaming fake model, construct the real
+   `REPL`, and drive its chat lane. If the wiring between REPL and agent breaks, this fails.
+2. **Static** — resolve every `…agent.M(...) / …status.M(...) / …renderer.M(...)` call site in
+   the shell lane against the real signatures, so keyword drift on the composition seam is a
+   CI failure rather than a runtime `TypeError` in front of a human.
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from gamebuilder.core.agent import Agent
+from gamebuilder.harness import Harness
+from gamebuilder.llm.models import ChatResult, Message, StreamEvent, ToolCall, Usage
+from gamebuilder.ui.status import Renderer, StatusBar
+from gamebuilder.ui.repl import REPL
+from gamebuilder.util.term import Theme, term_width
+
+from .test_core import make_fixture
+from .test_llm import chunk, sse
+
+PKG = Path(__file__).resolve().parents[1] / "gamebuilder"
+
+
+class StreamingClient:
+    """Scripted model that streams like the real client does — deltas as they arrive.
+
+    The streaming path is the point: a fake that only returns a finished message would pass
+    even while the event sink was unwired, which is precisely the bug this file exists for.
+    """
+
+    def __init__(self, turns):
+        self.turns = list(turns)
+        self.calls: list[dict] = []
+        self.events: list[StreamEvent] = []
+        self.raise_exc: Exception | None = None
+        self.est = type("E", (), {"last_prompt_tokens": 1200})()
+        self.cfg = type("C", (), {"max_output_tokens": 4096, "enable_thinking": True})()
+
+    def health(self):
+        return True, "fake"
+
+    def close(self):
+        pass
+
+    def chat(self, messages=None, *, tools=None, on_event=None, abort=None, **kw):
+        self.calls.append({"messages": [m.to_wire() for m in messages], "tools": tools})
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        turn = self.turns.pop(0) if self.turns else {"text": "done"}
+        calls = []
+        for i, (name, args) in enumerate(turn.get("tools", [])):
+            raw = args if isinstance(args, str) else json.dumps(args)
+            calls.append(ToolCall(id=f"c{i}", name=name, arguments=raw))
+
+        def emit(ev: StreamEvent) -> None:
+            self.events.append(ev)
+            if on_event:
+                on_event(ev)
+
+        emit(StreamEvent("reasoning", text="planning the milestone"))
+        text = turn.get("text", "done")
+        for piece in text.split(" "):
+            emit(StreamEvent("delta", text=piece + " "))
+        emit(StreamEvent("usage", usage=Usage(prompt_tokens=1200, completion_tokens=40)))
+        msg = Message.assistant(text, tool_calls=calls or None, reasoning="planning",
+                                usage=Usage(prompt_tokens=1200, completion_tokens=40))
+        return ChatResult(message=msg, finish_reason="tool_calls" if calls else "stop",
+                          usage=Usage(prompt_tokens=1200, completion_tokens=40))
+
+
+class ChatLaneTests(unittest.TestCase):
+    """The exact failure mode: a prompt in the shell that never reached the model."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.h = Harness.build(workspace=self.root, brief="ui lane test", mcp_enabled=False)
+        self.h.theme = Theme(enabled=False)          # plain text: assertions stay readable
+        self.agent = self.h.agent
+
+    def tearDown(self):
+        self.h.shutdown()
+        self._tmp.cleanup()
+
+    def _drive(self, text: str, turns, *, status_enabled: bool = False):
+        """Construct the REPL and run one chat turn, with stdout captured."""
+        fake = StreamingClient(turns)
+        self.h.agent.client = fake
+        self.h.ctx.client = fake
+        self.h.client = fake
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            repl = REPL(self.h)
+            repl.status.enabled = status_enabled
+            repl._chat(text)
+        return fake, buf.getvalue()
+
+    def test_prompt_streams_tokens_and_does_not_crash(self):
+        fake, out = self._drive("make the snake move", [{"text": "working on milestone 1"}])
+        self.assertNotIn("fatal:", out)
+        # tokens must have reached the screen as they arrived, not only in the final result
+        self.assertIn("gb ▸", out)
+        self.assertIn("working on milestone 1", out)
+        self.assertIn("planning the milestone", out)           # reasoning rendered live
+        self.assertEqual("".join(e.text for e in fake.events if e.kind == "delta").strip(),
+                         "working on milestone 1")
+
+    def test_repl_installs_itself_as_the_agent_event_sink(self):
+        """The wiring contract that replaced the bogus `run(on_event=...)` kwarg."""
+        repl = REPL(self.h)
+        self.assertEqual(self.h.agent.on_event, repl._on_event)
+        self.assertEqual(getattr(self.h.agent.on_event, "__func__", None), REPL._on_event)
+        self.assertNotIn("on_event", inspect.signature(Agent.run).parameters)
+
+    def test_chained_sink_still_receives_events(self):
+        seen: list[StreamEvent] = []
+        self.h.agent.on_event = seen.append                    # what Harness.build(...) would set
+        self._drive("hi", [{"text": "ok"}])
+        self.assertTrue([e for e in seen if e.kind == "delta"])
+
+    def test_reinstalling_the_sink_does_not_double_render(self):
+        """Two REPLs on one harness must not render twice through a dead renderer.
+
+        The first REPL's bound method is the agent's current sink when the second one is
+        built; chaining that would write the same tokens into a discarded stream.
+        """
+        REPL(self.h)
+        second = REPL(self.h)
+        self.assertIs(second._outer_event, None)
+        self.assertEqual(self.h.agent.on_event.__func__, REPL._on_event)
+        self.assertIs(self.h.agent.on_event.__self__, second)
+
+        seen: list[str] = []
+        self.h.agent.on_event = seen.append          # a genuine non-REPL handler is kept
+        third = REPL(self.h)
+        self.assertEqual(third._outer_event, seen.append)
+        self._drive("hi", [{"text": "once only"}])
+        self.assertTrue([e for e in seen if e.kind == "delta"], seen)
+
+    def test_repl_renderer_receives_each_delta_once(self):
+        """Same guarantee on the screen side: no duplicated tokens after a re-install."""
+        REPL(self.h)                                        # a stale REPL is still installed
+        fake, out = self._drive("hi", [{"text": "once only"}])
+        self.assertEqual(out.count("once only"), 1)
+        self.assertEqual(len([e for e in fake.events if e.kind == "delta"]), 2)
+
+    def test_tool_activity_is_rendered(self):
+        fake, out = self._drive("read the project file",
+                                [{"tools": [("fs_read", {"path": "project.godot"})]},
+                                 {"text": "read it"}])
+        self.assertNotIn("fatal:", out)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("⚙ fs_read", out)                        # announced before the call
+        self.assertIn("✓ fs_read", out)                        # verdict after it
+        self.assertIn("lines 1-1", out)                        # real tool output, not prose
+
+    def test_status_live_line_advances_while_streaming(self):
+        _, out = self._drive("hi", [{"text": "streaming"}], status_enabled=True)
+        self.assertIn("requesting the model", out)
+        self.assertIn("thinking…", out)
+
+    def test_unexpected_crash_names_the_frame_that_raised_it(self):
+        """One-line `fatal: TypeError` sent an operator off with nothing to act on."""
+        fake = StreamingClient([{"text": "x"}])
+        fake.raise_exc = TypeError("boom from the model lane")
+        self.h.agent.client = fake
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertLogs("gamebuilder.repl", "ERROR") as logs:
+            repl = REPL(self.h)
+            repl._chat("hi again")
+        out = buf.getvalue()
+        self.assertIn("fatal:", out)
+        self.assertIn("TypeError: boom from the model lane", out)
+        self.assertIn("test_ui_lane.py", out)                 # file of the raise site
+        self.assertIn("in chat", out)                         # and the function name
+        self.assertIn("/retry", out)                          # plus the next action
+        # and the screen is not the only record — the journal/log keeps the real traceback
+        self.assertTrue(any("chat lane crashed" in line for line in logs.output), logs.output)
+
+    def test_status_line_survives_a_piped_stdout(self):
+        """`term_width(self.stream)` once meant `int(sys.stdout)` the moment output was a pipe:
+        the live line is enabled, there is no TTY to measure, and COLUMNS is absent."""
+        import os
+        os.environ.pop("COLUMNS", None)
+        _, out = self._drive("hi", [{"text": "streaming"}], status_enabled=True)
+        self.assertNotIn("Traceback", out)
+        self.assertIn("thinking…", out)
+
+    def test_brief_seeds_gdd_then_chats(self):
+        fake = StreamingClient([{"text": "designed"}])
+        self.h.agent.client = fake
+        self.h.ctx.client = fake
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            repl = REPL(self.h)
+            repl._handle_brief("a neon snake with power-ups")
+        self.assertTrue((self.root / "docs" / "GDD.md").is_file())
+        self.assertIn("New brief", json.dumps([c["messages"][-1] for c in fake.calls]))
+
+
+# --------------------------------------------------------------------------- #
+# static net: the composition seam must match the real signatures
+# --------------------------------------------------------------------------- #
+SHELL_LANE = ("ui/repl.py", "ui/status.py", "cli.py")
+# Receiver tail -> the class it is always an instance of. Narrow on purpose: guessing types
+# from an AST turns a net into a false-positive machine, so each entry is a name whose meaning
+# in the listed files is not in question. `h` is deliberately absent — `cli.py` also uses
+# `h = hashlib.sha256()`, and the agent/UI seam is where the drift actually happened.
+AGENT_RECEIVERS: dict[str, type] = {"agent": Agent}          # package-wide: always an Agent
+UI_RECEIVERS: dict[str, type] = {"status": StatusBar, "renderer": Renderer}  # ui lane only
+
+
+def _receiver_parts(expr: ast.AST) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    cur = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    return tuple(parts)
+
+
+class CallSiteSignatureTests(unittest.TestCase):
+    def test_shell_lane_calls_match_signatures(self):
+        bad: list[str] = []
+        checked = 0
+        for f in sorted(PKG.rglob("*.py")):
+            rel = str(f.relative_to(PKG.parent))
+            receivers = dict(AGENT_RECEIVERS)
+            if str(f.relative_to(PKG)).replace("\\", "/") in SHELL_LANE:
+                receivers.update(UI_RECEIVERS)
+            tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                parts = _receiver_parts(node.func.value)
+                if parts is None:
+                    continue
+                cls = receivers.get(parts[-1])
+                if cls is None:
+                    continue
+                method = getattr(cls, node.func.attr, None)
+                if method is None or not callable(method):
+                    bad.append(f"{rel}:{node.lineno}: {cls.__name__} has no "
+                               f"'{node.func.attr}'")
+                    continue
+                sig = inspect.signature(method)
+                checked += 1
+                params = list(sig.parameters.values())
+                accepts_kw = any(p.kind is p.VAR_KEYWORD for p in params)
+                for kw in node.keywords:
+                    if kw.arg is None:
+                        continue                            # **spread: cannot check statically
+                    if not accepts_kw and kw.arg not in sig.parameters:
+                        bad.append(f"{rel}:{node.lineno}: {cls.__name__}."
+                                   f"{node.func.attr}() got an unexpected keyword "
+                                   f"argument '{kw.arg}'")
+                pos_max = sum(1 for p in params
+                              if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
+                if len(node.args) > pos_max:
+                    bad.append(f"{rel}:{node.lineno}: {cls.__name__}.{node.func.attr}() "
+                               f"takes at most {pos_max} positional arguments, got "
+                               f"{len(node.args)}")
+        self.assertEqual(bad, [], "call sites the agent would reject at runtime:\n"
+                                  + "\n".join(bad))
+        self.assertGreater(checked, 12, "the scanner stopped working — it should see real usage")
+
+    def test_repl_is_constructed_by_the_shell_command(self):
+        """Guards the other half of the bug: the net above only helps if the REPL is wired in
+        from the CLI rather than handed a half-built agent."""
+        src = (PKG / "cli.py").read_text(encoding="utf-8")
+        self.assertIn("REPL(h)", src)
+        self.assertIn("agent.approve_fn = repl.approve", src)
+
+
+class TermPrimitiveTests(unittest.TestCase):
+    """The two `util/term.py` bugs the UI lane stepped on."""
+
+    def test_term_width_returns_the_default_without_a_tty(self):
+        import os
+        saved = os.environ.pop("COLUMNS", None)
+        try:
+            buf = io.StringIO()                     # no fileno() → no TTY to measure
+            with redirect_stdout(buf):
+                self.assertEqual(term_width(90, stream=buf), 90)
+                self.assertEqual(term_width(stream=buf), 100)      # documented default
+        finally:
+            if saved is not None:
+                os.environ["COLUMNS"] = saved
+
+    def test_term_width_reads_COLUMNS_when_there_is_no_tty(self):
+        import os
+        saved = os.environ.get("COLUMNS")
+        os.environ["COLUMNS"] = "133"
+        try:
+            self.assertEqual(term_width(stream=io.StringIO()), 133)
+        finally:
+            if saved is None:
+                os.environ.pop("COLUMNS", None)
+            else:
+                os.environ["COLUMNS"] = saved
+
+    def test_disabled_theme_emits_no_escapes_at_all(self):
+        t = Theme(enabled=False)
+        self.assertEqual(t.reset, "")
+        self.assertEqual(t.err("boom"), "boom")
+        self.assertEqual(t.label("m1"), "m1")
+        self.assertIn("\x1b[31m", Theme(enabled=True).err("boom"))
+
+
+# --------------------------------------------------------------------------- #
+# end to end: the real `gamebuilder shell`, a piped stdin, a stub endpoint
+# --------------------------------------------------------------------------- #
+ROOT = Path(__file__).resolve().parents[1]
+PAYLOADS: list[dict] = []
+
+
+class _StubVLM(BaseHTTPRequestHandler):
+    """Minimal OpenAI-compatible SSE server: streams a two-token answer, then stops."""
+
+    def log_message(self, *a) -> None:                # keep the test output clean
+        pass
+
+    def do_GET(self):  # noqa: N802
+        if self.path.endswith("/models"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"data": [{"id": "qwen3.8-flash-next"}]}).encode())
+            return
+        self.send_error(404)
+
+    def do_POST(self):  # noqa: N802
+        n = int(self.headers.get("Content-Length") or 0)
+        PAYLOADS.append(json.loads(self.rfile.read(n) or b"{}"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(sse([
+            chunk({"reasoning": "planning m1"}),
+            chunk({"content": "Milestone 1: the snake mesh. "}),
+            chunk({"content": "Core loop first."}),
+            chunk({}, finish="stop"),
+            chunk(usage={"prompt_tokens": 210, "completion_tokens": 12,
+                         "total_tokens": 222}),
+        ]))
+
+
+class ShellEndToEndTests(unittest.TestCase):
+    """The operator's actual command line, checked on a machine and not in a mock.
+
+    Everything above can pass while the shipped binary is broken (the installed copy is a
+    separate tree — `make install` copies it). This spawns `python -m gamebuilder shell` with a
+    piped stdin against a stub endpoint, which is exactly the invocation that printed
+    `fatal: TypeError: Agent.run() got an unexpected keyword argument 'on_event'`.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        PAYLOADS.clear()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubVLM)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.shutdown)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _shell(self, *lines: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
+                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "GB_ENABLE_THINKING": "1",
+                    "NO_COLOR": "1", "COLUMNS": "120"})
+        # GAMEBUILDER_BIN runs the *installed* console script instead of the checkout —
+        # `make install` copies a second tree, and that copy is what the operator typed into.
+        # It must import from site-packages, so PYTHONPATH stays out of the way.
+        forced = os.environ.get("GAMEBUILDER_BIN")
+        if forced:
+            cmd = forced.split()
+            env.pop("PYTHONPATH", None)
+        else:
+            cmd = [sys.executable, "-m", "gamebuilder"]
+            env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run([*cmd, "shell", "--dir", str(self.root), "--no-mcp"],
+                              input="\n".join(lines) + "\n", capture_output=True,
+                              text=True, timeout=180, env=env, cwd=str(self.root))
+
+    def test_prompt_in_the_shell_streams_an_answer_and_exits_clean(self):
+        r = self._shell("make the snake move, then tell me the plan", "/quit")
+        self.assertEqual(r.returncode, 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+        self.assertNotIn("fatal:", r.stdout)
+        self.assertNotIn("Traceback", r.stdout)
+        self.assertIn("Milestone 1: the snake mesh.", r.stdout)     # streamed to the screen
+        self.assertIn("gb ▸", r.stdout)                             # with the agent's prompt
+        self.assertTrue(PAYLOADS, "the prompt never reached the model")
+        self.assertIn("make the snake move", json.dumps(PAYLOADS[0]))
+        self.assertIn("tools", PAYLOADS[0], "tool schemas must go on the wire")
+        session_dir = Path(self._tmp.name) / "state" / "sessions"
+        self.assertTrue(list(session_dir.glob("*.jsonl")), "the turn was not journalled")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

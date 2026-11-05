@@ -30,10 +30,18 @@ def color_enabled() -> bool:
     return is_tty()
 
 
-def term_width(default: int = 100) -> int:
-    for stream in (sys.stdout, sys.stderr):
+def term_width(default: int = 100, stream=None) -> int:
+    """Columns of the terminal we are actually writing to.
+
+    `stream` is measured first when the caller writes somewhere other than stdout; the
+    stdout/stderr probe stays as the fallback. Both arguments are *values* — an earlier
+    signature-only-on-default caller passed its stream positionally and got
+    `int(sys.stdout)` the moment stdout was a pipe (no TTY, no COLUMNS).
+    """
+    streams = ([stream] if stream is not None else []) + [sys.stdout, sys.stderr]
+    for s in streams:
         try:
-            w = os.get_terminal_size(stream.fileno()).columns
+            w = os.get_terminal_size(s.fileno()).columns
             if w > 1:
                 return w
         except Exception:
@@ -86,6 +94,12 @@ class Theme:
 
     enabled: bool = True
     reset: str = "\x1b[0m"
+
+    def __post_init__(self) -> None:
+        # `reset` is a field rather than a property, so a disabled theme used to keep emitting
+        # it: `NO_COLOR`/`TERM=dumb` output was still littered with escapes.
+        if not self.enabled:
+            self.reset = ""
 
     def _c(self, code: str) -> str:
         return code if self.enabled else ""
