@@ -28,6 +28,7 @@ packages = [
     "gamebuilder",
     "gamebuilder.util",
     "gamebuilder.llm",
+    "gamebuilder.mcp",
     "gamebuilder.core",
     "gamebuilder.safety",
     "gamebuilder.tools",
@@ -35,4 +36,11 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-gamebuilder = ["templates/**/*", "AGENTS.md"]
+# The engine harnesses ship *inside* the wheel: godot_cli/blender_cli copy them into the
+# target project at runtime, so a missing .gd file means the verify lane silently disappears
+# for installed users while passing for everyone running from a checkout.
+gamebuilder = [
+    "templates/godot/*.gd",
+    "templates/blender/*.py",
+    "templates/*/*.md",
+]

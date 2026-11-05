@@ -6,10 +6,20 @@ fixes them, captures a screenshot, and commits a verified milestone — without 
 anything.
 
 ```bash
+git clone git@github.com:donutloop/gamebuilder.git && cd gamebuilder
+make install            # isolated venv + 'gamebuilder' on PATH
+
 cd ~/mygame
 gamebuilder                       # that's the whole setup
 > make a 3D neon snake: 60fps, grid-locked AI food spawning, game-over screen
 ```
+
+`make install` never touches system Python, and refuses to overwrite a `gamebuilder` command it
+did not create. It ends by importing the installed tree from its own private prefix and checking
+the Godot harness templates actually shipped in the wheel — a template that fails to install
+kills the verify lane for installed users while looking perfectly fine in a checkout. Other
+targets: `install-dev` (editable), `test`, `live`, `doctor`, `verify`, `dist`, `uninstall`;
+`make help` lists them.
 
 ## Why it looks like this
 
@@ -80,8 +90,10 @@ against an engine is the single most expensive way to burn an afternoon.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -t .        # 106 tests, no endpoint needed
-GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint   # against the real model
+make test                                              # 108 tests, no endpoint needed
+make live                                              # against the real local model
+python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
+GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
 ```
 
 ## Config (all optional)
