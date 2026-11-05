@@ -1,0 +1,295 @@
+"""Godot 4 headless output parsing — the verify gate for the primary engine lane.
+
+The operator's own AGENTS.md reduces the acceptance gate to one command:
+
+    $GODOT --path project/ --headless --quit      # "fix all parse/script errors before committing"
+
+Godot reports script problems as a two-line pair — a `SCRIPT ERROR:` / `ERROR:` message
+followed by an indented `at: <context> (res://path:line)` — plus, on 4.4+, a rich
+multi-line block quoting the offending source. All three shapes are handled, and each
+error class carries the fix the model should apply, several of which are Godot-4 traps
+documented in the operator's AGENTS.md (`return` in a fragment shader, `:=` with a
+mixed-type ternary, `@onready` ordering, CanvasLayer stacking).
+
+Pure functions: unit-testable with no engine present.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+# SCRIPT ERROR: Parse Error: <msg>
+#   at: GDScript::reload (res://scripts/snake3d.gd:42)
+SCRIPT_ERR_RE = re.compile(
+    r"^(?:(?:SCRIPT ERROR|ERROR|WARNING):\s*)?(?P<parse>Parse Error:\s*)?(?P<msg>.+?)\s*\n"
+    r"\s*at:\s*(?P<ctx>[^\n(]*)\((?P<file>[^):]+):?(?P<line>\d*)\)", re.M)
+
+# Godot 4.4+ rich parser output:
+#   Parse Error: Cannot assign a value of type "String" to variable "x" with type "int".
+#     --> res://scripts/hud.gd:12:5
+RICH_ERR_RE = re.compile(
+    r"^(?P<sev>SCRIPT ERROR|ERROR|WARNING|Parse Error):\s*(?P<msg>.+?)\s*\n"
+    r"\s*-->\s*(?P<file>[^\s:]+):(?P<line>\d+)(?::(?P<col>\d+))?", re.M)
+
+# res:// paths inside free-text messages, as a fallback locator
+RES_PATH_RE = re.compile(r"\b(?:res|user)://[^\s'\"(),]+")
+
+STACK_RE = re.compile(r"^\s+at:\s+(?P<fn>[^\n(]+)\((?P<file>[^):]+):(?P<line>\d+)\)", re.M)
+
+_CRASH_SIGNS = ("handle_crash:", "Fatal error:", "Segmentation fault", "SIGSEGV",
+                "SIGABRT", "Leaked instance", "Orphan", "ERROR: Failed to create")
+_GLSIGN = ("Failed to create Vulkan instance", "WGL: The driver does not appear to support",
+           "GLIBC", "Couldn't create the rendering device", "No supported renderer")
+
+# message fragment -> actionable guidance (matched case-insensitively, substring)
+HINTS: list[tuple[str, str]] = [
+    ("cannot assign a value of type",
+     "Static typing violation: give the variable an explicit type or convert the value "
+     "(`var x: int = int(value)`). Never use `:=` with a ternary whose branches have "
+     "different types — declare the type explicitly."),
+    ("with type", "Type mismatch: cast explicitly (int()/float()/str()) or widen the declared type."),
+    ("identifier not found",
+     "Unknown identifier: the class is missing a `class_name`, or the global class cache is stale — "
+     "run godot_cli_import to rebuild `.godot/global_script_class_cache.cfg`, and confirm the script "
+     "is inside the project."),
+    ("no member called", "Typo or wrong type on the base object; check the node's actual script type."),
+    ("nonexistent function",
+     "Calling a method that does not exist on that base: check spelling, the script attached to the "
+     "node, and whether the base is `null` (`Nil`) because @onready has not run yet."),
+    ("in base 'nil'",
+     "The base is null: the node was never added to the tree, or @onready has not fired. Use "
+     "`get_node_or_null()` + `is_instance_valid()` and defer work out of `_init`."),
+    ("node not found",
+     "Wrong NodePath: use an absolute path from the scene root, or `get_node_or_null()`; "
+     "do not rely on relative paths across branches."),
+    ("the method signature doesn't match the parent",
+     "Override signature drift: match the base parameters and return type exactly."),
+    ("cannot call non-static function",
+     "Call it on an instance, or mark the helper `static func`."),
+    ("too arguments to", "Wrong arity — check the signature."),
+    ("not enough arguments", "Wrong arity — check the signature."),
+    ("expected", "Syntax error (parser expected a token): check the reported line and the line above; "
+                 "most often a missing ':' after a function/if header or an unbalanced bracket."),
+    ("cannot open", "File missing or unreadable — a `.gd`/`.tscn`/`.tres` referenced in the scene does "
+                    "not exist at that res:// path."),
+    ("failed loading script", "Script failed to load: usually a parse error inside it, or a stale .uid. "
+                              "Re-run the import pass."),
+    ("failed loading resource",
+     "Resource missing: re-run the import pass, and check the file was committed (LFS pointer not "
+     "resolved, or excluded by .gitignore)."),
+    ("cannot instantiate a gdscript that has",
+     "The script itself has a parse error; fix the first error only — later ones are usually cascade."),
+    ("returned no value", "Add an explicit return on every path, or declare `-> void`."),
+    ("shader", "Shader error: in Godot 4 a `fragment()` must not `return` early — use if/else; post-process "
+               "shaders need `render_mode unshaded` and "
+               "`uniform sampler2D screen_texture : hint_screen_texture, repeat_disable, filter_nearest;`."),
+    ("blocked pushing canvas item into layer",
+     "CanvasLayer stacking conflict — HUD layer must be below the post-process layer "
+     "(e.g. HUD = 5, CRT = 10), per the project AGENTS.md."),
+    ("mouse_filter", "Overlay ColorRect must set `mouse_filter = 2` (MOUSE_FILTER_IGNORE) or it eats input."),
+    ("vulkan", "Renderer could not start: headless needs `--headless`; if a real GL context is required "
+               "(screenshots), wrap the run in `xvfb-run`."),
+    ("display driver", "No GL driver available headless: run under `xvfb-run`."),
+    ("leaked instance",
+     "Object leak: free dynamically created Nodes/Resources (`queue_free()`), and check for signals "
+     "holding references after scene change."),
+]
+
+
+# Engine-internal C++ locations. These are Godot talking about itself; they are never
+# something the agent can fix by editing a file, so they must never be counted as
+# project errors (doing so turns a harmless engine warning into a blocked milestone).
+_ENGINE_PATHS = ("modules/", "platform/", "core/", "scene/", "servers/", "editor/",
+                 "drivers/", "thirdparty/", "main/", "tests_build/")
+_PROJECT_SUFFIX = (".gd", ".cs", ".tscn", ".tres", ".gdshader")
+
+
+def is_project_path(path: str) -> bool:
+    p = (path or "").replace("\\", "/")
+    if p.startswith(("res://", "user://", "Assets/", "Packages/", "Editor/")):
+        return True
+    if p.startswith(_ENGINE_PATHS) or p.startswith(("/usr/", "/tmp/.mount_", "/home/")):
+        return False
+    return p.endswith(_PROJECT_SUFFIX)
+
+
+@dataclass
+class GodotError:
+    file: str = ""
+    line: int = 0
+    col: int = 0
+    severity: str = "error"           # error | warning
+    message: str = ""
+    context: str = ""
+
+    def short(self) -> str:
+        loc = self.file or "?"
+        if self.line:
+            loc += f":{self.line}"
+            if self.col:
+                loc += f":{self.col}"
+        return f"{loc}: {self.severity}: {self.message}"
+
+
+@dataclass
+class GodotTestTally:
+    total: int = 0
+    passed: int = 0
+    failed: int = 0
+    failures: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def green(self) -> bool:
+        return self.total > 0 and self.failed == 0
+
+    def summary(self) -> str:
+        return f"total={self.total} passed={self.passed} failed={self.failed}"
+
+
+@dataclass
+class GodotVerdict:
+    kind: str = "validate"
+    ok: bool = False
+    exit_code: int = 0
+    wall_s: float = 0.0
+    errors: list[GodotError] = field(default_factory=list)
+    warnings: list[GodotError] = field(default_factory=list)
+    tests: GodotTestTally | None = None
+    monitors: dict[str, float] = field(default_factory=dict)
+    crashes: list[str] = field(default_factory=list)
+    render_problem: bool = False
+    hints: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    log_path: str = ""
+    log_lines: int = 0
+    command: str = ""
+
+    def brief(self, max_errors: int = 25) -> str:
+        head = f"GODOT {self.kind.upper()}: " + ("PASS" if self.ok else "FAIL")
+        head += f"  exit={self.exit_code} wall={self.wall_s:.1f}s log={self.log_lines:,}l"
+        lines = [head]
+        if self.errors:
+            lines.append(f"errors: {len(self.errors)}")
+            for e in self.errors[:max_errors]:
+                lines.append(f"  {e.short()}")
+            if len(self.errors) > max_errors:
+                lines.append(f"  … {len(self.errors) - max_errors} more")
+        if self.warnings:
+            lines.append(f"warnings: {len(self.warnings)}")
+            for w in self.warnings[:5]:
+                lines.append(f"  {w.short()}")
+        if self.tests:
+            lines.append(f"tests: {self.tests.summary()} "
+                         f"{'GREEN' if self.tests.green else 'RED'}")
+            for f in self.tests.failures[:12]:
+                lines.append(f"  FAIL {f.get('name','?')}: {f.get('message','')[:200]}")
+        if self.monitors:
+            lines.append("monitors: " + ", ".join(f"{k}={v:.2f}" for k, v in
+                                                   list(self.monitors.items())[:8]))
+        for c in self.crashes[:3]:
+            lines.append(f"crash: {c[:180]}")
+        if self.render_problem:
+            lines.append("rendering could not start: this engine pass needs a GL context — "
+                         "run it under xvfb-run (the harness does this automatically when available)")
+        for n in self.notes[:8]:
+            lines.append(f"note: {n}")
+        if self.hints:
+            lines.append("action:")
+            for h in self.hints[:8]:
+                lines.append(f"  - {h}")
+        if self.log_path:
+            lines.append(f"full log: {self.log_path}")
+        return "\n".join(lines)
+
+
+def hints_for(messages: list[str]) -> list[str]:
+    out: list[str] = []
+    blob = "\n".join(messages).lower()
+    for frag, hint in HINTS:
+        if frag in blob and hint not in out:
+            out.append(hint)
+    return out
+
+
+def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float = 0.0,
+          log_path: str = "", command: str = "") -> GodotVerdict:
+    v = GodotVerdict(kind=kind, exit_code=exit_code, wall_s=wall_s, log_path=log_path,
+                     command=command, log_lines=text.count("\n") + 1)
+
+    seen: set[tuple[str, int, int, str]] = set()
+
+    def add(err: GodotError) -> None:
+        key = (err.file, err.line, err.col, err.message[:120])
+        if key in seen:
+            return
+        seen.add(key)
+        if not is_project_path(err.file):
+            # Engine-internal noise: keep it visible but out of the verdict.
+            note = f"{err.file}:{err.line} {err.severity}: {err.message}" if err.file else err.message
+            if note not in v.notes:
+                v.notes.append(note[:240])
+            return
+        (v.errors if err.severity == "error" else v.warnings).append(err)
+
+    for m in RICH_ERR_RE.finditer(text):
+        sev = m.group("sev").lower()
+        add(GodotError(file=m.group("file"), line=int(m.group("line") or 0),
+                       col=int(m.group("col") or 0),
+                       severity="warning" if sev == "warning" else "error",
+                       message=re.sub(r"^Parse Error:\s*", "", m.group("msg")).strip()))
+
+    for m in SCRIPT_ERR_RE.finditer(text):
+        msg = m.group("msg").strip()
+        if not msg or msg.lower().startswith(("at:", "-->")):
+            continue
+        add(GodotError(file=m.group("file").strip(), line=int(m.group("line") or 0),
+                       severity="warning" if msg.upper().startswith("WARNING") else "error",
+                       message=re.sub(r"^Parse Error:\s*", "", msg),
+                       context=(m.group("ctx") or "").strip()))
+
+    low = text.lower()
+    for sign in _CRASH_SIGNS:
+        if sign.lower() in low:
+            v.crashes.append(sign)
+    v.render_problem = any(s.lower() in low for s in _GLSIGN)
+
+    # `GB_RESULT {json}` lines emitted by our own harness scripts (templates/godot/)
+    for m in re.finditer(r"^GB_RESULT\s+(\{.*)$", text, re.M):
+        import json
+        try:
+            raw = json.loads(m.group(1))
+        except Exception:
+            continue
+        if "tests" in raw:
+            t = raw["tests"]
+            v.tests = GodotTestTally(total=int(t.get("total", 0)), passed=int(t.get("passed", 0)),
+                                     failed=int(t.get("failed", 0)),
+                                     failures=list(t.get("failures") or []))
+        if isinstance(raw.get("monitors"), dict):
+            v.monitors.update({str(k): float(x) for k, x in raw["monitors"].items()
+                               if isinstance(x, (int, float))})
+        if raw.get("note"):
+            v.notes.append(str(raw["note"])[:300])
+
+    if not v.errors and not v.crashes:
+        # Anything on stderr that looks like an engine ERROR with a res:// path is still a
+        # failure even if it did not match the structured shapes.
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("ERROR:") and RES_PATH_RE.search(s):
+                add(GodotError(message=s[6:].strip()[:300],
+                               file=(RES_PATH_RE.search(s).group(0) if RES_PATH_RE.search(s) else "")))
+
+    if kind in ("test", "harness") and v.tests is None:
+        v.ok = False
+        v.notes.append("test pass produced no GB_RESULT tally — treat as failure "
+                       "(harness never ran, crashed at load, or the wrong --script was used)")
+    else:
+        v.ok = (exit_code == 0 and not v.errors and not v.crashes
+                and (v.tests.green if v.tests is not None else True))
+    v.hints = hints_for([e.message for e in v.errors] + [c for c in v.crashes])
+    if not v.ok and not v.hints:
+        v.hints.append("Open the reported file at the reported line; fix the FIRST error only, "
+                       "then re-validate (later errors are usually cascades).")
+    return v

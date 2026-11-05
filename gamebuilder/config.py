@@ -1,0 +1,409 @@
+"""Layered configuration.
+
+Precedence (lowest -> highest):
+    built-in defaults  <  ~/.config/gamebuilder/config.json  <  ././.gamebuilder/config.json
+    <  --config FILE   <  environment variables              <  explicit CLI overrides
+
+Environment variables accept two prefixes, ``GAMERBUILDER_`` and the short ``GB_``,
+plus the two operational names used by the serving stack itself
+(``HOST_RESERVE_GIB``, ``MAX_NUM_SEQS``) so the harness can be launched from the same
+shell profile that boots vLLM.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+# --------------------------------------------------------------------------- #
+# sections
+# --------------------------------------------------------------------------- #
+@dataclass
+class LLMConfig:
+    """OpenAI-compatible endpoint settings for the co-tenant vLLM server."""
+
+    base_url: str = "http://127.0.0.1:8888/v1"
+    model: str = "qwen3.8-flash-next"
+    api_key: str = ""                       # optional bearer token
+    api_key_env: str = "GAMERBUILDER_API_KEY"
+
+    # Serving contract: native context of the deployed model.
+    context_tokens: int = 262_144
+    max_completion_tokens: int = 8_192
+    temperature: float = 0.6
+    top_p: float | None = None
+    top_k: int | None = None
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    seed: int | None = None
+
+    # Reasoning control. Verified on this host:
+    #   chat_template_kwargs.enable_thinking=False -> 0 reasoning_tokens, 0.3s
+    #   enable_thinking=True                       -> 38 reasoning_tokens, 1.5s
+    enable_thinking: bool = True
+    # How to express the toggle on the wire. Some builds want chat_template_kwargs,
+    # some a top-level enable_thinking, some neither. `auto` sends both.
+    thinking_style: str = "auto"            # auto | chat_template_kwargs | enable_thinking | none
+
+    # vLLM is started with MAX_NUM_SEQS=4. Issuing more concurrent requests does not
+    # add throughput, it only queues server-side and burns wall-clock, so we mirror
+    # the server limit client-side.
+    max_concurrency: int = 4
+
+    request_timeout_s: float = 300.0
+    first_token_timeout_s: float = 120.0
+    max_retries: int = 4
+    retry_base_delay_s: float = 0.75
+    retry_max_delay_s: float = 20.0
+
+
+@dataclass
+class ContextConfig:
+    """Token budget + automatic compaction policy."""
+
+    trigger_ratio: float = 0.70            # spec: compact at 70% prompt utilisation
+    # Keep this much recent tail verbatim across a compaction (mirrors pi's keepRecentTokens).
+    keep_recent_tokens: int = 24_000
+    # Headroom reserved for the next assistant turn + tool schemas.
+    reserve_tokens: int = 32_000
+    # Rough chars->tokens divisor for the local estimator; self-calibrated at runtime
+    # against server-reported usage (no tiktoken on this host).
+    chars_per_token: float = 3.4
+    summary_max_tokens: int = 2_048
+    max_tool_result_chars: int = 28_000    # truncate fat tool results before storage
+    max_file_read_chars: int = 120_000
+
+
+@dataclass
+class HostSafetyConfig:
+    """The reason this harness exists on a co-tenant box.
+
+    GB10 unified memory does **not** OOM-kill gracefully; it hangs. Every heavyweight
+    spawn therefore passes admission control against these numbers.
+    """
+
+    reserve_gib: float = 26.0              # HOST_RESERVE_GIB from the serving stack
+    warn_gib: float = 12.0                 # spec: keep MemAvailable >= 10-12 GiB
+    critical_gib: float = 10.0             # pause non-critical work below this
+    emergency_gib: float = 6.0             # refuse to spawn anything at all
+    poll_interval_s: float = 1.0
+    # Per-child address-space/data caps (GiB). 0 = unlimited.
+    # Unity/Mono likes to reserve enormous virtual address space, so its AS cap is
+    # off by default and only `data` is bounded; blender is safe to cap tightly.
+    blender_as_cap_gib: float = 24.0
+    unity_as_cap_gib: float = 0.0
+    unity_data_cap_gib: float = 48.0
+    shell_as_cap_gib: float = 8.0
+    # Kill the whole process group if it exceeds this much wall-clock time.
+    hard_timeout_s: float = 1_800.0
+    stdout_tail_bytes: int = 200_000
+    max_output_bytes: int = 8_000_000
+    # GPU utilisation sampling (nvidia-smi is cheap but not free; cache it).
+    gpu_poll_interval_s: float = 5.0
+
+
+@dataclass
+class UnityConfig:
+    """Headless Unity Editor wiring. `-batchmode -nographics` is non-negotiable."""
+
+    editor_path: str = ""                  # empty -> probe PATH / common install dirs
+    project_path: str = ""                 # empty -> <workspace>/UnityProject
+    xvfb_path: str = "xvfb-run"
+    license_location: str = ""             # .ulf directory, if manual licensing is used
+    serial: str = ""
+    username: str = ""
+    password_env: str = "UNITY_PASSWORD"
+    compile_timeout_s: float = 900.0
+    test_timeout_s: float = 1_200.0
+    # Batchmode passes are expensive (domain reload). The agent batches edits and we
+    # additionally de-duplicate a compile requested twice within this window.
+    compile_dedupe_window_s: float = 20.0
+    extra_args: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BlenderConfig:
+    binary: str = ""                       # empty -> probe
+    project_dir: str = ""                  # where generator scripts live
+    timeout_s: float = 600.0
+    samples: int = 0                       # 0 -> script default (EEVEE headless is GPU work)
+    extra_args: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GodotConfig:
+    """Godot is the primary engine lane: official arm64 builds, real `--headless`, no licensing."""
+
+    binary: str = ""                       # empty -> auto-detect (PATH, ~/.local/bin, bounded ~ search)
+    project_path: str = ""                 # empty -> auto-detect from the workspace
+    validate_timeout_s: float = 180.0
+    import_timeout_s: float = 300.0
+    test_timeout_s: float = 300.0
+    smoke_timeout_s: float = 150.0
+    export_timeout_s: float = 900.0
+    renderer: str = "mobile"
+    # Perf budgets are assertions, not decoration: a milestone may not commit while breached.
+    min_fps: float = 55.0
+    perf_budget_max: dict[str, float] = field(default_factory=lambda: {
+        "FrameTime": 20.0,                 # ms average frame time
+        "DrawCallsPrimitives": 400_000.0,  # primitives rendered / frame
+        "ObjectCount": 200_000.0,
+        "StaticMemory": 1_200_000_000.0,
+    })
+
+
+@dataclass
+class SafetyConfig:
+    """Static guard rails; see gamebuilder.safety."""
+
+    allow_shell: bool = True
+    # git subcommands that must never run, however the model phrases them.
+    git_blocked_subcommands: list[str] = field(
+        default_factory=lambda: ["push", "filter-branch", "gc --prune=now"]
+    )
+    block_force_push: bool = True
+    block_hard_reset: bool = True
+    block_clean: bool = True
+    # Extra regex deny-list merged over the built-in one (checked against shell strings).
+    extra_deny: list[str] = field(default_factory=list)
+    require_approval_for_heavy: bool = True
+    require_approval_for_risk: bool = True
+    auto_approve: bool = False             # `/auto on` in the REPL
+    # Files that must not be written even inside the jail.
+    deny_write_globs: list[str] = field(default_factory=lambda: [
+        ".git/**", "**/*.dll", "**/*.so", "**/*.exe", "**/.env", "**/.env.*",
+        "**/id_rsa", "**/*.pem", "**/*.key",
+    ])
+
+
+@dataclass
+class PathsConfig:
+    workspace: Path = field(default_factory=lambda: Path.cwd())
+    state_dir: Path = field(default_factory=lambda: _default_state_dir())
+
+    @property
+    def docs_dir(self) -> Path:
+        return self.workspace / "docs"
+
+    @property
+    def sessions_dir(self) -> Path:
+        return self.state_dir / "sessions"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.state_dir / "logs"
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return self.workspace / ".gamebuilder"
+
+
+@dataclass
+class AppConfig:
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    ctx: ContextConfig = field(default_factory=ContextConfig)
+    host: HostSafetyConfig = field(default_factory=HostSafetyConfig)
+    unity: UnityConfig = field(default_factory=UnityConfig)
+    godot: GodotConfig = field(default_factory=GodotConfig)
+    blender: BlenderConfig = field(default_factory=BlenderConfig)
+    safety: SafetyConfig = field(default_factory=SafetyConfig)
+    paths: PathsConfig = field(default_factory=PathsConfig)
+    verbose: bool = False
+    # Print every streamed token to stderr (used by tests and `--trace`).
+    trace_llm: bool = False
+
+    # -- helpers ----------------------------------------------------------- #
+    def ensure_dirs(self) -> None:
+        for p in (self.paths.docs_dir, self.paths.sessions_dir,
+                  self.paths.logs_dir, self.paths.artifacts_dir):
+            p.mkdir(parents=True, exist_ok=True)
+
+    def redacted(self) -> dict[str, Any]:
+        d = dataclasses.asdict(self)
+        if d.get("llm", {}).get("api_key"):
+            d["llm"]["api_key"] = "***"
+        return d
+
+
+# --------------------------------------------------------------------------- #
+# loading
+# --------------------------------------------------------------------------- #
+_SECTIONS = {
+    "llm": LLMConfig, "ctx": ContextConfig, "host": HostSafetyConfig,
+    "unity": UnityConfig, "godot": GodotConfig, "blender": BlenderConfig,
+    "safety": SafetyConfig, "paths": PathsConfig,
+}
+
+_BOOLS = {"allow_shell", "block_force_push", "block_hard_reset", "block_clean",
+          "require_approval_for_heavy", "require_approval_for_risk", "auto_approve",
+          "enable_thinking", "verbose", "trace_llm"}
+_INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retries",
+         "keep_recent_tokens", "reserve_tokens", "summary_max_tokens",
+         "max_tool_result_chars", "max_file_read_chars", "top_k", "seed",
+         "samples", "compile_timeout_s", "test_timeout_s"}
+_FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
+           "critical_gib", "emergency_gib", "poll_interval_s", "blender_as_cap_gib",
+           "unity_as_cap_gib", "unity_data_cap_gib", "shell_as_cap_gib",
+           "hard_timeout_s", "gpu_poll_interval_s", "request_timeout_s",
+           "first_token_timeout_s", "retry_base_delay_s", "retry_max_delay_s",
+           "compile_dedupe_window_s", "timeout_s", "temperature", "top_p",
+           "presence_penalty", "frequency_penalty", "validate_timeout_s",
+           "import_timeout_s", "test_timeout_s", "smoke_timeout_s", "export_timeout_s",
+           "min_fps"}
+
+
+def _default_state_dir() -> Path:
+    override = _env("STATE_DIR")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "gamebuilder"
+
+
+def _env(name: str) -> str | None:
+    for prefix in ("GAMERBUILDER_", "GB_"):
+        v = os.environ.get(prefix + name)
+        if v not in (None, ""):
+            return v
+    return None
+
+
+def _coerce(section: str, key: str, raw: str, current: Any) -> Any:
+    if key in _BOOLS:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    if key in _INTS:
+        return int(float(raw))
+    if key in _FLOATS:
+        return float(raw)
+    if key.endswith("_dir") or key in ("workspace",):
+        return Path(raw).expanduser()
+    if isinstance(current, list):
+        return [s.strip() for s in raw.split(",") if s.strip()]
+    return raw
+
+
+def _apply_json(cfg: AppConfig, data: dict[str, Any]) -> None:
+    for sec, values in data.items():
+        if sec in ("verbose", "trace_llm"):
+            setattr(cfg, sec, str(values).lower() in ("1", "true", "yes", "on"))
+            continue
+        section = getattr(cfg, sec, None)
+        if section is None or not isinstance(values, dict):
+            continue
+        for k, v in values.items():
+            if not hasattr(section, k):
+                continue
+            current = getattr(section, k)
+            if isinstance(current, bool):
+                v = (v if isinstance(v, bool)
+                     else str(v).lower() in ("1", "true", "yes", "on"))
+            elif isinstance(current, Path):
+                v = Path(str(v)).expanduser()
+            elif isinstance(current, int) and not isinstance(current, bool):
+                v = int(v)
+            elif isinstance(current, float):
+                v = float(v)
+            setattr(section, k, v)
+
+
+def _merge_file(cfg: AppConfig, path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except Exception as exc:                                # noqa: BLE001
+        print(f"[gamebuilder] ignoring unreadable config {path}: {exc}", file=sys.stderr)
+        return False
+    _apply_json(cfg, data)
+    return True
+
+
+def _apply_env(cfg: AppConfig) -> None:
+    # Serving-stack / operator variables, verbatim from the deployment profile.
+    aliases: dict[str, tuple[str, str]] = {
+        "BASE_URL": ("llm", "base_url"),
+        "MODEL": ("llm", "model"),
+        "API_KEY": ("llm", "api_key"),
+        "CONTEXT_TOKENS": ("llm", "context_tokens"),
+        "MAX_NUM_SEQS": ("llm", "max_concurrency"),
+        "ENABLE_THINKING": ("llm", "enable_thinking"),
+        "HOST_RESERVE_GIB": ("host", "reserve_gib"),
+        "WARN_GIB": ("host", "warn_gib"),
+        "CRITICAL_GIB": ("host", "critical_gib"),
+        "EMERGENCY_GIB": ("host", "emergency_gib"),
+        "PROJECT": ("paths", "workspace"),
+        "WORKSPACE": ("paths", "workspace"),
+        "UNITY_EDITOR": ("unity", "editor_path"),
+        "UNITY_PROJECT": ("unity", "project_path"),
+        "UNITY_SERIAL": ("unity", "serial"),
+        "UNITY_LICENSE_DIR": ("unity", "license_location"),
+        "GODOT_BIN": ("godot", "binary"),
+        "GODOT_PATH": ("godot", "binary"),
+        "GODOT_PROJECT": ("godot", "project_path"),
+        "GODOT_RENDERER": ("godot", "renderer"),
+        "GODOT_MIN_FPS": ("godot", "min_fps"),
+        "BLENDER": ("blender", "binary"),
+        "COMPACTION_RATIO": ("ctx", "trigger_ratio"),
+        "ALLOW_SHELL": ("safety", "allow_shell"),
+        "AUTO_APPROVE": ("safety", "auto_approve"),
+    }
+    for name, (sec, key) in aliases.items():
+        raw = _env(name)
+        if raw is None:
+            continue
+        section = getattr(cfg, sec)
+        current = getattr(section, key)
+        if isinstance(current, bool):
+            val = raw.strip().lower() in ("1", "true", "yes", "on")
+        elif isinstance(current, Path):
+            val = Path(raw).expanduser()
+        elif isinstance(current, int) and not isinstance(current, bool):
+            val = int(float(raw))
+        elif isinstance(current, float):
+            val = float(raw)
+        else:
+            val = raw
+        setattr(section, key, val)
+
+    # Generic escape hatch: GAMERBUILDER_<SECTION>_<KEY>
+    for prefix in ("GAMERBUILDER_", "GB_"):
+        for env_key, raw in os.environ.items():
+            if not env_key.startswith(prefix):
+                continue
+            body = env_key[len(prefix):].lower()
+            for sec in _SECTIONS:
+                if body.startswith(sec + "_"):
+                    key = body[len(sec) + 1:]
+                    if hasattr(getattr(cfg, sec), key):
+                        section = getattr(cfg, sec)
+                        setattr(section, key, _coerce(sec, key, raw, getattr(section, key)))
+
+
+def load_config(workspace: Path | str | None = None,
+                config_file: Path | str | None = None) -> AppConfig:
+    cfg = AppConfig()
+    if workspace:
+        cfg.paths.workspace = Path(workspace).expanduser().resolve()
+
+    cfg_file = Path(config_file).expanduser() if config_file else None
+    _merge_file(cfg, Path.home() / ".config" / "gamebuilder" / "config.json")
+    _merge_file(cfg, cfg.paths.workspace / ".gamebuilder" / "config.json")
+    if cfg_file:
+        _merge_file(cfg, cfg_file)
+
+    _apply_env(cfg)
+
+    cfg.llm.base_url = cfg.llm.base_url.rstrip("/")
+    if not cfg.llm.api_key:
+        cfg.llm.api_key = os.environ.get(cfg.llm.api_key_env, "")
+    if cfg.llm.max_concurrency < 1:
+        cfg.llm.max_concurrency = 1
+    cfg.paths.workspace = cfg.paths.workspace.expanduser().resolve()
+    return cfg

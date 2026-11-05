@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gamebuilder"
+version = "0.1.0"
+description = "Terminal-native interactive CLI agent shell for headless game development on a single NVIDIA DGX Spark node."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Donutloop" }]
+keywords = ["agent", "cli", "repl", "unity", "blender", "headless", "dgx-spark"]
+
+# Runtime is deliberately stdlib-only so the shell boots on a locked-down Spark
+# node with no network and no wheels. These are *optional* quality upgrades;
+# every one of them is probed at import time with a fallback path.
+dependencies = []
+
+[project.optional-dependencies]
+enhanced = ["psutil>=5.9", "rich>=13.0"]
+
+[project.scripts]
+gamebuilder = "gamebuilder.cli:main"
+
+[tool.setuptools]
+packages = [
+    "gamebuilder",
+    "gamebuilder.util",
+    "gamebuilder.llm",
+    "gamebuilder.core",
+    "gamebuilder.safety",
+    "gamebuilder.tools",
+    "gamebuilder.ui",
+]
+
+[tool.setuptools.package-data]
+gamebuilder = ["templates/**/*", "AGENTS.md"]

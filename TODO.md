@@ -1,0 +1,127 @@
+# gamebuilder — TODO (live)
+
+Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
+
+- [~] **M0** Scaffolding: package layout, `pyproject`, config layer, CLI parser, `doctor` host probe
+- [x] **M1** LLM client: stdlib SSE, delta tool_call reassembly, `reasoning` channel, `enable_thinking` toggle, backoff, 4-slot semaphore
+      → *verified*: 21 offline tests + 8 live tests against `qwen3.8-flash-next` (`tests/test_llm.py`, `tests/test_live_endpoint.py`)
+- [x] **M4b** MCP lane (Blender addon / Unity AI Assistant bridge): stdlib JSON-RPC stdio + streamable-HTTP
+      → *verified*: 21 tests vs `tests/fakes/mock_mcp_server.py`, incl. hang/dead-server/500/SSE paths
+- [ ] **M2** Session + context: JSONL entry tree, `CompactionEntry`, 70% trigger, `docs/STATE.md` writer, cut-point/keep-recent
+- [ ] **M3** Safety: path jail, command guard, headless-only enforcement, memory watchdog (tiers + admission control)
+- [ ] **M4** Tools: fs, shell, git_manager, unity_cli + log parser, blender_cli + `docs/ASSETS.md` provenance, docs
+- [ ] **M5** Agent loop: Observe→Plan→Act→Verify, batched edits, circuit breaker→`docs/ERRORS.md`, milestone commits
+- [ ] **M6** REPL: raw-mode line editor, live status bar (RAM/GPU/ctx%/milestone), slash commands, approvals, `/think`
+- [ ] **M7** Templates (blender/unity), stdlib unit tests, README, end-to-end verification
+- [x] **M-GODOT** **`godot_cli` — the engine that actually works on this box (P0, highest value).**
+      → *verified*: 21 tests in `tests/test_godot_lane.py` against real Godot 4.7.2 arm64, incl. import,
+      script-coverage lint, boot validate, assertion harness, perf monitors, PNG frame capture, guard.
+      **Finding:** the operator's documented gate `$GODOT --path project/ --headless --quit` exits **0**
+      with a syntactically broken `scripts/bad.gd` in the tree, because `--quit` only compiles scripts a
+      loaded scene references. `validate()` therefore runs two passes: a force-`load()` lint of every `.gd`
+      (regression-tested: reports `res://scripts/bad.gd:2`) and the boot pass. Worth upstreaming to their AGENTS.md.
+- [x] **M-VISION (capture half)** Frame capture works: `xvfb-run` + OpenGL 4.5 **llvmpipe** produced a real
+      1152×648 PNG of a scene. Remaining: the `vision.inspect` tool that feeds frames to the multimodal model.
+      Verified today: `Godot_v4.7.2-stable_linux.arm64` runs `--headless --script` on this node, and the
+      operator already ships a Godot 4.5+ GDScript project (`prototype_omega/cybersnake3d`) whose AGENTS.md
+      defines the verify gate as `$GODOT --path project/ --headless --quit`.
+      Build: `validate` (headless `--quit`, parse GDScript `Parse Error`/`Invalid call`/`Script error` with
+      file:line), `import` (`--headless --import`), `run_tests` (`--headless --script` harness + gdUnit4/GUT),
+      `export` (`--headless --export-release`, after templates install), `profile` (`Performance.get_monitors()`
+      → fps/draw-calls/verts/mem per milestone), `screenshot` (xvfb-run + `get_viewport().get_texture()`).
+      Encode their AGENTS.md Godot-4 rules into the system prompt (no `return` in `fragment()`, no `:=` with
+      mixed-type ternaries, `@onready`, CanvasLayer ordering, overlay `mouse_filter = 2`,
+      `hint_screen_texture`, `render_mode unshaded`). Acceptance: agent edits a `.gd`, `validate` returns
+      file:line diagnostics, loop fixes them, milestone commits only on green.
+- [ ] **M-VISION** **See the game: screenshot → multimodal critique loop (P0).**
+      Verified: the endpoint accepts `image_url` parts and bills `multimodal_tokens.image` (1×1 white PNG →
+      answered "white"). Without this the agent is authoring art blind and "looks good" is unverifiable.
+      Add `vision.inspect(path|url)` + `gamebuilder vision <shot>` and a frame-capture primitive per engine
+      lane. Critique must be against the GDD's Art Direction section, and an art milestone must not be
+      committable without a frame in evidence.
+- [ ] **M-STRUCTURED** **Strict `response_format` json_schema (P1 — verified working).**
+      Strict json_schema round-tripped correctly (`{"health":3,"name":"Kai"}`). Use it for machine-checkable
+      plans, acceptance criteria, GDD sections and verdict parsing instead of regex-scraping prose.
+- [ ] **M-EVIDENCE** **Evidence ledger / anti-hallucination gate (P0).**
+      No milestone commit, and no claim of "build/tests pass", without a machine-captured artefact: exit code
+      + parsed log path + test-XML hash. The loop must be able to *disbelieve* the model.
+- [ ] **M-PLAYTEST** **Deterministic bot playtests as the acceptance gate (P1).**
+      Fixed seed + tick-stepped input injection + scripted playthrough + invariant assertions (score, deaths,
+      collision, wave-gating), crash/ANR capture, and perf budgets expressed as tests (min fps, max frame
+      time, max draw calls). Add `/proc/pressure/{memory,io,cpu}` PSI as an early-warning signal — this
+      kernel exposes PSI, which is a leading indicator that `MemAvailable` alone is not.
+- [ ] **M-MODELS** **Model-side reliability for long horizons (P1).**
+      Byte-stable system prompt + deterministic tool ordering so vLLM's prefix cache actually hits
+      (`created_cache_tokens` is already reported — currently 0); author≠reviewer critic pass; per-milestone
+      budgets/deadlines; edit-churn (thrash) detector; session `--replay` for debugging.
+      Concurrency ceiling is 4 (`MAX_NUM_SEQS`), which caps how far multi-agent can fan out.
+- [ ] **M-ASSETPIPE** **Real content pipeline, not just primitive meshes (P1).**
+      Missing on this host and all needed for AAA-style output: `blender` (aarch64 official), `git-lfs`,
+      `assimp`, `gltf-transform`/`gltfpack` (Draco), `ktx`/BasisU + `astcenc` (compressed textures),
+      `imagemagick`, `sox`, `fluidsynth` + soundfonts, `ccache`/`ninja`/`clang` for C++ lanes,
+      `renderdoccmd` (frame capture). ffmpeg, node/npm, cmake, g++, zstd are already present.
+      Blender-side: Cycles bake headless (`-b -P bake.py`) for diffuse/normal/rough+AO, decimate/LOD,
+      UV atlas bake, glTF/FBX export with provenance → `docs/ASSETS.md`.
+- [ ] **M-AUDIO** **Audio lane (P2):** ffmpeg `loudnorm` (EBU R128), sox synth SFX, soundfont music,
+      piper TTS placeholder VO, mix buses + loudness test.
+- [ ] **M-ANIM** **Animation lane (P2):** video→mocap on the local GPU (BVH) → Blender retarget → FBX;
+      procedural/keyframe generation; importer rig config.
+- [ ] **M-EXPORT** **Ship-it: Godot export templates are NOT installed (P1).**
+      `~/.local/share/godot/export_templates/` is empty, so nothing can be built for any platform today.
+      `gamebuilder init --only godot-templates` + `godot_cli.export <preset>` → Linux/Windows/Web artefacts.
+- [ ] **M-NATIVE** **Native C++/Rust + web lanes (P2):** raylib/SDL3 (needs clang/ninja/ccache/cargo) and
+      a Three.js/Babylon + Vitest/Playwright lane (node/npm present) — the most fully-headless-testable stack.
+- [ ] **M-SNAPSHOT** **Whole-project checkpoint/rollback (P1):** an agent must be able to attempt a risky
+      change across hundreds of asset/script files and revert it atomically.
+- [ ] **M-GITPOLICY** **Reconcile the operator's push mandate with the guard (P1).**
+      The existing AGENTS.md says *"Always push the commit: `git push origin HEAD`"* and my guard blocks
+      `push` outright. Decide: opt-in `safety.allow_push` (default off, per-project, audited) vs. push stays
+      human. Also needed: `pull --rebase` handling for a diverged remote.
+- [ ] **M-MULTI** **Multi-agent roles (P2):** designer/gameplay/art/QA/engineer roles over the shared
+      journal, git-worktree isolation per worker, scheduled within the 4-slot ceiling.
+- [ ] **M-GPU** **GPU admission control (P1):** RAM admission exists; GPU work (Blender Cycles bake +
+      VLM critique + a running game) must serialise with inference instead of stacking on the GB10.
+- [ ] **M-CI** **Headless CI job (P2):** `gamebuilder ci --milestone N`, nightly full suite, HTML report,
+      artefact store.
+- [ ] **M-ZERO** **Zero-config, out-of-the-box, no learning curve (P0 — this is the product).**
+      After `pip install gamebuilder`, bare `gamebuilder` must immediately work in any game folder with
+      **no config file, no env vars, no flags, and no reading the README**. That means:
+      1. **Auto-detect the engine** — `project.godot` → Godot lane; `Assets/`+`ProjectSettings/` → Unity lane;
+         both → both. Never ask the user which engine they use.
+      2. **Auto-find the toolchain** — PATH + bounded home search (`~/.local/bin/godot`, `~/Godot_v*`,
+         `~/**/Godot_v*_linux.arm64` at depth≤3 with a timeout), `/opt`, and the endpoint on :8888.
+         Found-in-a-weird-place must just work (Godot here lives under `~/Workspace/Playground/…`).
+      3. **Zero-friction defaults** — jailed writes and headless engine passes auto-approve; only truly
+         dangerous things (git history, deletion, out-of-jail, egress) ever prompt. `--ask` for the strict
+         operator, `--yes` for CI. Never a modal for something the watchdog already cleared.
+      4. **Every failure names its own fix** — `[unavailable] blender … run: gamebuilder init --only blender`.
+         No error should require reading source to resolve.
+      5. **`gamebuilder init` then never think again** — installs git-lfs/xvfb/blender/godot-templates,
+         writes the journal docs, and leaves the box ready for `gamebuilder` + natural-language prompting.
+      Acceptance: on this node, from a fresh shell, `gamebuilder` inside `cybersnake3d/project` reaches a
+      green `validate` + a milestone commit with zero configuration written by the human.
+
+> **Honest scope note (do not let the README overclaim):** AAA in 2026 is hundreds of people, licensed
+> middleware and petabytes of hand-authored art. One GB10 node and an agent cannot ship AAA. What this
+> plan *can* deliver is a complete, polished, small-scope game — a vertical slice — built with AAA-*technique*
+> hygiene (PBR + baked maps, compressed textures, R128 audio, perf budgets, deterministic tests, provenance).
+> Unity is not even certain to be usable here: Epic and Unity publish no official Linux **arm64** Editor, so
+> the Unity lane stays capability-gated and Godot is the primary engine until an arm64 Unity is proven.
+
+- [ ] **M9** **Game-dev system prompt at turn zero.** The moment the shell/tools start, the injected system
+      prompt must make the agent *a game developer on a DGX Spark* — not a generic coder. It must state up
+      front: the Observe→Plan→Act→Verify loop, the mandatory `docs/` artefacts (GDD/STATE/ERRORS/ASSETS),
+      the exact tool catalogue it has (`unity_cli.compile/test`, `blender_cli.generate`, `git_manager.commit`,
+      `fs.*`, `shell`, `memory.status`), that Unity/Blender are **headless-only** (`-batchmode -nographics`,
+      `blender -b`), that edits must be **batched** before a compile (domain reload is the cost), that the
+      host has no OOM-killer, and the loop must **verify with a build/test pass before claiming success**.
+      Acceptance: `gamebuilder shell` on a cold start shows a prompt where the model can name its own tools
+      and the verify-before-commit rule without being told.
+- [ ] **M8** **`gamebuilder init` — toolchain bootstrap.** One command installs the headless dev deps the
+      `doctor` probe reports missing: `git-lfs`, `xvfb`/`xvfb-run`, `blender` (official aarch64 build),
+      and Unity Editor. Must be aarch64-honest: Unity ships **no** official Linux arm64 editor, so init
+      verifies/installs a user-supplied `--unity-tar` or documented community arm64 build, wires
+      `UNITY_EDITOR_PATH`, and never pretends an install succeeded. Default `--dry-run`; no silent `sudo`;
+      SHA256 verification on every download; each dep re-probed after install.
+      Acceptance: on *this* box, `gamebuilder init --dry-run` prints a correct, auditable plan;
+      `gamebuilder init --only git-lfs,xvfb` then leaves `doctor` reporting those two `[ok]`.

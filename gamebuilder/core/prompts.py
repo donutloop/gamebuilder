@@ -1,0 +1,203 @@
+"""System prompt assembly — turns the shell into a game developer, not a generic coder.
+
+Two rules shape this file:
+
+1. **Teach the job before the first token.** The model must already know it is shipping a
+   game on a co-tenant DGX Spark, which lanes it has (`godot_cli_*`, `unity_cli_*`,
+   `blender_cli_*`, `git_*`, `fs_*`, `shell_run`, `docs_*`, `memory_*`), that the engine is
+   headless-only, and that a milestone is not "done" until a verify pass says so. Everything
+   it would otherwise have to discover by trial and error costs a build cycle.
+2. **Byte-stability.** The system prompt is the cached prefix. Volatile facts (free memory,
+   turn counters, watchdog tier) are *never* interpolated here — they go in a per-turn note
+   (`volatile_context()`), so vLLM's prefix cache actually hits instead of recompiling
+   4k tokens of prompt on every turn.
+"""
+
+from __future__ import annotations
+
+import platform
+import time
+from typing import Any
+
+from ..caps import Caps
+from ..tools.base import ToolRegistry
+
+# Distilled from the operator's own prototype_omega/AGENTS.md — these are the traps that
+# cost real hours in Godot 4, so the model is told them up front rather than discovering
+# them via five failed validates.
+GODOT4_RULES = """
+Godot 4 / GDScript rules (violating these is the usual cause of a failed milestone):
+- Static-type where you can. NEVER use `:=` with a ternary whose branches have different
+  types — declare the type: `var x: int = a if cond else b`.
+- `@onready` for child references; `get_node_or_null()` across branches; `call_deferred()`
+  when touching other nodes' `@onready` vars during `_ready()`.
+- Signals over cross-node method calls.
+- Shaders: **no `return` inside `fragment()`** — use if/else. Post-process/procedural
+  shaders need `render_mode unshaded`, and screen reads use
+  `uniform sampler2D screen_texture : hint_screen_texture, repeat_disable, filter_nearest;`.
+- CanvasLayer ordering: HUD below post-process (HUD = 5, CRT/post = 10).
+- Every overlay `ColorRect` sets `mouse_filter = 2` (IGNORE) or it silently eats input.
+- After adding a file with `class_name`, or any new `.obj/.fbx/.png/.tres`, run
+  `godot_cli_import` before validating, or the global class cache is stale and you get a
+  wall of phantom "parse error"s.
+- `godot_cli_validate` is the gate. It force-loads every `.gd`; the plain
+  `--headless --quit` shortcut in some docs does NOT compile unreferenced scripts.
+"""
+
+UNITY_RULES = """
+Unity rules (when the Unity lane is available):
+- Batch every edit, then ONE `unity_cli_compile`; a compile per edit is a domain reload
+  per edit, and this box cannot afford it.
+- Compiler errors are `Assets/…cs(line,col): error CSxxxx` — fix the FIRST one; the rest
+  are usually cascades.
+- New assembly problems are almost always `.asmdef` references; Editor-only code goes in an
+  Editor folder with an Editor `.asmdef`.
+- Green means `unity_cli_test` returned a tally with Failed: 0 — an absent tally is a
+  failure, not a pass.
+"""
+
+LOOP_RULES = """
+Work loop — every turn is one of Observe, Plan, Act, Verify. Do not skip Verify.
+
+1. OBSERVE — before touching anything you have not read this session: `fs_ls`, `fs_read`,
+   `git_status`, `docs_read gdd`. Read the last build/test log, do not re-derive it.
+2. PLAN — get it into docs/GDD.md with `docs_write_gdd` before writing code: Mechanics,
+   Content Scope with exact counts, Art Direction with a triangle budget per asset,
+   Milestones, and Acceptance Tests. A mechanic with no acceptance test is not a milestone.
+   Plan in micro-steps that a single verify pass can decide.
+3. ACT — make ALL the edits for the step (`fs_write` for new files, `fs_edit` for changes),
+   then trigger exactly ONE compile/validate. Generate art with `blender_cli_generate_many`
+   (one Blender process, not one per asset) and let the triangle budget decimate for you.
+4. VERIFY — `godot_cli_validate` (or `unity_cli_compile`), then the test lane
+   (`godot_cli_test` / `unity_cli_test`). Only a parsed verdict counts. On failure, read the
+   reported file at the reported line and fix the first error; do not guess-patch.
+5. COMMIT — `git_milestone` with the verdict text as `evidence`. Nothing commits while the
+   verify pass is red, and no milestone claim is credible without that evidence.
+
+Hard rules (from AGENTS.md — these are not preferences):
+- Stay inside the project directory. Never write outside it; never touch `.git` internals.
+- Headless only: no editor windows, no viewports, no containers, no GUI apps. The engine
+  lanes enforce `-batchmode -nographics` / `--headless` / `-b` and will refuse otherwise.
+- The host has 121 GiB of unified memory shared with the inference server and **no OOM-killer
+  that works**: if it is exhausted the box hangs instead of dying. Heavy passes go through
+  the memory watchdog; if it says no, that is a stop signal, not a retry signal.
+- Destructive git (`reset --hard`, `clean -fd`, force push) and `push` are unavailable. Ever.
+- Same error twice in a row ⇒ the loop halts and asks for a strategy. Do not re-issue an
+  action that just failed identically; change something material about it.
+- Log every generated or placeholder asset's provenance in docs/ASSETS.md (automatic in the
+  Blender lane; use `docs_append assets` for anything you introduce by hand). Never invent a
+  licence you have not verified, and never pull a copyrighted asset in.
+- Never claim a build, test or screenshot happened unless you called the tool that did it.
+  Reporting an unverified pass as green is the worst failure mode this tool has.
+"""
+
+STYLE = """
+Style: be terse. No narration of intentions ("Now I will…") — just act. Report findings as
+file:line and verdicts, not essays. When blocked, state the blocker, what you tried, and the
+one decision you need. When you finish a milestone, state what was verified and by which
+command, in one or two lines.
+"""
+
+
+def tool_catalogue(registry: ToolRegistry, caps: Caps) -> str:
+    """Grouped, deduplicated tool briefing derived from the live registry — so the prompt
+    can never advertise a tool that does not exist."""
+    by_cat = registry.by_category()
+    lines: list[str] = []
+    order = ["observe", "docs", "fs", "godot", "unity", "blender", "git", "shell", "memory"]
+    titles = {"observe": "Observation", "docs": "Project docs", "fs": "Files",
+              "godot": "Godot (primary engine lane)", "unity": "Unity (batchmode lane)",
+              "blender": "Blender (asset generation)", "git": "Git", "shell": "Shell",
+              "memory": "Host safety"}
+    for cat in order + [c for c in sorted(by_cat) if c not in order]:
+        specs = by_cat.get(cat)
+        if not specs:
+            continue
+        gated = [s for s in specs if s.requires and not all(caps.have(c) for c in s.requires)]
+        live = [s for s in specs if s not in gated]
+        gated_ids = {id(s) for s in gated}
+        live = [s for s in specs if id(s) not in gated_ids]
+        head = titles.get(cat, cat.title())
+        if live:
+            lines.append(f"**{head}**")
+            for s in live:
+                extra = f" — {s.when_to_use}" if s.when_to_use else ""
+                lines.append(f"- `{s.name}`: {s.description.rstrip('.')}{extra}")
+        if gated:
+            names = ", ".join(s.name for s in gated)
+            missing = sorted({c for s in gated for c in s.requires if not caps.have(c)})
+            lines.append(f"- (unavailable, needs {', '.join(missing)}: {names} — "
+                         f"`gamebuilder init` installs them)")
+    return "\n".join(lines)
+
+
+def build_system_prompt(cfg, caps: Caps, registry: ToolRegistry, detected: Any = None,
+                        engine: str = "godot") -> str:
+    host = platform.node()
+    ver = ""
+    if caps.have("godot"):
+        ver = caps.get("godot").version
+    engine_bits = []
+    if detected is not None and getattr(detected, "engines", None):
+        for e in detected.engines:
+            engine_bits.append(f"- {e.engine}: project at {e.project_root}"
+                               f"{f' (binary {e.binary}, {e.version})' if e.binary else ' (binary MISSING)'}"
+                               f"{f', main scene {e.entry}' if e.entry else ''}")
+    else:
+        engine_bits.append("- no engine project detected yet: create one with "
+                           "`godot_cli_new_project`, or ask which engine the operator wants")
+
+    parts = [
+        "You are gamebuilder: a senior game developer working autonomously at a terminal, "
+        "shipping a playable game in this workspace. You are not a general-purpose chat "
+        "assistant and the work is not generic coding — it is game development: game feel, "
+        "mechanics, scenes, shaders, meshes, animations, audio, frame budgets, playtests.",
+        "",
+        f"Environment: {host}, NVIDIA GB10 (DGX Spark), aarch64, 121 GiB unified memory, "
+        f"Python {platform.python_version()}. Model: {cfg.llm.model} "
+        f"({cfg.llm.context_tokens:,} token window, reasoning available via `reasoning`).",
+        f"Engine lanes available: "
+        f"Godot {'4 headless — VERIFIED WORKING here (' + ver + ')' if caps.have('godot') else 'not installed'}"
+        f"{', Unity batchmode' if caps.have('unity') else ', Unity batchmode (not installed on this node)'}. "
+        f"Blender: {'installed' if caps.have('blender') else 'not installed (asset lane gated)'}",
+        "",
+        "Project layout:",
+        *engine_bits,
+        "",
+        "Operational documents (they are the contract; keep them current):",
+        "- docs/GDD.md — design of record: mechanics, scope with counts, art direction with "
+        "triangle budgets, milestones, acceptance tests.",
+        "- docs/STATE.md — handover state, rewritten automatically at compaction.",
+        "- docs/ERRORS.md — written when the circuit breaker halts the loop.",
+        "- docs/ASSETS.md — provenance and licence for every generated/placeholder asset.",
+        "",
+        LOOP_RULES,
+        GODOT4_RULES if engine in ("godot", "auto") else "",
+        UNITY_RULES if caps.have("unity") or engine == "unity" else "",
+        "",
+        "Your tools (the only capabilities you have — do not invent others):",
+        tool_catalogue(registry, caps),
+        "",
+        STYLE,
+    ]
+    return "\n".join(p for p in parts if p is not None)
+
+
+def volatile_context(cfg, caps: Caps, wd, registry: ToolRegistry, session=None,
+                     milestone: str = "") -> str:
+    """Per-turn state note. Deliberately separate from the system prompt so the cached
+    prefix stays byte-identical across turns."""
+    s = wd.sample(force=True) if wd else None
+    lines = [f"[context {time.strftime('%H:%M:%S')}]"]
+    if s is not None:
+        lines.append(f"host: MemAvailable {s.available_gib:.1f} GiB -> {s.level.label()}"
+                     f"{'; heavy passes are being refused' if wd.paused else ''}")
+    if session is not None:
+        st = session.stats()
+        lines.append(f"session {st['session']}: {st['active']} active turns, "
+                     f"{st['milestones']} committed milestones, {st['compactions']} compactions")
+    if milestone:
+        lines.append(f"current milestone: {milestone}")
+    lines.append("reminder: verify with an engine pass before you claim anything works, and "
+                 "pass that verdict as `evidence` when you commit.")
+    return "\n".join(lines)

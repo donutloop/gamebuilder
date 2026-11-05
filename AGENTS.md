@@ -1,0 +1,65 @@
+# AGENTS.md — rules for agents working on `gamebuilder` itself
+
+This file is for coding agents modifying this repository. (`gamebuilder`'s own agent behaviour
+lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contributor notes.)
+
+## Host and hard limits
+
+- Single NVIDIA DGX Spark (`spark-453b`), Ubuntu 24.04, aarch64, 20 cores, GB10, 121 GiB
+  unified memory. **No usable OOM-killer**: over-allocation hangs the box instead of killing the
+  process. Keep `MemAvailable` ≥ 10–12 GiB under load.
+- Anything heavyweight must go through `MemoryWatchdog.admission()` and run under a cgroup scope
+  (`systemd-run --user --scope -p MemoryMax=…`) or `prlimit` fallback, with process-group kill and
+  a byte-capped output tail (`gamebuilder/util/procs.py`).
+- Strictly headless. No GUI, no editor windows, no viewports. Engine passes are
+  `godot --headless`, `unity -batchmode -nographics` (under `xvfb-run` when GL init is needed),
+  `blender -b -P script.py`.
+- Local model: `http://127.0.0.1:8888/v1`, model `qwen3.8-flash-next`, 262 144-token window,
+  `MAX_NUM_SEQS=4` → never exceed 4 concurrent completions (the semaphore in `llm/client.py` is
+  load-bearing, not cosmetic).
+- Runtime is **stdlib-only**. `psutil`/`rich` are optional enhancements and must stay optional.
+
+## Non-negotiable engineering rules
+
+1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
+   exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
+   must be green (106 tests, no endpoint required). Live-endpoint tests are gated behind
+   `GAMERBUILDER_LIVE=1` so the suite still runs offline.
+2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
+   symlink escapes and sibling-prefix escapes (see `tests/test_core.JailTests`). Guard decisions
+   return `Decision`; raise with `guard.require(...)`. Never widen the shell lane:
+   `allow_shell` defaults to `False`.
+3. **A tool call must never crash the loop.** Raise `ToolError(kind=…, hint=…)`; the registry turns
+   it into a `ToolResult` the model can act on. Hints must name the fix — the model reads them.
+4. **Verify tools are the honesty boundary.** Do not add a commit path that bypasses
+   `last_verify_verdict`. Zero tests passing is *not* green; a `--headless --quit` exit code alone
+   is *not* proof (it misses unreferenced scripts — hence the lint pass in `godot_cli.validate`).
+5. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
+   (`godot_log.py` filters by project path). Fingerprint stability is what the circuit breaker
+   depends on.
+
+## Godot gotchas already paid for (do not re-learn them)
+
+- `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
+  harness force-loads every script (`templates/godot/gb_lint.gd`).
+- `script.reload()` on a script with live instances errors → do not reload.
+- `class_name` resolution needs an import pass first → `_ensure_imported()` before lint/test.
+- Tests report via a single `GB_RESULT {json}` line; zero tests exits 3 and must not be treated
+  as success.
+- Screenshots need `xvfb-run` + OpenGL (llvmpipe); `--headless` gives you no GL context.
+- Verified binary on this host: `Godot_v4.7.2-stable_linux.arm64` under
+  `~/Workspace/Playground/prototype_omega/`.
+
+## Style
+
+- No ceremony in tool output: state the result, then the evidence, then the next action.
+- Every file gets a short header comment saying *why* it exists when that isn't obvious.
+- Prefer fixing the root cause in the lane that produced the error over adding a workaround layer.
+- Do not add dependencies. Do not add a GUI. Do not claim a feature works without a test or a
+  captured artefact proving it.
+
+## Missing pieces
+
+`TODO.md` is the honest gap register (vision critique, structured output, playtest harness, audio,
+export templates, model-reliability scaffolding, AAA-scope limits). It is deliberately explicit
+about what one node cannot do — keep it that way.

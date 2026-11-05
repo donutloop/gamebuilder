@@ -1,0 +1,333 @@
+"""The agent loop: Observe → Plan → Act → Verify, with teeth.
+
+What makes this a *game* loop rather than a generic tool-runner is the discipline baked
+into the three places an autonomous coder quietly lies to itself:
+
+* **Verify is not optional.** Engine passes are the only source of truth about whether the
+  game compiles/tests; the loop captures that verdict verbatim (`last_verify_verdict`).
+* **Commits require evidence.** `git_milestone` cannot be satisfied by the model's prose. If
+  it asks to commit right after a green verify, the loop supplies the captured verdict as
+  `evidence`; if nothing has verified, the commit is refused. That closes the "tests pass"
+  hallucination at the door where the claim becomes permanent.
+* **Failure is counted, not retried.** Two identical failures halt the run and hand the human
+  a diagnostic (docs/ERRORS.md) plus a strategy request — see
+  :class:`gamebuilder.core.circuit.CircuitBreaker`.
+
+Context is managed on the same path: the compaction check runs between turns (after tool
+results are appended, before the next request), and a server-side context overflow triggers
+one compact-and-retry rather than a dead run.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from ..caps import Caps
+from ..llm.client import ContextOverflow, LLMClient, LLMError
+from ..llm.models import Message, StreamEvent, ToolCall
+from ..llm.tokens import TokenEstimator
+from ..safety.guard import Tier
+from ..safety.watchdog import MemoryWatchdog
+from ..tools.base import ToolRegistry, ToolResult
+from .circuit import CircuitBreaker
+from .context import ContextManager
+from .journal import Journal
+from .prompts import build_system_prompt, volatile_context
+from .session import Session
+
+log = logging.getLogger("gamebuilder.agent")
+
+VERIFY_TOOLS = {"godot_cli_validate", "godot_cli_lint", "godot_cli_test", "godot_cli_smoke",
+                "godot_cli_profile", "unity_cli_compile", "unity_cli_test"}
+COMMIT_TOOLS = {"git_commit", "git_milestone"}
+
+
+@dataclass
+class TurnResult:
+    text: str = ""
+    tool_calls: int = 0
+    aborted: bool = False
+    halted: bool = False
+    halt_reason: str = ""
+    error: str = ""
+    turns: int = 0
+    tokens_prompt: int = 0
+    tokens_completion: int = 0
+    reasoning_tokens: int = 0
+    compactions: int = 0
+    stop_reason: str = ""           # "turn cap" / "abort" / "" when the model finished itself
+    milestones: list[str] = field(default_factory=list)
+    wall_s: float = 0.0
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.error and not self.halted
+
+
+class ApprovalNeeded(Exception):
+    def __init__(self, tool: str, args: dict[str, Any], tier: Tier, reason: str = ""):
+        super().__init__(f"approval required for {tool}")
+        self.tool, self.args, self.tier, self.reason = tool, args, tier, reason
+
+
+class Agent:
+    def __init__(self, cfg, client: LLMClient, registry: ToolRegistry, caps: Caps,
+                 jail, guard, watchdog: MemoryWatchdog, journal: Journal, session: Session,
+                 estimator: TokenEstimator, ctx: ContextManager, breaker: CircuitBreaker,
+                 engine: str = "godot", detected: Any = None, mcp: Any = None,
+                 approve: Callable[[str, dict, Tier], bool] | None = None,
+                 on_event: Callable[[StreamEvent], None] | None = None):
+        self.cfg = cfg
+        self.client = client
+        self.registry = registry
+        self.caps = caps
+        self.jail = jail
+        self.guard = guard
+        self.wd = watchdog
+        self.journal = journal
+        self.session = session
+        self.est = estimator
+        self.ctx = ctx
+        self.breaker = breaker
+        self.engine = engine
+        self.detected = detected
+        self.mcp = mcp
+        self.approve_fn = approve
+        self.on_event = on_event
+        self.auto_approve = bool(cfg.safety.auto_approve)
+        self.system_prompt = ""
+        self.last_verify_verdict: str = ""
+        self.last_verify_tool: str = ""
+        self.current_milestone: str = ""
+        self.abort = threading.Event()
+        self.stats = {"turns": 0, "tool_calls": 0, "prompt_tokens": 0,
+                      "completion_tokens": 0, "reasoning_tokens": 0, "compactions": 0,
+                      "commits": 0, "refusals": 0}
+
+    # ------------------------------------------------------------------ prep
+    def prepare(self, brief: str = "") -> str:
+        self.system_prompt = build_system_prompt(
+            self.cfg, self.caps, self.registry, self.detected, self.engine)
+        if self.journal:
+            self.journal.ensure_gdd(brief or self.session.brief or "")
+        return self.system_prompt
+
+    def messages_for_request(self, extra_note: str = "") -> list[Message]:
+        """The exact message list that goes on the wire.
+
+        Exactly ONE system message: vLLM's qwen template answers 400 "System message must be
+        at the beginning" for a second one, and that error arrives only after the whole stack
+        is pointed at a live server. The volatile host/session snapshot is therefore appended
+        to the same system block instead of sent as a second one — it is regenerated every
+        turn, so merging loses nothing.
+        """
+        base = self.system_prompt or self.prepare()
+        note = volatile_context(self.cfg, self.caps, self.wd, self.registry, self.session,
+                                self.current_milestone)
+        if extra_note:
+            note = note + "\n" + extra_note
+        return [Message.system(base + "\n\n" + note), *self.session.messages()]
+
+    # -------------------------------------------------------------- approvals
+    def _needs_approval(self, tool: str, tier: Tier) -> bool:
+        if tier >= Tier.RISK:
+            return True                                   # never automatic
+        if tier >= Tier.HEAVY:
+            return not self.auto_approve
+        return False                                      # read/write inside the jail
+
+    # ------------------------------------------------------------- dispatch
+    def execute_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
+        spec = self.registry.get(name)
+        tier = spec.tier if spec else Tier.RISK
+        if self._needs_approval(name, tier):
+            if self.approve_fn is None:
+                self.stats["refusals"] += 1
+                return ToolResult(
+                    False, error=f"{name} requires approval (tier={tier.name}) and no operator "
+                                 f"is available to approve it",
+                    kind="needs-approval",
+                    hint="run the shell interactively and approve it, or pass --yes when you "
+                         "accept this tool class running unattended")
+            if not self.approve_fn(name, args, tier):
+                self.stats["refusals"] += 1
+                return ToolResult(False, error=f"operator declined {name}", kind="declined",
+                                  hint="ask for a different approach instead of retrying this one")
+        # Evidence: never let the model write its own proof.
+        if name in COMMIT_TOOLS and not str(args.get("evidence") or "").strip():
+            if self.last_verify_verdict:
+                args = dict(args)
+                args["evidence"] = self.last_verify_verdict
+            else:
+                return ToolResult(
+                    False,
+                    error=f"{name} refused: no verification has been captured this session",
+                    kind="no-evidence",
+                    hint="call godot_cli_validate (or unity_cli_compile) first; the loop then "
+                         "supplies its verdict as evidence automatically")
+        if name in ("godot_cli_new_project", "fs_write", "fs_edit") and self.journal:
+            self.breaker.note_file_write(str(args.get("path", "")))
+
+        res = self.registry.call(name, args, caps=self.caps)
+
+        if name in VERIFY_TOOLS:
+            if res.ok:
+                self.last_verify_verdict = (res.content or "")[:1200]
+                self.last_verify_tool = name
+            else:
+                self.last_verify_verdict = ""
+        if name in COMMIT_TOOLS and res.ok:
+            self.stats["commits"] += 1
+            self.session.add_milestone(str(args.get("title") or args.get("message") or "")[:160],
+                                       str(res.data.get("sha", "")),
+                                       self.last_verify_verdict[:400] or str(args.get("evidence", "")))
+        self.ctx.record_tool_result(name, res.ok, res.kind, res.fingerprint,
+                                    res.content or res.error)
+        return res
+
+    # ------------------------------------------------------------ streaming
+    def _emit(self, ev: StreamEvent) -> None:
+        if self.on_event:
+            try:
+                self.on_event(ev)
+            except Exception:                             # noqa: BLE001 - UI must never kill the loop
+                log.exception("ui event handler failed")
+
+    # ----------------------------------------------------------------- loop
+    def run(self, user_text: str = "", max_turns: int = 60, abort: threading.Event | None = None,
+            steering: Callable[[], str | None] | None = None) -> TurnResult:
+        """Run until the model stops calling tools, or a guard halts the run."""
+        self.abort = abort or threading.Event()
+        out = TurnResult()
+        if user_text:
+            self.session.add_message(Message.user(user_text))
+        schemas = self.registry.schemas()
+        t0 = time.time()
+        compacted_once = False
+
+        for turn in range(1, max_turns + 1):
+            if self.abort.is_set():
+                out.aborted = True
+                break
+            budget = self.breaker.budget_check(turn)
+            if budget is not None:
+                out.halted, out.halt_reason = True, budget.reason
+                self.session.add_halt(budget.reason, "budget", budget.tool, budget.suggestion)
+                break
+
+            msgs = self.messages_for_request(
+                extra_note=(f"operator strategy note: {self.breaker.strategy}"
+                            if self.breaker.strategy else ""))
+            try:
+                res = self.client.chat(msgs, tools=schemas, on_event=self._emit,
+                                       abort=self.abort)
+            except ContextOverflow:
+                if compacted_once:
+                    out.error = "context overflow survived a compaction; the milestone is too large"
+                    break
+                self.ctx.compact(msgs, self.session, force=True)
+                self.stats["compactions"] += 1
+                out.compactions += 1
+                compacted_once = True
+                continue
+            except LLMError as exc:
+                out.error = str(exc)
+                self.session.add_note(f"LLM error: {exc}", kind="llm-error")
+                break
+
+            self.stats["turns"] += 1
+            out.turns += 1
+            self.breaker.turns = out.turns
+            self.stats["prompt_tokens"] += res.usage.prompt_tokens
+            self.stats["completion_tokens"] += res.usage.completion_tokens
+            self.stats["reasoning_tokens"] += res.usage.reasoning_tokens
+            out.tokens_prompt, out.tokens_completion = (self.stats["prompt_tokens"],
+                                                        self.stats["completion_tokens"])
+            out.reasoning_tokens = self.stats["reasoning_tokens"]
+            out.text = res.text or out.text
+
+            if self.abort.is_set():
+                out.aborted = True
+                break
+
+            self.session.add_message(Message.assistant(res.text, res.tool_calls,
+                                                       res.message.reasoning, res.usage))
+
+            if not res.tool_calls:
+                out.text = res.text
+                break
+
+            for call in res.tool_calls:
+                if self.abort.is_set():
+                    out.aborted = True
+                    break
+                args = call.args_dict()
+                if "__malformed_arguments__" in args:
+                    # Streaming truncation is routine for small local models. The fix is to
+                    # tell the model precisely what went wrong so the retry succeeds, not to
+                    # hand the handler a fake keyword argument and hope.
+                    trunc = str(args.get("__malformed_arguments__", ""))[:240]
+                    tool_res = ToolResult(
+                        False,
+                        error=f"{call.name} was called with truncated JSON arguments and could "
+                              f"not be parsed. Re-issue the call with complete, valid JSON.",
+                        kind="bad-arguments",
+                        hint=f"raw payload began: {trunc!r}",
+                        fingerprint=f"{call.name}:truncated-arguments")
+                    self.stats["tool_calls"] += 1
+                    out.tool_calls += 1
+                    out.events.append({"tool": call.name, "ok": False, "kind": "bad-arguments",
+                                       "fp": "truncated-arguments", "dur": 0.0,
+                                       "head": tool_res.error})
+                    self.session.add_message(Message.tool_result(call.id, tool_res.error,
+                                                                 name=call.name))
+                    continue
+                self._emit(StreamEvent("tool_start", tool_name=call.name))
+                tool_res = self.execute_tool(call.name, args)
+                self.stats["tool_calls"] += 1
+                out.tool_calls += 1
+                halt = self.breaker.observe(call.name, tool_res, args)
+                if halt.halted:
+                    out.halted, out.halt_reason = True, halt.reason
+                    self.session.add_halt(halt.reason, halt.fingerprint, halt.tool, halt.detail)
+                    self._emit(StreamEvent("halt", text=halt.reason, tool_name=halt.tool))
+                body = tool_res.to_message() if hasattr(tool_res, "to_message") else str(tool_res)
+                cap = int(self.cfg.ctx.max_tool_result_chars)
+                if len(body) > cap:
+                    body = body[:cap] + f"\n… [{len(body) - cap} chars truncated]"
+                self.session.add_message(Message.tool_result(call.id, body, name=call.name))
+                out.events.append({"tool": call.name, "ok": tool_res.ok, "kind": tool_res.kind,
+                                   "fp": tool_res.fingerprint, "dur": tool_res.duration_s,
+                                   "head": (tool_res.content or tool_res.error or "")[:600]})
+                if halt.halted:
+                    break
+
+            if out.halted or out.aborted:
+                break
+
+            # Between-turn compaction: after tool results are in, before the next request.
+            if self.ctx.should_compact(self.messages_for_request(), schemas):
+                rep = self.ctx.compact(self.messages_for_request(), self.session)
+                if rep.performed:
+                    self.stats["compactions"] += 1
+                    out.compactions += 1
+                    self._emit(StreamEvent("note", text=f"compacted {rep.dropped_messages} turns "
+                                                        f"→ {rep.state_file}"))
+
+            if steering is not None:
+                injected = steering()
+                if injected:
+                    self.session.add_message(Message.user(injected, meta={"steering": True}))
+        if not (out.halted or out.aborted) and out.turns >= max_turns:
+            # Silent truncation is the worst failure mode in an autonomous loop: the operator
+            # sees an answer and assumes the milestone shipped. Say it stopped short.
+            out.stop_reason = f"turn cap reached after {out.turns} turns — work is incomplete"
+            self._emit(StreamEvent("note", text=out.stop_reason))
+        out.wall_s = time.time() - t0
+        return out

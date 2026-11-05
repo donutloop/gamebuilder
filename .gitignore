@@ -1,0 +1,33 @@
+# runtime state — regenerated per project, never source
+.gamebuilder/
+state/
+docs/GDD.md
+docs/STATE.md
+docs/ERRORS.md
+docs/ASSETS.md
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+
+# engines
+*.import
+.godot/
+Library/
+Temp/
+Obj/
+UserSettings/
+Logs/
+
+# secrets the agent must never write, and neither should you
+*.keystore
+*.jks
+.env
+.env.*
+*.pem
+*.key

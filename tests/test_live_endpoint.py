@@ -1,0 +1,138 @@
+"""Live endpoint verification against the real co-tenant vLLM deployment.
+
+Skips automatically when http://127.0.0.1:8888/v1 is not answering, so the offline
+suite stays hermetic while this file remains the proof that production works.
+Run deliberately:  GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from gamebuilder.config import LLMConfig  # noqa: E402
+from gamebuilder.llm import LLMClient, Message  # noqa: E402
+from gamebuilder.llm.tokens import TokenEstimator  # noqa: E402
+
+BASE = os.environ.get("GAMERBUILDER_BASE_URL", "http://127.0.0.1:8888/v1")
+MODEL = os.environ.get("GAMERBUILDER_MODEL", "qwen3.8-flash-next")
+
+TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "unity_compile",
+        "description": "Compile the Unity project in batchmode and return compiler diagnostics",
+        "parameters": {"type": "object", "properties": {
+            "target": {"type": "string", "description": "Editor or Player"},
+            "batch_edits": {"type": "boolean"}},
+            "required": ["target"]},
+    },
+}]
+
+
+def _endpoint_up() -> bool:
+    import json
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"{BASE}/models", timeout=4) as r:
+            return bool(json.loads(r.read().decode()).get("data"))
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_endpoint_up(), "local vLLM endpoint is not answering")
+class LiveEndpointTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cfg = LLMConfig(base_url=BASE, model=MODEL, max_retries=1,
+                        request_timeout_s=180.0, max_completion_tokens=256)
+        cls.client = LLMClient(cfg, TokenEstimator())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.close()
+
+    def test_a_health(self):
+        ok, msg = self.client.health()
+        self.assertTrue(ok, msg)
+
+    def test_b_streaming_reasoning_toggle_off(self):
+        res = self.client.chat([Message.user("Reply with exactly: READY")],
+                               thinking=False, max_tokens=64)
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(res.usage.reasoning_tokens, 0,
+                         "enable_thinking=False must produce zero reasoning tokens")
+        self.assertGreater(res.wall_s, 0)
+
+    def test_c_streaming_reasoning_toggle_on(self):
+        got = {"delta": 0, "reasoning": 0}
+        res = self.client.chat([Message.user("Which is faster: 4 Unity domain reloads or 1? "
+                                            "Answer in one short line.")],
+                               thinking=True, max_tokens=256,
+                               on_event=lambda e: got.__setitem__(
+                                   e.kind, got.get(e.kind, 0) + len(e.text)))
+        self.assertTrue(res.ok, res.error)
+        self.assertGreater(got["delta"], 0, "content must stream")
+        self.assertGreater(res.usage.reasoning_tokens, 0,
+                           "enable_thinking=True must produce reasoning tokens")
+        self.assertGreater(got["reasoning"], 0, "reasoning deltas must reach the UI")
+
+    def test_d_native_tool_calling(self):
+        res = self.client.chat(
+            [Message.user("Call unity_compile now with target Editor. Do not just describe it.")],
+            tools=TOOLS, thinking=False, max_tokens=256)
+        self.assertEqual(res.finish_reason, "tool_calls", f"no tool call: {res.text[:200]}")
+        self.assertTrue(res.tool_calls)
+        call = res.tool_calls[0]
+        self.assertEqual(call.name, "unity_compile")
+        self.assertEqual(call.args_dict().get("target"), "Editor")
+
+    def test_e_usage_is_authoritative_for_context_pct(self):
+        res = self.client.chat([Message.user("Say OK")], thinking=False, max_tokens=16)
+        self.assertGreater(res.usage.prompt_tokens, 0)
+        pct = self.client.est.context_pct(262144)
+        self.assertGreater(pct, 0.0)
+        self.assertLess(pct, 1.0, "a one-line prompt must not look like a full context")
+
+    def test_f_parallel_tool_calls(self):
+        res = self.client.chat(
+            [Message.user("Call unity_compile twice in parallel: once with target Editor and "
+                          "once with target Player. Make both calls in one turn.")],
+            tools=TOOLS, thinking=False, max_tokens=400)
+        if len(res.tool_calls) < 2:
+            self.skipTest(f"model issued {len(res.tool_calls)} call(s); parallelism not asserted")
+        targets = {c.args_dict().get("target") for c in res.tool_calls}
+        self.assertIn("Editor", targets)
+        self.assertIn("Player", targets)
+
+    def test_g_abort_mid_stream(self):
+        ev = threading.Event()
+        ev.set()
+        res = self.client.chat([Message.user("Write a very long essay about game loops.")],
+                               abort=ev, thinking=False, max_tokens=512)
+        self.assertTrue(res.aborted)
+
+    def test_h_sustained_sequence_respects_concurrency(self):
+        """Four in-flight requests is the server's MAX_NUM_SEQS; the client must hold."""
+        results = []
+        threads = [threading.Thread(
+            target=lambda: results.append(
+                self.client.chat([Message.user(f"Say the number {i}")],
+                                 thinking=False, max_tokens=24)),
+            ) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(200)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r.ok for r in results), [r.error for r in results])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

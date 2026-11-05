@@ -1,0 +1,93 @@
+# gamebuilder
+
+An autonomous game-development agent for a single NVIDIA DGX Spark node. Point it at a folder,
+describe the game, and it plans, writes code, runs the engine headlessly, reads the errors,
+fixes them, captures a screenshot, and commits a verified milestone — without you configuring
+anything.
+
+```bash
+cd ~/mygame
+gamebuilder                       # that's the whole setup
+> make a 3D neon snake: 60fps, grid-locked AI food spawning, game-over screen
+```
+
+## Why it looks like this
+
+The whole design comes from one observation: the bottleneck in agentic game dev was never the
+model. It is **context management, toolchain integration and verification**. So:
+
+| Decision | Why |
+|---|---|
+| Verify before you claim | A milestone cannot be committed unless a machine ran the engine and said so. `/commit` refuses with no captured verdict — the agent literally cannot lie about "build green". |
+| Zero config is the product | `gamebuilder` in a folder detects the engine (`project.godot` / `Assets/`+`ProjectSettings/`), finds the Godot binary, probes the toolchain, picks the tools, seeds `docs/GDD.md`. No config file, no flags, no README required. |
+| Batch CLI first, MCP second | `godot --headless`, `unity -batchmode -nographics`, `blender -b -P` are deterministic and need nothing running. MCP live sessions are an accelerator, not a dependency. |
+| Memory is the real hazard | GB10 unified memory, no usable OOM-killer — an over-allocation hangs the box. Every heavy pass goes through an admission gate and a cgroup/`prlimit` cap, and the watchdog keeps `MemAvailable` above the floor. |
+| Docs are agent state, not prose | `docs/GDD.md`, `STATE.md`, `ERRORS.md`, `ASSETS.md` are what the agent resumes from after compaction and what a human audits. |
+| Stdlib only | The node may have no wheels. `psutil`/`rich` are optional; everything works without them. |
+
+## Commands
+
+```
+gamebuilder                      interactive shell in this directory
+gamebuilder run "<brief>"        one autonomous pass (CI/headless; exit code says the truth)
+gamebuilder doctor               what is installed, what is missing, what to do about it
+gamebuilder init [--apply]       plan (then install) the missing toolchain
+gamebuilder status | tools | mcp
+```
+
+Inside the shell: natural language is the interface. `/help` lists the escape hatches you
+actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screenshot`, `/commit`,
+`/milestone`, `/compact`, `/think off`, `/auto on`, `/strategy <plan>`, `/abort`, `/quit`.
+Ctrl-C aborts a running turn; the status bar keeps showing free RAM, context %, GPU and
+milestone count while it works.
+
+## What it will and won't pretend to do
+
+**Will:** build a polished, verified vertical slice in Godot (working today), or Unity C# where
+a Linux arm64 Editor is supplied; run compile/test/screenshot gates; generate parametric assets
+through headless Blender; keep provenance for every asset; commit milestones with evidence.
+
+**Won't:** produce AAA 2026 output on one node. That needs art direction, animation authoring,
+audio design, playtest-driven tuning and a content volume a single agent on one GPU cannot
+generate — and the honest version of this tool tells you that instead of shipping a grey-box
+demo and calling it a game. See `TODO.md` for the gap register with owners and estimates.
+
+## Verification model
+
+```
+Observe → Plan → Act → Verify
+                    │              │
+                    │              ├─ godot_cli_validate  (script-coverage lint + headless boot)
+                    │              ├─ godot_cli_test      (GB_RESULT tally; 0 tests ≠ green)
+                    │              └─ godot_cli_screenshot(xvfb + GL, real PNG)
+                    └─ batch your edits, then one verify pass
+```
+
+`git_commit`/`git_milestone` require a verdict from a verify tool in the same session. The
+circuit breaker stops the loop after the *same* failure twice, writes the diagnostic to
+`docs/ERRORS.md`, and waits for `/strategy` — because an agent repeating a failing command
+against an engine is the single most expensive way to burn an afternoon.
+
+## Engine status on this host
+
+| Lane | State |
+|---|---|
+| Godot 4 (headless) | **working** — validate / tests / profile / screenshot verified on GB10, incl. `--headless --quit` false-green fix |
+| Unity (batchmode) | capability-gated — no official Linux **arm64** Editor; supply `GB_UNITY_EDITOR` and it lights up |
+| Blender (`-b -P`) | code-complete, gated on installing Blender (`gamebuilder init`) |
+| MCP live bridges | implemented (stdio + streamable HTTP), used only when the app is running and the project is trusted |
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -t .        # 106 tests, no endpoint needed
+GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint   # against the real model
+```
+
+## Config (all optional)
+
+`~/.config/gamebuilder/config.json`, `.gamebuilder/config.json`, or `GB_*` env vars:
+`GB_BASE_URL`, `GB_MODEL`, `GODOT_BIN`, `GODOT_PROJECT`, `GB_UNITY_EDITOR`, `BLENDER_BIN`,
+`HOST_RESERVE_GIB`, `GB_ALLOW_SHELL=1`, `GB_MAX_TURNS`. Defaults are the values verified on
+this machine: `http://127.0.0.1:8888/v1`, `qwen3.8-flash-next`, 262 144-token window,
+4 concurrent sequences, 26 GiB host reservation.
