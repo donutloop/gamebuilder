@@ -23,7 +23,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (133 tests, no endpoint required). Live-endpoint tests are gated behind
+   must be green (145 tests, no endpoint required). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL (and the only one that spawns the real `gamebuilder shell` against a
    stub endpoint): the shell lane used to be the untested corner where an API-drift bug
@@ -69,6 +69,8 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 - Prefer fixing the root cause in the lane that produced the error over adding a workaround layer.
 - Do not add dependencies. Do not add a GUI. Do not claim a feature works without a test or a
   captured artefact proving it.
+- An install is not "done" because the wheel built. `make install` bootstraps the toolchain and
+  `scripts/verify_install.py` audits it by version; a missing required engine fails the audit.
 
 ## Missing pieces
 

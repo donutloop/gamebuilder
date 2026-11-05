@@ -142,17 +142,22 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       SHA256 verification on every download; each dep re-probed after install.
       Acceptance: on *this* box, `gamebuilder init --dry-run` prints a correct, auditable plan;
       `gamebuilder init --only git-lfs,xvfb` then leaves `doctor` reporting those two `[ok]`.
-- [ ] **M-INSTALL** **`make install` must leave the box able to build a game, not just able to run `gamebuilder` (P1).**
-      Today `make install` builds the venv, installs the wheel and links `~/.local/bin/gamebuilder` — and
-      stops. The bootstrap already exists in the other lane (`cmd_init` + `DEPS`: `git-lfs`, `xvfb`,
-      `godot`, `godot-templates`, `blender`, `unity`, dry-run by default, SHA256-verifiable), but nothing
-      calls it, so a fresh install lands in a shell whose first engine pass fails with `[unavailable] godot`.
-      `make install` should chain `gamebuilder init --apply` for the deps `doctor` reports missing after the
-      wheel lands — or at minimum print that exact command and have `scripts/verify_install.py` fail the
-      audit while a *required* engine is absent (no fake green).
-      Must stay aarch64-honest and offline-safe: same rules as M8 — plan first, no silent `sudo`, SHA256 on
-      every download, re-probe each dep after install, Unity only from a verified arm64 build, and a clean
-      skip when there is no network.
-      Acceptance: `make install && cd any_folder && gamebuilder "<brief>"` reaches a green `godot_cli_validate`
-      with no human install step in between; `make install SKIP_TOOLCHAIN=1` keeps today's offline behaviour
-      for CI; `make verify` reports each installed engine by version or says precisely what is missing.
+- [x] **M-INSTALL** **`make install` must leave the box able to build a game, not just able to run `gamebuilder` (P1).**
+      Was: `make install` built the venv, installed the wheel, linked `~/.local/bin/gamebuilder` — and
+      stopped, so a fresh box had a shell whose first engine pass died on `[unavailable] godot`. The
+      bootstrap already existed in `cmd_init` + `DEPS`; nothing called it.
+      Now `install: $(EXE) check-link link bootstrap verify` — the `bootstrap` step runs
+      `gamebuilder init --only $(TOOLCHAIN)` (plan) then `init --apply --only $(TOOLCHAIN)`, defaulting
+      to `godot,git-lfs,xvfb,blender`; `TOOLCHAIN=` chooses, `SKIP_TOOLCHAIN=1` keeps the old offline/CI
+      behaviour, a failed download never aborts the install, and `godot-templates` (1.2 GiB) and `unity`
+      (no official arm64 Editor) stay explicitly manual instead of being silently fetched.
+      `scripts/verify_install.py` gained `audit_toolchain()`: engines are reported **by version**, a
+      missing *required* engine (godot) fails the audit with the exact fix command, recommended lanes are
+      notes, and `GB_ENGINE_OPTIONAL=1` (set automatically when `SKIP_TOOLCHAIN=1`) downgrades the engine
+      for airgapped CI. No silent sudo, no network needed for the suite.
+      → *verified*: `tests/test_install_audit.py` (12 tests) drives the audit with an engine that is
+      deliberately absent — the only way to test an audit whose job is to fail there — and asserts the
+      Makefile wiring with `make -n` (bootstrap chained, audit runs *after* it, nothing downloads under
+      `SKIP_TOOLCHAIN=1`, `TOOLCHAIN=` override honoured, help documents the switches).
+      On this box `make verify` now prints `godot 4.7.2.stable.official.ed1daf0bf` and names
+      `gamebuilder init --only git-lfs` / `… --only blender` instead of passing silently.

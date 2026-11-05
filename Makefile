@@ -35,7 +35,8 @@ PIP_WHEEL :=
 
 help:
 	@echo "gamebuilder — targets:"
-	@echo "  install       isolated install + 'gamebuilder' on PATH (~/.local/bin)"
+	@echo "  install       isolated install + toolchain bootstrap + 'gamebuilder' on PATH"
+	@echo "  install       (SKIP_TOOLCHAIN=1 for CI/offline; TOOLCHAIN=… to choose deps)"
 	@echo "  install-dev   editable install (source edits take effect immediately)"
 	@echo "  update        re-install from the current checkout (after git pull)"
 	@echo "  uninstall     remove the PATH entry point and both venvs"
@@ -61,14 +62,39 @@ else
 	$(BIN)/python -m pip install $(PIP_WHEEL) .
 endif
 
-install: $(EXE) check-link verify
+# --------------------------------------------------------------------------- #
+# toolchain bootstrap
+#
+# `make install` used to stop at "the wheel is on PATH", which left a fresh box with a shell that
+# could only apologise: no godot, no blender, no git-lfs. The bootstrap already existed in
+# `cmd_init` + DEPS — nothing called it. It now runs as part of `install`, plan-first and
+# offline-safe: `SKIP_TOOLCHAIN=1` keeps the old behaviour for CI and airgapped runs, and a
+# failing download never aborts the install (the audit reports it honestly instead).
+# godot-templates (1.2 GiB, exports only) and unity (no official Linux arm64 Editor) stay manual.
+TOOLCHAIN      ?= godot,git-lfs,xvfb,blender
+SKIP_TOOLCHAIN ?= 0
+ENGINE_OPTIONAL ?= $(SKIP_TOOLCHAIN)
+
+install: $(EXE) check-link link bootstrap verify
+	@echo
+	@echo "now open any game folder and run:  gamebuilder"
+	@echo "diagnostics:                       gamebuilder doctor"
+
+link:
 	@mkdir -p $(dir $(LINK))
 	@ln -sfn $(EXE) $(LINK)
 	@echo "installed: $(LINK) -> $(EXE)"
 	@cd / && $(LINK) --version
-	@echo
-	@echo "now open any game folder and run:  gamebuilder"
-	@echo "diagnostics:                       gamebuilder doctor"
+
+bootstrap: $(EXE)
+ifeq ($(SKIP_TOOLCHAIN),1)
+	@echo "  toolchain   : skipped (SKIP_TOOLCHAIN=1) — later: $(EXE) init --apply --only $(TOOLCHAIN)"
+else
+	@echo "  toolchain   : planning $(TOOLCHAIN) (nothing downloaded yet)"
+	@$(EXE) init --only $(TOOLCHAIN) || true
+	@echo "  toolchain   : applying — apt steps use sudo and will prompt; re-run with SKIP_TOOLCHAIN=1 offline"
+	@$(EXE) init --apply --only $(TOOLCHAIN) || true
+endif
 
 # Editable: the console script points at this checkout, so iterating on the agent does not need
 # a reinstall every time.
@@ -110,9 +136,15 @@ uninstall:
 	@rm -rf $(DEV_VENV) && echo "removed $(DEV_VENV)"
 
 # Prove isolation rather than asserting it — see scripts/verify_install.py for what it checks and
-# why each of those checks has bitten us before.
+# why each of those checks has bitten us before. The engine audit is part of it: an install that
+# cannot build a game is not green (`ENGINE_OPTIONAL=1`, or SKIP_TOOLCHAIN=1, to downgrade a
+# missing engine to a warning in airgapped CI).
 verify: $(EXE)
-	@$(BIN)/python $(ROOT)/scripts/verify_install.py
+	@if [ "$(ENGINE_OPTIONAL)" = "1" ]; then \
+	   GB_ENGINE_OPTIONAL=1 $(BIN)/python $(ROOT)/scripts/verify_install.py ; \
+	 else \
+	   $(BIN)/python $(ROOT)/scripts/verify_install.py ; \
+	 fi
 
 # ---------------------------------------------------------------- checks
 # Uses the venv interpreter if one exists, plain python3 otherwise: the suite is stdlib-only and

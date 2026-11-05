@@ -7,7 +7,7 @@ anything.
 
 ```bash
 git clone git@github.com:donutloop/gamebuilder.git && cd gamebuilder
-make install            # isolated venv + 'gamebuilder' on PATH
+make install            # isolated venv + toolchain bootstrap + 'gamebuilder' on PATH
 
 cd ~/mygame
 gamebuilder                       # that's the whole setup
@@ -15,11 +15,15 @@ gamebuilder                       # that's the whole setup
 ```
 
 `make install` never touches system Python, and refuses to overwrite a `gamebuilder` command it
-did not create. It ends by importing the installed tree from its own private prefix and checking
-the Godot harness templates actually shipped in the wheel — a template that fails to install
-kills the verify lane for installed users while looking perfectly fine in a checkout. Other
-targets: `install-dev` (editable), `test`, `live`, `doctor`, `verify`, `dist`, `uninstall`;
-`make help` lists them.
+did not create. After the wheel it bootstraps the toolchain the wheel cannot ship (`godot`,
+`git-lfs`, `xvfb`, `blender` — plan first, then apply; `TOOLCHAIN=` to choose, `SKIP_TOOLCHAIN=1`
+for CI or an airgapped box), and it ends by importing the installed tree from its own private
+prefix, checking the Godot harness templates actually shipped in the wheel, and auditing the
+engines **by version**. A missing required engine fails that audit rather than printing a green
+tick: an install that cannot compile, test or screenshot a game is not installed. A template that
+fails to ship kills the verify lane for installed users while looking perfectly fine in a
+checkout. Other targets: `install-dev` (editable), `test`, `test-installed`, `live`, `doctor`,
+`verify`, `dist`, `uninstall`; `make help` lists them.
 
 ## Why it looks like this
 
