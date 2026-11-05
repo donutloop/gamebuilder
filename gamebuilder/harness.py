@@ -79,8 +79,7 @@ class Harness:
         jail = WorkspaceJail(ws, cfg.safety.deny_write_globs)
         guard = Guard(extra_deny=tuple(cfg.safety.extra_deny),
                       allow_shell=cfg.safety.allow_shell,
-                      require_approval_for_heavy=cfg.safety.require_approval_for_heavy,
-                      require_approval_for_risk=cfg.safety.require_approval_for_risk)
+                      require_approval_for_heavy=cfg.safety.require_approval_for_heavy)
 
         def _on_critical(sample) -> None:
             log.warning("memory CRITICAL (%.1f GiB) — pausing heavy work, requesting compaction",

@@ -136,11 +136,12 @@ class Agent:
 
     # -------------------------------------------------------------- approvals
     def _needs_approval(self, tool: str, tier: Tier) -> bool:
-        if tier >= Tier.RISK:
-            return True                                   # never automatic
-        if tier >= Tier.HEAVY:
-            return not self.auto_approve
-        return False                                      # read/write inside the jail
+        """Policy lives in the Guard so the shipped defaults are asserted, not assumed.
+
+        A session runs full-permission by default (`safety.auto_approve`), which covers HEAVY
+        engine passes; RISK still asks whoever is watching, and that cannot be configured off.
+        """
+        return self.guard.needs_approval(tier, auto_approve=self.auto_approve)
 
     # ------------------------------------------------------------- dispatch
     def execute_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
@@ -149,12 +150,21 @@ class Agent:
         if self._needs_approval(name, tier):
             if self.approve_fn is None:
                 self.stats["refusals"] += 1
+                # A hint has to name the fix that works at *this* tier. Telling an operator
+                # that `--yes` clears a RISK gate is how an unattended run loops forever on a
+                # refusal it was told to ignore.
+                if tier >= Tier.RISK:
+                    hint = (f"{name} is {tier.name}-tier and is never automatic: approve it in "
+                            f"`gamebuilder shell`, or do without this step")
+                else:
+                    hint = (f"{name} is a heavy pass held for approval: `/auto on` in the "
+                            f"shell, or --yes / safety.auto_approve=true, when you accept it "
+                            f"running unattended")
                 return ToolResult(
                     False, error=f"{name} requires approval (tier={tier.name}) and no operator "
                                  f"is available to approve it",
                     kind="needs-approval",
-                    hint="run the shell interactively and approve it, or pass --yes when you "
-                         "accept this tool class running unattended")
+                    hint=hint)
             if not self.approve_fn(name, args, tier):
                 self.stats["refusals"] += 1
                 return ToolResult(False, error=f"operator declined {name}", kind="declined",

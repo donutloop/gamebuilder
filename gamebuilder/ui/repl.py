@@ -196,6 +196,14 @@ class REPL:
             print(f"  {t.red}host memory {s['level']}{t.reset} — heavy engine passes will be "
                   f"refused until MemAvailable recovers above {h.cfg.host.critical_gib:.0f} GiB")
         self.status.paint(force=True)
+        # Say the permission mode out loud once, at start, instead of asking 40 times a session.
+        if h.agent.auto_approve:
+            print(f"  {t.green}full-permission session{t.reset}{t.muted} — engine passes run "
+                  f"unattended; RISK-tier actions still ask, and the deny-list, the jail and the "
+                  f"evidence gate are not configurable ({t.reset}{t.cyan}/auto off{t.muted}){t.reset}")
+        else:
+            print(f"  {t.yellow}approval mode{t.reset}{t.muted} — heavy passes wait for you "
+                  f"({t.reset}{t.cyan}/auto on{t.muted} to run unattended){t.reset}")
         print()
 
         if brief:

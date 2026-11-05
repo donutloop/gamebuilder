@@ -23,15 +23,24 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (128 tests, no endpoint required). Live-endpoint tests are gated behind
+   must be green (133 tests, no endpoint required). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL (and the only one that spawns the real `gamebuilder shell` against a
    stub endpoint): the shell lane used to be the untested corner where an API-drift bug
    (`Agent.run(on_event=…)`, a kwarg that never existed) reached a human instead of CI.
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
    symlink escapes and sibling-prefix escapes (see `tests/test_core.JailTests`). Guard decisions
-   return `Decision`; raise with `guard.require(...)`. Never widen the shell lane:
-   `allow_shell` defaults to `False`.
+   return `Decision`; raise with `guard.require(...)`. The permission model is asserted in
+   `tests/test_core.PermissionDefaultTests` — change the prose and the code together:
+   * an interactive session is **full-permission**: `safety.auto_approve` defaults to `True`, so
+     headless engine passes (godot validate/import/test/screenshot, unity compile, blender
+     generate) never stall waiting for a `y`;
+   * the shipped harness runs with the shell lane on — `safety.allow_shell` defaults to `True`
+     for the config object — while the `Guard` **class** still defaults to `False`, and the
+     deny-list (`rm -rf ~`, `mkfs`, force-push, forks, `curl | sh`, …) is applied either way;
+   * RISK-tier tools are **never automatic** and there is deliberately no config knob for them;
+   * the jail, watchdog admission and the evidence gate refuse regardless of any permission
+     setting — those are refusals, not prompts.
 3. **A tool call must never crash the loop.** Raise `ToolError(kind=…, hint=…)`; the registry turns
    it into a `ToolResult` the model can act on. Hints must name the fix — the model reads them.
 4. **Verify tools are the honesty boundary.** Do not add a commit path that bypasses

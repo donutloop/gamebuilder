@@ -101,15 +101,22 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       Acceptance: on this node, from a fresh shell, `gamebuilder` inside `cybersnake3d/project` reaches a
       green `validate` + a milestone commit with zero configuration written by the human.
 
-- [ ] **M-GUARD-TRUTH** **Reconcile the `allow_shell` default with what AGENTS.md claims (P1, security-relevant).**
-      AGENTS.md says *“never widen the shell lane: `allow_shell` defaults to `False`”*, and
-      `Guard.allow_shell` does default to `False` — but `SafetyConfig.allow_shell` defaults to **`True`**,
-      and `Harness.build` passes the config value into the guard, so every real session runs with the shell
-      tool enabled. Either the doc is wrong or the default is; pick one and make a test assert it, so the
-      claim and the code cannot drift apart again (`Guard` still denies the dangerous classes regardless —
-      this is about what the docs promise the operator).
-      Acceptance: one assertion in `tests/test_core.py` pins the shipped default, and AGENTS.md states the
-      same value verbatim.
+- [x] **M-GUARD-TRUTH** **Reconcile the permission defaults with what AGENTS.md claims (P1, security-relevant).**
+      Was: AGENTS.md claimed *“`allow_shell` defaults to `False`”* while `SafetyConfig.allow_shell` shipped
+      **`True`** — and `Guard.require_approval_for_heavy/risk` were dead fields the agent never consulted,
+      so the docs described controls that did not exist. Now the model is explicit, and the operator's
+      call is that a session runs **full-permission**:
+      * `safety.auto_approve` defaults to **`True`** → headless engine passes (godot validate/import/test/
+        screenshot, unity compile, blender generate) never stall behind a `y` prompt;
+      * `safety.allow_shell` ships **`True`** (the lane is on), while the `Guard` **class** still defaults
+        to `False` and the deny-list applies either way;
+      * RISK-tier tools are **never automatic** — the key `require_approval_for_risk` was deleted so it
+        cannot be "just made configurable" later, and `Guard.needs_approval()` holds the invariant;
+      * refusals are untouched: jail, watchdog admission, deny-list and the evidence gate still refuse.
+      → *verified*: `tests/test_core.PermissionDefaultTests` (defaults + tier matrix + AGENTS.md must state
+      the same values), `AgentLoopTests.test_heavy_pass_runs_without_an_operator`,
+      `test_risk_never_runs_unattended_even_with_full_permission`; the shell banner now states the mode once
+      at start instead of asking per pass (`tests/test_ui_lane` asserts it, `ShellEndToEndTests`).
 
 > **Honest scope note (do not let the README overclaim):** AAA in 2026 is hundreds of people, licensed
 > middleware and petabytes of hand-authored art. One GB10 node and an agent cannot ship AAA. What this

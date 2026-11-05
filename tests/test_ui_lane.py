@@ -417,6 +417,7 @@ class ShellEndToEndTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}")
         self.assertNotIn("fatal:", r.stdout)
         self.assertNotIn("Traceback", r.stdout)
+        self.assertIn("full-permission session", r.stdout)      # permission mode stated at start
         self.assertIn("Milestone 1: the snake mesh.", r.stdout)     # streamed to the screen
         self.assertIn("gb ▸", r.stdout)                             # with the agent's prompt
         self.assertTrue(PAYLOADS, "the prompt never reached the model")

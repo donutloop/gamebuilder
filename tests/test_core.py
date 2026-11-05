@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 from gamebuilder.config import load_config
+from gamebuilder.config import SafetyConfig
 from gamebuilder.core.circuit import CircuitBreaker, Policy
 from gamebuilder.core.context import ContextManager
 from gamebuilder.core.journal import Journal
@@ -22,7 +23,7 @@ from gamebuilder.harness import Harness
 from gamebuilder.llm.models import ChatResult, Message, ToolCall, Usage
 from gamebuilder.safety.guard import Guard, Tier
 from gamebuilder.safety.sandbox import SafetyViolation, WorkspaceJail
-from gamebuilder.tools.base import ToolError, ToolRegistry, ToolSpec
+from gamebuilder.tools.base import ToolError, ToolRegistry, ToolResult, ToolSpec
 
 
 def make_fixture(tmp: Path) -> Path:
@@ -132,6 +133,46 @@ class GuardTests(unittest.TestCase):
                                             "--quit"]).allowed)
         self.assertFalse(self.g.check_blender(["blender", "f.blend"]).allowed)
         self.assertTrue(self.g.check_blender(["blender", "-b", "f.blend", "-P", "s.py"]).allowed)
+
+
+class PermissionDefaultTests(unittest.TestCase):
+    """The shipped permission contract, pinned by machine rather than trusted from a docstring.
+
+    A session is **full-permission**: `safety.auto_approve` defaults to True so an unattended
+    build never stalls behind 40 `y` prompts for headless engine passes. The hard lines are not
+    config: the deny-list, the jail, watchdog admission, the evidence gate, and RISK-tier
+    approvals (there is deliberately no key for them). `AGENTS.md` claims these numbers, so they
+    are checked here — a doc that lies about a guard rail is the worst kind of drift.
+    """
+
+    def test_shipped_defaults(self):
+        s = SafetyConfig()
+        self.assertTrue(s.auto_approve, "heavy engine passes must not need a human")
+        self.assertTrue(s.require_approval_for_heavy, "the policy floor still exists")
+        self.assertTrue(s.allow_shell, "the shipped harness runs with the shell lane enabled")
+        self.assertFalse(hasattr(s, "require_approval_for_risk"),
+                         "RISK approval is an invariant, not a config key someone can switch off")
+        self.assertFalse(Guard().allow_shell,
+                         "the Guard class itself still defaults to no shell lane")
+
+    def test_tier_matrix(self):
+        g = Guard(allow_shell=True)
+        self.assertFalse(g.needs_approval(Tier.READ, auto_approve=True))
+        self.assertFalse(g.needs_approval(Tier.WRITE, auto_approve=False))
+        self.assertFalse(g.needs_approval(Tier.HEAVY, auto_approve=True),
+                         "full-permission session: engine passes run")
+        self.assertTrue(g.needs_approval(Tier.HEAVY, auto_approve=False),
+                        "`/auto off` must bring the heavy modals back")
+        for auto in (True, False):
+            self.assertTrue(g.needs_approval(Tier.RISK, auto_approve=auto),
+                            "RISK is never automatic, whatever the session opted into")
+
+    def test_agents_md_and_the_code_agree(self):
+        doc = (Path(__file__).resolve().parents[1] / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("`safety.auto_approve` defaults to `True`", doc)
+        self.assertIn("`safety.allow_shell` defaults to `True`", doc)
+        self.assertIn("never automatic", doc)
+        self.assertIn("`Guard` **class** still defaults to `False`", doc)
 
 
 class RegistryTests(unittest.TestCase):
@@ -261,6 +302,47 @@ class AgentLoopTests(unittest.TestCase):
                     {"text": "shipped"}])
         res = self.h.agent.run("validate then commit")
         self.assertIsNotNone(self.h.agent.last_verify_verdict)
+
+    def test_heavy_pass_runs_without_an_operator(self):
+        """Full-permission session: a HEAVY engine pass must not stall looking for a human."""
+        ran: list[int] = []
+
+        def heavy(**kw):
+            ran.append(1)
+            return ToolResult(True, content="godot validated")
+
+        self.h.registry.register(ToolSpec("fake_heavy", "d", {}, heavy, tier=Tier.HEAVY))
+        self.h.agent.approve_fn = None                      # batch lane: nobody is watching
+        self.h.agent.auto_approve = True
+        res = self.h.agent.execute_tool("fake_heavy", {})
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(ran, [1], "the handler must actually have run")
+
+    def test_risk_never_runs_unattended_even_with_full_permission(self):
+        """The invariant: `auto_approve` buys HEAVY, never RISK."""
+        ran: list[int] = []
+
+        def risky(**kw):
+            ran.append(1)
+            return ToolResult(True, content="ran anyway")
+
+        self.h.registry.register(ToolSpec("fake_risk", "d", {}, risky, tier=Tier.RISK))
+        self.h.agent.approve_fn = None
+        self.h.agent.auto_approve = True
+        res = self.h.agent.execute_tool("fake_risk", {})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "needs-approval")
+        self.assertEqual(ran, [], "a RISK tool ran without an operator")
+        self.assertIn("never automatic", res.hint)          # hint names the real fix, not --yes
+        # and a held heavy pass is told the opposite: auto-approve is what clears it
+        def heavy_ok(**kw):
+            return ToolResult(True, content="x")
+
+        self.h.registry.register(ToolSpec("fake_heavy2", "d", {}, heavy_ok, tier=Tier.HEAVY))
+        self.h.agent.auto_approve = False
+        held = self.h.agent.execute_tool("fake_heavy2", {})
+        self.assertFalse(held.ok)
+        self.assertIn("auto_approve", held.hint)
 
     def test_circuit_breaker_halts_on_repeat(self):
         def failing(**kw):

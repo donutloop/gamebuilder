@@ -84,11 +84,29 @@ class Guard:
     """Stateless policy object; extra_deny comes from user config."""
 
     extra_deny: tuple[str, ...] = ()
-    # Off by default: the agent has purpose-built guarded tools, and a general shell is the
-    # widest blast radius on a box whose memory is shared with the inference server.
+    # Off by default *in this class*: the agent has purpose-built guarded tools, and a general
+    # shell is the widest blast radius on a box whose memory is shared with the inference
+    # server. The shipped harness opts in via `SafetyConfig.allow_shell` — the deny-list above
+    # is applied either way, so enabling the lane never enables `rm -rf ~`.
     allow_shell: bool = False
     require_approval_for_heavy: bool = True
-    require_approval_for_risk: bool = True
+
+    # ---------------------------------------------------------------- policy
+    def needs_approval(self, tier: Tier, auto_approve: bool = False) -> bool:
+        """Who has to say yes before this tier may run.
+
+        RISK is **never** automatic — there is no config knob for it, on purpose: it is the
+        line the deny-list, the jail and the evidence gate lean on, and asserting the
+        invariant here (rather than trusting a field) is what keeps a future "make it
+        configurable" change from quietly opening the box. HEAVY asks only when policy
+        requires it and the session has not opted into auto-approve; READ/WRITE inside the
+        jail never ask, which is what makes an unattended build possible at all.
+        """
+        if tier >= Tier.RISK:
+            return True
+        if tier >= Tier.HEAVY:
+            return self.require_approval_for_heavy and not auto_approve
+        return False
 
     def __post_init__(self) -> None:
         self._extra: list[tuple[str, re.Pattern[str]]] = []

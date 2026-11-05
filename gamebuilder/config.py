@@ -173,8 +173,14 @@ class SafetyConfig:
     # Extra regex deny-list merged over the built-in one (checked against shell strings).
     extra_deny: list[str] = field(default_factory=list)
     require_approval_for_heavy: bool = True
-    require_approval_for_risk: bool = True
-    auto_approve: bool = False             # `/auto on` in the REPL
+    # An interactive session is **full-permission** by default: a headless engine pass (godot
+    # validate/import/test/screenshot, unity compile, blender generate) is what this box exists
+    # for, and stopping a human 40 times a session to type `y` trains them to approve without
+    # reading. What is *not* config: the deny-list, the workspace jail, watchdog admission,
+    # the evidence gate and RISK-tier actions — those still refuse or still ask, see
+    # `Guard.needs_approval`, and there is deliberately no knob for RISK. Set
+    # safety.auto_approve=false (or GB_AUTO_APPROVE=0, or `/auto off`) to bring the modals back.
+    auto_approve: bool = True
     # Files that must not be written even inside the jail.
     deny_write_globs: list[str] = field(default_factory=lambda: [
         ".git/**", "**/*.dll", "**/*.so", "**/*.exe", "**/.env", "**/.env.*",
