@@ -1,0 +1,1099 @@
+"""Toolchain manifest + the network layer behind `gamebuilder init` / `make install`.
+
+Why this exists separately from `cli.py`: `make install` is supposed to leave a box that can
+build a game, and it didn't. Two failures kept happening and neither was visible in the output.
+
+* A 30-second Wi-Fi/DHCP blip took systemd-resolved's uplink with it. Every apt step died on
+  `Temporary failure resolving 'esm.ubuntu.com'` and every download on
+  `URLError: Temporary failure in name resolution`. Nothing retried and nothing said *why*, so
+  one blip cost git-lfs and blender for the rest of the day, and `make install` still printed
+  "ok: isolated prefix" underneath the wreckage.
+* The blender "aarch64" URL was the **x86_64** tarball. It downloads fine, "installs" fine, and
+  never runs — `blender --version` answers `Exec format error`, so the probe goes back to MISSING
+  with no explanation. blender.org publishes `*-macos-arm64.dmg` only; there is no official
+  **linux-arm64** Blender build in any release directory (checked against the live index on this
+  box, `Blender4.2` … `Blender5.2`).
+
+So: classify the failure before acting on it, retry only what is actually transient, resume large
+downloads instead of starting over, check the release index and the ELF header instead of trusting
+a filename, and let success be measured by running the binary — never by the installer's exit code.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import re
+import shutil
+import socket
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__
+from .util.procs import run_simple
+
+# --------------------------------------------------------------------------- #
+# failure taxonomy — the difference between "try again" and "give up loudly"
+# --------------------------------------------------------------------------- #
+K_DNS, K_REFUSED, K_TIMEOUT, K_TLS, K_HTTP, K_SIZE = "dns", "refused", "timeout", "tls", "http", "size"
+K_ARCH, K_SUDO, K_EXEC, K_OTHER = "arch", "sudo", "exec", "other"
+
+#: Worth another attempt: a lease renewal, a busy mirror, a stalled pipe.
+RETRYABLE = {K_DNS, K_REFUSED, K_TIMEOUT, K_SIZE}
+#: Things only the operator can fix: no sudo, wrong-arch binary, file that will not exec.
+FATAL = {K_ARCH, K_SUDO, K_EXEC}
+
+HINTS: dict[str, str] = {
+    K_DNS: ("DNS did not answer. On this box systemd-resolved follows the DHCP lease, so the "
+            "uplink disappears with the Wi-Fi; steps are retried and completed downloads are "
+            "cached, so re-running `make install` after the network returns finishes the job."),
+    K_REFUSED: ("the host resolved but the connection was refused or the network is unreachable "
+                "— proxy/firewall, or the mirror is down. Force a mirror with GB_<DEP>_URL=<url>."),
+    K_TIMEOUT: "the transfer stalled — re-run; the partial file is resumed, not restarted.",
+    K_TLS: "TLS did not verify — clock skew or a captive portal; nothing is installed on a bad cert.",
+    K_HTTP: "the mirror answered with an error — the path is wrong or the artefact moved.",
+    K_SIZE: "the payload did not match its declared size or checksum — treated as corrupt, re-fetched.",
+    K_ARCH: ("the binary is not for this CPU. blender.org publishes macOS arm64 only and no "
+             "linux-arm64 Blender at all, so on aarch64 use the distro package, or point "
+             "GB_BLENDER_URL at an arm64 build you trust."),
+    K_SUDO: "apt needs root: sudo is missing, or it needs a password this shell cannot type.",
+    K_EXEC: "the downloaded file refused to execute — wrong architecture or a truncated archive.",
+}
+
+_DNS_PATTERNS = (r"temporary failure in name resolution", r"temporary failure resolving",
+                 r"name or service not known", r"nodename nor servname", r"gaierror",
+                 r"unable to resolve host", r"could not resolve host")
+_TEXT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (K_DNS, _DNS_PATTERNS),
+    (K_EXEC, (r"exec format error", r"cannot execute binary file", r"bad interpreter")),
+    (K_REFUSED, (r"connection refused", r"network unreachable", r"no route to host",
+                 r"connection reset", r"failed to fetch")),
+    (K_TLS, (r"certificate verify failed", r"ssl", r"handshake fail")),
+    (K_TIMEOUT, (r"timed out", r"timeout")),
+)
+
+
+@dataclass
+class Fault:
+    """A classified failure. `kind` decides retry-vs-report; `hint` is for the human.
+
+    `retryable` is derived from `kind` unless a caller states it explicitly — which is what keeps
+    a 404 single-shot and a DNS blip retried, without every construction site having to remember.
+    """
+
+    kind: str
+    detail: str
+    hint: str = ""
+    retryable: bool | None = None
+
+    def __post_init__(self) -> None:
+        self.detail = (self.detail or self.kind).strip()[:220]
+        if not self.hint:
+            self.hint = HINTS.get(self.kind, "")
+        if self.retryable is None:
+            self.retryable = self.kind in RETRYABLE
+
+    def line(self) -> str:
+        return f"{self.kind}: {self.detail}"
+
+
+class FaultError(RuntimeError):
+    def __init__(self, fault: Fault):
+        super().__init__(fault.line())
+        self.fault = fault
+
+
+def _first_line(text: str, width: int = 200) -> str:
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line and not line.startswith(("Ign:", "Get:", "Hit:")):
+            return line[:width]
+    return (text or "").strip()[:width]
+
+
+def classify(obj: Any) -> Fault:
+    """Turn an exception, a chunk of apt/engine log, or a ProcResult into a verdict."""
+    if isinstance(obj, Fault):
+        return obj
+    if isinstance(obj, FaultError):
+        return obj.fault
+    if hasattr(obj, "stdout") and hasattr(obj, "stderr"):            # ProcResult
+        if obj.timed_out:
+            return Fault(K_TIMEOUT, f"{' '.join(obj.argv[:3])} timed out")
+        text = f"{obj.stdout}\n{obj.stderr}\nexit {obj.exit_code}"
+    elif isinstance(obj, urllib.error.HTTPError):
+        retry_later = obj.code in (408, 425, 429, 500, 502, 503, 504, 509)
+        return Fault(K_HTTP, f"HTTP {obj.code} {obj.reason}", retryable=retry_later)
+    elif isinstance(obj, (socket.timeout, TimeoutError)):
+        return Fault(K_TIMEOUT, f"{type(obj).__name__}: {obj}", retryable=True)
+    elif isinstance(obj, socket.gaierror):
+        return Fault(K_DNS, f"gaierror: {obj}", retryable=True)
+    elif isinstance(obj, urllib.error.URLError):
+        inner = getattr(obj, "reason", None)
+        if isinstance(inner, socket.gaierror):
+            return Fault(K_DNS, str(inner), retryable=True)
+        if isinstance(inner, (socket.timeout, TimeoutError)):
+            return Fault(K_TIMEOUT, str(inner), retryable=True)
+        if isinstance(inner, ConnectionError):
+            return Fault(K_REFUSED, str(inner), retryable=True)
+        text = f"{type(obj).__name__}: {obj}"
+    elif isinstance(obj, BaseException):
+        text = f"{type(obj).__name__}: {obj}"
+    else:
+        text = str(obj)
+
+    low = text.lower()
+    for kind, pats in _TEXT_RULES:
+        if any(re.search(p, low) for p in pats):
+            return Fault(kind, _first_line(text), retryable=kind in RETRYABLE)
+    if "not found" in low and "command" in low:
+        return Fault(K_EXEC, _first_line(text))
+    return Fault(K_OTHER, _first_line(text))
+
+
+def dns_status(runner: Callable = run_simple) -> str:
+    """Where DNS is actually going, so a `dns` fault names the thing to check."""
+    try:
+        r = runner(["resolvectl", "status"], cwd=Path("/"), timeout_s=6)
+        servers = [ln.split(":", 1)[1].strip() for ln in (r.stdout or "").splitlines()
+                   if ln.strip().startswith("Current DNS Server:")]
+        if servers:
+            return "uplink " + ", ".join(dict.fromkeys(servers))
+    except Exception:                                        # noqa: BLE001 - probe, never fatal
+        pass
+    try:
+        names = [ln.split()[1] for ln in Path("/etc/resolv.conf").read_text().splitlines()
+                 if ln.strip().startswith("nameserver")]
+        if names:
+            return "resolv.conf " + ", ".join(names[:3])
+    except OSError:
+        pass
+    return "resolver unknown"
+
+
+# --------------------------------------------------------------------------- #
+# retry — asymmetric on purpose
+# --------------------------------------------------------------------------- #
+def retry(fn: Callable[[], Any], *, attempts: int = 3,
+          delays: tuple[float, ...] = (3.0, 10.0, 30.0),
+          sleep: Callable[[float], None] = time.sleep,
+          progress: Callable[[str], None] | None = None) -> Any:
+    """Call `fn()` until it stops raising, retrying only faults that look transient.
+
+    A 404 must not cost three attempts and three stack traces; a Wi-Fi blip must not cost the
+    dependency. That asymmetry is the whole function, and it is why a two-second DNS outage no
+    longer silently removes git-lfs from the box.
+    """
+    attempts = max(1, int(attempts))
+    last: Fault | None = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except FaultError as exc:
+            last = exc.fault
+        except Exception as exc:                             # noqa: BLE001 - classify, don't crash
+            last = classify(exc)
+        if last is None or not last.retryable or i == attempts - 1:
+            break
+        delay = delays[min(i, len(delays) - 1)]
+        if progress:
+            progress(f"    … {last.line()[:90]} — retry {i + 1}/{attempts - 1} in {delay:.0f}s")
+        sleep(delay)
+    raise FaultError(last or Fault(K_OTHER, "retry(): nothing was attempted"))
+
+
+# --------------------------------------------------------------------------- #
+# preflight — say "the network is down" once, before failing five times
+# --------------------------------------------------------------------------- #
+@dataclass
+class HostProbe:
+    host: str
+    dns_ok: bool = False
+    addresses: list[str] = field(default_factory=list)
+    tcp_ok: bool = False
+    detail: str = ""
+    kind: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.dns_ok and self.tcp_ok
+
+    def line(self) -> str:
+        if self.ok:
+            return f"{self.host} ok ({', '.join(self.addresses[:2])})"
+        return f"{self.host} {self.kind or 'unreachable'} ({self.detail[:70]})"
+
+
+def probe_host(host: str, port: int = 443, timeout_s: float = 4.0,
+               resolver: Callable = socket.getaddrinfo,
+               connect: Callable = socket.create_connection) -> HostProbe:
+    try:
+        infos = resolver(host, port, type=socket.SOCK_STREAM)
+        addrs = list(dict.fromkeys(i[4][0] for i in infos))
+    except Exception as exc:                                 # noqa: BLE001
+        f = classify(exc)
+        return HostProbe(host=host, detail=f.detail, kind=f.kind)
+    if not addrs:
+        return HostProbe(host=host, detail="resolver returned no address", kind=K_DNS)
+    last = ""
+    for addr in addrs[:2]:
+        try:
+            conn = connect((addr, port), timeout=timeout_s)
+            conn.close()
+            return HostProbe(host=host, dns_ok=True, addresses=addrs, tcp_ok=True)
+        except Exception as exc:                             # noqa: BLE001
+            last = classify(exc).detail
+    return HostProbe(host=host, dns_ok=True, addresses=addrs, detail=last, kind=K_REFUSED)
+
+
+def preflight(urls: list[str], *, probe: Callable = probe_host) -> tuple[bool, list[HostProbe]]:
+    """Resolve + TCP-connect every host the plan needs. Returns (all_ok, probes)."""
+    hosts = list(dict.fromkeys(_host_of(u) for u in urls if u))
+    probes = [probe(h) for h in hosts]
+    return all(p.ok for p in probes), probes
+
+
+def _host_of(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).hostname or url
+    except ValueError:
+        return url
+
+
+#: Which apt hosts are worth probing: the Ubuntu archives and the ESM/apps mirrors — the ones
+#: whose outage produced `Temporary failure resolving 'esm.ubuntu.com'`. Scraping every
+#: third-party entry in sources.list.d (nvidia, google, nodesource…) asked the preflight about
+#: twelve irrelevant hosts and took ten seconds to say nothing useful.
+APT_HOST_HINTS = ("ubuntu", "esm.", "launchpad", "debian")
+
+
+def apt_hosts() -> list[str]:
+    """apt's own hosts, for the preflight — the ESM/apps mirrors are the first to bite."""
+    hosts: list[str] = []
+    for path in (Path("/etc/apt/sources.list"), *sorted(Path("/etc/apt/sources.list.d").glob("*.sources")),
+                 *sorted(Path("/etc/apt/sources.list.d").glob("*.list"))):
+        try:
+            hosts += re.findall(r"https?://([\w.-]+)", path.read_text(errors="replace"))
+        except OSError:
+            continue
+    hosts += ["esm.ubuntu.com", "ports.ubuntu.com", "archive.ubuntu.com"]
+    keep = [h for h in dict.fromkeys(hosts) if any(k in h.lower() for k in APT_HOST_HINTS)]
+    return keep[:6] or ["esm.ubuntu.com", "ports.ubuntu.com"]
+
+
+# --------------------------------------------------------------------------- #
+# downloads — atomic, resumable, cached, size- and checksum-checked
+# --------------------------------------------------------------------------- #
+def sha256_of(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for blob in iter(lambda: fh.read(chunk), b""):
+            h.update(blob)
+    return h.hexdigest()
+
+
+def _looks_like_archive(path: Path, name: str = "") -> bool:
+    """Magic bytes, not the filename — but the *intended* filename picks which magic to expect.
+
+    A captive portal, or a mirror that 200-returns its own landing page, used to "download" a
+    900 MiB-looking blender that then died inside tarfile with `compressor says: invalid data`.
+    Checking the magic at fetch time names the real cause instead. The `name` parameter exists
+    because the file being checked is usually still called `….part`, and `.part` tells you
+    nothing about the format (that subtlety once let an HTML error page through as a .zip).
+    """
+    name = (name or path.name).lower()
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(6)
+    except OSError:
+        return False
+    if name.endswith((".zip", ".tpz")):
+        return zipfile.is_zipfile(path)
+    if name.endswith((".tar.xz", ".xz")):
+        return head[:5] == b"\xfd7zXZ"                      # xz magic: FD '7' 'z' 'X' 'Z' (+ version byte)
+    if name.endswith((".tgz", ".tar.gz", ".gz")):
+        return head[:2] == b"\x1f\x8b"
+    return True
+
+
+def cache_dir() -> Path:
+    return Path(os.environ.get("GB_DOWNLOAD_DIR", "~/.cache/gamebuilder/downloads")).expanduser()
+
+
+@dataclass
+class Fetch:
+    ok: bool
+    path: Path | None = None
+    bytes: int = 0
+    sha256: str = ""
+    url: str = ""
+    attempts: int = 0
+    from_cache: bool = False
+    fault: Fault | None = None
+
+
+def download(url: str, dest: Path, *, expect_sha: str = "", attempts: int = 3,
+             delays: tuple[float, ...] = (3.0, 10.0, 30.0),
+             opener: Callable = urllib.request.urlopen, min_bytes: int = 4096,
+             timeout_s: float = 180.0, cache: Path | None = None, use_cache: bool = True,
+             sleep: Callable[[float], None] = time.sleep,
+             progress: Callable[[str], None] | None = None) -> Fetch:
+    """Fetch `url` into `dest`. Completed archives are cached, so a re-run after a dead network
+    does not re-pull 900 MiB — that is what makes `make install` resumable rather than nightly."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cached = (cache or cache_dir()) / (urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1] or "download")
+
+    def reuse(src: Path) -> Fetch:
+        try:
+            shutil.copyfile(src, dest)
+        except OSError as exc:
+            return Fetch(False, None, url=url, fault=classify(exc))
+        return Fetch(True, dest, dest.stat().st_size, sha256_of(dest), url, from_cache=True)
+
+    if use_cache and cached.is_file() and cached.stat().st_size >= min_bytes \
+            and _looks_like_archive(cached):
+        if not expect_sha or sha256_of(cached) == expect_sha:
+            return reuse(cached)
+
+    state: dict[str, Any] = {"attempts": 0, "resume": True, "expected": 0}
+
+    def once() -> None:
+        state["attempts"] += 1
+        part = dest.with_name(dest.name + ".part")
+        have = part.stat().st_size if (state["resume"] and part.is_file()) else 0
+        headers = {"User-Agent": f"gamebuilder/{__version__}"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with opener(req, timeout=timeout_s) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                if have and status != 206:
+                    have = 0                                  # mirror ignored Range: start over
+                length = int(resp.headers.get("Content-Length") or 0)
+                state["expected"] = (length + have) if status == 206 else length
+                with part.open("ab" if have else "wb") as out:
+                    got = have
+                    while True:
+                        blob = resp.read(1 << 20)
+                        if not blob:
+                            break
+                        out.write(blob)
+                        got += len(blob)
+                        if progress and got // (64 << 20) != (got - len(blob)) // (64 << 20):
+                            exp = state["expected"]
+                            progress(f"    … {got >> 20} MiB" + (f" / {exp >> 20} MiB" if exp else ""))
+        except urllib.error.HTTPError as exc:
+            part.unlink(missing_ok=True)
+            state["resume"] = False
+            raise FaultError(classify(exc)) from exc
+        except Exception as exc:                              # noqa: BLE001
+            state["resume"] = False                           # a torn socket is not a resume point
+            raise FaultError(classify(exc)) from exc
+
+        size = part.stat().st_size if part.is_file() else 0
+        if size < min_bytes:
+            part.unlink(missing_ok=True)
+            raise FaultError(Fault(K_SIZE, f"{size} bytes from {url} — that is an error page, "
+                                           f"not an archive"))
+        if not _looks_like_archive(part, dest.name):
+            part.unlink(missing_ok=True)
+            state["resume"] = False
+            raise FaultError(Fault(K_SIZE, f"{url} is not a readable archive — a mirror landing "
+                                           f"page saved under the wrong name", retryable=False))
+        if state["expected"] and size != state["expected"]:
+            state["resume"] = True                            # keep the bytes, ask for the rest
+            raise FaultError(Fault(K_SIZE, f"got {size} of {state['expected']} bytes"))
+        digest = sha256_of(part)
+        if expect_sha and digest != expect_sha:
+            part.unlink(missing_ok=True)
+            state["resume"] = False
+            raise FaultError(Fault(K_SIZE, f"SHA256 mismatch: got {digest[:16]}…, "
+                                           f"expected {expect_sha[:16]}…"))
+        part.replace(dest)
+        state["digest"], state["size"] = digest, size
+
+    try:
+        retry(once, attempts=attempts, delays=delays, sleep=sleep, progress=progress)
+    except FaultError as exc:
+        dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+        return Fetch(False, None, url=url, attempts=state["attempts"], fault=exc.fault)
+    except Exception as exc:                                  # noqa: BLE001
+        return Fetch(False, None, url=url, attempts=state["attempts"], fault=classify(exc))
+
+    try:                                                      # the next run starts from here
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(dest, cached)
+    except OSError:
+        pass
+    return Fetch(True, dest, int(state.get("size") or dest.stat().st_size),
+                 str(state.get("digest", "")), url, attempts=state["attempts"])
+
+
+# --------------------------------------------------------------------------- #
+# ELF honesty — a filename is not evidence of an architecture
+# --------------------------------------------------------------------------- #
+_ELF_MACHINES = {3: "x86", 8: "mips", 40: "arm", 62: "x86-64", 183: "aarch64", 243: "riscv"}
+_EXPECTED_MACHINE = {"aarch64": ("aarch64", "arm"), "x86_64": ("x86-64",)}
+
+
+def _machine_of(head: bytes) -> str:
+    if len(head) < 20 or head[:4] != b"\x7fELF":
+        return ""
+    machine = int.from_bytes(head[18:20], "big" if head[5] == 2 else "little")
+    return _ELF_MACHINES.get(machine, f"elf-machine-{machine}")
+
+
+def elf_arch(path: Path) -> str:
+    """Machine name from the ELF header; '' when the file is not an ELF binary."""
+    try:
+        with path.open("rb") as fh:
+            return _machine_of(fh.read(20))
+    except OSError:
+        return ""
+
+
+def payload_arch(archive: Path) -> str:
+    """Architecture of the first ELF inside a .zip/.tpz/.tar.*, without extracting anything."""
+    try:
+        if archive.name.lower().endswith((".zip", ".tpz")):
+            with zipfile.ZipFile(archive) as zf:
+                for info in zf.infolist():
+                    if info.is_dir() or info.file_size < 20:
+                        continue
+                    with zf.open(info) as fh:
+                        head = fh.read(20)
+                    if _machine_of(head):
+                        return _machine_of(head)
+            return ""
+        with tarfile.open(archive, "r:*") as tf:
+            for member in tf:
+                if not member.isfile() or member.size < 20:
+                    continue
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                try:
+                    head = fh.read(20)
+                finally:
+                    fh.close()
+                if _machine_of(head):
+                    return _machine_of(head)
+    except Exception:                                         # noqa: BLE001 - audited separately
+        return ""
+    return ""
+
+
+def check_arch(archive: Path, arch: str | None = None) -> Fault | None:
+    """Refuse a payload built for another CPU — the blender-x64-on-arm64 mistake, caught here."""
+    arch = arch or platform.machine()
+    want = _EXPECTED_MACHINE.get(arch)
+    if not want:
+        return None                                           # not a host we can judge
+    got = payload_arch(archive)
+    if not got:
+        return None                                           # data-only archive (templates .tpz)
+    if got in want:
+        return None
+    return Fault(K_ARCH, f"{archive.name} holds a {got} binary; this host is {arch}")
+
+
+# --------------------------------------------------------------------------- #
+# apt — refresh the index first, retry it, then --fix-missing for torn fetches
+# --------------------------------------------------------------------------- #
+@dataclass
+class AptRun:
+    ok: bool
+    argv: list[str]
+    exit_code: int = 0
+    tail: str = ""
+    attempts: int = 0
+    fault: Fault | None = None
+
+
+def _sudo_prefix() -> list[str]:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return []
+    if shutil.which("sudo") is None:
+        return ["__no_sudo__"]
+    return ["sudo"]
+
+
+def apt_update(*, cwd: Path, runner: Callable = run_simple, attempts: int = 3,
+               sleep: Callable[[float], None] = time.sleep, force: bool = False,
+               progress: Callable[[str], None] | None = None,
+               max_age_s: float = 6 * 3600.0, stamp: Path | None = None) -> AptRun:
+    """Refresh the package index unless a recent one is on disk.
+
+    `apt-get install` fails on a *stale* index after a DNS outage too, so the refresh belongs in
+    the install path rather than in a docstring telling the operator to run it manually.
+    """
+    argv = [*_sudo_prefix(), "apt-get", "update", "-qq"]
+    if argv[0] == "__no_sudo__":
+        return AptRun(False, argv[1:], 127, "sudo is required for the apt steps and is missing",
+                      fault=Fault(K_SUDO, "sudo not found"))
+    marker = stamp or (cache_dir() / "apt-updated")
+    if not force and marker.is_file() and (time.time() - marker.stat().st_mtime) < max_age_s:
+        return AptRun(True, argv, attempts=0)
+    state = {"n": 0, "tail": ""}
+
+    def once() -> None:
+        state["n"] += 1
+        r = runner(argv, cwd=cwd, timeout_s=900)
+        state["tail"] = r.tail(6)
+        if not r.ok:
+            raise FaultError(classify(r))
+
+    try:
+        retry(once, attempts=attempts, sleep=sleep, progress=progress)
+    except FaultError as exc:
+        return AptRun(False, argv, 100, state["tail"], state["n"], exc.fault)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
+    return AptRun(True, argv, 0, "", state["n"])
+
+
+def _installed(pkgs: list[str], *, cwd: Path, runner: Callable) -> bool:
+    """apt's own bookkeeping, not our memory of what we asked for."""
+    r = runner(["dpkg-query", "-Wf", "${Status} ${Version} ", *pkgs], cwd=cwd, timeout_s=60)
+    if r.exit_code == 127:
+        return True                                           # no dpkg-query here: let verify decide
+    return "install ok installed" in (r.stdout + r.stderr)
+
+
+def apt_install(pkgs: list[str], *, cwd: Path, runner: Callable = run_simple, attempts: int = 3,
+                sleep: Callable[[float], None] = time.sleep,
+                progress: Callable[[str], None] = None,
+                updater: Callable[..., AptRun] = apt_update) -> AptRun:
+    """Install apt packages. Ladder: install → refresh index → install → `--fix-missing`.
+
+    Each rung fixes a different real failure: a blip mid-transfer leaves a half-downloaded .deb
+    (`--fix-missing`), and a blip during the last `apt-get update` leaves an index that no longer
+    matches the mirror (refresh, then retry).
+    """
+    prefix = _sudo_prefix()
+    base = [*prefix, "apt-get", "install", "-y", "--no-install-recommends"]
+    if prefix == ["__no_sudo__"]:
+        return AptRun(False, base[1:], 127, "sudo is required for the apt steps and is missing",
+                      fault=Fault(K_SUDO, "sudo not found"))
+    state = {"n": 0, "tail": "", "argv": base}
+
+    def rung(extra: list[str]) -> Callable[[], None]:
+        argv = [*base, *extra, *pkgs]
+
+        def once() -> None:
+            state["n"] += 1
+            state["argv"] = argv
+            r = runner(argv, cwd=cwd, timeout_s=1800)
+            state["tail"] = r.tail(8)
+            if not r.ok:
+                raise FaultError(classify(r))
+        return once
+
+    def attempt(extra: list[str]) -> AptRun | None:
+        try:
+            retry(rung(extra), attempts=attempts, sleep=sleep, progress=progress)
+        except FaultError as exc:
+            return AptRun(False, state["argv"], 100, state["tail"], state["n"], exc.fault)
+        if _installed(pkgs, cwd=cwd, runner=runner):
+            return AptRun(True, state["argv"], 0, state["tail"], state["n"])
+        return AptRun(False, state["argv"], 100, state["tail"], state["n"],
+                      Fault(K_EXEC, f"apt exited 0 but {' '.join(pkgs)} is still not usable"))
+
+    # rung 1: plain install.
+    res = attempt([])
+    if res and res.ok:
+        return res
+    fault = res.fault if res else Fault(K_OTHER, "apt install failed")
+    if fault.kind in FATAL and fault.kind != K_EXEC:
+        return res or AptRun(False, base, 100, "", state["n"], fault)
+    # rung 2: the index may be stale (a DNS blip usually leaves one behind) — refresh, retry.
+    up = updater(cwd=cwd, runner=runner, attempts=attempts, sleep=sleep, force=True,
+                 progress=progress)
+    if not up.ok and up.fault is not None and up.fault.kind == K_DNS:
+        return AptRun(False, state["argv"], 100, up.tail, state["n"], up.fault)
+    res = attempt([])
+    if res and res.ok:
+        return res
+    if res is not None:
+        fault = res.fault or fault
+    # rung 3: a partially-fetched archive.
+    if fault.kind not in FATAL:
+        res2 = attempt(["--fix-missing"])
+        if res2 and res2.ok:
+            return res2
+        if res2 is not None:
+            fault = res2.fault or fault
+    return AptRun(False, state["argv"], 100, state["tail"], state["n"], fault)
+
+
+# --------------------------------------------------------------------------- #
+# the release index — pick a filename that exists instead of inventing one
+# --------------------------------------------------------------------------- #
+_INDEX_HREF = re.compile(r'href="[^"]*?(?P<name>[\w.+-]+\.(?:tar\.xz|tar\.gz|tgz|zip|tpz))"', re.I)
+
+
+def list_index(url: str, *, opener: Callable = urllib.request.urlopen,
+               timeout_s: float = 25.0) -> list[str]:
+    """File names published at an Apache-style directory index."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"gamebuilder/{__version__}"})
+        with opener(req, timeout=timeout_s) as resp:
+            blob = resp.read(8 << 20).decode("utf-8", "replace")
+    except Exception as exc:                                  # noqa: BLE001 - caller has a fallback
+        raise FaultError(classify(exc)) from exc
+    return sorted({m.group("name") for m in _INDEX_HREF.finditer(blob)})
+
+
+def _ver_key(name: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", name)[:4]) or (0,)
+
+
+def pick_release(url: str, *, want: str, min_version: str = "",
+                 opener: Callable = urllib.request.urlopen) -> tuple[str, list[str]]:
+    """Newest artefact at `url` whose name contains `want` **and** says linux.
+
+    The `linux` requirement is deliberate: blender.org's only arm64 artefacts are
+    `*-macos-arm64.dmg`, and matching on `arm64` alone is exactly how the installer ended up
+    pointing aarch64 at an x86_64 tarball.
+    """
+    try:
+        names = list_index(url, opener=opener)
+    except FaultError:
+        raise
+    hits = [n for n in names if want.lower() in n.lower() and "linux" in n.lower()]
+    if min_version:
+        floor = tuple(int(x) for x in re.findall(r"\d+", min_version))
+        hits = [n for n in hits if _ver_key(n) >= floor]
+    if not hits:
+        return "", names
+    return max(hits, key=_ver_key), hits
+
+
+# --------------------------------------------------------------------------- #
+# the manifest
+# --------------------------------------------------------------------------- #
+#: name → tier. `required` blocks `make install`; `recommended` warns, and blocks under
+#: TOOLCHAIN_STRICT=1 / GB_TOOLCHAIN_STRICT=1; `optional` stays silent unless the probe has a
+#: true caveat to make public. scripts/verify_install.py keeps its own copy because it must run
+#: standalone — tests/test_toolchain.py asserts the two agree, which is what catches drift.
+TIERS: dict[str, str] = {"godot": "required", "git-lfs": "recommended", "xvfb": "recommended",
+                         "blender": "recommended", "godot-templates": "optional"}
+
+#: Lanes with **no supported install path on this host** — deliberately absent from the manifest
+#: rather than planned as "manual" noise. `init` will not fetch a random binary for them and
+#: `doctor` must not count them as missing; the probes stay in `caps` so a hand-provided editor
+#: (GB_UNITY_EDITOR) is still detected.
+UNSUPPORTED: dict[str, str] = {
+    "unity": "no official Linux arm64 Editor exists; export GB_UNITY_EDITOR=/path/Unity if you "
+             "have a verified build, otherwise the Godot lane is the engine",
+}
+
+#: How the glTF/FBX export lane is checked, in one place for the probe and the installer alike.
+#: Real `blender -b --python-expr` exits **0** even when the expression raises (measured on
+#: blender 4.0.2 arm64: a missing `numpy` printed a traceback and still returned 0), so evidence
+#: is this token in stdout, never the exit code. Ubuntu's blender does not declare python3-numpy
+#: and io_scene_gltf2 imports it — the failure is silent unless someone checks.
+EXPORT_PROBE = "import numpy, bpy; print('GB_EXPORT_LANE_OK', bpy.app.version_string)"
+
+GODOT_VERSION = os.environ.get("GB_GODOT_VERSION", "4.3")
+BLENDER_SERIES = os.environ.get("GB_BLENDER_SERIES", "4.2")
+
+DEPS: dict[str, dict[str, Any]] = {
+    "git-lfs": {
+        "purpose": "version large binaries (.fbx/.glb/.png/.ogg) instead of bloating git history",
+        "apt": ["git-lfs"],
+        "verify": ("git", ["lfs", "version"]),
+        "size_mib": 5,
+    },
+    "xvfb": {
+        "purpose": "a display server for engine passes that need GL/initialisation without a desktop",
+        "apt": ["xvfb"],
+        "verify": ("Xvfb", ["-version"]),
+        "size_mib": 40,
+    },
+    "godot": {
+        "purpose": "the primary headless engine lane (official linux.arm64 builds exist)",
+        "url": {
+            "aarch64": "https://github.com/godotengine/godot/releases/download/"
+                       f"{GODOT_VERSION}-stable/Godot_v{GODOT_VERSION}-stable_linux.arm64.zip",
+            "x86_64": "https://github.com/godotengine/godot/releases/download/"
+                      f"{GODOT_VERSION}-stable/Godot_v{GODOT_VERSION}-stable_linux.x86_64.zip",
+        },
+        "install_dir": "~/.local/bin",
+        "verify": ("godot", ["--headless", "--version"]),
+        "size_mib": 120,
+    },
+    "godot-templates": {
+        "purpose": "export templates — without these NOTHING can be built for any platform",
+        "url": {"any": "https://github.com/godotengine/godot/releases/download/"
+                       f"{GODOT_VERSION}-stable/Godot_v{GODOT_VERSION}-stable_export_templates.tpz"},
+        "install_dir": "~/.local/share/godot/export_templates",
+        # A data lane: nothing to execute, so the check is "the versioned directory is on disk
+        # and is not empty" — which is also what Godot's exporter looks for.
+        "verify": None,
+        "verify_dir": "~/.local/share/godot/export_templates",
+        "size_mib": 1200,
+        "note": "large download; ~1.2 GiB. Needed only once you actually want a build.",
+    },
+    "blender": {
+        "purpose": "headless mesh/UV/bake/export (the asset pipeline)",
+        # blender.org publishes **no** linux-arm64 Blender: the only arm64 artefacts in every
+        # release directory (Blender4.2 … Blender5.2, checked against the live index) are
+        # `*-macos-arm64.dmg`. The x86_64 lane is therefore the only tarball lane; aarch64 takes
+        # Ubuntu's native arm64 package. python3-numpy is load-bearing, not padding: the distro
+        # build does not Declare it, and io_scene_gltf2 dies with `ModuleNotFoundError: numpy`
+        # on a glb export without it (captured on this box, 2026-11).
+        "index": f"https://download.blender.org/release/Blender{BLENDER_SERIES}/",
+        "want": {"x86_64": "linux-x64"},
+        "min_version": BLENDER_SERIES,
+        "apt_aarch64": ["blender", "python3-numpy"],
+        "install_dir": "~/tools/blender",
+        # Not `--version`: that answers even on a blender whose exporter is broken (or on an
+        # x86_64 tarball handed to an arm64 box). The export lane is the capability we sell.
+        "verify": ("blender", ["-b", "--python-expr", EXPORT_PROBE], "GB_EXPORT_LANE_OK"),
+        "size_mib": 900,
+        "note": ("aarch64: no official linux-arm64 Blender exists, so Ubuntu's native arm64 "
+                 "package is used (blender 4.0.2 + python3-numpy for the glTF exporter; headless "
+                 "`-b -P generate_mesh.py` produced a real GLB on this box). GB_BLENDER_URL="
+                 "<tarball> overrides with a build you trust."),
+    },
+}
+
+
+def url_env(name: str) -> str:
+    """`GB_BLENDER_URL` / `GB_GODOT_URL` — the operator's escape hatch for mirrors."""
+    return os.environ.get(f"GB_{name.upper().replace('-', '_')}_URL", "").strip()
+
+
+# --------------------------------------------------------------------------- #
+# plan / apply
+# --------------------------------------------------------------------------- #
+@dataclass
+class Step:
+    """One line of the plan — and, after `apply_plan`, what actually happened to it."""
+
+    name: str
+    action: str
+    tier: str = "recommended"
+    purpose: str = ""
+    note: str = ""
+    size_mib: int = 0
+    kind: str = ""                                            # "apt" | "download" | ""
+    url: str = ""
+    install_dir: str = ""
+    packages: list[str] = field(default_factory=list)
+    verify: tuple[str, ...] | None = None
+    verify_dir: str = ""                                    # data lanes: prove the files landed
+    version_dir: str = ""                                   # export templates: <ver>/ subdir
+    ok: bool | None = None                                    # None → not attempted
+    result: str = ""
+    attempts: int = 0
+    fault: Fault | None = None
+
+    @property
+    def runnable(self) -> bool:
+        return bool(self.kind) and self.ok is None
+
+    @property
+    def failed(self) -> bool:
+        return self.ok is False
+
+
+def _base(dep: dict[str, Any], name: str) -> dict[str, Any]:
+    return dict(tier=TIERS.get(name, "recommended"), purpose=dep.get("purpose", ""),
+                note=dep.get("note", ""), size_mib=int(dep.get("size_mib") or 0),
+                verify=dep.get("verify"),
+                verify_dir=dep.get("verify_dir", ""),
+                version_dir=dep.get("version_dir", ""))
+
+
+def plan(names: list[str], *, have: dict[str, bool] | None = None, arch: str = "",
+         reinstall: bool = False, env: Callable[[str], str] = url_env,
+         opener: Callable = urllib.request.urlopen,
+         progress: Callable[[str], None] | None = None) -> list[Step]:
+    """Decide what to do for each dependency. No sudo, no writes; one read-only index query."""
+    have = have or {}
+    arch = arch or platform.machine()
+    steps: list[Step] = []
+    for name in names:
+        dep = DEPS.get(name)
+        if dep is None:
+            steps.append(Step(name, f"unknown dependency — known: {', '.join(DEPS)}"))
+            continue
+        base = _base(dep, name)
+        if have.get(name) and not reinstall:
+            steps.append(Step(name, "skip (already installed)", ok=True, **base))
+            continue
+        if dep.get("manual"):
+            steps.append(Step(name, "manual — see note", **base))
+            continue
+        if dep.get("apt"):
+            steps.append(Step(name, "apt: " + " ".join(dep["apt"]), kind="apt",
+                              packages=list(dep["apt"]), **base))
+            continue
+
+        override = env(name)
+        if override:
+            steps.append(Step(name, f"download → {Path(dep['install_dir']).expanduser()}",
+                              kind="download", url=override,
+                              install_dir=dep["install_dir"],
+                              note=f"operator override GB_{name.upper().replace('-', '_')}_URL",
+                              **_drop(base, "note")))
+            continue
+
+        if dep.get("index"):
+            fname, note = "", ""
+            want = (dep.get("want") or {}).get(arch, "")
+            if want:
+                try:
+                    fname, _hits = pick_release(dep["index"], want=want,
+                                                min_version=dep.get("min_version", ""),
+                                                opener=opener)
+                except FaultError as exc:
+                    note = f"release index unreachable ({exc.fault.kind}); " + exc.fault.hint
+            if fname:
+                if progress:
+                    progress(f"    index says {dep['index'].rstrip('/').rsplit('/', 1)[-1]}/{fname}")
+                steps.append(Step(name, f"download → {Path(dep['install_dir']).expanduser()}",
+                                  kind="download", url=dep["index"].rstrip("/") + "/" + fname,
+                                  install_dir=dep["install_dir"], **base))
+                continue
+            pkgs = dep.get(f"apt_{arch}") or []
+            if pkgs:                                          # the aarch64 blender reality
+                steps.append(Step(name, "apt: " + " ".join(pkgs), kind="apt", packages=pkgs,
+                                  note=(f"no {arch} artefact at the index — using the distro "
+                                        f"package instead. " + (note or base["note"])).strip(),
+                                  **_drop(base, "note")))
+                continue
+            steps.append(Step(name, "no build published for this architecture",
+                              note=note or base["note"], **_drop(base, "note")))
+            continue
+
+        url = (dep.get("url") or {}).get(arch) or (dep.get("url") or {}).get("any")
+        if not url:
+            steps.append(Step(name, "no build published for this architecture", **base))
+            continue
+        steps.append(Step(name, f"download → {Path(dep['install_dir']).expanduser()}",
+                          kind="download", url=url, install_dir=dep["install_dir"], **base))
+    return steps
+
+
+def _drop(d: dict, key: str) -> dict:
+    return {k: v for k, v in d.items() if k != key}
+
+
+def apply_plan(steps: list[Step], *, cwd: Path, arch: str = "", attempts: int = 3,
+               runner: Callable = run_simple, opener: Callable = urllib.request.urlopen,
+               sleep: Callable[[float], None] = time.sleep, expect_sha: str = "",
+               progress: Callable[[str], None] = print, installer: Callable = apt_install,
+               fetcher: Callable = download, on_path: Path | None = None) -> list[Step]:
+    """Execute the plan. Never raises: every step ends as ok, or missing with a classified fault."""
+    arch = arch or platform.machine()
+    on_path = on_path or (Path.home() / ".local/bin")
+    for step in (s for s in steps if s.runnable):
+        try:
+            if step.kind == "apt":
+                _apply_apt(step, cwd=cwd, attempts=attempts, runner=runner, sleep=sleep,
+                           progress=progress, installer=installer)
+            elif step.kind == "download":
+                _apply_download(step, cwd=cwd, arch=arch, attempts=attempts, runner=runner,
+                                sleep=sleep, expect_sha=expect_sha, progress=progress,
+                                fetcher=fetcher, on_path=on_path)
+        except FaultError as exc:
+            step.ok, step.fault, step.result = False, exc.fault, exc.fault.line()
+        except Exception as exc:                              # noqa: BLE001 - the loop must survive
+            step.fault = classify(exc)
+            step.ok, step.result = False, step.fault.line()
+    return steps
+
+
+def _apply_apt(step: Step, *, cwd: Path, attempts: int, runner: Callable, sleep: Callable,
+               progress: Callable, installer: Callable) -> None:
+    progress(f"  installing {step.name} via apt ({' '.join(step.packages)})")
+    res = installer(step.packages, cwd=cwd, runner=runner, attempts=attempts, sleep=sleep,
+                    progress=progress)
+    step.attempts = res.attempts
+    if not res.ok:
+        step.fault = res.fault or classify(res.tail or f"apt exited {res.exit_code}")
+        tail = _first_line(res.tail) or step.fault.line()
+        step.ok, step.result = False, tail
+        return
+    _verify_step(step, cwd=cwd, runner=runner)
+
+
+def _apply_download(step: Step, *, cwd: Path, arch: str, attempts: int, runner: Callable,
+                    sleep: Callable, expect_sha: str, progress: Callable, fetcher: Callable,
+                    on_path: Path) -> None:
+    dest_dir = Path(step.install_dir).expanduser()
+    fname = urllib.parse.urlsplit(step.url).path.rsplit("/", 1)[-1] or f"{step.name}.bin"
+    dest = dest_dir / fname
+    progress(f"  downloading {step.name} → {dest}")
+    got = fetcher(step.url, dest, expect_sha=expect_sha, attempts=attempts, sleep=sleep,
+                  progress=progress, min_bytes=1 << 16 if dest.suffix != "" else 1024)
+    step.attempts = got.attempts
+    if not got.ok:
+        step.fault = got.fault or Fault(K_OTHER, "download failed")
+        step.ok, step.result = False, step.fault.line()
+        return
+    bad = check_arch(dest, arch)                              # the x64-on-arm64 guard
+    if bad:
+        dest.unlink(missing_ok=True)
+        step.ok, step.fault, step.result = False, bad, bad.line()
+        return
+    progress(f"    sha256 {got.sha256[:20]}… ({got.bytes >> 20} MiB"
+             f"{', from cache' if got.from_cache else ''})")
+    exe = _install(step, dest, dest_dir, on_path=on_path, progress=progress)
+    _verify_step(step, cwd=cwd, runner=runner, exe=exe)
+
+
+def _install(step: Step, archive: Path, dest_dir: Path, *, on_path: Path,
+             progress: Callable) -> Path | None:
+    """Unpack and hand back the runnable file, so verification points at the real binary."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = archive.name.lower()
+    written: list[Path] = []
+    if name.endswith((".zip", ".tpz")):
+        with zipfile.ZipFile(archive) as zf:
+            written = [dest_dir / m for m in zf.namelist()]
+            zf.extractall(dest_dir)
+    elif name.endswith((".tar.xz", ".tgz", ".tar.gz")):
+        with tarfile.open(archive, "r:*") as tf:
+            written = [dest_dir / m.name for m in tf.getmembers() if m.isfile()]
+            tf.extractall(dest_dir, filter="data")
+    else:
+        return None                                           # raw file: nothing unpacked
+    exe = _pick_exe(written, step.name)
+    if exe is None and not step.version_dir:
+        raise FaultError(Fault(K_OTHER, f"{archive.name} unpacked into {dest_dir} but holds no "
+                                        f"`{step.name}` executable"))
+    if step.version_dir:
+        _flatten_templates(dest_dir, step.version_dir)
+    if exe is None:
+        return None
+    try:
+        exe.chmod(0o755)
+    except OSError:
+        pass
+    for link in (dest_dir / step.name, on_path / step.name):
+        try:
+            if link.is_symlink() or not link.exists():
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(exe)
+                progress(f"    linked {link} → {exe.name}")
+        except OSError:
+            pass                                              # someone else owns that name: said below
+    return exe
+
+
+def _flatten_templates(dest_dir: Path, version_dir: str) -> None:
+    """Godot wants `export_templates/<version>/*`, the .tpz ships `templates/*`.
+
+    Leaving the archive's own layout in place is the silent failure: `godot --headless
+    --export-release` then reports "no export templates for this version" even though 1.2 GiB of
+    them are sitting on disk.
+    """
+    src = dest_dir / "templates"
+    if not src.is_dir():
+        return
+    target = dest_dir / version_dir
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for entry in src.iterdir():
+            dest = target / entry.name
+            if dest.exists():
+                continue
+            shutil.move(str(entry), str(dest))
+        if not any(src.iterdir()):
+            src.rmdir()
+    except OSError:
+        pass
+
+
+def _pick_exe(written: list[Path], name: str) -> Path | None:
+    """The engine binary inside an unpacked tree — by name first, then any ELF, shallowest wins."""
+    named = [p for p in written if p.is_file() and name in p.name.lower()]
+    for cand in sorted(named, key=lambda p: (len(p.parts), str(p))):
+        if os.access(cand, os.X_OK) or elf_arch(cand):
+            return cand
+    for path in (p for p in written if p.is_file()):
+        if elf_arch(path):
+            return path
+    return None
+
+
+def _verify_step(step: Step, *, cwd: Path, runner: Callable, exe: Path | None = None) -> None:
+    """Success is measured by the binary answering, never by the installer's exit code.
+
+    A third tuple element is a token that must appear in the output — for the engines whose
+    CLI exits 0 no matter what the embedded script did (blender being the reason it exists).
+    """
+    spec = step.verify
+    if not spec:
+        # Data lanes (export templates) have nothing to execute: the honest check is that the
+        # files are where the engine will look for them.
+        target = Path(step.verify_dir).expanduser() if step.verify_dir else None
+        if target is None:
+            step.ok, step.result = True, "installed"
+            return
+        if target.is_dir() and any(target.rglob("*")):
+            step.ok, step.result = True, f"{target} populated"
+        else:
+            step.fault = Fault(K_OTHER, f"{target} is empty or missing — nothing to export with")
+            step.ok, step.result = False, step.fault.line()
+        return
+    binary, args = spec[0], list(spec[1])
+    expect = spec[2] if len(spec) > 2 else ""
+    path = str(exe) if exe else binary
+    r = runner([path, *args], cwd=cwd, timeout_s=120)
+    out = (r.stdout + "\n" + r.stderr).strip()
+    if r.ok and out and (not expect or expect in out):
+        line = next((ln.strip() for ln in out.splitlines() if ln.strip()
+                     and (not expect or expect not in ln)), "") or out.splitlines()[0].strip()
+        step.ok, step.result = True, line[:120]
+        return
+    fault = classify(out or f"{path} {' '.join(args)} exited {r.exit_code}")
+    if expect and expect not in out:
+        fault = Fault(K_EXEC, f"{path} ran but the {step.name} lane did not answer "
+                             f"({expect}): {_first_line(out) or 'no output'}")
+    elif fault.kind not in FATAL:
+        fault = Fault(fault.kind, f"{path} {' '.join(args)} did not run: {fault.detail}")
+    step.ok, step.fault, step.result = False, fault, fault.line()
+
+
+# --------------------------------------------------------------------------- #
+# summaries
+# --------------------------------------------------------------------------- #
+def urls_in(steps: list[Step]) -> list[str]:
+    return [s.url for s in steps if s.kind == "download" and s.url]
+
+
+def summary(steps: list[Step]) -> str:
+    """One line: what the machine can now do, and what it still cannot."""
+    done = [s.name for s in steps if s.ok]
+    bad = [s.name for s in steps if s.failed]
+    skipped = [s.name for s in steps if not s.kind and s.ok is not False]
+    parts = []
+    if done:
+        parts.append(f"{len(done)} installed/verified: {', '.join(done)}")
+    if skipped:
+        parts.append(f"{len(skipped)} already present")
+    if bad:
+        parts.append(f"{len(bad)} FAILED: {', '.join(bad)}")
+    return "; ".join(parts) or "nothing to do"
+
+
+def retry_command(steps: list[Step]) -> str:
+    bad = [s.name for s in steps if s.failed]
+    return f"gamebuilder init --apply --only {','.join(bad)}" if bad else ""

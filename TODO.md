@@ -56,10 +56,15 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       budgets/deadlines; edit-churn (thrash) detector; session `--replay` for debugging.
       Concurrency ceiling is 4 (`MAX_NUM_SEQS`), which caps how far multi-agent can fan out.
 - [ ] **M-ASSETPIPE** **Real content pipeline, not just primitive meshes (P1).**
-      Missing on this host and all needed for AAA-style output: `blender` (aarch64 official), `git-lfs`,
-      `assimp`, `gltf-transform`/`gltfpack` (Draco), `ktx`/BasisU + `astcenc` (compressed textures),
+      `blender` (Ubuntu's native arm64 4.0.2 + `python3-numpy`) and `git-lfs` are installed here now;
+      still missing for AAA-style output: `assimp`, `gltf-transform`/`gltfpack` (Draco),
+      `ktx`/BasisU + `astcenc` (compressed textures),
       `imagemagick`, `sox`, `fluidsynth` + soundfonts, `ccache`/`ninja`/`clang` for C++ lanes,
       `renderdoccmd` (frame capture). ffmpeg, node/npm, cmake, g++, zstd are already present.
+      **Not available on this host at all:** an official linux-arm64 Blender (blender.org ships macOS
+      arm64 only) and an official Linux arm64 Unity Editor — the blender lane is capped at what the
+      distro package (4.0.x) supports, and any newer/community build must come via `GB_BLENDER_URL`
+      with its ELF architecture checked before it is run.
       Blender-side: Cycles bake headless (`-b -P bake.py`) for diffuse/normal/rough+AO, decimate/LOD,
       UV atlas bake, glTF/FBX export with provenance → `docs/ASSETS.md`.
 - [ ] **M-AUDIO** **Audio lane (P2):** ffmpeg `loudnorm` (EBU R128), sox synth SFX, soundfont music,
@@ -134,14 +139,27 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       host has no OOM-killer, and the loop must **verify with a build/test pass before claiming success**.
       Acceptance: `gamebuilder shell` on a cold start shows a prompt where the model can name its own tools
       and the verify-before-commit rule without being told.
-- [ ] **M8** **`gamebuilder init` — toolchain bootstrap.** One command installs the headless dev deps the
-      `doctor` probe reports missing: `git-lfs`, `xvfb`/`xvfb-run`, `blender` (official aarch64 build),
-      and Unity Editor. Must be aarch64-honest: Unity ships **no** official Linux arm64 editor, so init
-      verifies/installs a user-supplied `--unity-tar` or documented community arm64 build, wires
-      `UNITY_EDITOR_PATH`, and never pretends an install succeeded. Default `--dry-run`; no silent `sudo`;
-      SHA256 verification on every download; each dep re-probed after install.
-      Acceptance: on *this* box, `gamebuilder init --dry-run` prints a correct, auditable plan;
-      `gamebuilder init --only git-lfs,xvfb` then leaves `doctor` reporting those two `[ok]`.
+- [x] **M8** **`gamebuilder init` — toolchain bootstrap.** One command installs the headless dev deps the
+      `doctor` probe reports missing: `git-lfs`, `xvfb`/`xvfb-run`, `godot`, `blender`, and the optional
+      `godot-templates`. It is aarch64-honest, which turned out to be the whole feature:
+      **blender.org publishes no linux-arm64 build at all** (every arm64 artefact in `Blender4.2` …
+      `Blender5.2` is a `*-macos-arm64.dmg`), so the aarch64 lane is Ubuntu's native `blender` package
+      **plus `python3-numpy`**, which the package fails to declare and `io_scene_gltf2` imports.
+      Unity publishes **no** official Linux arm64 Editor, so it is not in the manifest at all
+      (`toolchain.UNSUPPORTED`) — `init` will not fetch a binary it cannot verify, and the audit no
+      longer tells you to run a command that would do nothing. Default `--dry-run`; no silent `sudo`;
+      SHA256/magic-byte/ELF-arch checks on every download; each dep re-probed **by running it**
+      (blender's check is the `GB_EXPORT_LANE_OK` token, because `blender -b --python-expr` exits 0
+      even when the script raised).
+      → *verified*: `tests/test_toolchain.py` (46 tests) with the transport, the apt runner and the
+      release index injected — DNS blip then success, permanent 404 costing exactly one attempt,
+      truncated/error-page/SHA mismatches refused, the macOS-arm64 index that must **not** yield a
+      download, an x86-64 tarball refused on an arm64 host, apt's refresh-then-`--fix-missing` ladder,
+      and `tests/fakes/blender` (now also serving `--python-expr`, with
+      `GB_FAKE_BLENDER_NO_NUMPY=1` to reproduce the distro's silent export failure).
+      On this box: `make install` installed `git-lfs/3.4.1 (linux arm64)` and reported
+      `blender 4.0.2` + `godot 4.7.2.stable.official.ed1daf0bf` with no FAILED lines; a real
+      `blender -b -P templates/blender/generate_mesh.py` wrote a 2948-byte GLB (`glTF` magic).
 - [x] **M-INSTALL** **`make install` must leave the box able to build a game, not just able to run `gamebuilder` (P1).**
       Was: `make install` built the venv, installed the wheel, linked `~/.local/bin/gamebuilder` — and
       stopped, so a fresh box had a shell whose first engine pass died on `[unavailable] godot`. The
@@ -161,3 +179,21 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       `SKIP_TOOLCHAIN=1`, `TOOLCHAIN=` override honoured, help documents the switches).
       On this box `make verify` now prints `godot 4.7.2.stable.official.ed1daf0bf` and names
       `gamebuilder init --only git-lfs` / `… --only blender` instead of passing silently.
+- [x] **M-INSTALL-2** **`make install` survives a network that is briefly not there (P1).**
+      Was: a Wi-Fi/DHCP blip took systemd-resolved's uplink with it mid-install; `apt-get` died on
+      `Temporary failure resolving 'esm.ubuntu.com'`, the blender download died on `URLError`, and
+      `make install` still printed `ok: isolated prefix` with git-lfs and blender permanently gone.
+      Now `gamebuilder/toolchain.py` owns the failure taxonomy (`dns`/`refused`/`timeout`/`tls`/
+      `http`/`size`/`arch`/`sudo`/`exec`) and the retry ladder — transient faults retried with backoff,
+      permanent ones costing a single attempt; `apt-get update` refreshed before giving up and
+      `--fix-missing` as the last rung; downloads written to `.part`, size-, magic- and SHA256-checked,
+      completed archives cached under `~/.cache/gamebuilder/downloads` so a re-run resumes; the ELF
+      header of every payload checked against `uname -m`; and the mirrors probed (`init --net-check`)
+      *before* the sudo prompt, with the resolver named in the hint. Exit codes: 0 all verified,
+      1 something still missing, 3 the network was the problem. Makefile gained `RETRIES=n`,
+      `TOOLCHAIN_STRICT=1` (recommended lanes become failures, wired to `GB_TOOLCHAIN_STRICT` in the
+      audit) and `make toolchain`, which does **not** swallow the exit code — that is the resume path.
+      → *verified*: same 46 tests in `tests/test_toolchain.py` (`DownloadTests`, `RetryTests`,
+      `AptTests`, `MakefileBootstrapTests`), plus the cache-resume and truncation cases. Caught two
+      of its own bugs while being written: the test fake's non-advancing `read()` looped and wrote
+      1 TB of `.part` to disk, and `_looks_like_archive` was checking `….part`'s extension.

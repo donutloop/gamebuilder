@@ -45,15 +45,36 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _support() -> tuple[set[str], dict[str, str]]:
+    """(``init`` can install these, why the others cannot be installed here).
+
+    Lazily and defensively: this script also runs standalone against an installed wheel, and an
+    import error must never turn "package missing" into a green audit.
+    """
+    try:
+        from gamebuilder.toolchain import DEPS, UNSUPPORTED      # noqa: PLC0415
+        return set(DEPS), dict(UNSUPPORTED)
+    except Exception:                                            # noqa: BLE001
+        return set(REQUIRED) | set(RECOMMENDED) | set(OPTIONAL), {}
+
+
 def audit_toolchain(caps=None, engine_optional: bool | None = None,
+                    toolchain_strict: bool | None = None,
                     workspace: Path | None = None) -> tuple[list[str], list[str], list[str]]:
     """Return ``(fails, warns, lines)`` for the toolchain the wheel cannot ship.
 
     ``caps`` is injectable so the failure mode is testable without uninstalling an engine — the
     whole point of the audit is that it must fail when the engine is missing.
+
+    ``toolchain_strict`` (env ``GB_TOOLCHAIN_STRICT=1``, Makefile ``TOOLCHAIN_STRICT=1``) promotes
+    the *recommended* lanes — git-lfs, xvfb, blender — from a note to a failure. "All needed
+    packages are installed" has to be measured against the asset and versioning lanes too, or an
+    install that cannot export a mesh or version a .glb still prints green.
     """
     if engine_optional is None:
         engine_optional = _env_flag("GB_ENGINE_OPTIONAL")
+    if toolchain_strict is None:
+        toolchain_strict = _env_flag("GB_TOOLCHAIN_STRICT")
     if caps is None:
         from gamebuilder.caps import Caps            # noqa: PLC0415 - only when auditing live
         from gamebuilder.config import load_config   # noqa: PLC0415
@@ -69,6 +90,7 @@ def audit_toolchain(caps=None, engine_optional: bool | None = None,
     fails: list[str] = []
     warns: list[str] = []
     lines: list[str] = []
+    installable, unsupported = _support()
     for group, names in (("required", REQUIRED), ("recommended", RECOMMENDED),
                          ("optional", OPTIONAL)):
         row = []
@@ -82,10 +104,25 @@ def audit_toolchain(caps=None, engine_optional: bool | None = None,
                 continue
             fix = getattr(info, "install", "") or f"gamebuilder init --apply --only {name}"
             note = getattr(info, "note", "") if info else ""
+            if name not in installable:
+                # A lane `init` cannot install (Unity on arm64) must not be handed a command that
+                # does nothing. Say what is true, once, and only when there is something to say:
+                # the probe's own caveat, or the manifest's reason for leaving it out.
+                why = note or (unsupported.get(name, "") if group != "optional" else "")
+                if why:
+                    warns.append(f"{name} is missing ({group}) — not installable on this host"
+                                 f" | {why}")
+                    lines.append(f"      {t_warn}— {name:<15}{t_off} not installable here")
+                else:
+                    lines.append(f"      · {name:<15} not installed ({group})")
+                continue
             msg = f"{name} is missing ({group}) — fix: {fix}"
             if note:
                 msg += f" | {note}"
             if group == "required" and not engine_optional:
+                fails.append(msg)
+                lines.append(f"      {t_warn}✗ {name:<15}{t_off} missing — {fix}")
+            elif group == "recommended" and toolchain_strict:
                 fails.append(msg)
                 lines.append(f"      {t_warn}✗ {name:<15}{t_off} missing — {fix}")
             elif group in ("required", "recommended") or note:

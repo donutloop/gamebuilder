@@ -2,9 +2,9 @@
 
 `make install` used to print a green tick on a node with no godot, no blender and no git-lfs:
 the audit stopped at "the python imports", and the toolchain bootstrap that would have fixed it
-already existed in `cmd_init` + `DEPS` — nothing called it. Both halves are checked here with an
-engine that is deliberately absent, which is the only way to test an audit whose whole job is to
-fail in that case.
+already existed in `cmd_init` + the dependency manifest — nothing called it. Both halves are
+checked here with an engine that is deliberately absent, which is the only way to test an audit
+whose whole job is to fail in that case.
 
 No network, no sudo, no engine installs: the probe is injected, and the Makefile is inspected
 with `make -n` rather than executed.
@@ -152,8 +152,10 @@ class MakefileBootstrapTests(unittest.TestCase):
 
     def test_install_chains_the_bootstrap_before_the_audit(self):
         out = self._dry_run("install")
-        self.assertTrue(self._recipes(out, "init --apply --only"),
-                        "install must run the toolchain bootstrap")
+        apply_recipes = self._recipes(out, "init --apply")
+        self.assertTrue(apply_recipes, "install must run the toolchain bootstrap")
+        self.assertTrue(any("--only" in r for r in apply_recipes),
+                        "…for the requested deps (`--retries` sits between the two flags)")
         self.assertTrue(self._recipes(out, "init --only"),
                         "and it must print the plan before applying it")
         self.assertLess(out.index("init --apply"), out.index("verify_install.py"),
@@ -169,7 +171,7 @@ class MakefileBootstrapTests(unittest.TestCase):
         import re
         out = self._dry_run("install", "TOOLCHAIN=godot")
         recipes = [re.sub(r"\s*\|\|\s*true\s*$", "", r).strip()
-                   for r in self._recipes(out, "init --apply --only")]
+                   for r in self._recipes(out, "init --apply")]
         self.assertTrue(any(r.endswith("--only godot") for r in recipes), recipes)
 
     def test_help_documents_the_new_switches(self):

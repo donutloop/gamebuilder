@@ -23,7 +23,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (145 tests, no endpoint required). Live-endpoint tests are gated behind
+   must be green (191 tests, no endpoint required). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL (and the only one that spawns the real `gamebuilder shell` against a
    stub endpoint): the shell lane used to be the untested corner where an API-drift bug
@@ -61,6 +61,31 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 - Screenshots need `xvfb-run` + OpenGL (llvmpipe); `--headless` gives you no GL context.
 - Verified binary on this host: `Godot_v4.7.2-stable_linux.arm64` under
   `~/Workspace/Playground/prototype_omega/`.
+
+## Toolchain / `make install` gotchas already paid for
+
+- **blender.org publishes no linux-arm64 build at all.** Every arm64 artefact in `Blender4.2` …
+  `Blender5.2` is a `*-macos-arm64.dmg`. On aarch64 the asset lane is Ubuntu's native `blender`
+  package **plus `python3-numpy`**: the deb never declares numpy, `io_scene_gltf2` imports it, and
+  the export lane produced nothing while `blender -b --python-expr` still exited **0**. Verified on
+  this box: blender 4.0.2 arm64 + python3-numpy, `blender -b -P templates/blender/generate_mesh.py`
+  → 2948-byte GLB with `glTF` magic.
+- So the gate is the `GB_EXPORT_LANE_OK` token (`toolchain.EXPORT_PROBE`), never the exit code, and
+  `blender --version` is not proof of an asset lane either. Same for downloads: SHA256, magic bytes
+  and the ELF `e_machine` against `uname -m` are checked before anything is executed — that is what
+  would have caught the x86_64 blender tarball that used to be the "aarch64" entry in the manifest.
+- Transient and permanent are different animals (`toolchain.classify`): DNS/refused/timeout/size get
+  retried with backoff, 404/wrong-arch/no-sudo get exactly one attempt. Completed downloads are
+  cached in `~/.cache/gamebuilder/downloads`, so `make toolchain` resumes instead of re-pulling.
+  `init --net-check` probes the mirrors *before* the sudo prompt and names the resolver in the hint.
+- Lanes with no supported install path here (Unity on arm64) are not in `toolchain.DEPS`; they live
+  in `toolchain.UNSUPPORTED`, print as `n/a` in `doctor`, and the install audit must never offer a
+  `gamebuilder init --only <name>` command that could only fail.
+- `tests/fakes/blender` is a **contract**, not a convenience mock: it mirrors the habits of the real
+  binary, including the ones that hurt (exit 0 when the embedded script raised). Give it a new
+  behaviour only when the real engine does it, and never let a fake make a broken lane look green.
+- Exit codes from `init`: 0 everything asked for is verified present, 1 something is still missing,
+  3 the network was the problem (so the fix is `make install` later, not new flags).
 
 ## Style
 

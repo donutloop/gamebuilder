@@ -14,89 +14,30 @@ Everything else is diagnostic or bootstrap:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import platform
-import shutil
 import sys
-import time
-import urllib.request
+import urllib.parse
 from pathlib import Path
-from typing import Any
 
 from . import __version__
+from . import toolchain
 from .caps import Caps
 from .config import load_config
 from .detect import detect
 from .harness import Harness
-from .util.procs import run_simple
 from .util.term import make_theme, term_width, truncate_to
 
 # --------------------------------------------------------------------------- #
-# dependency manifest — the thing that makes `init` more than a `curl | sh` alias
+# dependency manifest
+#
+# The manifest — and everything hard about installing it (mirror selection, retries, the apt
+# ladder, ELF/arch checks, the release-index lookup) — lives in `toolchain.py`, so `make install`,
+# `init` and the install audit all read one list. Anything with no supported install path on this
+# host is not in that list at all; see `toolchain.UNSUPPORTED`.
 # --------------------------------------------------------------------------- #
-DEPS: dict[str, dict[str, Any]] = {
-    "git-lfs": {
-        "purpose": "version large binaries (.fbx/.glb/.png/.ogg) instead of bloating git history",
-        "apt": ["git-lfs"],
-        "verify": ("git", ["lfs", "version"]),
-        "size_mib": 5,
-    },
-    "xvfb": {
-        "purpose": "a display server for engine passes that need GL/initialisation without a desktop",
-        "apt": ["xvfb"],
-        "verify": ("Xvfb", ["-version"]),
-        "size_mib": 40,
-    },
-    "godot": {
-        "purpose": "the primary headless engine lane (official linux.arm64 builds exist)",
-        "url": {
-            "aarch64": "https://github.com/godotengine/godot/releases/download/"
-                       "4.3-stable/Godot_v4.3-stable_linux.arm64.zip",
-            "x86_64": "https://github.com/godotengine/godot/releases/download/"
-                      "4.3-stable/Godot_v4.3-stable_linux.x86_64.zip",
-        },
-        "install_dir": "~/.local/bin",
-        "verify": ("godot", ["--headless", "--version"]),
-        "size_mib": 120,
-    },
-    "godot-templates": {
-        "purpose": "export templates — without these NOTHING can be built for any platform",
-        "url": {
-            "any": "https://github.com/godotengine/godot/releases/download/"
-                   "4.3-stable/Godot_v4.3-stable_export_templates.tpz",
-        },
-        "install_dir": "~/.local/share/godot/export_templates/4.3.stable",
-        "verify": None,
-        "size_mib": 1200,
-        "note": "large download; ~1.2 GiB. Needed only once you actually want a build.",
-    },
-    "blender": {
-        "purpose": "headless mesh/UV/bake/export (the asset pipeline)",
-        "url": {
-            "aarch64": "https://download.blender.org/release/Blender4.2/"
-                       "blender-4.2.0-linux-x64.tar.xz",
-            "x86_64": "https://download.blender.org/release/Blender4.2/"
-                      "blender-4.2.0-linux-x64.tar.xz",
-        },
-        "install_dir": "~/tools/blender",
-        "verify": ("blender", ["--version"]),
-        "size_mib": 900,
-        "note": "aarch64: blender.org publishes arm64 builds for 4.x; the exact filename is "
-                "checked against the release index before download.",
-    },
-    "unity": {
-        "purpose": "the C# engine lane named in the original brief",
-        "verify": None,
-        "size_mib": 0,
-        "note": "Unity publishes **no official Linux arm64 Editor**. `init` will not fetch a "
-                "random binary for this. Provide a verified arm64 Editor (Unity 6 ARM preview "
-                "or a community build you trust), then: export GB_UNITY_EDITOR=/path/to/Unity "
-                "and re-run `gamebuilder doctor`. The Godot lane is the default meanwhile.",
-        "manual": True,
-    },
-}
+DEPS = toolchain.DEPS
 
 
 def _theme(args: argparse.Namespace):
@@ -148,13 +89,20 @@ def print_doctor(h: Harness | None = None) -> int:
     print(f"\n{t.bold}toolchain{t.reset}")
     worst = 0
     for c in caps.refresh().all():
-        mark = f"{t.green}ok     {t.reset}" if c.present else f"{t.red}MISSING{t.reset}"
+        if c.present:
+            mark = f"{t.green}ok     {t.reset}"
+        elif c.name in toolchain.UNSUPPORTED:
+            mark = f"{t.muted}n/a    {t.reset}"          # no supported install path here, on purpose
+        elif c.name not in COUNTED:
+            mark = f"{t.yellow}optional {t.reset}"        # init cannot install this one either
+        else:
+            mark = f"{t.red}MISSING{t.reset}"
+            worst += 1
         print(f"  [{mark}] {c.name:<16} {t.muted}{truncate_to(c.path or c.detail, 46)}{t.reset} "
               f"{c.version}")
-        if c.note:
-            print(f"           {t.yellow}↳ {truncate_to(c.note, term_width() - 14)}{t.reset}")
-        if not c.present:
-            worst += 1
+        note = c.note or toolchain.UNSUPPORTED.get(c.name, "")
+        if note:
+            print(f"           {t.yellow}↳ {truncate_to(note, term_width() - 14)}{t.reset}")
 
     ok, msg = (h.client.health() if h else _probe_endpoint(cfg))
     print(f"\n{t.bold}inference{t.reset}")
@@ -171,29 +119,37 @@ def print_doctor(h: Harness | None = None) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# init
+# init — plan, apply, then measure
 # --------------------------------------------------------------------------- #
-def _sha256(path: Path, chunk: int = 1 << 20) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for blob in iter(lambda: fh.read(chunk), b""):
-            h.update(blob)
-    return h.hexdigest()
+#: Only what `init` can actually place on this host may make `doctor` red. Export templates,
+#: the MCP bridges and Unity are said out loud but never counted as "missing — run init",
+#: because init cannot fix them.
+COUNTED = {n for n, tier in toolchain.TIERS.items() if tier in ("required", "recommended")}
 
 
-def _download(url: str, dest: Path, expect_sha: str = "") -> tuple[bool, str]:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "gamebuilder/" + __version__})
-        with urllib.request.urlopen(req, timeout=120) as r, dest.open("wb") as out:
-            shutil.copyfileobj(r, out, length=1 << 20)
-    except Exception as exc:                                # noqa: BLE001
-        return False, f"download failed: {type(exc).__name__}: {exc}"
-    digest = _sha256(dest)
-    if expect_sha and digest != expect_sha:
-        dest.unlink(missing_ok=True)
-        return False, f"SHA256 mismatch (got {digest[:16]}…, expected {expect_sha[:16]}…)"
-    return True, digest
+def _hosts_needed(steps: list[toolchain.Step]) -> list[str]:
+    """Who has to be reachable for this plan to work — apt's mirrors count too."""
+    hosts = [urllib.parse.urlsplit(s.url).hostname or "" for s in steps if s.kind == "download" and s.url]
+    if any(s.kind == "apt" for s in steps):
+        hosts += toolchain.apt_hosts()
+    return list(dict.fromkeys(h for h in hosts if h))
+
+
+def _print_plan(t, steps: list[toolchain.Step], ws: Path) -> int:
+    print(f"{t.bold}gamebuilder init{t.reset} — plan for {ws}")
+    total = 0
+    for st in steps:
+        if st.kind and st.ok is None:                     # only what is actually going to happen
+            total += st.size_mib
+        action = st.action
+        mark = t.green if action.startswith("skip") else (
+            t.yellow if ("no build" in action or "unknown" in action or "manual" in action) else t.cyan)
+        print(f"  {mark}{st.name:<18}{t.reset} {action}")
+        if st.purpose:
+            print(f"      {t.muted}{st.purpose}{t.reset}")
+        if st.note:
+            print(f"      {t.yellow}↳ {truncate_to(st.note, term_width() - 14)}{t.reset}")
+    return total
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -203,83 +159,81 @@ def cmd_init(args: argparse.Namespace) -> int:
     caps = Caps(cfg, ws).refresh()
     have = {c.name: c.present for c in caps.all()}
 
-    only = [d.strip() for d in args.only.split(",")] if args.only else list(DEPS)
-    plan: list[tuple[str, dict[str, Any], str]] = []
-    for name in only:
-        dep = DEPS.get(name)
-        if dep is None:
-            print(f"  {t.yellow}unknown dependency {name!r}{t.reset} — known: {', '.join(DEPS)}")
-            continue
-        if have.get(name) and not args.reinstall:
-            plan.append((name, dep, "skip (already installed)"))
-            continue
-        if dep.get("manual"):
-            plan.append((name, dep, "manual — see note"))
-            continue
-        if dep.get("apt"):
-            plan.append((name, dep, "apt: " + " ".join(dep["apt"])))
-            continue
-        arch = platform.machine()
-        url = (dep.get("url") or {}).get(arch) or (dep.get("url") or {}).get("any")
-        if not url:
-            plan.append((name, dep, "no build published for this architecture"))
-            continue
-        plan.append((name, dep, f"download → {Path(dep['install_dir']).expanduser()}"))
+    asked = [d.strip() for d in args.only.split(",") if d.strip()] if args.only else list(DEPS)
+    # A lane with no supported install path here is said once and not planned: `init` will not
+    # offer to fetch a binary it cannot verify — which is exactly the Unity-on-arm64 situation.
+    dropped = [n for n in asked if n in toolchain.UNSUPPORTED]
+    only = [n for n in asked if n not in toolchain.UNSUPPORTED]
+    steps = toolchain.plan(only, have=have,
+                           progress=lambda m: print(f"      {t.muted}{m}{t.reset}"))
+    for st in steps:
+        if st.ok and not st.result:
+            # "already installed" is not evidence of anything: show *which* godot, *which* blender.
+            info = caps.get(st.name)
+            st.result = (info.version or info.path) if info else ""
 
-    print(f"{t.bold}gamebuilder init{t.reset} — plan for {ws}")
-    total = 0
-    for name, dep, action in plan:
-        total += int(dep.get("size_mib") or 0)
-        mark = t.green if action.startswith("skip") else (t.yellow if "manual" in action or "no build" in action else t.cyan)
-        print(f"  {mark}{name:<18}{t.reset} {action}")
-        print(f"      {t.muted}{dep.get('purpose', '')}{t.reset}")
-        if dep.get("note"):
-            print(f"      {t.yellow}↳ {dep['note']}{t.reset}")
+    total = _print_plan(t, steps, ws)
+    for name in dropped:
+        print(f"  {t.muted}{name:<18}{t.reset} dropped — not supported on this host")
+        print(f"      {t.muted}{toolchain.UNSUPPORTED[name]}{t.reset}")
     print(f"\n  {t.muted}~{total} MiB total; nothing is downloaded or installed in dry-run. "
           f"apt steps use sudo and will prompt.{t.reset}")
+
+    pending = [s for s in steps if s.runnable]
+
+    if args.net_check:
+        ok, probes = toolchain.preflight(_hosts_needed(pending or steps))
+        for pr in probes:
+            print(f"  {t.green if pr.ok else t.red}{pr.line()}{t.reset}")
+        if not ok:
+            print(f"  {t.muted}resolver: {toolchain.dns_status()}{t.reset}")
+        return 0 if ok else 1
+
     if args.dry_run or not args.apply:
         print(f"\n  run {t.cyan}gamebuilder init --apply{t.reset} to execute this plan")
         return 0
+    if not pending:
+        print("  nothing to do — everything asked for is already present")
+        return 0
 
-    if shutil.which("sudo") is None and any(d.get("apt") for _, d, _ in plan):
-        print(f"  {t.red}sudo is required for the apt steps and is not present{t.reset}")
-        return 2
+    # One line about the network, before the sudo prompt. "Five stack traces and a green
+    # install" is the failure mode this replaced: the operator learned nothing except that
+    # two dependencies were now missing.
+    ok_net, probes = toolchain.preflight(_hosts_needed(pending))
+    if not ok_net:
+        bad = ", ".join(pr.host for pr in probes if not pr.ok)
+        print(f"  {t.red}network{t.reset}  {bad} unreachable ({toolchain.dns_status()}) — steps are "
+              f"retried and completed downloads are cached; re-run when it is back")
 
-    for name, dep, action in plan:
-        if action.startswith("skip") or "manual" in action or "no build" in action:
-            continue
-        if dep.get("apt"):
-            pkgs = " ".join(dep["apt"])
-            print(f"  {t.cyan}installing{t.reset} {name} via apt ({pkgs})")
-            r = run_simple(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *dep["apt"]],
-                           cwd=ws, timeout_s=900)
-            if r.exit_code != 0:
-                print(f"    {t.red}apt failed ({r.exit_code}){t.reset} {r.tail(6)}")
-            continue
-        url = (dep.get("url") or {}).get(platform.machine()) or (dep.get("url") or {}).get("any")
-        dest_dir = Path(dep["install_dir"]).expanduser()
-        dest = dest_dir / Path(url).name
-        print(f"  {t.cyan}downloading{t.reset} {name} → {dest}")
-        okk, info = _download(url, dest, getattr(args, "sha256", "") or "")
-        if not okk:
-            print(f"    {t.red}{info}{t.reset}")
-            continue
-        print(f"    {t.green}sha256 {info[:20]}…{t.reset} ({dest.stat().st_size // 2**20} MiB)")
-        if str(dest).endswith(".zip") or str(dest).endswith(".tpz"):
-            shutil.unpack_archive(str(dest), str(dest_dir), "zip")
-            dest.unlink(missing_ok=True)
-        elif str(dest).endswith((".tar.xz", ".tgz", ".tar.gz")):
-            import tarfile
-            with tarfile.open(dest) as tf:
-                tf.extractall(dest_dir.parent, filter="data")
-        link = dest_dir / name
-        if dest.exists() and not link.exists():
-            link.chmod(0o755)
-            link.rename(dest_dir / Path(dest).name)
+    def say(msg: str) -> None:
+        print(f"  {t.muted}{msg}{t.reset}" if msg.startswith("    ") else msg)
+
+    toolchain.apply_plan(steps, cwd=ws, attempts=max(1, int(args.retries)),
+                         expect_sha=args.sha256 or "", progress=say)
+
+    print(f"\n{t.bold}result{t.reset} "
+          f"{t.muted}(measured by running the binary, not by the installer's exit code){t.reset}")
+    for st in steps:
+        if st.ok:
+            print(f"  {t.green}ok     {t.reset}{st.name:<16}"
+                  f"{t.muted}{truncate_to(st.result, term_width() - 30)}{t.reset}")
+        elif st.failed:
+            print(f"  {t.red}FAILED {t.reset}{st.name:<16}{truncate_to(st.result, term_width() - 30)}")
+            if st.fault and st.fault.hint:
+                print(f"      {t.muted}↳ {truncate_to(st.fault.hint, term_width() - 14)}{t.reset}")
+    print(f"  toolchain   : {toolchain.summary(steps)}")
+    again = toolchain.retry_command(steps)
+    if again:
+        print(f"  retry       : {t.cyan}{again}{t.reset}  "
+              f"{t.muted}(completed downloads are already cached){t.reset}")
 
     print(f"\n{t.bold}re-probing{t.reset} (success is measured, not assumed)")
-    rc = print_doctor(_make_harness_for(ws, args))
-    return rc
+    print_doctor(_make_harness_for(ws, args))
+    failed = [s for s in steps if s.failed]
+    if failed:
+        # 3 = "the network was the problem": the fix is `make install` again later, not new flags.
+        return 3 if any(s.fault and s.fault.kind == toolchain.K_DNS for s in failed) else 1
+    return 0
 
 
 def _make_harness_for(ws: Path, args: argparse.Namespace) -> Harness | None:
@@ -431,6 +385,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--only", default="", help="comma list: " + ",".join(DEPS))
     sp.add_argument("--apply", action="store_true", help="actually install")
     sp.add_argument("--dry-run", action="store_true", help="explicit plan-only (the default)")
+    sp.add_argument("--net-check", action="store_true",
+                    help="only probe the hosts this plan needs (no writes, no sudo)")
+    sp.add_argument("--retries", type=int,
+                    default=int(os.environ.get("GB_INSTALL_RETRIES", 3)),
+                    help="attempts per step for transient network faults (default 3)")
     sp.add_argument("--reinstall", action="store_true")
     sp.add_argument("--sha256", default="", help="expected checksum for the downloaded archive")
     sp.add_argument("--dir", "-C", default="")

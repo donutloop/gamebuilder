@@ -29,7 +29,10 @@ UNITY_DIRS = (
 )
 BLENDER_NAMES = ("blender", "blender-cli")
 BLENDER_DIRS = ("/usr/bin/blender", "/usr/local/bin/blender", "/opt/blender*/blender",
-                "{home}/blender*/blender", "/snap/bin/blender", "/opt/blender/blender")
+                "{home}/blender*/blender", "{home}/tools/blender/*/blender",
+                "{home}/.local/bin/blender", "/snap/bin/blender", "/opt/blender/blender")
+#: The probe string lives in `toolchain` so the installer's "did it actually work" check and the
+#: capability probe can never disagree about what "blender works" means.
 
 
 @dataclass
@@ -68,6 +71,26 @@ def _version_of(argv: list[str], cwd: Path, timeout: float = 25.0) -> str:
         if line:
             return line[:120]
     return ""
+
+
+def export_lane(binary: str, workspace: Path, timeout: float = 40.0) -> tuple[bool, str]:
+    """Does this blender actually have the exporter the asset pipeline runs on?
+
+    `blender --version` answering is not proof: the Ubuntu arm64 package ships without
+    python3-numpy, so every `export_scene.gltf` dies in an import while the process still exits 0.
+    The token in stdout is the evidence; the exit code is decoration.
+    """
+    from .toolchain import EXPORT_PROBE            # one definition, shared with the installer
+    res = run_simple([binary, "-b", "--python-expr", EXPORT_PROBE], cwd=workspace,
+                     timeout_s=timeout, strip_display=True)
+    blob = (res.stdout + "\n" + res.stderr)
+    if "GB_EXPORT_LANE_OK" in blob:
+        return True, ""
+    for line in blob.splitlines():
+        if "Error" in line or "error" in line:
+            return False, line.strip()[:160]
+    return False, (f"no export-lane token in output (exit {res.exit_code}"
+                   f"{', timed out' if res.timed_out else ''})")
 
 
 class Caps:
@@ -178,12 +201,13 @@ class Caps:
         cands += [os.environ.get("UNITY_EDITOR_PATH", "")]
         cands += UNITY_DIRS
         path = _first_existing([c for c in cands if c])
-        info = CapInfo(name="unity", install="gamebuilder init --only unity")
+        info = CapInfo(name="unity")      # no `install=` on purpose: `init` cannot install this one
         if not path:
             info.detail = "no Unity Editor binary found on PATH or in the usual install dirs"
             info.note = ("Unity publishes no official Linux **arm64** Editor; on GB10/aarch64 "
                          "use a community arm64 build or Unity 6 ARM preview, then set "
-                         "GB_UNITY_EDITOR. Verified locally with tests/fakes/unity.")
+                         "GB_UNITY_EDITOR. Nothing here verifies that lane — there is no Unity "
+                         "fake in tests/fakes yet; the Godot lane is the one measured on this box.")
             return info
         ver = _version_of([path, "-version"], self.workspace)
         if not ver:
@@ -207,14 +231,21 @@ class Caps:
         info = CapInfo(name="blender", install="gamebuilder init --only blender")
         if not path:
             info.detail = "blender not found on PATH"
-            info.note = ("the official blender.org aarch64 build works on Spark; "
-                         "batch export is verified here with tests/fakes/blender")
+            info.note = ("blender.org publishes **no** linux-arm64 build (arm64 artefacts are "
+                         "macOS .dmg only), so on Spark the lane is Ubuntu's native arm64 "
+                         "`blender` + `python3-numpy`; proven here by a real headless "
+                         "`blender -b -P templates/blender/generate_mesh.py` GLB export")
             return info
         ver = _version_of([path, "--version"], self.workspace)
         info.present, info.path, info.version = True, path, ver
         m = re.search(r"Blender\s+(\d+\.\d+)", ver)
         if m and int(m.group(1).split(".")[0]) < 3:
             info.note = "pre-3.x: no built-in glTF exporter, use the FBX lane"
+            return info
+        ok, detail = export_lane(path, self.workspace)
+        if not ok:                                    # a blender that cannot export is not an asset lane
+            info.note = (f"glTF export lane is broken: {detail} — the Ubuntu build does not "
+                         f"declare it; `sudo apt-get install -y python3-numpy`")
         return info
 
     def _probe_xvfb(self) -> CapInfo:

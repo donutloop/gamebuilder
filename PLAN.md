@@ -23,7 +23,7 @@
 
 ### Consequences for design
 1. **stdlib-only runtime.** No hard pip deps → `gamebuilder` runs on this box as-is; psutil/rich are *optional* upgrades with `/proc` + raw-ANSI fallbacks. Tokenizer = heuristic, **self-calibrated against server-reported `usage.prompt_tokens`** (no tiktoken).
-2. **Missing Unity/Blender/git-lfs are not errors, they are capabilities.** Tool modules probe binaries at boot (`doctor`) and report `[missing]` + install hint; the loop then uses the fallback verify tier. Fakes (`tests/fakes/unity`, `tests/fakes/blender`) make the verify loop testable today.
+2. **Missing Unity/Blender/git-lfs are not errors, they are capabilities.** Tool modules probe binaries at boot (`doctor`) and report `[missing]` + install hint; the loop then uses the fallback verify tier. `tests/fakes/blender` makes the asset verify loop testable today (it mirrors the real binary's habits, including exiting 0 when the embedded script raised, and `GB_FAKE_BLENDER_NO_NUMPY=1` reproduces the distro package's silent export failure). There is **no** Unity fake yet — nothing on this box exercises the Unity lane, and `doctor` says so instead of implying otherwise.
 3. **Host is already near the floor (11.6 GiB).** The watchdog is not theoretical — it is the primary gate. Every heavyweight spawn goes through admission control + `RLIMIT_*` + process-group kill.
 4. `MAX_NUM_SEQS=4` → hard client-side semaphore of 4 in-flight requests; exceeding it just queues the server and burns wall-clock.
 

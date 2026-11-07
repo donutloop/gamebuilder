@@ -17,13 +17,27 @@ gamebuilder                       # that's the whole setup
 `make install` never touches system Python, and refuses to overwrite a `gamebuilder` command it
 did not create. After the wheel it bootstraps the toolchain the wheel cannot ship (`godot`,
 `git-lfs`, `xvfb`, `blender` — plan first, then apply; `TOOLCHAIN=` to choose, `SKIP_TOOLCHAIN=1`
-for CI or an airgapped box), and it ends by importing the installed tree from its own private
-prefix, checking the Godot harness templates actually shipped in the wheel, and auditing the
-engines **by version**. A missing required engine fails that audit rather than printing a green
-tick: an install that cannot compile, test or screenshot a game is not installed. A template that
+for CI or an airgapped box, `RETRIES=n` per step, `TOOLCHAIN_STRICT=1` to make a missing recommended
+lane fail the install). The bootstrap probes the apt mirrors and the release indexes **before** it
+asks for a sudo password, classifies each failure, retries only what is actually transient, and
+caches completed downloads under `~/.cache/gamebuilder/downloads` so `make toolchain` after an
+outage resumes instead of re-pulling 900 MiB. Nothing is "installed" because a download exited 0:
+payloads are checked by SHA256, by magic bytes and by ELF architecture against `uname -m`, and each
+dep is then re-probed **by running it** — blender's check is the export lane, not `--version`.
+
+aarch64 reality, measured here rather than assumed: blender.org publishes **no** linux-arm64 Blender
+(the arm64 artefacts are macOS `.dmg`s), so the asset lane is Ubuntu's native `blender` package plus
+`python3-numpy`, which the deb never declares and the glTF exporter imports — without it every export
+produced nothing and the process still exited 0. Unity publishes no Linux arm64 Editor at all, so it
+is not in the manifest and `init` will not fetch a binary it cannot verify.
+
+`make install` ends by importing the installed tree from its own private prefix, checking the Godot
+harness templates actually shipped in the wheel, and auditing the engines **by version**. A missing
+required engine fails that audit rather than printing a green tick: an install that cannot compile,
+test or screenshot a game is not installed. A template that
 fails to ship kills the verify lane for installed users while looking perfectly fine in a
 checkout. Other targets: `install-dev` (editable), `test`, `test-installed`, `live`, `doctor`,
-`verify`, `dist`, `uninstall`; `make help` lists them.
+`verify`, `toolchain`, `dist`, `uninstall`; `make help` lists them.
 
 ## Why it looks like this
 

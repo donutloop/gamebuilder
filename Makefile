@@ -31,12 +31,14 @@ PIP_WHEEL :=
 
 .DEFAULT_GOAL := help
 .PHONY: help venv install install-dev uninstall update test live doctor compile clean dist \
-        check-link verify test-installed
+        check-link verify test-installed bootstrap toolchain
 
 help:
 	@echo "gamebuilder — targets:"
 	@echo "  install       isolated install + toolchain bootstrap + 'gamebuilder' on PATH"
-	@echo "  install       (SKIP_TOOLCHAIN=1 for CI/offline; TOOLCHAIN=… to choose deps)"
+	@echo "  install       (SKIP_TOOLCHAIN=1 offline/CI; TOOLCHAIN=… to choose deps;"
+	@echo "                 RETRIES=n per step; TOOLCHAIN_STRICT=1 to fail on a missing lane)"
+	@echo "  toolchain     (re-)run just the toolchain bootstrap — resume after a network outage"
 	@echo "  install-dev   editable install (source edits take effect immediately)"
 	@echo "  update        re-install from the current checkout (after git pull)"
 	@echo "  uninstall     remove the PATH entry point and both venvs"
@@ -67,13 +69,27 @@ endif
 #
 # `make install` used to stop at "the wheel is on PATH", which left a fresh box with a shell that
 # could only apologise: no godot, no blender, no git-lfs. The bootstrap already existed in
-# `cmd_init` + DEPS — nothing called it. It now runs as part of `install`, plan-first and
-# offline-safe: `SKIP_TOOLCHAIN=1` keeps the old behaviour for CI and airgapped runs, and a
-# failing download never aborts the install (the audit reports it honestly instead).
-# godot-templates (1.2 GiB, exports only) and unity (no official Linux arm64 Editor) stay manual.
-TOOLCHAIN      ?= godot,git-lfs,xvfb,blender
-SKIP_TOOLCHAIN ?= 0
-ENGINE_OPTIONAL ?= $(SKIP_TOOLCHAIN)
+# `cmd_init` + the manifest — nothing called it. It now runs as part of `install`, plan-first and
+# offline-safe: `SKIP_TOOLCHAIN=1` keeps the old behaviour for CI and airgapped runs, and a failing
+# download never aborts the install (the audit reports it honestly instead).
+#
+# The mirrors are probed *before* the sudo prompt and every step is retried: on this box a short
+# DHCP lease change once took systemd-resolved's uplink with it, and one `make install` silently
+# lost both git-lfs and blender with nothing but `Temporary failure resolving 'esm.ubuntu.com'` to
+# show for it. Completed downloads are cached under ~/.cache/gamebuilder, so re-running after an
+# outage resumes instead of re-pulling 900 MiB. godot-templates (1.2 GiB, exports only) is opt-in:
+# TOOLCHAIN=godot,git-lfs,xvfb,blender,godot-templates. Lanes with no supported install path here
+# (Unity has no official Linux arm64 Editor) are not in the manifest at all — see toolchain.UNSUPPORTED.
+TOOLCHAIN         ?= godot,git-lfs,xvfb,blender
+SKIP_TOOLCHAIN    ?= 0
+ENGINE_OPTIONAL   ?= $(SKIP_TOOLCHAIN)
+RETRIES           ?= 3
+# 0 = a missing recommended lane (git-lfs / xvfb / blender) is a `note`; 1 = it fails the install.
+TOOLCHAIN_STRICT  ?= 0
+
+INIT_PLAN  := $(EXE) init --only $(TOOLCHAIN)
+INIT_NET   := $(EXE) init --net-check --only $(TOOLCHAIN)
+INIT_APPLY := $(EXE) init --apply --retries $(RETRIES) --only $(TOOLCHAIN)
 
 install: $(EXE) check-link link bootstrap verify
 	@echo
@@ -91,10 +107,19 @@ ifeq ($(SKIP_TOOLCHAIN),1)
 	@echo "  toolchain   : skipped (SKIP_TOOLCHAIN=1) — later: $(EXE) init --apply --only $(TOOLCHAIN)"
 else
 	@echo "  toolchain   : planning $(TOOLCHAIN) (nothing downloaded yet)"
-	@$(EXE) init --only $(TOOLCHAIN) || true
+	@$(INIT_PLAN) || true
+	@echo "  toolchain   : probing the mirrors this plan needs, before any sudo prompt"
+	@$(INIT_NET) || true
 	@echo "  toolchain   : applying — apt steps use sudo and will prompt; re-run with SKIP_TOOLCHAIN=1 offline"
-	@$(EXE) init --apply --only $(TOOLCHAIN) || true
+	@$(INIT_APPLY) || true
+	@echo "  toolchain   : a FAILED line above is resumable — 'make toolchain' retries it from the download cache"
 endif
+
+# Just the bootstrap, and this one does not swallow the exit code: it is how a run interrupted by
+# an outage is finished, and non-zero means something asked for is still not runnable.
+toolchain: $(EXE)
+	@$(INIT_NET) || true
+	@$(INIT_APPLY)
 
 # Editable: the console script points at this checkout, so iterating on the agent does not need
 # a reinstall every time.
@@ -138,13 +163,12 @@ uninstall:
 # Prove isolation rather than asserting it — see scripts/verify_install.py for what it checks and
 # why each of those checks has bitten us before. The engine audit is part of it: an install that
 # cannot build a game is not green (`ENGINE_OPTIONAL=1`, or SKIP_TOOLCHAIN=1, to downgrade a
-# missing engine to a warning in airgapped CI).
+# missing engine to a warning in airgapped CI). `TOOLCHAIN_STRICT=1` raises the bar to the
+# recommended lanes too — that is what "every needed package is installed" is measured against.
 verify: $(EXE)
-	@if [ "$(ENGINE_OPTIONAL)" = "1" ]; then \
-	   GB_ENGINE_OPTIONAL=1 $(BIN)/python $(ROOT)/scripts/verify_install.py ; \
-	 else \
-	   $(BIN)/python $(ROOT)/scripts/verify_install.py ; \
-	 fi
+	@env $(if $(filter 1,$(ENGINE_OPTIONAL)),GB_ENGINE_OPTIONAL=1) \
+	      $(if $(filter 1,$(TOOLCHAIN_STRICT)),GB_TOOLCHAIN_STRICT=1) \
+	      $(BIN)/python $(ROOT)/scripts/verify_install.py
 
 # ---------------------------------------------------------------- checks
 # Uses the venv interpreter if one exists, plain python3 otherwise: the suite is stdlib-only and

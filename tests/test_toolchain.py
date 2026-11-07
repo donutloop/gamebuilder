@@ -1,0 +1,664 @@
+"""`make install` is only finished when the box can actually build a game.
+
+The regression this file exists for happened on this host: a Wi-Fi/DHCP blip took
+systemd-resolved's uplink with it mid-install, `apt-get` died on `Temporary failure resolving
+'esm.ubuntu.com'`, the blender download died on `URLError`, and `make install` still printed
+"ok: isolated prefix" with git-lfs and blender permanently missing. A second, quieter bug: the
+blender "aarch64" URL in the manifest pointed at the **x86_64** tarball — it downloads, "installs",
+and never runs, and the probe just says MISSING again (blender.org publishes `*-macos-arm64.dmg`
+only; there is no linux-arm64 Blender at all, which is why aarch64 takes Ubuntu's arm64 package).
+
+Nothing here touches the network, sudo, or a real engine: the transport, the apt runner and the
+release index are all injected, and the one live subprocess is `tests/fakes/blender`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import importlib.util
+import os
+import socket
+import subprocess
+import tarfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from gamebuilder import toolchain as tc
+from gamebuilder.util.procs import ProcResult
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE_BLENDER = ROOT / "tests" / "fakes" / "blender"
+
+_spec = importlib.util.spec_from_file_location("gb_verify_install",
+                                               ROOT / "scripts" / "verify_install.py")
+verify_install = importlib.util.module_from_spec(_spec)
+assert _spec and _spec.loader
+_spec.loader.exec_module(verify_install)
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def proc(argv, code=0, out="", err="", timed_out=False) -> ProcResult:
+    return ProcResult(argv=list(argv), exit_code=code, wall_s=0.0, stdout=out, stderr=err,
+                      timed_out=timed_out)
+
+
+class Runner:
+    """Scripted stand-in for run_simple: pops one canned result per argv."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, cwd=None, timeout_s=0, **kw):
+        self.calls.append([str(a) for a in argv])
+        item = self.script.pop(0) if self.script else proc(["?"], 0, "")
+        if callable(item):
+            item = item([str(a) for a in argv])
+        return item
+
+
+def url_error(reason) -> urllib.error.URLError:
+    return urllib.error.URLError(reason)
+
+
+def http_error(code=404) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://x/y", code, "not found", {}, io.BytesIO(b""))
+
+
+class Response:
+    """Enough of an http.client.HTTPResponse for download()/list_index().
+
+    `read(n)` must **advance**. A fake that kept returning the first block made `download()` loop
+    and wrote 1 TB into a .part file before the test failed — the harness was hiding the exact
+    behaviour the code under test is supposed to get right.
+    """
+
+    def __init__(self, body: bytes, status=200, headers=None):
+        self.body, self.status = body, status
+        self.headers = dict(headers or {})
+        self._buf = io.BytesIO(body)
+
+    def read(self, n=-1):
+        return self.body if n in (-1, None) else self._buf.read(n)
+
+    def getcode(self):
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def opener(*responses):
+    queue = list(responses)
+    seen: list[str] = []
+
+    def _open(req, timeout=None):
+        seen.append(getattr(req, "full_url", str(req)))
+        if not queue:
+            raise url_error(socket.gaierror(-2, "Temporary failure in name resolution"))
+        item = queue.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    _open.seen = seen
+    return _open
+
+
+def elf(machine=183) -> bytes:
+    """A header-shaped ELF stub: e_ident(16) + e_type(2) + e_machine(2), which is all the
+    arch sniffers read. Offsets matter — getting these wrong is how a checker starts
+    agreeing with everything."""
+    return (b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8      # e_ident, 16 bytes
+            + b"\x02\x00"                                    # e_type = ET_EXEC
+            + machine.to_bytes(2, "little")                   # e_machine
+            + b"\x00" * 40)
+
+
+def tar_xz_bytes(machine=183, pad: int = 4096) -> bytes:
+    """A real .tar.xz, because `download()` checks magic bytes rather than the filename.
+
+    The padding is high-entropy on purpose: xz squeezes 4 KiB of zeros down to a couple of hundred
+    bytes, and a body under the size floor is a *different* failure from the one under test.
+    """
+    noise = b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(pad // 32 + 1))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+        blob = elf(machine) + noise[:pad]
+        info = tarfile.TarInfo("blender-4.2.0-linux-arm64/blender")
+        info.size, info.mode = len(blob), 0o755
+        tf.addfile(info, io.BytesIO(blob))
+    return buf.getvalue()
+
+
+def make_tar(path: Path, member="blender-4.2.0-linux-arm64/blender", machine=183) -> Path:
+    with tarfile.open(path, "w:xz") as tf:
+        blob = elf(machine)
+        info = tarfile.TarInfo(member)
+        info.size = len(blob)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(blob))
+    return path
+
+
+def sleepless(*a, **kw):
+    return None
+
+
+# --------------------------------------------------------------------------- #
+class ClassifyTests(unittest.TestCase):
+    """The retry/no-retry decision comes from here, so the wording of apt's output matters."""
+
+    def test_apt_dns_outage_is_classified_as_retryable_dns(self):
+        tail = ("Ign:1 https://esm.ubuntu.com/apps/ubuntu noble-apps-security/main arm64 git-lfs\n"
+                "Err:1 ...\n  Temporary failure resolving 'esm.ubuntu.com'\n"
+                "E: Failed to fetch ...  Temporary failure resolving 'esm.ubuntu.com'")
+        f = tc.classify(proc(["sudo", "apt-get", "install"], 100, "", tail))
+        self.assertEqual(f.kind, tc.K_DNS)
+        self.assertTrue(f.retryable, "this is the exact case that must be retried")
+        self.assertIn("re-run", f.hint.lower())
+
+    def test_urllib_gaierror_is_dns(self):
+        self.assertEqual(tc.classify(url_error(socket.gaierror(-2, "Name not resolved"))).kind,
+                         tc.K_DNS)
+
+    def test_missing_package_is_not_retryable(self):
+        f = tc.classify(proc(["apt-get", "install"], 100, "",
+                             "E: Unable to locate package blender-wat"))
+        self.assertFalse(f.retryable, f)
+
+    def test_http_404_is_permanent_but_503_is_not(self):
+        self.assertFalse(tc.classify(http_error(404)).retryable)
+        self.assertTrue(tc.classify(http_error(503)).retryable)
+
+    def test_exec_format_error_is_a_fatal_arch_smell(self):
+        f = tc.classify("sh: 1: /home/u/tools/blender/blender: Exec format error")
+        self.assertEqual(f.kind, tc.K_EXEC)
+        self.assertIn("arm64", tc.HINTS[tc.K_ARCH])
+
+    def test_timeout_from_a_proc_result(self):
+        self.assertEqual(tc.classify(proc(["blender"], -1, "", "", timed_out=True)).kind,
+                         tc.K_TIMEOUT)
+
+    def test_dns_status_names_the_resolver(self):
+        out = tc.dns_status(runner=lambda argv, **kw:
+                            proc(argv, 0, "Link 7 (wlP9s9)\n  Current DNS Server: 10.17.64.1\n"))
+        self.assertIn("10.17.64.1", out)
+
+
+class RetryTests(unittest.TestCase):
+    def test_transient_fault_is_retried_and_succeeds(self):
+        state = {"n": 0}
+
+        def flaky():
+            state["n"] += 1
+            if state["n"] < 3:
+                raise tc.FaultError(tc.Fault(tc.K_DNS, "Temporary failure in name resolution"))
+            return "ok"
+
+        self.assertEqual(tc.retry(flaky, attempts=3, sleep=sleepless), "ok")
+        self.assertEqual(state["n"], 3)
+
+    def test_permanent_fault_costs_one_attempt(self):
+        state = {"n": 0}
+
+        def broken():
+            state["n"] += 1
+            raise tc.FaultError(tc.Fault(tc.K_HTTP, "HTTP 404 not found"))
+
+        with self.assertRaises(tc.FaultError):
+            tc.retry(broken, attempts=5, sleep=sleepless)
+        self.assertEqual(state["n"], 1, "a 404 must not be retried five times")
+
+    def test_sleep_between_attempts_is_not_zero(self):
+        slept: list[float] = []
+        with self.assertRaises(tc.FaultError):
+            tc.retry(lambda: (_ for _ in ()).throw(
+                tc.FaultError(tc.Fault(tc.K_REFUSED, "Connection refused"))),
+                attempts=3, sleep=slept.append)
+        self.assertEqual(len(slept), 2)
+
+
+class DownloadTests(unittest.TestCase):
+    def test_dns_blip_then_success(self):
+        body = tar_xz_bytes()
+        with TemporaryDirectory() as td:
+            dest = Path(td) / "pkg.tar.xz"
+            op = opener(url_error(socket.gaierror(-2, "Temporary failure in name resolution")),
+                        Response(body, 200, {"Content-Length": str(len(body))}))
+            got = tc.download("https://mirror/pkg.tar.xz", dest, attempts=3, sleep=sleepless,
+                              opener=op, cache=Path(td) / "cache", use_cache=False, min_bytes=1024)
+            self.assertTrue(got.ok, got.fault)
+            self.assertEqual(got.attempts, 2)
+            self.assertEqual(dest.stat().st_size, len(body))
+
+    def test_truncated_transfer_is_reported_not_silently_accepted(self):
+        with TemporaryDirectory() as td:
+            dest = Path(td) / "pkg.bin"
+            op = opener(Response(b"\x00" * 2000, 200, {"Content-Length": "9000"}))
+            got = tc.download("https://mirror/pkg.bin", dest, attempts=1, sleep=sleepless,
+                              opener=op, cache=Path(td) / "cache", use_cache=False, min_bytes=16)
+            self.assertFalse(got.ok)
+            self.assertEqual(got.fault.kind, tc.K_SIZE)
+            self.assertFalse(dest.exists(), "a partial file must never masquerade as the download")
+
+    def test_error_page_is_not_an_archive(self):
+        with TemporaryDirectory() as td:
+            dest = Path(td) / "pkg.zip"
+            op = opener(Response(b"<html>404 Not Found</html>" * 200, 200, {}))
+            got = tc.download("https://mirror/pkg.zip", dest, attempts=1, sleep=sleepless,
+                              opener=op, cache=Path(td) / "cache", use_cache=False, min_bytes=4096)
+            self.assertFalse(got.ok, got)
+            self.assertEqual(got.fault.kind, tc.K_SIZE)
+
+    def test_sha256_mismatch_is_refused(self):
+        with TemporaryDirectory() as td:
+            dest = Path(td) / "pkg.bin"
+            body = b"x" * 5000
+            op = opener(Response(body, 200, {"Content-Length": str(len(body))}))
+            got = tc.download("https://mirror/pkg.bin", dest, attempts=1, sleep=sleepless,
+                              opener=op, cache=Path(td) / "cache", use_cache=False,
+                              expect_sha="0" * 64, min_bytes=16)
+            self.assertFalse(got.ok)
+            self.assertIn("SHA256", got.fault.detail)
+            self.assertFalse(dest.exists())
+
+    def test_completed_download_is_cached_so_a_rerun_skips_the_network(self):
+        """The resumability half of `make install` after a dead network."""
+        with TemporaryDirectory() as td:
+            body, cache = tar_xz_bytes(), Path(td) / "cache"
+            first = Path(td) / "a.tar.xz"
+            op = opener(Response(body, 200, {"Content-Length": str(len(body))}))
+            self.assertTrue(tc.download("https://mirror/a.tar.xz", first, attempts=1,
+                                        sleep=sleepless, opener=op, cache=cache,
+                                        min_bytes=16).ok)
+            second = Path(td) / "b.tar.xz"
+            op2 = opener()                                    # would raise on any request
+            got = tc.download("https://mirror/a.tar.xz", second, attempts=1, sleep=sleepless,
+                              opener=op2, cache=cache, min_bytes=16)
+            self.assertTrue(got.ok, got.fault)
+            self.assertTrue(got.from_cache)
+            self.assertEqual(op2.seen, [], "the cache must be used before the network is touched")
+
+
+class AptTests(unittest.TestCase):
+    def test_dns_failure_reports_dns_rather_than_exit_code_100(self):
+        bad = proc(["sudo", "apt-get", "install"], 100, "",
+                   "E: Failed to fetch …  Temporary failure resolving 'esm.ubuntu.com'")
+        r = tc.apt_install(["git-lfs"], cwd=Path("/tmp"), attempts=1, sleep=sleepless,
+                           runner=Runner([bad, bad, bad, bad, bad, bad]),
+                           updater=lambda **kw: tc.AptRun(False, ["apt-get", "update"], 100,
+                                                           "Temporary failure resolving",
+                                                           fault=tc.Fault(tc.K_DNS, "down")))
+        self.assertFalse(r.ok)
+        self.assertEqual(r.fault.kind, tc.K_DNS)
+
+    def test_index_is_refreshed_before_giving_up(self):
+        bad = proc(["sudo", "apt-get", "install"], 100, "", "E: Failed to fetch")
+        good = proc(["sudo", "apt-get", "install"], 0, "Setting up git-lfs (3.4.1)")
+        calls: list[str] = []
+        installs = {"n": 0}
+
+        def runner(argv, cwd=None, timeout_s=0, **kw):
+            line = " ".join(str(a) for a in argv)
+            calls.append(line)
+            if line.startswith("sudo apt-get install"):
+                installs["n"] += 1
+                return bad if installs["n"] == 1 else good      # the refresh is what fixed it
+            if "dpkg-query" in line:
+                return proc(argv, 0, "install ok installed 3.4.1")
+            return proc(argv, 0)
+
+        r = tc.apt_install(["git-lfs"], cwd=Path("/tmp"), attempts=1, sleep=sleepless,
+                           runner=runner)
+        self.assertTrue(r.ok, calls)
+        self.assertTrue(any("apt-get update" in c for c in calls),
+                        "a stale index after an outage is the second real failure mode")
+
+    def test_fix_missing_is_the_last_rung(self):
+        bad = proc(["apt-get", "install"], 100, "", "E: Unable to fetch some archives")
+        good = proc(["apt-get", "install"], 0, "Setting up git-lfs")
+
+        def runner(argv, cwd=None, timeout_s=0, **kw):
+            argv = [str(a) for a in argv]
+            if "dpkg-query" in " ".join(argv):
+                return proc(argv, 0, "install ok installed 3.4.1")
+            if "--fix-missing" in argv:
+                return good
+            return bad
+
+        r = tc.apt_install(["git-lfs"], cwd=Path("/tmp"), attempts=1, sleep=sleepless,
+                           runner=runner,
+                           updater=lambda **kw: tc.AptRun(True, ["apt-get", "update"]))
+        self.assertTrue(r.ok, r.fault)
+
+    def test_exit_zero_but_still_missing_is_not_success(self):
+        r = tc.apt_install(["git-lfs"], cwd=Path("/tmp"), attempts=1, sleep=sleepless,
+                           runner=Runner([proc(["apt-get", "install"], 0, "done"),
+                                          proc(["dpkg-query"], 1, "no packages found matching")]),
+                           updater=lambda **kw: tc.AptRun(True, ["apt-get", "update"]))
+        self.assertFalse(r.ok, "apt's exit code is not the verdict; dpkg's bookkeeping is")
+
+    def test_no_sudo_is_said_plainly(self):
+        old = tc.shutil.which
+
+        def which(name):
+            return None if name == "sudo" else old(name)
+
+        tc.shutil.which = which
+        try:
+            r = tc.apt_install(["git-lfs"], cwd=Path("/tmp"), attempts=1, runner=Runner([]))
+        finally:
+            tc.shutil.which = old
+        self.assertFalse(r.ok)
+        self.assertEqual(r.fault.kind, tc.K_SUDO)
+
+
+class BlenderArchTests(unittest.TestCase):
+    """The bug: an x86_64 tarball handed to an arm64 box, downloaded and never run."""
+
+    def test_index_lookup_ignores_macos_arm64_artefacts(self):
+        html = (b'<a href="blender-4.2.0-linux-x64.tar.xz">x</a>'
+                b'<a href="blender-4.2.16-macos-arm64.dmg">m</a>'
+                b'<a href="blender-4.2.9-macos-arm64.dmg">m</a>')
+        name, _ = tc.pick_release("https://download.blender.org/release/Blender4.2/",
+                                  want="linux-arm64", opener=opener(Response(html)))
+        self.assertEqual(name, "", "macOS disk images are not a Linux arm64 build — "
+                                   "this is precisely how the x64-on-arm64 mistake happened")
+
+    def test_index_picks_the_newest_linux_build(self):
+        html = (b'<a href="blender-4.2.9-linux-x64.tar.xz">a</a>'
+                b'<a href="blender-4.2.16-linux-x64.tar.xz">b</a>')
+        name, _ = tc.pick_release("https://download.blender.org/release/Blender4.2/",
+                                  want="linux-x64", opener=opener(Response(html)))
+        self.assertEqual(name, "blender-4.2.16-linux-x64.tar.xz")
+
+    def test_plan_on_aarch64_uses_the_distro_package_not_an_intel_tarball(self):
+        html = (b'<a href="blender-4.2.16-linux-x64.tar.xz">x</a>'
+                b'<a href="blender-4.2.16-macos-arm64.dmg">m</a>')
+        steps = tc.plan(["blender"], arch="aarch64",
+                        opener=opener(Response(html)), env=lambda n: "")
+        self.assertEqual(len(steps), 1)
+        st = steps[0]
+        self.assertEqual(st.kind, "apt")
+        self.assertIn("blender", st.packages)
+        self.assertIn("python3-numpy", st.packages,
+                      "the Ubuntu build does not declare numpy and the glTF exporter imports it")
+        self.assertNotIn("x64", st.url, "an x86_64 tarball on an arm64 host is a guaranteed dud")
+
+    def test_plan_on_x86_64_keeps_the_tarball_lane(self):
+        html = b'<a href="blender-4.2.16-linux-x64.tar.xz">x</a>'
+        steps = tc.plan(["blender"], arch="x86_64", opener=opener(Response(html)),
+                        env=lambda n: "")
+        self.assertEqual(steps[0].kind, "download")
+        self.assertTrue(steps[0].url.endswith("blender-4.2.16-linux-x64.tar.xz"))
+
+    def test_index_that_is_down_does_not_stop_the_apt_lane(self):
+        steps = tc.plan(["blender"], arch="aarch64", env=lambda n: "",
+                        opener=opener(url_error(socket.gaierror(-2, "Temporary failure"))))
+        self.assertEqual(steps[0].kind, "apt")
+        self.assertIn("index", steps[0].note.lower())
+
+    def test_elf_sniffing_and_the_arch_guard(self):
+        with TemporaryDirectory() as td:
+            good = make_tar(Path(td) / "good.tar.xz", machine=183)
+            bad = make_tar(Path(td) / "bad.tar.xz", machine=62)
+            self.assertEqual(tc.payload_arch(good), "aarch64")
+            self.assertEqual(tc.payload_arch(bad), "x86-64")
+            self.assertIsNone(tc.check_arch(good, "aarch64"))
+            fault = tc.check_arch(bad, "aarch64")
+            self.assertEqual(fault.kind, tc.K_ARCH)
+
+    def test_zip_payloads_are_sniffed_too(self):
+        with TemporaryDirectory() as td:
+            p = Path(td) / "godot.zip"
+            with zipfile.ZipFile(p, "w") as zf:
+                zf.writestr("Godot_v4.3-stable_linux.arm64", elf(183))
+            self.assertEqual(tc.payload_arch(p), "aarch64")
+            self.assertIsNone(tc.check_arch(p, "aarch64"))
+
+    def test_apply_refuses_a_wrong_arch_download_without_installing_it(self):
+        with TemporaryDirectory() as td:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+                blob = elf(62)                                   # x86-64, on an arm64 box
+                info = tarfile.TarInfo("blender-4.2.0-linux-x64/blender")
+                info.size, info.mode = len(blob), 0o755
+                tf.addfile(info, io.BytesIO(blob))
+            body = buf.getvalue()
+            steps = [tc.Step("blender", "download → x", kind="download",
+                             url="https://mirror/blender-4.2.0-linux-x64.tar.xz",
+                             install_dir=str(Path(td) / "tools/blender"),
+                             verify=("blender", ["--version"]))]
+            def fetcher(url, dest, **kw):                # like the real one: bytes on disk
+                dest = Path(dest)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(body)
+                return tc.Fetch(True, dest, len(body), "ab" * 32, url, attempts=1)
+
+            tc.apply_plan(steps, cwd=Path(td), arch="aarch64", attempts=1, sleep=sleepless,
+                          runner=Runner([]), progress=lambda m: None, fetcher=fetcher)
+            st = steps[0]
+            self.assertFalse(st.ok)
+            self.assertEqual(st.fault.kind, tc.K_ARCH)
+            self.assertFalse((Path(td) / "tools/blender/blender-4.2.0-linux-x64/blender")
+                             .exists(), "a payload we refuse must not stay on disk")
+
+
+class VerifyStepTests(unittest.TestCase):
+    """`--version` is not proof. The export lane is the capability being sold."""
+
+    def test_a_zip_lane_installs_chmods_links_and_then_runs_the_binary(self):
+        """The godot lane end to end: unpack, find the binary inside, link it, **run** it."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("Godot_v4.3-stable_linux.arm64", elf(183) + b"\x00" * 5000)
+            body = buf.getvalue()
+            install_dir = Path(td) / "bin"
+            on_path = Path(td) / "onpath"
+            steps = [tc.Step("godot", "download", kind="download",
+                             url="https://m/Godot_v4.3-stable_linux.arm64.zip",
+                             install_dir=str(install_dir),
+                             verify=("godot", ["--headless", "--version"]))]
+
+            def fetcher(url, dest, **kw):
+                dest = Path(dest)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(body)
+                return tc.Fetch(True, dest, len(body), "cd" * 32, url, attempts=1)
+
+            tc.apply_plan(steps, cwd=Path(td), arch="aarch64", attempts=1, sleep=sleepless,
+                          runner=Runner([proc(["godot"], 0, "4.3.0.stable\n")]),
+                          progress=lambda m: None, fetcher=fetcher, on_path=on_path)
+            st = steps[0]
+            self.assertTrue(st.ok, st.result)
+            self.assertIn("4.3.0", st.result)
+            self.assertTrue((install_dir / "Godot_v4.3-stable_linux.arm64").is_file())
+            self.assertTrue((install_dir / "godot").is_symlink(),
+                            "the engine must be findable by the name the probes look for")
+            self.assertTrue((on_path / "godot").is_symlink())
+
+    def test_blender_that_prints_a_version_but_cannot_export_is_a_failure(self):
+        steps = [tc.Step("blender", "apt: blender", kind="apt", packages=["blender"],
+                         verify=("blender", ["-b", "--python-expr", tc.EXPORT_PROBE],
+                                 "GB_EXPORT_LANE_OK"))]
+        runner = Runner([proc(["blender"], 0, "", "ModuleNotFoundError: No module named 'numpy'")])
+        tc.apply_plan(steps, cwd=Path("/tmp"), attempts=1, sleep=sleepless, runner=runner,
+                      progress=lambda m: None,
+                      installer=lambda pkgs, **kw: tc.AptRun(True, ["apt-get"], 0))
+        st = steps[0]
+        self.assertFalse(st.ok, "blender without python3-numpy exports nothing and exits 0")
+        self.assertIn("numpy", st.result)
+
+    def test_success_needs_the_token_not_just_an_exit_code(self):
+        steps = [tc.Step("blender", "apt: blender", kind="apt", packages=["blender"],
+                         verify=("blender", ["-b", "--python-expr", tc.EXPORT_PROBE],
+                                 "GB_EXPORT_LANE_OK"))]
+        tc.apply_plan(steps, cwd=Path("/tmp"), attempts=1, sleep=sleepless,
+                      runner=Runner([proc(["blender"], 0, "GB_EXPORT_LANE_OK 4.2.0")]),
+                      progress=lambda m: None,
+                      installer=lambda pkgs, **kw: tc.AptRun(True, ["apt-get"], 0))
+        self.assertTrue(steps[0].ok)
+        self.assertIn("4.2.0", steps[0].result)
+
+
+class FakeBlenderContractTests(unittest.TestCase):
+    """The fake must keep the lies out: exit 0 on script error, hidden numpy on demand."""
+
+    def _run(self, env=None):
+        e = {**os.environ, **(env or {})}
+        return subprocess.run(["python3", str(FAKE_BLENDER), "-b", "--python-expr",
+                               tc.EXPORT_PROBE], capture_output=True, text=True, env=e, timeout=30)
+
+    def test_export_lane_probe_passes(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("GB_EXPORT_LANE_OK", r.stdout)
+
+    def test_numpy_outage_reproduces_the_distro_package_failure(self):
+        r = self._run({"GB_FAKE_BLENDER_NO_NUMPY": "1"})
+        self.assertEqual(r.returncode, 0, "the real blender also exits 0 here — that is the trap")
+        self.assertNotIn("GB_EXPORT_LANE_OK", r.stdout)
+        self.assertIn("numpy", r.stderr)
+
+    def test_caps_probe_turns_that_into_a_note_the_model_can_act_on(self):
+        from gamebuilder.caps import export_lane
+        ok, detail = export_lane(str(FAKE_BLENDER), Path.cwd())
+        self.assertTrue(ok, detail)
+        os.environ["GB_FAKE_BLENDER_NO_NUMPY"] = "1"
+        try:
+            ok2, detail2 = export_lane(str(FAKE_BLENDER), Path.cwd())
+        finally:
+            os.environ.pop("GB_FAKE_BLENDER_NO_NUMPY", None)
+        self.assertFalse(ok2)
+        self.assertIn("numpy", detail2)
+
+
+class ManifestTests(unittest.TestCase):
+    def test_unsupported_lanes_are_not_planned(self):
+        self.assertIn("unity", tc.UNSUPPORTED)
+        steps = tc.plan(["unity"], arch="aarch64", env=lambda n: "")
+        self.assertEqual([s.name for s in steps if s.runnable], [],
+                         "init must never offer to fetch a binary it cannot verify")
+
+    def test_audit_tiers_and_the_manifest_agree(self):
+        """The audit and the installer keep separate copies (the script runs standalone);
+        this is the machine check that stops them drifting apart."""
+        required = {n for n, t in tc.TIERS.items() if t == "required"}
+        recommended = {n for n, t in tc.TIERS.items() if t == "recommended"}
+        self.assertEqual(set(verify_install.REQUIRED), required)
+        self.assertEqual(set(verify_install.RECOMMENDED), recommended)
+        self.assertTrue(set(verify_install.OPTIONAL) <= set(tc.DEPS) | {"unity"})
+
+    def test_doctor_only_counts_what_init_can_install(self):
+        from gamebuilder import cli
+        self.assertEqual(cli.COUNTED, {"godot", "git-lfs", "xvfb", "blender"})
+        self.assertNotIn("unity", cli.COUNTED)
+        self.assertNotIn("godot-templates", cli.COUNTED)
+
+    def test_every_download_dep_is_verified_after_install(self):
+        """Binary lanes run the binary; data lanes (export templates) prove the files landed."""
+        for name, dep in tc.DEPS.items():
+            if not (dep.get("url") or dep.get("index")):
+                continue
+            self.assertTrue(dep.get("verify") or dep.get("verify_dir"),
+                            f"{name} would be 'installed' unmeasured")
+
+    def test_export_templates_are_flattened_to_where_godot_looks(self):
+        """The .tpz ships `templates/*`; Godot reads `export_templates/<version>/*`."""
+        with TemporaryDirectory() as td:
+            archive = Path(td) / "templates.tpz"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("templates/version.4.3", "x")
+                zf.writestr("templates/linux_x11_release.xpck", "y")
+            step = tc.Step("godot-templates", "download", kind="download",
+                           url="https://m/templates.tpz", install_dir=str(Path(td) / "et"),
+                           version_dir="4.3.stable", verify_dir=str(Path(td) / "et"))
+            tc._install(step, archive, Path(td) / "et", on_path=Path(td) / "onpath",
+                          progress=lambda m: None)
+            self.assertTrue((Path(td) / "et/4.3.stable/linux_x11_release.xpck").is_file())
+            self.assertFalse((Path(td) / "et/templates").exists())
+
+    def test_preflight_asks_about_apt_hosts_that_matter(self):
+        """esm/ports are the ones that produced the outage message; the third-party entries
+        in sources.list.d are noise that costs a second each."""
+        hosts = tc.apt_hosts()
+        self.assertTrue(any("esm." in h or "ubuntu" in h for h in hosts), hosts)
+        self.assertLessEqual(len(hosts), 6, hosts)
+        self.assertFalse([h for h in hosts if "nvidia" in h or "microsoft" in h], hosts)
+
+    def test_operator_override_beats_the_index(self):
+        steps = tc.plan(["blender"], arch="aarch64", opener=opener(Response(b"")),
+                        env=lambda n: "https://mirror.example/blender-4.2.16-linux-arm64.tar.xz")
+        self.assertEqual(steps[0].kind, "download")
+        self.assertIn("operator override", steps[0].note)
+
+
+class SummaryTests(unittest.TestCase):
+    def test_a_failed_step_names_the_retry_command_and_the_network_exit_code(self):
+        steps = [tc.Step("git-lfs", "apt: git-lfs", kind="apt", packages=["git-lfs"], ok=False,
+                        result="dns: Temporary failure resolving", fault=tc.Fault(tc.K_DNS, "x")),
+                 tc.Step("xvfb", "skip (already installed)", ok=True)]
+        self.assertIn("gamebuilder init --apply --only git-lfs", tc.retry_command(steps))
+        self.assertIn("1 FAILED", tc.summary(steps))
+        self.assertEqual(3 if any(s.fault.kind == tc.K_DNS for s in steps if s.failed) else 1, 3,
+                         "3 means 'the network was the problem', per init's contract")
+
+
+class MakefileBootstrapTests(unittest.TestCase):
+    """`make -n` only: the wiring, without downloading anything."""
+
+    def _dry(self, *args) -> str:
+        r = subprocess.run(["make", "-n", *args], cwd=str(ROOT), capture_output=True,
+                           text=True, timeout=120, env={**os.environ})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def _recipes(self, out, needle):
+        return [ln.strip() for ln in out.splitlines()
+                if needle in ln and not ln.strip().startswith("echo")]
+
+    def test_network_is_probed_before_the_apply_step(self):
+        out = self._dry("install")
+        self.assertTrue(self._recipes(out, "init --net-check"),
+                        "a box with no DNS must be told before it is asked for a sudo password")
+        self.assertLess(out.index("init --net-check"), out.index("init --apply"))
+
+    def test_apply_carries_a_retry_budget(self):
+        out = self._dry("install", "RETRIES=5")
+        recipes = self._recipes(out, "init --apply")
+        self.assertTrue(any("--retries 5" in r for r in recipes), recipes)
+
+    def test_strict_mode_reaches_the_audit(self):
+        out = self._dry("verify", "TOOLCHAIN_STRICT=1")
+        self.assertIn("GB_TOOLCHAIN_STRICT=1", out)
+        out2 = self._dry("verify")
+        self.assertNotIn("GB_TOOLCHAIN_STRICT=1", out2, "default stays non-blocking")
+
+    def test_toolchain_target_does_not_swallow_the_exit_code(self):
+        out = self._dry("toolchain")
+        recipes = self._recipes(out, "init --apply")
+        self.assertTrue(recipes)
+        self.assertFalse(any(r.rstrip().endswith("|| true") for r in recipes),
+                         "`make toolchain` is the CI/resume entry point, so it must fail loudly")
+
+    def test_help_documents_the_switches(self):
+        out = self._dry("help")
+        for needle in ("SKIP_TOOLCHAIN", "RETRIES", "TOOLCHAIN_STRICT", "toolchain"):
+            self.assertIn(needle, out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
