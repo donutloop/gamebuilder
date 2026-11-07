@@ -9,6 +9,9 @@ Everything else is diagnostic or bootstrap:
     gamebuilder doctor          what is installed, what is missing, what to do about it
     gamebuilder init            install the missing toolchain (dry-run first, never implicit sudo)
     gamebuilder status|tools|sessions|mcp
+    gamebuilder autopilot "<idea>"  unattended: one verified feature per disposable session, forever
+    gamebuilder factory   "<idea>"  the same loop run by a scoped team (design/engineer/art/QA/review)
+    gamebuilder roadmap         show/edit the feature ledger the autopilot works from
 """
 
 from __future__ import annotations
@@ -401,6 +404,54 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+
+    sp = common(sub.add_parser(
+        "autopilot", help="unattended build loop: one seed in, one verified feature per disposable "
+                          "session, forever"))
+    sp.add_argument("seed", nargs="*", help="the game idea, in one or two sentences")
+    sp.add_argument("--features", type=int, default=0,
+                    help="stop after N features (0 = no feature budget)")
+    sp.add_argument("--minutes", type=float, default=0.0,
+                    help="stop after N minutes of wall clock (0 = no time budget)")
+    sp.add_argument("--turns", type=int, default=0,
+                    help="agent turns per feature (default from config)")
+    sp.add_argument("--push", action="store_true",
+                    help="publish each verified feature commit with git push (opt-in, audited; "
+                         "force/tag/mirror push stays refused)")
+    sp.add_argument("--no-planner", action="store_true",
+                    help="skip the LLM planner and use the deterministic backlog")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="plan and show the next feature + the brief the session gets; run nothing")
+    sp.add_argument("--reset", action="store_true",
+                    help="start a new ledger from this seed (existing ledger is kept as .bak)")
+    sp.add_argument("--json", action="store_true", help="machine-readable run report")
+    sp.set_defaults(func=cmd_autopilot)
+
+    sp = common(sub.add_parser(
+        "factory", help="unattended build TEAM: design → engineer → artist → QA → reviewer → commit, "
+                        "one verified feature per set of disposable role sessions"))
+    sp.add_argument("seed", nargs="*", help="the game idea, in one or two sentences")
+    sp.add_argument("--features", type=int, default=0)
+    sp.add_argument("--minutes", type=float, default=0.0)
+    sp.add_argument("--turns", type=int, default=0)
+    sp.add_argument("--review-rounds", type=int, default=1,
+                    help="how many times the reviewer may send the feature back for rework")
+    sp.add_argument("--bar", default="", choices=["", "slice", "aaa"],
+                    help="quality bar to score against (aaa also gates fps/frame-time/draw calls)")
+    sp.add_argument("--push", action="store_true")
+    sp.add_argument("--no-planner", action="store_true")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="print the team roster and the engineer's brief; run nothing")
+    sp.add_argument("--reset", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_factory)
+
+    sp = common(sub.add_parser("roadmap", help="show/edit the feature ledger"))
+    sp.add_argument("--add", default="", help="add a feature title")
+    sp.add_argument("--unblock", default="", help="retry a blocked feature by id")
+    sp.add_argument("--replan", action="store_true", help="ask the planner for more features")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_roadmap)
     return p
 
 
@@ -408,10 +459,234 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return print_doctor(None)
 
 
+# --------------------------------------------------------------------------- #
+# autopilot — one seed in, one verified feature per disposable session, forever
+# --------------------------------------------------------------------------- #
+def _autopilot_setup(args: argparse.Namespace, t, *, colour_env: bool = True):
+    """Shared setup for `autopilot` and `factory`: config, ledger, endpoint check, planner."""
+    from .core.planner import caps_note_for, plan_features
+    from .core.roadmap import Roadmap
+    from .llm.client import LLMClient
+    from .llm.tokens import TokenEstimator
+
+    seed = " ".join(getattr(args, "seed", []) or []).strip()
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    if getattr(args, "turns", 0):
+        cfg.autopilot.max_turns_per_feature = int(args.turns)
+    cfg.ensure_dirs()
+    ledger = Roadmap(cfg.paths.artifacts_dir / "roadmap.json",
+                     cfg.paths.docs_dir / "ROADMAP.md",
+                     max_attempts=cfg.autopilot.max_feature_attempts)
+    if getattr(args, "reset", False):
+        if ledger.path.is_file():
+            ledger.path.replace(ledger.path.with_suffix(".json.bak"))
+        ledger.features, ledger._seq, ledger.created = [], 0, 0.0
+        ledger.save()
+    client = LLMClient(cfg.llm, TokenEstimator(cfg.ctx.chars_per_token))
+    ok, msg = client.health()
+    caps = Caps(cfg, ws)
+    planner = None
+    if not getattr(args, "no_planner", False):
+        def planner(sd, ledger_obj):                      # noqa: ANN001 - injected callable
+            return plan_features(client, sd,
+                                 done_titles=ledger_obj.done_titles(30),
+                                 open_titles=[f.title for f in ledger_obj.open_features()],
+                                 caps_note=caps_note_for(caps))
+    return {"seed": seed, "ws": ws, "cfg": cfg, "ledger": ledger, "client": client,
+            "caps": caps, "planner": planner, "endpoint_ok": ok, "endpoint_msg": msg}
+
+
+def cmd_autopilot(args: argparse.Namespace) -> int:
+    import signal
+
+    from .core.autopilot import Autopilot
+
+    t = _theme(args)
+    parts = _autopilot_setup(args, t)
+    seed, cfg, ledger = parts["seed"], parts["cfg"], parts["ledger"]
+    if not seed and not args.dry_run:
+        print('usage: gamebuilder autopilot "<game idea>"', file=sys.stderr)
+        return 2
+    if not parts["endpoint_ok"] and not args.dry_run:
+        print(f"{t.red}endpoint not usable:{t.reset} {parts['endpoint_msg']}", file=sys.stderr)
+        print(f"  {t.muted}the loop cannot think without {cfg.llm.base_url}; start the vLLM stack "
+              f"or set GB_BASE_URL.{t.reset}", file=sys.stderr)
+        return 3
+
+    loop = Autopilot(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
+                     reporter=lambda m: print(m))
+
+    def on_sigint(signum, frame):                          # noqa: ANN001 - signal handler
+        if loop.abort.is_set():
+            print(f"\n{t.red}stopping hard{t.reset}", file=sys.stderr)
+            raise SystemExit(130)
+        print(f"\n  {t.yellow}finishing this feature, then stopping{t.reset} "
+              f"(Ctrl-C again to quit now)")
+        loop.stop("interrupted")
+
+    if hasattr(signal, "SIGINT"):
+        try:
+            signal.signal(signal.SIGINT, on_sigint)
+        except (ValueError, OSError):                       # pragma: no cover - non-main thread
+            pass
+
+    if args.dry_run:
+        if not ledger.features:
+            loop._bootstrap_backlog(seed)
+        nxt = ledger.next()
+        print(f"{t.bold}plan{t.reset}  {t.muted}{ledger.stats()}{t.reset}")
+        if nxt is None:
+            print("  nothing queued — `gamebuilder roadmap --replan` to generate features")
+            return 1
+        print(f"  next: {t.cyan}{nxt.label()}{t.reset}")
+        print(loop.brief(seed or ledger.seed or "(no seed supplied)", nxt))
+        return 0
+
+    print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{ws} · {cfg.llm.model} · "
+          f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
+    rep = loop.run(seed, max_features=args.features, max_minutes=args.minutes,
+                   push=True if args.push else None)
+    print()
+    for line in summary_lines(rep, ledger):
+        print(line)
+    if args.json:
+        print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
+                          "wall_s": round(rep.wall_s, 1), "done": rep.done,
+                          "failed": rep.failed,
+                          "outcomes": [o.__dict__ for o in rep.outcomes]}, indent=2))
+    return rep.exit_code()
+
+
+def cmd_factory(args: argparse.Namespace) -> int:
+    """`gamebuilder factory "<idea>"` — the team version of the loop."""
+    import signal
+
+    from .core.factory import GameFactory, ROLES
+
+    t = _theme(args)
+    parts = _autopilot_setup(args, t)
+    seed, cfg, ledger = parts["seed"], parts["cfg"], parts["ledger"]
+    if not seed and not args.dry_run:
+        print('usage: gamebuilder factory "<game idea>"', file=sys.stderr)
+        return 2
+    if not parts["endpoint_ok"] and not args.dry_run:
+        print(f"{t.red}endpoint not usable:{t.reset} {parts['endpoint_msg']}", file=sys.stderr)
+        return 3
+
+    gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
+                     reporter=lambda m: print(m), review_rounds=args.review_rounds,
+                     bar=getattr(args, "bar", "") or None)
+
+    if args.dry_run:
+        nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
+        print(f"{t.bold}team{t.reset}  " + " → ".join(gf.roles_for(nxt)))
+        for name in gf.roles_for(nxt):
+            role = ROLES[name]
+            print(f"  {t.cyan}{name:<9}{t.reset}{t.muted}{role.title}{t.reset}")
+            print(f"           {t.muted}{len(role.allow)} scoped tools: "
+                  f"{', '.join(role.allow[:6])}…{t.reset}")
+        print()
+        print(gf._role_brief(ROLES["engineer"], nxt, seed or ledger.seed))
+        return 0
+
+    def on_sigint(signum, frame):                          # noqa: ANN001 - signal handler
+        if gf.autopilot is not None and gf.autopilot.abort.is_set():
+            raise SystemExit(130)
+        if gf.autopilot is not None:
+            gf.autopilot.stop("interrupted")
+
+    if hasattr(signal, "SIGINT"):
+        try:
+            signal.signal(signal.SIGINT, on_sigint)
+        except (ValueError, OSError):                       # pragma: no cover
+            pass
+
+    print(f"{t.bold}gamebuilder factory{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
+          f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
+    rep = gf.run(seed, max_features=args.features, max_minutes=args.minutes,
+                 push=True if args.push else None)
+    print()
+    for line in summary_lines(rep, ledger):
+        print(line)
+    if args.json:
+        print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
+                          "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
+                          "outcomes": [o.__dict__ for o in rep.outcomes]}, indent=2))
+    return rep.exit_code()
+
+
+def summary_lines(rep, ledger) -> list[str]:
+    from .util.term import make_theme
+    t = make_theme(True)
+    out = [f"  {t.green}{rep.done} feature(s) shipped{t.reset}, {rep.failed} without a verified commit "
+           f"in {rep.wall_s / 60:.1f} min"]
+    for o in rep.outcomes:
+        if o.ok:
+            out.append(f"  {t.green}✓{t.reset} {o.title[:60]:<60} {t.muted}{o.sha} "
+                       f"{o.verify_tool or 'unverified'}{t.reset}"
+                       f"{(' → ' + o.pushed) if o.pushed else ''}")
+        else:
+            out.append(f"  {t.red}✗{t.reset} {o.title[:60]:<60} {t.muted}{o.status}: "
+                       f"{o.error[:70]}{t.reset}")
+    nxt = ledger.next()
+    out.append(f"  backlog: {ledger.stats()['open']} open · next: "
+               f"{nxt.label() if nxt else '(replan: gamebuilder roadmap --replan)'}")
+    if rep.stop_reason:
+        out.append(f"  {t.yellow}stopped:{t.reset} {rep.stop_reason}")
+    out.append(f"  transcripts of the discarded sessions: "
+               f"{load_config().paths.sessions_dir}")
+    return out
+
+
+def cmd_roadmap(args: argparse.Namespace) -> int:
+    from .core.planner import caps_note_for, plan_features
+    from .core.roadmap import Roadmap
+    from .llm.client import LLMClient
+    from .llm.tokens import TokenEstimator
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    ledger = Roadmap(cfg.paths.artifacts_dir / "roadmap.json",
+                     cfg.paths.docs_dir / "ROADMAP.md",
+                     max_attempts=cfg.autopilot.max_feature_attempts)
+    if args.add:
+        f = ledger.add(args.add, origin="operator")
+        print(f"  {t.green}queued{t.reset} {f.id} — {f.title}")
+    if args.unblock:
+        f = ledger.get(args.unblock)
+        if f is None:
+            print(f"  {t.red}no such feature:{t.reset} {args.unblock}")
+            return 2
+        f.status, f.note, f.attempts = "planned", "", 0
+        ledger.save()
+        print(f"  {t.green}re-queued{t.reset} {f.id} — {f.title}")
+    if args.replan:
+        client = LLMClient(cfg.llm, TokenEstimator(cfg.ctx.chars_per_token))
+        ok, msg = client.health()
+        if not ok:
+            print(f"  {t.red}planner needs the endpoint:{t.reset} {msg}", file=sys.stderr)
+            return 3
+        items = plan_features(client, ledger.seed, done_titles=ledger.done_titles(30),
+                              open_titles=[f.title for f in ledger.open_features()],
+                              caps_note=caps_note_for(Caps(cfg, ws)))
+        added = ledger.seed_backlog(items, origin="agent")
+        print(f"  {t.green}+{added}{t.reset} feature(s) from the planner "
+              f"({len(items)} proposed, {len(items) - added} already known)")
+    if args.json:
+        print(json.dumps({"seed": ledger.seed, "stats": ledger.stats(),
+                          "features": [f.to_dict() for f in ledger.features]}, indent=2))
+        return 0
+    print(ledger.markdown())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "--version", "--help", "-h"}
+    known = {"shell", "run", "doctor", "init", "status", "tools", "autopilot", "factory",
+             "roadmap", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

@@ -26,6 +26,8 @@ from .core.circuit import CircuitBreaker, Policy
 from .core.context import ContextManager
 from .core.journal import Journal
 from .core.session import Session
+from .core.roadmap import Roadmap
+from .core.session import Session
 from .detect import DetectedWorkspace, detect
 from .llm.client import LLMClient
 from .llm.tokens import TokenEstimator
@@ -33,7 +35,7 @@ from .mcp.client import MCPManager, load_server_specs
 from .safety.guard import Guard, Tier
 from .safety.sandbox import WorkspaceJail
 from .safety.watchdog import MemoryWatchdog
-from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, shell, unity_cli
+from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, unity_cli
 from .tools.base import ToolRegistry
 from .util.term import Theme, make_theme
 
@@ -59,6 +61,10 @@ class Harness:
     mcp: MCPManager | None = None
     engine: str = "auto"
     theme: Theme = field(default_factory=Theme)
+    # Held for the supervisor: the autopilot pushes verified commits through this lane and never
+    # through a tool call the model can make.
+    git: git_manager.GitManager | None = None
+    roadmap: Roadmap | None = None
 
     # ------------------------------------------------------------- factories
     @classmethod
@@ -66,7 +72,8 @@ class Harness:
               config_file: str | Path | None = None, resume: str | None = None,
               yes: bool = False, engine: str = "auto", mcp_enabled: bool = True,
               approve: Callable[[str, dict, Tier], bool] | None = None,
-              on_event: Callable | None = None, theme: Theme | None = None) -> "Harness":
+              on_event: Callable | None = None, theme: Theme | None = None,
+              roadmap: Roadmap | None = None) -> "Harness":
         ws = Path(workspace or os.getcwd()).expanduser().resolve()
         cfg = load_config(workspace=ws, config_file=config_file)
         cfg.ensure_dirs()
@@ -79,6 +86,7 @@ class Harness:
         jail = WorkspaceJail(ws, cfg.safety.deny_write_globs)
         guard = Guard(extra_deny=tuple(cfg.safety.extra_deny),
                       allow_shell=cfg.safety.allow_shell,
+                      allow_push=cfg.safety.allow_push,
                       require_approval_for_heavy=cfg.safety.require_approval_for_heavy)
 
         def _on_critical(sample) -> None:
@@ -106,6 +114,13 @@ class Harness:
 
         gm = git_manager.GitManager(cfg, caps, jail, guard, journal)
         registry.extend(git_manager.specs(gm))
+
+        # The feature ledger: shared object, so a session's `roadmap_add` is immediately visible
+        # to the supervisor that picked the session's feature in the first place.
+        ledger = roadmap or Roadmap(cfg.paths.artifacts_dir / "roadmap.json",
+                                   cfg.paths.docs_dir / "ROADMAP.md",
+                                   max_attempts=cfg.autopilot.max_feature_attempts)
+        registry.extend(roadmap_tools.specs(roadmap_tools.RoadmapTools(ledger, engine)))
 
         mcp: MCPManager | None = None
         if mcp_enabled:
@@ -139,7 +154,7 @@ class Harness:
         return cls(cfg=cfg, jail=jail, wd=wd, caps=caps, guard=guard, journal=journal,
                    registry=registry, session=session, client=client, est=est, ctx=ctx,
                    breaker=breaker, agent=agent, detected=detected, mcp=mcp, engine=engine,
-                   theme=theme)
+                   theme=theme, git=gm, roadmap=ledger)
 
     # ------------------------------------------------------------------ impl
     @staticmethod

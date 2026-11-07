@@ -29,7 +29,7 @@ from ..safety.guard import Guard, Tier
 from ..safety.sandbox import SafetyViolation, WorkspaceJail
 from ..safety.watchdog import MemoryWatchdog
 from ..util.procs import ExecSpec, execute
-from .base import ToolResult, ToolSpec, Unavailable
+from .base import ToolError, ToolResult, ToolSpec, Unavailable
 
 log = logging.getLogger("gamebuilder.blender")
 
@@ -331,14 +331,19 @@ class BlenderCLI:
             source=f"procedural preset={preset}", stats=stats, notes=notes)
 
 
-class ToolError_(Exception):
-    """Raised by the runner; ToolRegistry converts it to a structured tool error."""
+class ToolError_(ToolError):
+    """Raised by the runner; ToolRegistry converts it to a structured tool error.
 
-    def __init__(self, message: str, hint: str = ""):
-        super().__init__(message)
-        self.kind = "host-memory"
-        self.hint = hint or ("wait for MemAvailable to recover, or shrink the batch "
-                            "(fewer segments/subsurf)")
+    It used to subclass bare `Exception`, so the registry's `except ToolError` missed it and a
+    *refusal* reached the model as `kind=tool-crash` with an internal traceback and a hint saying
+    "try a different approach" — losing both the reason (memory floor) and the fix (shrink the
+    batch). A guard decision must arrive as a decision, and the circuit breaker must be able to
+    count it as one.
+    """
+
+    def __init__(self, message: str, hint: str = "", kind: str = "host-memory"):
+        super().__init__(message, hint=hint or ("wait for MemAvailable to recover, or shrink the "
+                                                "batch (fewer segments/subsurf)"), kind=kind)
 
 
 def specs(cli: BlenderCLI) -> list[ToolSpec]:

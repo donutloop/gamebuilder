@@ -23,7 +23,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (191 tests, no endpoint required). Live-endpoint tests are gated behind
+   must be green (305 tests, no endpoint required; +2 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL (and the only one that spawns the real `gamebuilder shell` against a
    stub endpoint): the shell lane used to be the untested corner where an API-drift bug
@@ -49,6 +49,29 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 5. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
    (`godot_log.py` filters by project path). Fingerprint stability is what the circuit breaker
    depends on.
+
+## The unattended loop (`autopilot` / `factory`) — invariants not to break
+
+`gamebuilder factory "<seed>"` is the product: one seed in, then an unattended team that never
+stops. It is the part of the system most able to burn a GPU and fill a repo with fiction, so:
+
+1. **Sessions are disposable and sequential.** One role session at a time, ever — asserted by
+   `GameFactory.max_concurrent_sessions == 1`, because an engine pass and an inference stream
+   already contend for the one GB10. Never wire concurrency into the team.
+2. **Roles are capability-scoped.** `Agent.allow_only` is enforced in `execute_tool`
+   (`kind=role-scope`), not just in the prompt: QA cannot edit what it judges, the artist has no
+   `fs_edit`, and **no role may commit or push** — asserted in `tests/test_factory.py`.
+3. **The commit is the factory's act.** Evidence is QA's machine-captured verdict, never the
+   author's summary; the reviewer's `changes` (strict json_schema) stops a commit.
+4. **A feature is done only with a sha + a captured verdict.** Same-error repeats halt the loop
+   (a broken box); different failures back off and try the next feature. Do not turn that into
+   "retry forever" or "halt on any streak" — both were wrong in earlier drafts.
+5. **Push stays opt-in and plain-only.** `safety.allow_push` (CLI `--push`) opens one audited door;
+   force/tag/mirror/`-u` push is refused unconditionally and the shell lane's `git push` deny rule
+   stays armed either way (`Guard._push_policy`).
+6. **The quality bar (`core/quality.py`) refuses with named breaches.** `slice` gates honesty
+   (green verify, real test tally, no unfinished-code markers, asset provenance); `aaa` adds
+   fps/frame-time/draw-call/frame gates. Absence of a measurement is a breach, never a pass.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

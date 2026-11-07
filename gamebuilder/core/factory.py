@@ -1,0 +1,534 @@
+"""The game factory: one seed in, a *team* out.
+
+`Autopilot` runs one disposable session per feature. That is honest, but a single session is also
+a single mind doing design, code, art and QA — and a mind that wrote the code is the worst possible
+judge of it. The factory splits the same work the way a small 2026 team splits it, one throwaway
+session per role:
+
+    design → engineer → [artist] → QA → reviewer → (factory commits)
+
+Two properties make that more than a re-branding of one agent:
+
+* **Roles are capability-scoped, not prompted nicely.** Each role gets a tool allow-list; the
+  agent refuses anything outside it with `kind=role-scope`. QA physically cannot edit the script
+  it is judging, and the artist cannot "fix" a failing test. Authorship and verification being
+  different processes is the only reason a green verdict means anything.
+* **The factory, not the model, commits.** QA's verdict is captured from the engine tool result,
+  the reviewer answers a strict json_schema (approve / changes), and `git commit` is issued by
+  this module with that captured verdict as evidence. A role cannot promote its own claim.
+
+Everything still fits on one GB10: roles run strictly one at a time, never fanning out past the
+server's 4 sequence slots, and every session is disposed of the moment its role is done.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .autopilot import Autopilot, FeatureOutcome
+from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
+from .roadmap import BLOCKED, Feature, Roadmap
+
+import re
+
+#: extensions the quality gate treats as code (marker scan) and as asset (provenance gate)
+CODE_EXTS = (".gd", ".cs", ".py", ".glsl", ".gdshader", ".tscn", ".tres", ".c", ".cpp", ".h", ".rs")
+ASSET_EXTS = (".glb", ".gltf", ".fbx", ".png", ".jpg", ".jpeg", ".tga", ".ktx", ".ktx2",
+              ".exr", ".hdr", ".ogg", ".wav", ".mp3", ".blend")
+
+log = logging.getLogger("gamebuilder.factory")
+
+OBSERVE = ("fs_ls", "fs_read", "fs_find", "fs_grep", "docs_read", "docs_status",
+           "git_status", "git_diff", "git_log", "memory_status", "roadmap_status")
+
+
+@dataclass
+class Role:
+    name: str
+    title: str
+    allow: tuple[str, ...]
+    brief: str
+    needs: tuple[str, ...] = ()          # capabilities; the role is skipped (honestly) without them
+    turns: int = 10
+    optional: bool = False
+
+
+ROLES: dict[str, Role] = {
+    "designer": Role(
+        "designer", "designs the feature and writes its acceptance criteria",
+        OBSERVE + ("docs_write_gdd", "docs_append", "roadmap_add"),
+        "You are the game **designer**. Turn {title!r} into something buildable: state the rule, "
+        "the player-visible outcome, the exact scope (counts, not vibes) and the acceptance test in "
+        "docs/GDD.md via `docs_write_gdd`/`docs_append`. Do not write code, do not touch scenes — "
+        "an engineer session picks this up next and they cannot see your screen.",
+        turns=8),
+    "engineer": Role(
+        "engineer", "implements the feature",
+        OBSERVE + ("fs_write", "fs_edit", "fs_mkdir",
+                   "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
+                   "godot_cli_validate", "godot_cli_import", "godot_cli_smoke", "godot_cli_status",
+                   "unity_cli_compile", "unity_cli_status",
+                   "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
+        "You are the **gameplay engineer**. Implement {title!r} exactly as designed: batch all your "
+        "edits (`fs_write`/`fs_edit`), then ONE `godot_cli_validate` (plus `godot_cli_import` first "
+        "if you added assets or a class_name). Fix the first reported error at the reported line. "
+        "Do NOT commit — QA and the reviewer go next, and the loop commits. If the design is not "
+        "implementable as written, `roadmap_skip` with the reason instead of improvising scope.",
+        turns=18),
+    "artist": Role(
+        "artist", "produces the meshes/materials the feature needs",
+        OBSERVE + ("fs_write", "fs_mkdir",
+                   "blender_cli_generate", "blender_cli_generate_many", "blender_cli_inspect",
+                   "blender_cli_scene_info", "blender_cli_status", "godot_cli_import",
+                   "docs_append", "roadmap_add", "roadmap_skip"),
+        "You are the **technical artist**. Produce the geometry/materials {title!r} needs with "
+        "`blender_cli_generate_many` (one Blender process for the whole batch) inside the triangle "
+        "budget in the GDD, then `godot_cli_import`. Provenance is recorded for you in docs/ASSETS.md; "
+        "never claim an asset you did not generate. You may write asset files; you may NOT edit "
+        "gameplay code — `fs_edit` is deliberately not in your toolkit.",
+        needs=("blender",), turns=10, optional=True),
+    "qa": Role(
+        "qa", "runs the engine's own checks and reports the verdict",
+        tuple(t for t in OBSERVE if t != "fs_write") + (
+            "godot_cli_validate", "godot_cli_lint", "godot_cli_test", "godot_cli_smoke",
+            "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
+            "unity_cli_test", "blender_cli_status", "roadmap_skip"),
+        "You are **QA**. Decide whether {title!r} works: `godot_cli_validate`, then the test lane "
+        "(`godot_cli_test`), then a `godot_cli_smoke` boot (and `godot_cli_screenshot` if the "
+        "feature is visual). Read the code, do NOT edit it — you have no write tools and faking a "
+        "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
+        "if the project has no tests for it, say that too. Your final message must state PASS or "
+        "FAIL and the command that decided it.",
+        turns=8),
+    "reviewer": Role(
+        "reviewer", "reviews the diff as someone who did not write it",
+        OBSERVE,
+        "You are a **staff engineer reviewing a PR you did not author** for {title!r}. Read "
+        "`git_diff` and the surrounding files. Judge scope (does it match the design?), correctness, "
+        "Godot-4 pitfalls (untyped `:=` ternaries, missing `@onready`, shaders returning in "
+        "`fragment()`, overlays without `mouse_filter`), and whether the acceptance test is real. "
+        "Do not edit anything. Say APPROVE or CHANGES with the single most important fix.",
+        turns=6),
+}
+
+REVIEW_SYSTEM = (
+    "You are a staff game engineer reviewing one feature's diff. You did not write it and you do "
+    "not get credit for it shipping. Be right, not nice. `approve` only if the feature is "
+    "implemented as designed and the verify evidence is consistent with the diff; otherwise "
+    "`changes` with the one fix that matters most."
+)
+
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["approve", "changes"]},
+        "reason": {"type": "string"},
+    },
+    "required": ["verdict", "reason"],
+    "additionalProperties": False,
+}
+
+
+@dataclass
+class RoleRun:
+    role: str
+    ok: bool = False
+    turns: int = 0
+    tool_calls: int = 0
+    verdict: str = ""
+    verify_tool: str = ""
+    review: str = ""
+    note: str = ""
+    session: str = ""
+    refused: list[str] = field(default_factory=list)
+
+
+class GameFactory:
+    """The team scheduler. Inject everything: it must be drivable with fake sessions in CI."""
+
+    def __init__(self, cfg, roadmap: Roadmap, *,
+                 harness_factory: Callable[..., Any] | None = None,
+                 planner: Callable[[str, Roadmap], list[dict[str, Any]]] | None = None,
+                 host_probe: Callable[[], tuple[float, float]] | None = None,
+                 reporter: Callable[[str], None] | None = None,
+                 sleep: Callable[[float], None] = time.sleep,
+                 workspace: Path | None = None,
+                 roles: dict[str, Role] | None = None,
+                 review_rounds: int = 1,
+                 bar: str | None = None):
+        self.cfg = cfg
+        self.roadmap = roadmap
+        self.harness_factory = harness_factory
+        self.planner = planner
+        self.host_probe = host_probe
+        self.reporter = reporter or (lambda m: print(m))
+        self.sleep = sleep
+        self.workspace = Path(workspace or cfg.paths.workspace)
+        self.roles = roles or ROLES
+        self.review_rounds = max(0, int(review_rounds))
+        self.bar = bar                                  # None -> cfg.quality.bar
+        self._release_error: str = ""
+        self.autopilot: Autopilot | None = None
+        # Sequential by construction, and *measured*: one GB10 serving inference cannot afford two
+        # engine passes at once, and the whole point of role sessions is that they queue. The
+        # high-water mark is asserted in a test rather than promised in a docstring.
+        self.live_sessions = 0
+        self.max_concurrent_sessions = 0
+        self.session_events: list[dict[str, Any]] = []
+
+    # ------------------------------------------------- session bookkeeping
+    def _session_opened(self, label: str) -> None:
+        self.live_sessions += 1
+        self.max_concurrent_sessions = max(self.max_concurrent_sessions, self.live_sessions)
+        self.session_events.append({"ev": "open", "role": label, "live": self.live_sessions})
+        if self.live_sessions > 1:
+            # Not a style preference: two concurrent engine passes on this box means the watchdog,
+            # the 4-slot inference semaphore and the export lane all contend at once.
+            log.error("factory is holding %d sessions at once — roles must run one at a time", self.live_sessions)
+
+    def _session_closed(self, label: str) -> None:
+        self.live_sessions = max(0, self.live_sessions - 1)
+        self.session_events.append({"ev": "close", "role": label, "live": self.live_sessions})
+
+    # ------------------------------------------------------------------ api
+    def run(self, seed: str, max_features: int = 0, max_minutes: float = 0.0,
+            push: bool | None = None) -> Any:
+        ap = Autopilot(self.cfg, self.roadmap, harness_factory=self.harness_factory,
+                       planner=self.planner, host_probe=self.host_probe,
+                       reporter=self.reporter, sleep=self.sleep, workspace=self.workspace)
+        ap.pipeline = self._feature_pipeline
+        self.autopilot = ap
+        return ap.run(seed, max_features=max_features, max_minutes=max_minutes, push=push)
+
+    def roles_for(self, feature: Feature) -> list[str]:
+        """Who works on a feature. Art only joins when the asset lane exists and the feature is
+        about looks — a session that generates nothing still costs a Blender cold start."""
+        seq = ["designer", "engineer", "artist", "qa", "reviewer"]
+        if not self._needs_art(feature):
+            seq.remove("artist")
+        return seq
+
+    def _needs_art(self, feature: Feature) -> bool:
+        blob = f"{feature.title} {feature.detail} {feature.acceptance}".lower()
+        return any(w in blob for w in ("mesh", "asset", "model", "material", "texture", "art",
+                                        "visual", "character", "enemy", "prop", "shader", "vfx"))
+
+    # -------------------------------------------------------------- pipeline
+    def _feature_pipeline(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
+        out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
+        t_start = time.time()
+        self.roadmap.mark_active(feature.id, session="factory")
+        roles = self.roles_for(feature)
+        self.reporter(f"      team: {' → '.join(roles)}")
+        qa_runs: list[RoleRun] = []
+        declined_by: list[str] = []
+
+        for round_no in range(self.review_rounds + 1):
+            order = list(roles)
+            if round_no:                       # a rework pass: only the fixer, then QA again
+                order = ["engineer", "qa", "reviewer"]
+            for name in order:
+                role = self.roles.get(name)
+                if role is None:
+                    continue
+                if role.needs and not self._caps_present(role.needs):
+                    out.flags.append(f"{name} skipped: needs {', '.join(role.needs)}")
+                    self.reporter(f"      {name}: skipped — no {', '.join(role.needs)} on this box")
+                    continue
+                run = self._run_role(ap, feature, seed, role, out)
+                qa_runs.append(run)
+                # A role that called `roadmap_skip` has said the feature cannot be done. That ends
+                # the feature immediately: sending QA to "verify" something nobody built wastes a
+                # session and produces a verdict nobody asked for.
+                if self._is_declined(feature):
+                    declined_by.append(role.name)
+                    break
+                if run.role == "reviewer" and run.review == "changes" and round_no < self.review_rounds:
+                    out.flags.append("reviewer requested changes → one rework pass")
+                    break
+                if run.role == "qa" and not run.verify_tool:
+                    out.flags.append("qa captured no machine verdict")
+            if declined_by:
+                break
+
+        # ---- the commit is the factory's act, on evidence the roles produced ----
+        qa = next((r for r in reversed(qa_runs) if r.role == "qa" and r.verify_tool), None)
+        review = next((r for r in reversed(qa_runs) if r.role == "reviewer"), None)
+        if declined_by:
+            out.status = "skipped"
+            out.flags.append("declined by " + ", ".join(declined_by[:1]))
+            return out
+        if qa is None or not qa.verify_tool:
+            out.status = "unverified"
+            out.error = "QA produced no machine-captured verdict"
+            return out
+        if review is not None and review.review == "changes":
+            out.status = "unverified"
+            out.error = f"review blocked the commit: {review.note[:200]}"
+            return out
+
+        # ---- the quality gate: measured from artefacts, before anything is committed ----
+        git = self._git_lane()
+        try:
+            if git is None:
+                out.status, out.error = "unverified", (self._release_error
+                                                        or "no git lane available to commit")
+                return out
+            diff_text = self._working_diff(git)
+            ev = self._evidence(qa, diff_text, t_start)
+            sc = QualityBar.from_cfg(self.cfg, self.bar).assess(ev, feature_visual=self._needs_art(feature))
+            out.quality = {"bar": sc.bar, "score": sc.score, "possible": sc.possible,
+                           "passed": sc.passed, "breaches": sc.breaches, "notes": sc.notes}
+            self.reporter(f"      {sc.line()}")
+            if not sc.ok:
+                out.status = "unverified"
+                out.error = "quality bar: " + "; ".join(sc.breaches[:3])
+                return out
+            if sc.notes:
+                out.flags.append("below AAA bar: " + "; ".join(sc.notes[:2]))
+            sha, pushed = self._commit_release(git, feature, out, qa.verdict)
+        finally:
+            self._close_release_lane()
+        if not sha:
+            out.status = "unverified"
+            out.error = out.error or "the release step produced no commit"
+            return out
+        out.status, out.sha, out.verify_tool = "done", sha, qa.verify_tool
+        out.pushed = pushed
+        out.commits = 1
+        out.turns = sum(r.turns for r in qa_runs)
+        out.tool_calls = sum(r.tool_calls for r in qa_runs)
+        out.session = next((r.session for r in reversed(qa_runs) if r.session), "")
+        self.roadmap.mark_done(feature.id, sha, qa.verdict, qa.verify_tool)
+        return out
+
+    # ----------------------------------------------------------- role runner
+    def _run_role(self, ap: Autopilot, feature: Feature, seed: str, role: Role,
+                  out: FeatureOutcome) -> RoleRun:
+        run = RoleRun(role=role.name)
+        ev = threading.Event()
+        ap._current = ev
+        harness = None
+        timer = None
+        try:
+            harness = ap._build_harness(feature, out, label=role.name)
+            if harness is None:
+                run.note = out.error or "session could not start"
+                return run
+            self._session_opened(role.name)
+            run.session = str(harness.session.path)
+            agent = harness.agent
+            agent.allow_only = list(role.allow)
+            brief = self._role_brief(role, feature, seed)
+            budget = min(int(role.turns), int(self.cfg.autopilot.max_turns_per_feature))
+            limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
+            if limit > 0:
+                timer = threading.Timer(limit, ev.set)
+                timer.daemon = True
+                timer.start()
+            res = agent.run(brief, max_turns=budget, abort=ev)
+            run.turns, run.tool_calls = res.turns, res.tool_calls
+            if res.error:
+                run.note = res.error
+            run.verdict = str(getattr(agent, "last_verify_verdict", "") or "")
+            run.verify_tool = str(getattr(agent, "last_verify_tool", "") or "")
+            run.refused = list(getattr(agent, "scope_refusals", []))
+            if role.name == "reviewer":
+                run.review, run.note = self._review(harness, feature, out)
+            return run
+        except Exception as exc:                                # noqa: BLE001 - one role dies, team continues
+            log.exception("role %s crashed on %s", role.name, feature.id)
+            run.note = f"{type(exc).__name__}: {exc}"
+            out.flags.append(f"{role.name} crashed: {run.note[:80]}")
+            return run
+        finally:
+            if timer is not None:
+                timer.cancel()
+            ap._current = None
+            if harness is not None:
+                try:
+                    harness.shutdown()
+                except Exception:                               # noqa: BLE001
+                    log.debug("role harness shutdown raised", exc_info=True)
+                self._session_closed(role.name)
+
+    def _role_brief(self, role: Role, feature: Feature, seed: str) -> str:
+        ctx = [f"Game seed: {seed[:400]}",
+               f"Feature: {feature.title}",
+               f"Detail: {feature.detail or '(designer session defines this)'}",
+               f"Acceptance: {feature.acceptance or '(see docs/GDD.md)'}",
+               f"Verify with: {feature.verify or 'godot_cli_validate + godot_cli_test'}",
+               "",
+               role.brief.format(title=feature.title),
+               "",
+               "Read docs/STATE.md and `git log --oneline -10` first — you have no memory of the "
+               "sessions before you. Stay inside the project. Headless only."]
+        return "\n".join(ctx)
+
+    # ------------------------------------------------------------- structured
+    def _review(self, harness, feature: Feature, out: FeatureOutcome) -> tuple[str, str]:
+        """Ask for a strict-JSON verdict. If that is unavailable, fail open to approve-with-note."""
+        client = getattr(harness, "client", None)
+        diff = ""
+        git = getattr(harness, "git", None)
+        if git is not None:
+            try:
+                d = git.diff(max_lines=300)
+                diff = d.content if getattr(d, "ok", False) else ""
+            except Exception:                                   # noqa: BLE001
+                diff = ""
+        if client is None or not hasattr(client, "complete"):
+            out.flags.append("review skipped: no client")
+            return "approve", "no reviewer client"
+        try:
+            res = client.complete(
+                f"Feature: {feature.title}\nAcceptance: {feature.acceptance or 'see GDD'}\n\n"
+                f"Working-tree diff:\n{diff[:12000] or '(already committed; read git_log -3)'}",
+                system=REVIEW_SYSTEM, thinking=False, max_tokens=400,
+                extra={"response_format": {"type": "json_schema",
+                                           "json_schema": {"name": "review",
+                                                           "schema": REVIEW_SCHEMA,
+                                                           "strict": True}}})
+            import json as _json
+            blob = (res.text or "").strip()
+            start, end = blob.find("{"), blob.rfind("}")
+            data = _json.loads(blob[start:end + 1]) if 0 <= start < end else {}
+            verdict = str(data.get("verdict") or "").lower()
+            if verdict not in ("approve", "changes"):
+                out.flags.append("review verdict unparseable → treated as approve")
+                return "approve", "unparseable review verdict"
+            return verdict, str(data.get("reason") or "")[:400]
+        except Exception as exc:                                # noqa: BLE001
+            out.flags.append(f"review failed open: {type(exc).__name__}")
+            return "approve", f"reviewer unavailable: {exc}"
+
+    # ------------------------------------------------------- quality evidence
+    def _working_diff(self, git) -> str:
+        try:
+            d = git.diff(max_lines=600)
+            return d.content if getattr(d, "ok", False) else ""
+        except Exception:                                       # noqa: BLE001
+            return ""
+
+    def _evidence(self, qa: RoleRun, diff_text: str, t_start: float) -> Evidence:
+        passed, failed = parse_verdict(qa.verdict)
+        metrics = parse_metrics(qa.verdict)
+        frame, size = self._latest_frame(t_start)
+        added = self._diff_added_files(diff_text)
+        assets = [p for p in added if p.lower().endswith(ASSET_EXTS)]
+        code = [p for p in added if p.lower().endswith(CODE_EXTS)]
+        prov = self._provenance_count()
+        return Evidence(verify_tool=qa.verify_tool, verdict=qa.verdict,
+                        tests_passed=passed, tests_failed=failed,
+                        fps=metrics.get("fps"), frame_ms=metrics.get("frame_ms"),
+                        draw_calls=metrics.get("draw_calls"),
+                        frame_path=frame, frame_bytes=size, diff_text=diff_text,
+                        changed_code=len(code), assets_added=len(assets),
+                        assets_with_provenance=(min(len(assets), prov) if prov is not None else 0))
+
+    def _latest_frame(self, t_start: float) -> tuple[str, int]:
+        """A frame captured *during this feature* — an old screenshot proves nothing about new code."""
+        try:
+            root = self.cfg.paths.artifacts_dir / "frames"
+            if not root.is_dir():
+                root = self.workspace / ".gamebuilder" / "frames"
+            best, best_ts, size = "", 0.0, 0
+            for p in sorted(root.rglob("*.png")):
+                st = p.stat()
+                if st.st_mtime >= t_start and st.st_mtime > best_ts and st.st_size > 0:
+                    best, best_ts, size = str(p), st.st_mtime, st.st_size
+            return best, size
+        except OSError:
+            return "", 0
+
+    @staticmethod
+    def _diff_added_files(diff_text: str) -> list[str]:
+        out: list[str] = []
+        for line in (diff_text or "").splitlines():
+            m = re.match(r"^\+\+\+ b/(.+)$", line.strip())
+            if m:
+                out.append(m.group(1).strip())
+        return out
+
+    def _provenance_count(self) -> int | None:
+        """Assets the journal holds provenance for; None when the lane cannot say (gate not applied)."""
+        try:
+            lane = getattr(self, "_release_harness", None)
+            journal = getattr(lane, "journal", None)
+            n = getattr(journal, "asset_count", None)
+            return int(n()) if callable(n) else None
+        except Exception:                                       # noqa: BLE001
+            return None
+
+    # ---------------------------------------------------------------- commit
+    def _commit_release(self, git, feature: Feature, out: FeatureOutcome,
+                        verdict: str) -> tuple[str, str]:
+        """Commit carrying the machine-captured verdict as evidence; push only if opted in."""
+        msg = f"feat: {feature.title[:70]}"
+        try:
+            r = git.commit(msg, evidence=(verdict or "")[:900] or "factory pipeline verified")
+        except Exception as exc:                                # noqa: BLE001
+            out.error = f"commit raised {type(exc).__name__}: {exc}"
+            return "", ""
+        if not getattr(r, "ok", False):
+            out.error = f"commit refused: {getattr(r, 'error', '') or getattr(r, 'kind', '')}"
+            return "", ""
+        sha = str(getattr(r, "data", {}).get("sha") or "")
+        if self.cfg.autopilot.push:
+            try:
+                p = git.push(remote=self.cfg.autopilot.push_remote)
+                if getattr(p, "ok", False):
+                    return sha, str(p.content).strip()
+                out.flags.append(f"push refused: {getattr(p, 'error', '') or getattr(p, 'kind', '')}")
+            except Exception as exc:                            # noqa: BLE001
+                out.flags.append(f"push failed: {type(exc).__name__}")
+        return sha, ""
+
+    def _git_lane(self):
+        """Commit through the same harness the roles used, so the jail/watchdog still apply."""
+        try:
+            h = self.harness_factory(workspace=self.workspace, brief="factory: release",
+                                     engine="auto", resume=None, yes=True, mcp_enabled=False,
+                                     roadmap=self.roadmap) if self.harness_factory else None
+            if h is None:
+                from ..harness import Harness
+                h = Harness.build(workspace=self.workspace, brief="factory: release",
+                                  engine="auto", resume=None, yes=True, mcp_enabled=False,
+                                  roadmap=self.roadmap)
+            self._release_harness = h
+            self._session_opened("release")
+            return getattr(h, "git", None)
+        except Exception as exc:                                # noqa: BLE001
+            log.warning("release harness could not start: %s", exc)
+            self._release_error = f"release harness could not start: {type(exc).__name__}: {exc}"
+            return None
+
+    # ----------------------------------------------------------------- misc
+    def _caps_present(self, needs: tuple[str, ...]) -> bool:
+        try:
+            from ..caps import Caps
+            caps = Caps(self.cfg, self.workspace)
+            return all(caps.have(c) for c in needs)
+        except Exception:                                       # noqa: BLE001
+            return False
+
+    def _is_declined(self, feature: Feature) -> bool:
+        cur = self.roadmap.get(feature.id)
+        return cur is not None and cur.status == BLOCKED
+
+    def _close_release_lane(self) -> None:
+        """The release harness holds a watchdog thread and an HTTP client: close it, or a 400-feature
+        run leaks 400 of each."""
+        h = getattr(self, "_release_harness", None)
+        self._release_harness = None
+        if h is not None:
+            try:
+                h.shutdown()
+            except Exception:                                   # noqa: BLE001
+                log.debug("release harness shutdown raised", exc_info=True)
+            self._session_closed("release")

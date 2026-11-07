@@ -159,6 +159,53 @@ class GodotConfig:
 
 
 @dataclass
+class QualityConfig:
+    """The bar a feature must clear before the factory commits it (see core/quality.py).
+
+    `bar` is what is *measured and reported*: slice = honesty gates only, aaa = also fps/frame-time/
+    draw-call/frame gates. `blocking` is what can *stop a commit*; leaving it on `slice` means the
+    AAA gates are scored and printed but do not deadlock feature 1, which is the honest way to hold
+    a quality target you intend to climb toward.
+    """
+
+    bar: str = "slice"                     # slice | aaa
+    blocking: str = "slice"                # which gates may refuse a commit: slice | aaa
+
+
+@dataclass
+class AutopilotConfig:
+    """The unattended outer loop: one feature per disposable agent session, forever.
+
+    Every number here exists because an infinite loop needs *stopping* conditions more carefully
+    than starting ones. A run is bounded by features, wall-clock, per-feature turns, consecutive
+    failures and a stop file; the default is unbounded features but never unbounded failures.
+    """
+
+    max_turns_per_feature: int = 45         # agent turns handed to one disposable session
+    minutes_per_feature: float = 35.0       # wall-clock ceiling per feature (engine passes are slow here)
+    max_feature_attempts: int = 3           # then the feature is retired as `failed`
+    halt_after_failures: int = 3            # consecutive features with no verified commit -> stop
+    idle_sleep_s: float = 2.0               # breathing room between sessions (watchdog, disk, git)
+    # When the queue drains the factory does not exit: a producer pass re-plans and the team keeps
+    # working. These two numbers make that safe to leave running unattended — how long to sit
+    # between replans, and how many empty replans in a row before it admits it has nothing left
+    # (0 = never, i.e. truly endless, which is `gamebuilder factory`'s default mode).
+    idle_replan_s: float = 240.0
+    max_idle_cycles: int = 0
+    # Failure pressure relief: back off and try the next feature instead of halting on the first
+    # bad streak; halt only when the *same* failure keeps returning. Repeating one fingerprint is a
+    # broken box, not a hard feature, and spinning on it is how a GPU gets burned all night.
+    failure_backoff_base_s: float = 5.0
+    failure_backoff_cap_s: float = 300.0
+    stop_file: str = ".gamebuilder/AUTOSTOP"
+    min_available_gib: float = 9.0          # refuse to start another feature below this
+    max_psi_some_avg10: float = 40.0        # /proc/pressure/memory: a leading indicator MemAvailable is not
+    push: bool = False                      # publish each verified feature commit (see safety.allow_push)
+    push_remote: str = "origin"
+    plan_from_transcript: bool = True       # let each session extend the backlog before it dies
+
+
+@dataclass
 class SafetyConfig:
     """Static guard rails; see gamebuilder.safety."""
 
@@ -181,6 +228,12 @@ class SafetyConfig:
     # `Guard.needs_approval`, and there is deliberately no knob for RISK. Set
     # safety.auto_approve=false (or GB_AUTO_APPROVE=0, or `/auto off`) to bring the modals back.
     auto_approve: bool = True
+    # Publishing is opt-in (M-GITPOLICY). Off by default: `push` is a human decision, so the agent has
+    # no push tool at all and the guard refuses `git push` outright. When it is on, exactly one audited
+    # door opens — the harness pushing a *verified* commit — and force/tag/mirror push stays refused.
+    # The shell lane keeps the `git push` deny rule either way, so enabling this never gives the model
+    # a side door to egress.
+    allow_push: bool = False
     # Files that must not be written even inside the jail.
     deny_write_globs: list[str] = field(default_factory=lambda: [
         ".git/**", "**/*.dll", "**/*.so", "**/*.exe", "**/.env", "**/.env.*",
@@ -218,6 +271,8 @@ class AppConfig:
     unity: UnityConfig = field(default_factory=UnityConfig)
     godot: GodotConfig = field(default_factory=GodotConfig)
     blender: BlenderConfig = field(default_factory=BlenderConfig)
+    autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
+    quality: QualityConfig = field(default_factory=QualityConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     verbose: bool = False
@@ -243,16 +298,21 @@ class AppConfig:
 _SECTIONS = {
     "llm": LLMConfig, "ctx": ContextConfig, "host": HostSafetyConfig,
     "unity": UnityConfig, "godot": GodotConfig, "blender": BlenderConfig,
+    "autopilot": AutopilotConfig,
+    "quality": QualityConfig,
     "safety": SafetyConfig, "paths": PathsConfig,
 }
 
 _BOOLS = {"allow_shell", "block_force_push", "block_hard_reset", "block_clean",
           "require_approval_for_heavy", "require_approval_for_risk", "auto_approve",
-          "enable_thinking", "verbose", "trace_llm"}
+          "allow_push", "enable_thinking", "verbose", "trace_llm",
+          "push", "plan_from_transcript"}
 _INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retries",
          "keep_recent_tokens", "reserve_tokens", "summary_max_tokens",
          "max_tool_result_chars", "max_file_read_chars", "top_k", "seed",
-         "samples", "compile_timeout_s", "test_timeout_s"}
+         "samples", "compile_timeout_s", "test_timeout_s",
+         "max_turns_per_feature", "max_feature_attempts", "halt_after_failures",
+         "max_idle_cycles"}
 _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "critical_gib", "emergency_gib", "poll_interval_s", "blender_as_cap_gib",
            "unity_as_cap_gib", "unity_data_cap_gib", "shell_as_cap_gib",
@@ -261,7 +321,9 @@ _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "compile_dedupe_window_s", "timeout_s", "temperature", "top_p",
            "presence_penalty", "frequency_penalty", "validate_timeout_s",
            "import_timeout_s", "test_timeout_s", "smoke_timeout_s", "export_timeout_s",
-           "min_fps"}
+           "min_fps", "minutes_per_feature", "idle_sleep_s", "idle_replan_s",
+           "failure_backoff_base_s", "failure_backoff_cap_s", "min_available_gib",
+           "max_psi_some_avg10"}
 
 
 def _default_state_dir() -> Path:
@@ -359,6 +421,14 @@ def _apply_env(cfg: AppConfig) -> None:
         "COMPACTION_RATIO": ("ctx", "trigger_ratio"),
         "ALLOW_SHELL": ("safety", "allow_shell"),
         "AUTO_APPROVE": ("safety", "auto_approve"),
+        "ALLOW_PUSH": ("safety", "allow_push"),
+        "AUTOPILOT_PUSH": ("autopilot", "push"),
+        "AUTOPILOT_TURNS": ("autopilot", "max_turns_per_feature"),
+        "AUTOPILOT_MINUTES": ("autopilot", "minutes_per_feature"),
+        "AUTOPILOT_IDLE_S": ("autopilot", "idle_replan_s"),
+        "QUALITY_BAR": ("quality", "bar"),
+        "QUALITY_BLOCKING": ("quality", "blocking"),
+        "AUTOPILOT_FOREVER": ("autopilot", "max_idle_cycles"),
     }
     for name, (sec, key) in aliases.items():
         raw = _env(name)

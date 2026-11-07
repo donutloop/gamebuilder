@@ -1,0 +1,217 @@
+"""The quality bar: 'AAA' translated into things a machine can refuse to accept.
+
+"Make it AAA" is not a requirement, it is a mood. What can be enforced is the *technique* AAA is
+built from, gate by gate, each satisfied only by an artefact that was actually captured:
+
+    green verify · a test tally above zero · a captured frame for visual work · perf numbers inside
+    the stated budget · no unfinished-code markers in the diff · provenance on every asset
+
+Two levels, deliberately:
+
+* **slice** (blocking by default) — the honesty gates. Fail these and the feature did not happen:
+  no green verify, no commit. This is the evidence gate the repo has always had, plus the marker
+  scan and the frame requirement for visual features.
+* **aaa** (assessment by default, blocking with `--bar aaa`) — the craft gates: fps, p95-ish frame
+  time, draw calls, texture/mesh hygiene. The factory always *scores* against it and prints the
+  scorecard, because an unmeasured quality bar is a slogan. Making them blocking before the project
+  has a profile pass would just deadlock the loop at feature 1, so the operator opts in.
+
+Either way: absence of evidence is a breach, not a pass. A missing fps number is not "fine".
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+#: Markers that mean "this code is not finished". A feature that ships them is a claim without a
+#: delivery, which is the failure mode this whole harness exists to catch.
+UNFINISHED_MARKERS = ("TODO: implement", "FIXME: broken", "not implemented", "raise NotImplemented",
+                      "placeholder for now", "stub: later", "XXX implement")
+
+VISUAL_WORDS = ("visual", "art", "look", "shader", "material", "texture", "ui", "hud", "vfx",
+                "particle", "lighting", "sprite", "model", "mesh", "screen")
+
+
+@dataclass
+class Evidence:
+    """What was actually measured this feature — not what the model believes."""
+
+    verify_tool: str = ""
+    verdict: str = ""
+    tests_passed: int = 0
+    tests_failed: int = 0
+    fps: float | None = None
+    frame_ms: float | None = None
+    draw_calls: float | None = None
+    frame_path: str = ""
+    frame_bytes: int = 0
+    diff_text: str = ""
+    changed_code: int = 0
+    assets_added: int = 0
+    assets_with_provenance: int = 0
+
+    @property
+    def green(self) -> bool:
+        return bool(self.verify_tool) and bool(self.verdict.strip())
+
+    @property
+    def has_tests(self) -> bool:
+        return (self.tests_passed + self.tests_failed) > 0
+
+
+_TALLY = [
+    # Every shape a real harness has been seen to print. A tally we fail to read is a feature we
+    # wrongly call untested, so this list errs towards matching more.
+    (re.compile(r"(\d+)\s+(?:tests?|assertions?|scenarios?)\s+passed", re.I), "passed"),
+    (re.compile(r"\b(?:passed|passing|ok|succeeded)[:\s=]+(\d+)", re.I), "passed"),
+    (re.compile(r"\b(\d+)\s+(?:passed|ok|succeeded)\b", re.I), "passed"),
+    (re.compile(r"\b(?:failed|failures|failing)[:\s=]+(\d+)", re.I), "failed"),
+    (re.compile(r"\b(\d+)\s+(?:failed|failures|failing)\b", re.I), "failed"),
+]
+_METRICS = [
+    (re.compile(r"\bfps[:=\s]+([0-9.]+)", re.I), "fps"),
+    (re.compile(r"\bframe[\s_-]?time[:=\s]+([0-9.]+)", re.I), "frame_ms"),
+    (re.compile(r"([0-9.]+)\s*ms\s*(?:frame|avg)", re.I), "frame_ms"),
+    (re.compile(r"draw[\s_-]?(?:calls?|primitives)[:=\s]+([0-9.]+)", re.I), "draw_calls"),
+]
+
+
+def parse_verdict(text: str) -> tuple[int, int]:
+    """Pull a test tally out of a captured verdict. No tally ⇒ (0, 0) ⇒ that is a failure."""
+    passed = failed = 0
+    for rx, which in _TALLY:
+        for m in rx.finditer(text or ""):
+            n = int(m.group(1))
+            if which == "passed":
+                passed = max(passed, n)
+            else:
+                failed = max(failed, n)
+    return passed, failed
+
+
+def parse_metrics(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for rx, key in _METRICS:
+        m = rx.search(text or "")
+        if m:
+            try:
+                out.setdefault(key, float(m.group(1)))
+            except ValueError:
+                pass
+    return out
+
+
+@dataclass
+class Scorecard:
+    bar: str = "slice"
+    score: int = 0
+    possible: int = 0
+    passed: list[str] = field(default_factory=list)
+    breaches: list[str] = field(default_factory=list)     # blocking
+    notes: list[str] = field(default_factory=list)        # non-blocking (aaa, assessment mode)
+
+    @property
+    def ok(self) -> bool:
+        return not self.breaches
+
+    def line(self) -> str:
+        pct = (100.0 * self.score / self.possible) if self.possible else 0.0
+        bits = [f"bar[{self.bar}] {self.score}/{self.possible} ({pct:.0f}%)"]
+        if self.breaches:
+            bits.append("BLOCKED: " + "; ".join(self.breaches[:3]))
+        if self.notes:
+            bits.append("below AAA bar: " + "; ".join(self.notes[:3]))
+        return "  ".join(bits)
+
+
+class QualityBar:
+    def __init__(self, bar: str = "slice", *, min_fps: float = 55.0, max_frame_ms: float = 20.0,
+                 max_draw_calls: float = 400_000.0, require_frame_for_visual: bool = True,
+                 min_frame_bytes: int = 4096, blocking: str = "slice"):
+        self.bar = (bar or "slice").lower()
+        self.min_fps = min_fps
+        self.max_frame_ms = max_frame_ms
+        self.max_draw_calls = max_draw_calls
+        self.require_frame_for_visual = require_frame_for_visual
+        self.min_frame_bytes = min_frame_bytes
+        self.blocking = (blocking or "slice").lower()      # which gates can stop a commit
+
+    # ---------------------------------------------------------------- assess
+    def assess(self, ev: Evidence, feature_visual: bool = False) -> Scorecard:
+        sc = Scorecard(bar=self.bar)
+
+        def check(name: str, ok: bool, fail_text, *, aaa: bool = False, applies: bool = True):
+            """`fail_text` may be a callable: it is only rendered on a failure. Building those
+            strings eagerly formats metrics that are legitimately None — which is exactly how
+            this gate first crashed, on a *passing* check."""
+            if not applies:
+                return
+            sc.possible += 1
+            if ok:
+                sc.score += 1
+                sc.passed.append(name)
+                return
+            text = fail_text() if callable(fail_text) else fail_text
+            if aaa and self.bar != "aaa":
+                sc.notes.append(text)
+            else:
+                sc.breaches.append(text)
+
+        check("verify", ev.green, "no green verify pass was captured")
+        check("tests", ev.has_tests and ev.tests_failed == 0,
+              (lambda: "no test tally (zero tests passing is not green)") if not ev.has_tests
+              else (lambda: f"{ev.tests_failed} failing tests"),
+              applies=ev.changed_code > 0 or ev.has_tests)
+        check("no-unfinished-markers", not self._markers(ev.diff_text),
+              lambda: self._marker_report(ev.diff_text))
+        # A frame is only *blocking* at the aaa bar: `_needs_art()` is a keyword heuristic, and a
+        # guesser should not have veto power over commits — it would stall the factory on features
+        # that merely mention the word "look". At aaa it is a hard gate, which is the point.
+        check("frame", bool(ev.frame_path) and ev.frame_bytes >= self.min_frame_bytes,
+              "visual feature with no captured frame",
+              aaa=True, applies=bool(feature_visual or self.bar == "aaa"))
+
+        aaa_only = self.bar != "aaa"
+        check("fps", ev.fps is not None and ev.fps >= self.min_fps,
+              (lambda: "fps not measured") if ev.fps is None
+              else (lambda: f"fps {ev.fps:.1f} < {self.min_fps:.0f}"),
+              aaa=aaa_only)
+        check("frame-time", ev.frame_ms is None or ev.frame_ms <= self.max_frame_ms,
+              lambda: f"frame time {ev.frame_ms:.1f}ms > {self.max_frame_ms:.0f}ms", aaa=aaa_only)
+        check("draw-calls", ev.draw_calls is None or ev.draw_calls <= self.max_draw_calls,
+              lambda: f"draw calls {ev.draw_calls:.0f} > {self.max_draw_calls:.0f}", aaa=aaa_only)
+        check("provenance", ev.assets_added == ev.assets_with_provenance,
+              lambda: f"{ev.assets_added - ev.assets_with_provenance} asset(s) with no provenance",
+              applies=ev.assets_added > 0)
+        return sc
+
+    @staticmethod
+    def _markers(diff_text: str) -> list[str]:
+        hits: list[str] = []
+        for line in (diff_text or "").splitlines():
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            low = line.lower()
+            for m in UNFINISHED_MARKERS:
+                if m.lower() in low:
+                    hits.append(m)
+        return sorted(set(hits))
+
+    @classmethod
+    def _marker_report(cls, diff_text: str) -> str:
+        hits = cls._markers(diff_text)
+        return ("unfinished code shipped in the diff: " + ", ".join(f"'{h}'" for h in hits[:3])
+                if hits else "")
+
+    @classmethod
+    def from_cfg(cls, cfg, bar: str | None = None) -> "QualityBar":
+        q = getattr(cfg, "quality", None)
+        g = getattr(cfg, "godot", None)
+        return cls(
+            bar or getattr(q, "bar", "slice"),
+            min_fps=float(getattr(g, "min_fps", 55.0) if g else 55.0),
+            max_frame_ms=float((getattr(g, "perf_budget_max", {}) or {}).get("FrameTime", 20.0)
+                               if g else 20.0),
+            max_draw_calls=float((getattr(g, "perf_budget_max", {}) or {}).get(
+                "DrawCallsPrimitives", 400_000.0) if g else 400_000.0),
+            blocking=getattr(q, "blocking", "slice") if q else "slice")

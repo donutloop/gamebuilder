@@ -1,0 +1,583 @@
+"""The factory: a scoped team, one feature, disposable sessions.
+
+A team is only worth having over one agent if the scope is real, so these tests aim at the
+boundaries rather than the demo:
+
+* QA must be *physically unable* to edit the code it is judging — a refusal, not a scolded prompt;
+* the commit is issued by the factory using **QA's machine-captured verdict** as evidence, never
+  the engineer's summary of its own work;
+* a reviewer saying `changes` must actually stop the commit;
+* the artist must be *absent*, not simulated, when there is no Blender on the box;
+* one role dying must not take the feature — or the loop — down with it.
+
+All sessions are fakes; what is under test is the supervisor's discipline, and it is the same code
+`gamebuilder factory` runs on the node.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from gamebuilder.config import load_config                                    # noqa: E402
+from gamebuilder.core import factory as F                                     # noqa: E402
+from gamebuilder.core.agent import Agent, TurnResult                          # noqa: E402
+from gamebuilder.core.quality import Evidence, QualityBar, parse_metrics, parse_verdict  # noqa: E402
+from gamebuilder.core.roadmap import BLOCKED, DONE, Roadmap                   # noqa: E402
+from gamebuilder.core.session import Session                                  # noqa: E402
+from gamebuilder.safety.guard import Guard, Tier                              # noqa: E402
+from gamebuilder.tools.base import ToolRegistry, ToolResult, ToolSpec         # noqa: E402
+
+
+# ---------------------------------------------------------------- fake team --
+class RoleAgent:
+    def __init__(self, session: Session, role_behaviour: dict, harness: "RoleHarness"):
+        self.session = session
+        self.behaviour = role_behaviour
+        self.harness = harness
+        self.allow_only = None
+        self.role_name = ""
+        self.scope_refusals: list[str] = []
+        self.last_verify_verdict = ""
+        self.last_verify_tool = ""
+        self.briefs: list[str] = []
+
+    def run(self, brief: str = "", max_turns: int = 60, abort: threading.Event | None = None,
+            steering=None) -> TurnResult:
+        role = self.harness.role
+        self.briefs.append(brief)
+        self.harness.factory_seen_roles.append(role)
+        spec = self.behaviour.get(role, {})
+        if spec.get("raise"):
+            raise RuntimeError(spec["raise"])
+        if spec.get("scope_try"):
+            # the model reaches outside its role; the Agent must be the thing that says no
+            res = self.harness.try_tool(spec["scope_try"])
+            if getattr(res, "kind", "") == "role-scope":
+                self.scope_refusals.append(spec["scope_try"])
+                return TurnResult(turns=2, tool_calls=1)
+        if spec.get("skip"):
+            from gamebuilder.tools.roadmap import RoadmapTools
+            RoadmapTools(self.harness.roadmap).skip(reason=spec["skip"])
+            return TurnResult(turns=2, tool_calls=2)
+        if spec.get("verify"):
+            self.last_verify_verdict = spec["verify"]
+            self.last_verify_tool = spec.get("verify_tool", "godot_cli_validate")
+        if spec.get("commit"):
+            self.session.add_milestone(f"feat: {role}", spec["commit"], "self-certified")
+        return TurnResult(turns=spec.get("turns", 3), tool_calls=spec.get("calls", 4),
+                          tokens_prompt=1200, tokens_completion=300, wall_s=2.0)
+
+
+class FakeGit:
+    def __init__(self, behaviour: dict):
+        self.behaviour = behaviour
+        self.commits: list[tuple[str, str]] = []
+        self.pushes: list[str] = []
+
+    def diff(self, staged=False, path="", max_lines=400):
+        return ToolResult(True, content=self.behaviour.get("diff", ""))
+
+    def commit(self, message, paths=None, evidence="", allow_empty=False):
+        self.commits.append((message, evidence))
+        if self.behaviour.get("commit_refuses"):
+            return ToolResult(False, error="refusing to commit without verification evidence",
+                              kind="no-evidence")
+        return ToolResult(True, content=f"committed {len(self.commits)}: {message}",
+                          data={"sha": f"sha{len(self.commits):06d}"})
+
+    def push(self, remote="origin", branch=""):
+        self.pushes.append(remote)
+        return ToolResult(True, content=f"pushed → {remote}/main")
+
+
+class ReviewClient:
+    """One reviewer per role session, but the verdict script advances across the whole feature —
+    a real reviewer does not forget round 1 when the rework arrives."""
+
+    def __init__(self, verdicts: list[str], shared: dict | None = None):
+        self.verdicts = list(verdicts)
+        self.shared = shared if shared is not None else {"calls": 0}
+        self.schemas: list[dict] = []
+
+    @property
+    def calls(self) -> int:
+        return self.shared["calls"]
+
+    def complete(self, prompt, system="", thinking=None, max_tokens=None, extra=None):
+        self.shared["calls"] += 1
+        self.schemas.append(extra or {})
+        idx = min(self.shared["calls"] - 1, len(self.verdicts) - 1) if self.verdicts else 0
+        verdict = self.verdicts[idx] if self.verdicts else "approve"
+
+        class R:
+            text = json.dumps({"verdict": verdict, "reason": "missing acceptance test"})
+        return R()
+
+
+_SESSION_SEQ = [0]
+
+
+class RoleHarness:
+    def __init__(self, workspace, brief="", roadmap=None, behaviour=None, verdicts=None,
+                 git=None, shared=None, **kwargs):
+        self.workspace = Path(workspace)
+        self.brief = brief
+        self.role = brief.split(":", 1)[-1].split(":")[0].strip() if ":" in brief else "?"
+        self.roadmap = roadmap
+        self.factory_seen_roles: list[str] = []
+        self.journal = type("J", (), {"write_state": lambda s, summary, meta=None: None,
+                                      "append": lambda s, k, t: Path("x")})()
+        self.git = git if git is not None else FakeGit({})
+        self.client = ReviewClient(verdicts or ["approve"], shared=shared)
+        self.shutdown_called = False
+        self.cfg = load_config(workspace=self.workspace)
+        self.sessions_dir = self.workspace / ".gamebuilder" / "sessions"
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        _SESSION_SEQ[0] += 1
+        self.session = Session(self.sessions_dir / f"role-{_SESSION_SEQ[0]:05d}.jsonl")
+        self.agent = RoleAgent(self.session, behaviour or {}, self)
+        self.registry = ToolRegistry()
+        for name in ("fs_write", "godot_cli_validate", "git_commit"):
+            self.registry.register(ToolSpec(name, f"stub {name}", {},
+                                            lambda **kw: ToolResult(True, content="ok"),
+                                            tier=Tier.WRITE))
+
+    def try_tool(self, name):
+        return self.registry.call(name, {})
+
+    def shutdown(self):
+        self.shutdown_called = True
+
+
+class TeamFactory:
+    """Builds one RoleHarness per role call and records the whole run."""
+
+    def __init__(self, behaviour=None, verdicts=None, git=None):
+        self.behaviour = behaviour or {}
+        self.verdicts = verdicts
+        self.git = git
+        self.built: list[RoleHarness] = []
+        self.shared = {"calls": 0}
+
+    def __call__(self, **kwargs):
+        h = RoleHarness(behaviour=self.behaviour, verdicts=self.verdicts, git=self.git,
+                        shared=self.shared, **kwargs)
+        self.built.append(h)
+        return h
+
+    @property
+    def roles(self) -> list[str]:
+        return [h.role for h in self.built]
+
+
+def make(tmp: Path, **kw):
+    cfg = load_config(workspace=tmp)
+    cfg.autopilot.idle_sleep_s = 0.0
+    cfg.autopilot.minutes_per_feature = 0.0
+    cfg.autopilot.max_turns_per_feature = 20
+    ledger = Roadmap(tmp / ".gamebuilder" / "roadmap.json", tmp / "docs" / "ROADMAP.md")
+    ledger.set_seed("neon snake")
+    gf = F.GameFactory(cfg, ledger, reporter=lambda m: None, sleep=lambda s: None, **kw)
+    return cfg, ledger, gf
+
+
+GOOD_QA = {"verify": "godot_cli_test: 12 passed, 0 failed", "verify_tool": "godot_cli_test"}
+
+
+class RoleScopeTests(unittest.TestCase):
+    """The boundary that makes a team a team: capabilities, not manners."""
+
+    def _agent(self, allow: list[str], role: str = "qa") -> Agent:
+        tmp = Path(tempfile.mkdtemp(prefix="gb-fac-scope-"))
+        cfg = load_config(workspace=tmp)
+        reg = ToolRegistry()
+        for n in ("godot_cli_validate", "fs_write", "fs_read", "git_commit", "blender_cli_generate"):
+            reg.register(ToolSpec(n, f"{n} stub", {}, lambda **kw: ToolResult(True, content="ok"),
+                                  tier=Tier.WRITE))
+        a = Agent(cfg, client=None, registry=reg, caps=None, jail=None, guard=Guard(),
+                  watchdog=None, journal=None, session=Session(tmp / "s.jsonl"),
+                  estimator=None, ctx=type("Ctx", (), {"record_tool_result": lambda *x, **k: None})(),
+                  breaker=None)
+        a.allow_only, a.role_name = allow, role
+        return a
+
+    def test_qa_asking_to_edit_code_is_refused_as_a_scope_decision(self):
+        a = self._agent(list(F.ROLES["qa"].allow))
+        res = a.execute_tool("fs_write", {"path": "scripts/player.gd", "content": "x"})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "role-scope")
+        self.assertIn("qa role", res.error)
+        self.assertIn("roadmap_skip", res.hint)          # the hint names the sanctioned route
+        self.assertEqual(a.scope_refusals, ["fs_write"])
+
+    def test_the_engineer_may_edit_but_may_not_commit(self):
+        a = self._agent(list(F.ROLES["engineer"].allow), "engineer")
+        self.assertTrue(a.execute_tool("fs_write", {"path": "a.gd", "content": "x"}).ok)
+        self.assertFalse(a.execute_tool("git_commit", {"message": "ship it"}).ok)
+
+    def test_the_model_is_never_shown_a_tool_its_role_cannot_use(self):
+        a = self._agent(list(F.ROLES["qa"].allow))
+        names = {s["function"]["name"] for s in a.registry.schemas(only=list(a.allow_only))}
+        self.assertNotIn("fs_write", names)
+        self.assertIn("godot_cli_validate", names)
+
+    def test_a_full_access_session_is_unaffected_by_the_mechanism(self):
+        a = self._agent([])
+        a.allow_only = None
+        self.assertTrue(a.execute_tool("fs_write", {"path": "a", "content": "b"}).ok)
+
+    def test_no_role_can_commit_or_push(self):
+        """Committing is the factory's act. If a role could do it, the evidence gate is decoration."""
+        for name, role in F.ROLES.items():
+            for forbidden in ("git_commit", "git_milestone", "git_push"):
+                self.assertNotIn(forbidden, role.allow, f"{name} may call {forbidden}")
+
+    def test_qa_cannot_generate_assets_and_the_artist_cannot_edit_tests(self):
+        qa = set(F.ROLES["qa"].allow)
+        artist = set(F.ROLES["artist"].allow)
+        self.assertNotIn("blender_cli_generate", qa)
+        self.assertNotIn("fs_edit", qa)
+        self.assertNotIn("fs_edit", artist)
+        self.assertNotIn("blender_cli_generate", set(F.ROLES["engineer"].allow))
+
+
+class FactoryPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-fac-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _feat(self, title="Player can jump", detail="", acceptance="", priority=10):
+        _, ledger, gf = make(self.tmp)
+        ledger.add(title, detail=detail, acceptance=acceptance, priority=priority)
+        return ledger, gf
+
+    def test_the_happy_path_commits_with_qas_verdict_not_the_engineers(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 1, [o.__dict__ for o in rep.outcomes])
+        self.assertEqual(git.commits[0][1], "godot_cli_test: 12 passed, 0 failed")
+        self.assertTrue(git.commits[0][0].startswith("feat: Player can jump"))
+        self.assertEqual(ledger.features[0].status, DONE)
+        self.assertEqual(ledger.features[0].sha, "sha000001")
+
+    def test_the_team_reports_in_order_and_every_session_is_disposed(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("s", max_features=1)
+        self.assertEqual(team.roles[:4], ["designer", "engineer", "qa", "reviewer"])
+        self.assertTrue(all(h.shutdown_called for h in team.built), "sessions are disposable")
+        self.assertEqual(len({h.session.path for h in team.built}), len(team.built),
+                         "one session per role, never a shared transcript")
+
+    def test_qa_without_a_machine_verdict_never_commits(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": {"turns": 2}}, git=git)       # QA talked, ran nothing
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.done, 0)
+        self.assertEqual(git.commits, [])
+        self.assertEqual(ledger.features[0].status, "planned")
+        self.assertIn("no machine-captured verdict", rep.outcomes[0].error)
+
+    def test_a_reviewer_saying_changes_stops_the_commit_and_buys_one_rework(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, verdicts=["changes", "changes"], git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(git.commits, [], "a blocked review must not commit")
+        self.assertEqual(team.roles.count("engineer"), 2, "one rework pass, no more")
+        self.assertEqual(team.roles.count("qa"), 2)
+        self.assertEqual(rep.outcomes[0].status, "unverified")
+        self.assertIn("review blocked the commit", rep.outcomes[0].error)
+
+    def test_a_reviewer_that_approves_after_the_rework_ships_the_feature(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, verdicts=["changes", "approve"])
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.done, 1)
+        self.assertTrue(any("reviewer requested changes" in x for x in rep.outcomes[0].flags))
+
+    def test_the_artist_is_absent_not_simulated_when_blender_is_missing(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        ledger, gf = self._feat(title="Add enemy meshes and materials")
+        gf.harness_factory = team
+        gf._caps_present = lambda needs: False                # no asset lane on this box
+        rep = gf.run("s", max_features=1, push=False)
+        self.assertNotIn("artist", team.roles)
+        self.assertTrue(any("skipped: needs blender" in x for x in rep.outcomes[0].flags),
+                        rep.outcomes[0].flags)
+
+    def test_the_artist_joins_when_the_lane_exists(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        ledger, gf = self._feat(title="Add enemy meshes and materials")
+        gf.harness_factory = team
+        gf._caps_present = lambda needs: True                # pretend the asset box is installed
+        rep = gf.run("s", max_features=1)
+        self.assertIn("artist", team.roles)
+        self.assertLess(team.roles.index("artist"), team.roles.index("qa"),
+                        "art is made before QA judges the feature")
+
+    def test_a_role_that_declines_ends_the_feature_instead_of_wasting_qa(self):
+        team = TeamFactory(behaviour={"engineer": {"skip": "needs NavMesh, not available"},
+                                      "qa": GOOD_QA})
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.outcomes[0].status, "skipped")
+        self.assertNotIn("qa", team.roles)
+        self.assertEqual(ledger.features[0].status, BLOCKED)
+
+    def test_a_crashing_role_does_not_take_the_feature_down_with_it(self):
+        team = TeamFactory(behaviour={"designer": {"raise": "context overflow"}, "qa": GOOD_QA})
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.done, 1, "the designer crashing is not a reason to lose the feature")
+        self.assertTrue(any("designer crashed" in x for x in rep.outcomes[0].flags))
+
+    def test_a_crashing_pipeline_is_an_outcome_not_an_exception(self):
+        ledger, gf = self._feat()
+
+        def explode(*a, **kw):
+            raise RuntimeError("pipeline caught fire")
+
+        gf._feature_pipeline = explode
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.outcomes[0].status, "error")
+        self.assertIn("caught fire", rep.outcomes[0].error)
+        self.assertEqual(ledger.features[0].status, "planned")
+
+    def test_the_commit_lane_is_refused_the_feature_is_not_shipped(self):
+        git = FakeGit({"commit_refuses": True})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.done, 0)
+        self.assertIn("commit refused", rep.outcomes[0].error)
+        self.assertEqual(ledger.features[0].status, "planned")
+
+    def test_the_release_session_is_closed_after_the_commit(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=FakeGit({}))
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("s", max_features=1)
+        self.assertTrue(team.built[-1].shutdown_called, "the release harness would otherwise leak a "
+                                                        "watchdog thread per feature")
+
+    def test_push_happens_only_when_the_operator_opted_in(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1, push=False)
+        self.assertEqual(git.pushes, [])
+        self.assertEqual(rep.outcomes[0].pushed, "")
+
+    def test_opted_in_push_publishes_the_verified_feature(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("s", max_features=1, push=True)
+        self.assertEqual(git.pushes, ["origin"])
+        self.assertIn("pushed", rep.outcomes[0].pushed)
+
+    def test_every_role_gets_a_brief_that_forbids_the_other_roles_work(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("s", max_features=1)
+        briefs = {h.role: h.agent.briefs[0] for h in team.built if h.agent.briefs}
+        self.assertIn("Do NOT commit", briefs["engineer"])
+        self.assertIn("do NOT edit it", briefs["qa"])
+        self.assertIn("you did not author", briefs["reviewer"])
+        self.assertIn("Player can jump", briefs["qa"])
+        self.assertIn("git log", briefs["designer"], "each role starts with amnesia and is told so")
+
+    def test_the_review_is_a_strict_json_schema_request(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, verdicts=["approve"])
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("s", max_features=1)
+        reviewer = next(h for h in team.built if h.role == "reviewer")
+        fmt = reviewer.client.schemas[0]["response_format"]
+        self.assertEqual(fmt["type"], "json_schema")
+        self.assertTrue(fmt["json_schema"]["strict"])
+        self.assertIn("verdict", fmt["json_schema"]["schema"]["properties"])
+
+    def test_roles_run_one_at_a_time_because_the_box_has_one_gpu(self):
+        """Sequential execution is a resource guarantee on a co-tenant GB10, not a style choice:
+        an engine pass and an inference stream already contend for the same memory and cores."""
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("s", max_features=2)
+        self.assertEqual(gf.max_concurrent_sessions, 1,
+                         f"peak concurrency {gf.max_concurrent_sessions}: roles must queue")
+        opens = [e for e in gf.session_events if e["ev"] == "open"]
+        closes = [e for e in gf.session_events if e["ev"] == "close"]
+        self.assertEqual(len(opens), len(closes), "every session opened must be closed")
+        self.assertTrue(all(o["live"] == 1 for o in opens))
+
+    def test_the_loop_survives_a_feature_that_never_verifies(self):
+        team = TeamFactory(behaviour={"qa": {"turns": 1}})
+        cfg, ledger, gf = make(self.tmp, harness_factory=team)
+        cfg.autopilot.halt_after_failures = 2
+        ledger.add("A", priority=10)
+        ledger.add("B", priority=20)
+        ledger.add("C", priority=30)
+        rep = gf.run("s")
+        self.assertEqual(len(rep.outcomes), 2, "the failure streak must halt the loop")
+        self.assertIn("no verified commit", rep.stop_reason)
+
+
+class QualityBarTests(unittest.TestCase):
+    """'AAA' only means something if a machine can refuse something."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-quality-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    GREEN = Evidence(verify_tool="godot_cli_test",
+                     verdict="godot_cli_test: 12 passed, 0 failed", tests_passed=12,
+                     tests_failed=0, changed_code=2,
+                     frame_path=".gamebuilder/frames/last.png", frame_bytes=118_000,
+                     diff_text="+++ b/scripts/player.gd\n+var score := 0")
+
+    def test_zero_tests_passing_is_not_green_at_any_bar(self):
+        empty = replace(self.GREEN, tests_passed=0, tests_failed=0,
+                        verdict="godot_cli_test: 0 passed, 0 failed")
+        for bar in ("slice", "aaa"):
+            sc = QualityBar(bar).assess(empty)
+            self.assertFalse(sc.ok)
+            self.assertTrue(any("zero tests" in b for b in sc.breaches), sc.breaches)
+
+    def test_a_missing_verify_pass_always_blocks(self):
+        sc = QualityBar("slice").assess(replace(self.GREEN, verify_tool="", verdict=""))
+        self.assertFalse(sc.ok)
+        self.assertIn("no green verify pass was captured", sc.breaches)
+
+    def test_the_slice_bar_scores_perf_without_blocking_on_it(self):
+        sc = QualityBar("slice").assess(self.GREEN)
+        self.assertTrue(sc.ok, sc.breaches)
+        self.assertTrue(any("fps not measured" in n for n in sc.notes), sc.notes)
+        self.assertLess(sc.score, sc.possible, "an unmeasured perf budget is not a pass")
+
+    def test_the_aaa_bar_refuses_unmeasured_perf(self):
+        sc = QualityBar("aaa").assess(self.GREEN)
+        self.assertFalse(sc.ok)
+        self.assertTrue(any("fps not measured" in b for b in sc.breaches), sc.breaches)
+
+    def test_measured_perf_inside_budget_clears_the_aaa_bar(self):
+        ev = replace(self.GREEN, fps=60.0, frame_ms=16.0, draw_calls=1200.0)
+        sc = QualityBar("aaa", min_fps=55.0, max_frame_ms=20.0).assess(ev)
+        self.assertTrue(sc.ok, sc.breaches)
+        self.assertEqual(sc.score, sc.possible)
+
+    def test_the_aaa_bar_wants_eyes_on_every_feature_not_only_visual_ones(self):
+        """An AAA build is judged by what it looks like running; shipping a feature nobody looked
+        at is the difference between a bar and a checkbox."""
+        no_frame = replace(self.GREEN, frame_path="", frame_bytes=0)
+        sc = QualityBar("aaa").assess(no_frame)
+        self.assertIn("visual feature with no captured frame", sc.breaches)
+        # slice: a visual feature is *told* it owes a frame, but a keyword guess cannot veto it
+        sc2 = QualityBar("slice").assess(no_frame, feature_visual=True)
+        self.assertTrue(sc2.ok, sc2.breaches)
+        self.assertIn("visual feature with no captured frame", sc2.notes)
+        # and a non-visual feature at slice is not asked for one at all
+        self.assertNotIn("frame", QualityBar("slice").assess(no_frame).passed)
+
+    def test_a_frame_rate_below_budget_fails_the_aaa_bar(self):
+        sc = QualityBar("aaa", min_fps=55.0).assess(replace(self.GREEN, fps=23.0))
+        self.assertFalse(sc.ok)
+        self.assertTrue(any("fps 23.0" in b for b in sc.breaches))
+
+    def test_unfinished_code_in_the_diff_blocks_at_both_bars(self):
+        dirty = replace(self.GREEN, diff_text="+++ b/scripts/enemy.gd\n+# TODO: implement damage")
+        for bar in ("slice", "aaa"):
+            sc = QualityBar(bar).assess(dirty)
+            self.assertFalse(sc.ok, bar)
+            self.assertTrue(any("TODO: implement" in b for b in sc.breaches), sc.breaches)
+
+    def test_a_visual_feature_needs_a_frame_once_the_bar_is_aaa(self):
+        no_frame = replace(self.GREEN, frame_path="", frame_bytes=0)
+        sc = QualityBar("aaa").assess(no_frame, feature_visual=True)
+        self.assertIn("visual feature with no captured frame", sc.breaches)
+        ok = replace(self.GREEN, frame_bytes=9000, fps=60.0, frame_ms=16.0, draw_calls=1000.0)
+        self.assertTrue(QualityBar("aaa").assess(ok, feature_visual=True).ok)
+
+    def test_assets_without_provenance_are_a_breach(self):
+        ev = replace(self.GREEN, assets_added=3, assets_with_provenance=1)
+        sc = QualityBar("slice").assess(ev)
+        self.assertFalse(sc.ok)
+        self.assertIn("2 asset(s) with no provenance", sc.breaches)
+
+    def test_tallies_and_metrics_are_read_out_of_the_captured_verdict(self):
+        self.assertEqual(parse_verdict("Ran 42 tests … 42 passed, 1 failed"), (42, 1))
+        self.assertEqual(parse_verdict("no tally here"), (0, 0))
+        m = parse_metrics("fps: 58.4  frame-time: 17.1ms  draw calls: 220000")
+        self.assertEqual(m["fps"], 58.4)
+        self.assertEqual(m["frame_ms"], 17.1)
+        self.assertEqual(m["draw_calls"], 220000.0)
+
+    def test_the_scorecard_line_is_a_single_machine_readable_row(self):
+        line = QualityBar("aaa").assess(self.GREEN).line()
+        self.assertIn("bar[aaa]", line)
+        self.assertEqual(line.count("\n"), 0)
+
+    def test_the_factory_refuses_to_commit_a_feature_with_unfinished_code(self):
+        git = FakeGit({"diff": "+++ b/scripts/boss.gd\n+# FIXME: broken collision"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        cfg, ledger, gf = make(self.tmp, harness_factory=team)
+        ledger.add("Boss fight")
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.done, 0)
+        self.assertIn("FIXME: broken", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+        self.assertEqual(ledger.features[0].status, "planned")
+
+    def test_the_factory_records_the_scorecard_even_when_it_passes(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        cfg, ledger, gf = make(self.tmp, harness_factory=team)
+        ledger.add("Scoring")
+        rep = gf.run("s", max_features=1)
+        q = rep.outcomes[0].quality
+        self.assertEqual(q["bar"], "slice")
+        self.assertGreaterEqual(q["score"], 3)
+        self.assertIn("verify", q["passed"])
+
+    def test_an_aaa_run_records_its_breaches_as_flags_not_silent_passes(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        cfg, ledger, gf = make(self.tmp, harness_factory=team, bar="aaa")
+        ledger.add("Menu flow")
+        rep = gf.run("s", max_features=1)
+        self.assertEqual(rep.done, 0, "aaa bar must refuse an unmeasured feature")
+        self.assertIn("quality bar", rep.outcomes[0].error)
+        self.assertEqual(rep.outcomes[0].quality["bar"], "aaa")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

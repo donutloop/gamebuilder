@@ -1,0 +1,967 @@
+"""The autopilot lane: one seed, one feature per disposable session, verified or it didn't happen.
+
+These tests drive the *supervisor*, so they are written around the failure modes that make an
+unattended loop dangerous rather than the happy path that makes a demo look good:
+
+* a session that says "done" without a machine verdict must not move the ledger;
+* a session that verifies but commits nothing must not move the ledger;
+* both halves are required — verdict **and** commit sha — so a fabricated claim cannot pass;
+* the loop must halt on repeated failure instead of rebuilding the same broken scene all night;
+* the box (memory floor, PSI) and the operator (stop file, budgets, Ctrl-C) outrank the loop;
+* publishing is opt-in, plain-push-only, and the agent never holds the trigger.
+
+Everything is injected — no endpoint, no engine, no GPU — and what is asserted is the same code
+`gamebuilder autopilot` runs.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from gamebuilder.config import load_config                                  # noqa: E402
+from gamebuilder.core.agent import TurnResult                                 # noqa: E402
+from gamebuilder.core.autopilot import Autopilot, FeatureOutcome              # noqa: E402
+from gamebuilder.core.planner import _extract_json, plan_features             # noqa: E402
+from gamebuilder.core.roadmap import ACTIVE, BLOCKED, DONE, FAILED, Roadmap   # noqa: E402
+from gamebuilder.core.session import Session                                  # noqa: E402
+from gamebuilder.safety.guard import Guard, Tier                              # noqa: E402
+from gamebuilder.safety.sandbox import WorkspaceJail                          # noqa: E402
+from gamebuilder.caps import Caps                                             # noqa: E402
+from gamebuilder.tools.git_manager import GitManager                          # noqa: E402
+from gamebuilder.tools.roadmap import RoadmapTools                            # noqa: E402
+from gamebuilder.tools.base import ToolError                                  # noqa: E402
+
+
+def make_cfg(tmp: Path):
+    cfg = load_config(workspace=tmp)
+    cfg.autopilot.idle_sleep_s = 0.0
+    cfg.autopilot.halt_after_failures = 3
+    cfg.autopilot.max_turns_per_feature = 12
+    return cfg
+
+
+def make_ledger(tmp: Path, max_attempts: int = 3) -> Roadmap:
+    return Roadmap(tmp / ".gamebuilder" / "roadmap.json",
+                   tmp / "docs" / "ROADMAP.md", max_attempts=max_attempts)
+
+
+class FakeAgent:
+    """Stands in for the model-driven loop. `behaviour` decides what the session leaves behind."""
+
+    def __init__(self, session: Session, behaviour: str = "commit", harness: "FakeHarness" = None):
+        self.session = session
+        self.behaviour = behaviour
+        self.harness = harness
+        self.last_verify_verdict = ""
+        self.last_verify_tool = ""
+        self.briefs: list[str] = []
+        self.abort_seen: list[bool] = []
+
+    def run(self, brief: str = "", max_turns: int = 60, abort: threading.Event | None = None,
+            steering=None) -> TurnResult:
+        self.briefs.append(brief)
+        self.abort_seen.append(bool(abort is not None))
+        b = self.behaviour
+        if b == "boom":
+            raise RuntimeError("scene crashed the session")
+        if b == "chatter":                        # talked a lot, verified nothing, committed nothing
+            return TurnResult(text="the feature is complete and looks great", turns=6,
+                              tool_calls=9, tokens_prompt=900, tokens_completion=200, wall_s=3.0)
+        if b == "verified_no_commit":
+            self.last_verify_verdict = "validate: 0 errors, 0 warnings"
+            self.last_verify_tool = "godot_cli_validate"
+            return TurnResult(turns=8, tool_calls=12, wall_s=4.0)
+        if b == "committed_no_verify":
+            self.session.add_milestone("feat: smuggled", "cafef00dbeef", "I tested it, trust me")
+            return TurnResult(turns=5, tool_calls=7, wall_s=2.0)
+        if b == "two_commits":
+            self.last_verify_verdict = "validate: green"
+            self.last_verify_tool = "godot_cli_validate"
+            self.session.add_milestone("feat: assigned one", "aaaa1111", "validate: green")
+            self.session.add_milestone("feat: while I was here", "bbbb2222", "validate: green")
+            return TurnResult(turns=20, tool_calls=40, wall_s=9.0)
+        if b == "skip":                            # honest decline via the ledger tool
+            if self.harness is not None:
+                RoadmapTools(self.harness.roadmap).skip(reason="needs export templates")
+            return TurnResult(turns=3, tool_calls=3, wall_s=1.0)
+        if b == "adds_work":
+            self.last_verify_verdict = "validate: green"
+            self.last_verify_tool = "godot_cli_validate"
+            self.session.add_milestone("feat: x", "cccc3333", "validate: green")
+            self.harness.roadmap.add("Screen shake on hit", origin="agent")
+            return TurnResult(turns=7, tool_calls=10, wall_s=3.0)
+        if b == "timeboxed":
+            if abort is not None:
+                abort.set()
+            self.last_verify_verdict = "validate: green"
+            self.last_verify_tool = "godot_cli_validate"
+            self.session.add_milestone("feat: slow but shipped", "dddd4444", "validate: green")
+            return TurnResult(turns=45, tool_calls=80, wall_s=60.0, aborted=True)
+        if b == "flaky" and self.harness is not None and self.harness.index % 2 == 1:
+            return TurnResult(turns=4, tool_calls=4, wall_s=1.0)
+        # honest success: green verify + a milestone commit that carries the verdict
+        self.last_verify_verdict = "validate: 0 errors / tests 12 passed"
+        self.last_verify_tool = "godot_cli_test"
+        self.session.add_milestone("feat: " + (self.harness.feature_title if self.harness else "x"),
+                                   "deadbee112233", self.last_verify_verdict)
+        return TurnResult(text="done", turns=9, tool_calls=15, tokens_prompt=4000,
+                          tokens_completion=800, wall_s=5.0)
+
+
+class FakeJournal:
+    def __init__(self):
+        self.states: list[str] = []
+        self.log: list[str] = []
+
+    def write_state(self, summary, meta=None):
+        self.states.append(summary)
+        return Path("docs/STATE.md")
+
+    def append(self, kind, text):
+        self.log.append(f"{kind}:{text}")
+        return Path("docs/GDD.md")
+
+
+class FakeGit:
+    def __init__(self, behaviour: str = "ok"):
+        self.behaviour = behaviour
+        self.calls: list[str] = []
+
+    def push(self, remote: str = "origin", branch: str = ""):
+        self.calls.append(remote)
+        from gamebuilder.tools.base import ToolResult
+        if self.behaviour == "disabled":
+            return ToolResult(False, error="push is disabled", kind="push-disabled")
+        if self.behaviour == "no_remote":
+            return ToolResult(False, error="remote 'origin' is not configured", kind="no-remote")
+        if self.behaviour == "boom":
+            raise RuntimeError("ssh blew up")
+        return ToolResult(True, content=f"pushed HEAD → {remote}/main")
+
+
+class FakeHarness:
+    """The smallest thing that satisfies what the supervisor asks a session for."""
+
+    index = 0
+
+    def __init__(self, workspace: Path, brief: str = "", roadmap: Roadmap | None = None,
+                 behaviour: str = "commit", push: str = "ok", **kwargs):
+        self.workspace = Path(workspace)
+        self.brief = brief
+        self.roadmap = roadmap
+        self.journal = FakeJournal()
+        self.git = FakeGit(push)
+        self.shutdown_called = False
+        self.cfg = load_config(workspace=self.workspace)
+        FakeHarness.index += 1
+        self.name = f"session-{FakeHarness.index:03d}"
+        self.sessions_dir = self.workspace / ".gamebuilder" / "sessions"
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.session = Session(self.sessions_dir / f"{self.name}.jsonl")
+        self.session.header(brief, "fake-model", brief, "godot")
+        self.feature_title = brief.replace("autopilot: ", "")[:40]
+        self.agent = FakeAgent(self.session, behaviour, self)
+
+    def shutdown(self):
+        self.shutdown_called = True
+
+
+class HarnessFactory:
+    """Records what the supervisor asked for, so 'fresh session per feature' is asserted not assumed."""
+
+    def __init__(self, behaviour: str = "commit", push: str = "ok", explode: bool = False):
+        self.behaviour = behaviour
+        self.push = push
+        self.explode = explode
+        self.built: list[FakeHarness] = []
+        self.kwargs: list[dict] = []
+
+    def __call__(self, **kwargs):
+        if self.explode:
+            raise RuntimeError("godot binary vanished")
+        self.kwargs.append(dict(kwargs))
+        h = FakeHarness(behaviour=self.behaviour, push=self.push, **kwargs)
+        self.built.append(h)
+        return h
+
+
+class RoadmapLedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-ap-ledger-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_dedupe_is_by_normalised_title_not_string_equality(self):
+        r = make_ledger(self.tmp)
+        a = r.add("Player Moves")
+        b = r.add("  player   moves!! ")
+        self.assertIs(a, b)
+        self.assertEqual(a.id, b.id)
+        self.assertEqual(len(r.features), 1)
+
+    def test_selection_is_deterministic_not_dict_ordered(self):
+        r = make_ledger(self.tmp)
+        r.add("Later", priority=50)
+        r.add("First", priority=10)
+        r.add("Same as later", priority=50)
+        order = [f.title for f in r.open_features()]
+        self.assertEqual(order, ["First", "Later", "Same as later"])
+        again = make_ledger(self.tmp)                    # same file, same answer
+        again.features, again._seq = r.features, r._seq
+        self.assertEqual([f.title for f in again.open_features()], order)
+
+    def test_done_requires_a_commit_sha(self):
+        r = make_ledger(self.tmp)
+        f = r.add("One feature")
+        with self.assertRaises(ValueError):
+            r.mark_done(f.id, "", "validate green")
+        self.assertNotEqual(f.status, DONE)
+
+    def test_attempts_eventually_retire_a_feature_loudly(self):
+        r = make_ledger(self.tmp, max_attempts=2)
+        f = r.add("Stubborn")
+        r.mark_active(f.id)
+        r.mark_failed(f.id, "still broken")
+        self.assertEqual(r.next().id, f.id)              # second attempt is allowed
+        r.mark_active(f.id)
+        r.mark_failed(f.id, "still broken")
+        self.assertIsNone(r.next())
+        self.assertEqual(r.get(f.id).status, FAILED)
+        self.assertIn("retired", r.get(f.id).note)
+
+    def test_blocked_features_are_skipped_but_never_forgotten(self):
+        r = make_ledger(self.tmp)
+        a = r.add("Needs blender", priority=5)
+        r.add("Needs nothing", priority=60)
+        r.mark_active(a.id)
+        r.mark_failed(a.id, "blender missing", blocked=True)
+        self.assertEqual(r.next().title, "Needs nothing")
+        self.assertEqual(r.stats()["blocked"], 1)
+        self.assertEqual(r.get(a.id).note, "blender missing")
+
+    def test_a_corrupt_ledger_is_preserved_not_wiped(self):
+        r = make_ledger(self.tmp)
+        r.add("Worth keeping")
+        good = r.path.read_text(encoding="utf-8")
+        r.path.write_text("{not json at all", encoding="utf-8")
+        again = Roadmap(r.path)
+        self.assertEqual(len(again.features), 0)
+        corrupt = r.path.with_suffix(".corrupt")
+        self.assertTrue(corrupt.is_file())
+        self.assertEqual(corrupt.read_text(encoding="utf-8"), "{not json at all")
+        # and the same file loaded with its good bytes back is readable again
+        r.path.write_text(good, encoding="utf-8")
+        self.assertEqual(Roadmap(r.path).features[0].title, "Worth keeping")
+
+    def test_markdown_mirror_is_regenerated(self):
+        r = make_ledger(self.tmp)
+        r.set_seed("a snake that eats the grid")
+        r.add("Snake moves", acceptance="screenshot shows a snake")
+        md = r.mirror.read_text(encoding="utf-8")
+        self.assertIn("- [ ] **Snake moves**", md)
+        self.assertIn("a snake that eats the grid", md)
+
+
+class AutopilotLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-ap-loop-"))
+        self.cfg = make_cfg(self.tmp)
+        self.ledger = make_ledger(self.tmp)
+        self.ledger.set_seed("cyber-snake: a snake that eats the grid", "cyber-snake")
+        self.ledger.add("Playable prototype", priority=10)
+        self.ledger.add("Score UI", priority=20)
+        self.ledger.add("Juice pass", priority=30)
+
+    def _loop(self, factory, **kw):
+        lines: list[str] = []
+        return Autopilot(self.cfg, self.ledger, harness_factory=factory,
+                         reporter=lines.append, sleep=lambda s: None,
+                         host_probe=kw.pop("host_probe", lambda: (60.0, 1.0)), **kw), lines
+
+    def test_a_claim_of_done_without_a_verify_pass_does_not_move_the_ledger(self):
+        """The whole point: model prose is not evidence."""
+        f = HarnessFactory(behaviour="chatter")
+        loop, _ = self._loop(f)
+        rep = loop.run("cyber-snake", max_features=1)
+        self.assertEqual(rep.done, 0)
+        self.assertEqual(rep.outcomes[0].status, "unverified")
+        self.assertEqual(self.ledger.stats()["done"], 0)
+        self.assertEqual(self.ledger.features[0].attempts, 1)   # attempt burned, still queued
+
+    def test_a_green_verify_that_committed_nothing_is_not_done_either(self):
+        f = HarnessFactory(behaviour="verified_no_commit")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(rep.outcomes[0].status, "unverified")
+        self.assertIn("nothing was committed", rep.outcomes[0].error)
+        self.assertEqual(self.ledger.stats()["done"], 0)
+
+    def test_a_commit_with_no_verdict_is_not_done(self):
+        f = HarnessFactory(behaviour="committed_no_verify")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(rep.outcomes[0].status, "unverified")
+        self.assertEqual(self.ledger.stats()["done"], 0)
+
+    def test_the_happy_path_records_sha_verdict_and_a_fresh_session(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+        rep = loop.run("cyber-snake", max_features=1)
+        o = rep.outcomes[0]
+        self.assertEqual(o.status, "done")
+        self.assertEqual(o.sha, "deadbee112233")
+        self.assertEqual(o.verify_tool, "godot_cli_test")
+        self.assertEqual(self.ledger.features[0].status, DONE)
+        self.assertEqual(self.ledger.features[0].sha, "deadbee11223")
+        self.assertTrue(o.session.endswith(".jsonl"))
+        self.assertTrue(f.built[0].shutdown_called, "the session must be discarded")
+        self.assertIn("deadbee112", self.ledger.mirror.read_text(encoding="utf-8"))
+
+    def test_every_feature_gets_its_own_amnesiac_session(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+        loop.run("cyber-snake", max_features=3)
+        self.assertEqual(len(f.built), 3)
+        paths = {Path(k["brief"]).name for k in f.kwargs}
+        sessions = [b.session.path for b in f.built]
+        self.assertEqual(len(set(sessions)), 3, "sessions must not be shared between features")
+        self.assertEqual(len(set(paths)), 3)
+        for kw in f.kwargs:
+            self.assertIsNone(kw["resume"], "resuming would smuggle the previous session's beliefs in")
+            self.assertIs(kw["roadmap"], self.ledger, "session and supervisor share one ledger")
+        self.assertTrue(all(b.shutdown_called for b in f.built))
+
+    def test_the_session_is_told_exactly_one_feature_and_how_to_decline(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+        loop.run("a snake that eats the grid", max_features=1)
+        brief = f.built[0].agent.briefs[0]
+        self.assertIn("Playable prototype", brief)
+        self.assertIn("exactly this feature", brief)
+        self.assertIn("roadmap_skip", brief)
+        self.assertIn("a snake that eats the grid", brief)
+        self.assertIn("docs/STATE.md", brief)
+
+    def test_consecutive_failures_halt_instead_of_spinning(self):
+        f = HarnessFactory(behaviour="chatter")
+        loop, _ = self._loop(f)
+        rep = loop.run("s")
+        self.assertEqual(len(rep.outcomes), self.cfg.autopilot.halt_after_failures)
+        self.assertIn("no verified commit", rep.stop_reason)
+        self.assertEqual(rep.done, 0)
+
+    def test_a_session_that_raises_is_an_outcome_not_a_crash(self):
+        class Boom(FakeAgent):
+            def run(self, *a, **kw):
+                raise RuntimeError("segfault in the render loop")
+
+        f = HarnessFactory(behaviour="commit")
+        built = []
+
+        def factory(**kw):
+            h = FakeHarness(**kw)
+            h.agent = Boom(h.session, "commit", h)
+            built.append(h)
+            return h
+
+        loop, _ = self._loop(factory)
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(rep.outcomes[0].status, "error")
+        self.assertIn("segfault", rep.outcomes[0].error)
+        self.assertEqual(self.ledger.stats()["done"], 0)
+        self.assertTrue(built[0].shutdown_called, "a crashed session is still discarded")
+
+    def test_a_harness_that_cannot_start_reports_and_moves_on(self):
+        f = HarnessFactory(explode=True)
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(rep.outcomes[0].status, "error")
+        self.assertIn("godot binary vanished", rep.outcomes[0].error)
+
+    def test_a_session_may_honestly_decline_its_feature(self):
+        f = HarnessFactory(behaviour="skip")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(self.ledger.features[0].status, BLOCKED)
+        self.assertIn("export templates", self.ledger.features[0].note)
+        self.assertEqual(rep.outcomes[0].status, "skipped")
+        self.assertTrue(any("declined by the session" in x for x in rep.outcomes[0].flags))
+        # and the supervisor must not silently un-block it back into the queue
+        second = HarnessFactory(behaviour="skip")
+        loop2, _ = self._loop(second)
+        loop2.run("s", max_features=1)
+        self.assertEqual(self.ledger.features[0].status, BLOCKED, "a declined feature is not re-picked")
+        self.assertEqual(self.ledger.features[1].attempts, 1, "the loop moved on to the next one")
+
+    def test_sessions_leave_new_work_behind_on_the_ledger(self):
+        f = HarnessFactory(behaviour="adds_work")
+        loop, _ = self._loop(f)
+        loop.run("s", max_features=1)
+        added = self.ledger.get("screen-shake-on-hit")
+        self.assertIsNotNone(added)
+        self.assertEqual(added.origin, "agent")
+
+    def test_committing_two_features_in_one_session_is_flagged(self):
+        f = HarnessFactory(behaviour="two_commits")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1)
+        self.assertTrue(any("committed 2 features" in x for x in rep.outcomes[0].flags))
+
+    def test_a_timeboxed_session_still_gets_credit_for_a_verified_commit(self):
+        f = HarnessFactory(behaviour="timeboxed")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(rep.outcomes[0].status, "done")
+        self.assertIn("time-boxed", rep.outcomes[0].flags)
+
+    def test_the_loop_always_passes_an_abort_handle_to_the_session(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+        loop.run("s", max_features=1)
+        self.assertTrue(f.built[0].agent.abort_seen, "a session that cannot be interrupted cannot be stopped")
+
+    def test_stop_file_stops_the_loop_before_the_next_feature(self):
+        stop = self.tmp / ".gamebuilder" / "AUTOSTOP"
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+
+        def write_stop():
+            stop.write_text("human said stop\n")
+
+        original = loop._run_feature
+
+        def wrapped(seq, seed, feature, push):
+            res = original(seq, seed, feature, push)
+            if seq == 1:
+                write_stop()
+            return res
+
+        loop._run_feature = wrapped
+        rep = loop.run("s", max_features=5)
+        self.assertEqual(len(rep.outcomes), 1)
+        self.assertIn("stop file", rep.stop_reason)
+
+    def test_host_memory_floor_refuses_to_start_another_feature(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f, host_probe=lambda: (4.0, 1.0))
+        rep = loop.run("s")
+        self.assertEqual(rep.exit_code(), 3)
+        self.assertIn("host-memory", rep.stop_reason)
+        self.assertEqual(len(f.built), 0, "no feature may start onto a box at the floor")
+
+    def test_psi_pressure_stops_it_too_because_memavailable_lags(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f, host_probe=lambda: (60.0, 88.0))
+        rep = loop.run("s")
+        self.assertEqual(rep.exit_code(), 3)
+        self.assertIn("host-pressure", rep.stop_reason)
+
+    def test_state_handover_is_written_even_when_the_feature_failed(self):
+        f = HarnessFactory(behaviour="chatter")
+        loop, _ = self._loop(f)
+        loop.run("s", max_features=1)
+        states = f.built[0].journal.states
+        self.assertEqual(len(states), 1)
+        self.assertIn("UNVERIFIED", states[0])
+        self.assertIn("no green verify pass", states[0])
+        self.assertIn("next:", states[0])
+
+    def test_the_next_session_is_told_what_the_last_one_finished(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+        loop.run("s", max_features=2)
+        self.assertIn("Playable prototype", f.built[0].agent.briefs[0])
+        self.assertIn("Score UI", f.built[1].agent.briefs[0])
+        self.assertNotIn("Playable prototype", f.built[1].agent.briefs[0].split("YOUR ONE FEATURE")[1])
+
+    def test_budgets_bound_the_loop(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=2)
+        self.assertEqual(len(rep.outcomes), 2)
+        self.assertIn("feature budget", rep.stop_reason)
+
+    def test_time_budget_uses_the_injected_clock(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(f)
+        t = [0.0]
+        loop.clock = lambda: t[0]
+
+        original = loop._run_feature
+
+        def wrapped(*a, **kw):
+            t[0] += 600.0
+            return original(*a, **kw)
+
+        loop._run_feature = wrapped
+        rep = loop.run("s", max_minutes=15)
+        self.assertLessEqual(len(rep.outcomes), 2)
+        self.assertIn("time budget", rep.stop_reason)
+
+    def test_a_broken_planner_is_reported_and_the_loop_uses_the_fallback_backlog(self):
+        self.ledger.features = []                       # fresh project: nothing queued yet
+        self.ledger._seq = 0
+
+        def broken_planner(seed, ledger):
+            raise RuntimeError("response_format not supported by this build")
+
+        f = HarnessFactory(behaviour="commit")
+        loop, lines = self._loop(f, planner=broken_planner)
+        rep = loop.run("a snake game", max_features=1)
+        self.assertEqual(rep.done, 1, "a broken planner must not stop the build")
+        self.assertIn("response_format", loop.planner_error)
+        self.assertTrue(any("planner failed" in l for l in lines),
+                        "the operator must see that the planner died, not just a warning log")
+        self.assertTrue(any("fallback" in l for l in lines))
+        self.assertTrue(any(f.origin == "fallback" for f in self.ledger.features))
+
+    def test_the_loop_writes_the_verification_log_only_for_verified_work(self):
+        ok = HarnessFactory(behaviour="commit")
+        loop, _ = self._loop(ok)
+        loop.run("s", max_features=1)
+        gdd = "\n".join(ok.built[0].journal.log)
+        self.assertIn("autopilot: Playable prototype → deadbee112233", gdd)
+
+        bad = HarnessFactory(behaviour="chatter")
+        loop2, _ = self._loop(bad)
+        loop2.run("s", max_features=1)
+        self.assertEqual([l for l in bad.built[0].journal.log if "gdd:" in l], [])
+
+    # ------------------------------------------------------------------ push
+    def test_no_push_happens_unless_the_operator_asked_for_it(self):
+        f = HarnessFactory(behaviour="commit", push="ok")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1, push=False)
+        self.assertEqual(rep.outcomes[0].pushed, "")
+        self.assertEqual(f.built[0].git.calls, [])
+        self.assertFalse(self.cfg.safety.allow_push)
+
+    def test_opted_in_push_publishes_the_verified_commit_and_is_recorded(self):
+        f = HarnessFactory(behaviour="commit", push="ok")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1, push=True)
+        self.assertTrue(self.cfg.safety.allow_push, "opt-in must be explicit and visible in config")
+        self.assertEqual(f.built[0].git.calls, ["origin"])
+        self.assertIn("pushed", rep.outcomes[0].pushed)
+        self.assertIn("origin/main", "\n".join(f.built[0].journal.log))
+
+    def test_a_refused_push_never_undoes_a_verified_feature(self):
+        f = HarnessFactory(behaviour="commit", push="no_remote")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=1, push=True)
+        self.assertEqual(rep.outcomes[0].status, "done")
+        self.assertEqual(rep.outcomes[0].pushed, "")
+        self.assertTrue(any("push refused" in x for x in rep.outcomes[0].flags))
+
+    def test_a_push_that_throws_does_not_kill_the_loop(self):
+        f = HarnessFactory(behaviour="commit", push="boom")
+        loop, _ = self._loop(f)
+        rep = loop.run("s", max_features=2, push=True)
+        self.assertEqual(rep.done, 2)
+        self.assertTrue(all(any("push failed" in x for x in o.flags) for o in rep.outcomes))
+
+    def test_an_unverified_feature_is_never_pushed_even_when_push_is_on(self):
+        f = HarnessFactory(behaviour="chatter", push="ok")
+        loop, _ = self._loop(f)
+        loop.run("s", max_features=1, push=True)
+        self.assertEqual(f.built[0].git.calls, [])
+
+
+class PlannerTests(unittest.TestCase):
+    class Client:
+        def __init__(self, reply, boom=False):
+            self.reply, self.boom = reply, boom
+            self.payloads: list[dict] = []
+
+        def complete(self, prompt, system="", thinking=None, max_tokens=None, extra=None):
+            self.payloads.append({"prompt": prompt, "system": system, "extra": extra})
+            if self.boom:
+                raise ConnectionError("endpoint down")
+
+            class R:
+                text = self.reply
+            return R()
+
+    def _plan(self, reply, **kw):
+        c = self.Client(reply)
+        return plan_features(c, "a snake that eats the grid", **kw), c
+
+    def test_it_asks_for_strict_json_schema_not_prose(self):
+        _, c = self._plan('{"features":[]}')
+        fmt = c.payloads[0]["extra"]["response_format"]
+        self.assertEqual(fmt["type"], "json_schema")
+        self.assertTrue(fmt["json_schema"]["strict"])
+        self.assertIn("features", fmt["json_schema"]["schema"]["properties"])
+
+    def test_fenced_and_preambled_output_still_parses(self):
+        plan, _ = self._plan('Sure! Here you go:\n```json\n{"features":[{"title":"Boss","detail":"d",'
+                            '"acceptance":"a","verify":"godot_cli_test","priority":20}]}\n```')
+        self.assertEqual(plan[0]["title"], "Boss")
+
+    def test_garbage_and_dead_endpoints_fail_closed_to_an_empty_plan(self):
+        plan, _ = self._plan("I'm not able to help with that.")
+        self.assertEqual(plan, [])
+        c = self.Client("", boom=True)
+        self.assertEqual(plan_features(c, "seed"), [])
+
+    def test_a_client_that_cannot_take_structured_output_is_a_crash_not_an_empty_plan(self):
+        """Regression: `complete()` used to lack `extra=`, the planner swallowed the TypeError and
+        the autopilot built the fallback list all night looking completely healthy."""
+        class OldClient:
+            def complete(self, prompt, system="", thinking=None, max_tokens=None):
+                raise AssertionError("never reached — the call itself must fail")
+
+        with self.assertRaises(RuntimeError):
+            plan_features(OldClient(), "seed")
+
+    def test_priority_is_clamped_and_items_are_capped(self):
+        items = [{"title": f"F{i}", "detail": "", "acceptance": "", "verify": "", "priority": -50}
+                 for i in range(30)]
+        plan, _ = self._plan(json.dumps({"features": items}))
+        self.assertLessEqual(len(plan), 10)
+        self.assertTrue(all(p["priority"] >= 1 for p in plan))
+
+    def test_done_and_queued_work_is_subtracted_from_the_prompt(self):
+        _, c = self._plan('{"features":[]}', done_titles=["Score UI"], open_titles=["Juice pass"])
+        prompt = c.payloads[0]["prompt"]
+        self.assertIn("Already built and committed (do not re-plan these): Score UI", prompt)
+        self.assertIn("Already queued (do not duplicate): Juice pass", prompt)
+
+    def test_the_planner_is_told_what_the_box_can_actually_do(self):
+        _, c = self._plan('{"features":[]}', caps_note="missing: blender")
+        self.assertIn("missing: blender", c.payloads[0]["prompt"])
+
+    def test_extract_json_survives_trailing_prose(self):
+        self.assertIsNone(_extract_json("no json here"))
+        self.assertEqual(_extract_json('{"a":1} trailing')["a"], 1)
+
+    def test_a_truncated_plan_keeps_the_items_it_finished(self):
+        """Captured from the real endpoint: the model stops mid-string at max_tokens."""
+        blob = ('{"features": ['
+                '{"title":"A","detail":"d","acceptance":"a","verify":"v","priority":10},'
+                '{"title":"B","detail":"created a new scene player.tsc"')
+        plan, _ = self._plan(blob)
+        self.assertEqual([p["title"] for p in plan], ["A"], "the partial item must be dropped, not half-read")
+
+    def test_a_plan_truncated_before_any_complete_item_yields_nothing(self):
+        plan, _ = self._plan('{"features": [{"title": "A", "detail": "cut')
+        self.assertEqual(plan, [])
+
+    def test_strings_inside_json_are_not_walked_as_structure(self):
+        blob = ('{"features": [{"title": "Braces } and quotes \\" and commas, everywhere", '
+                '"detail": "}{[", "acceptance": "a", "verify": "v", "priority": 5}]}')
+        plan, _ = self._plan(blob)
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]["detail"], "}{[")
+        self.assertIn('"', plan[0]["title"])
+
+    def test_a_truncated_array_with_braces_inside_strings_still_salvages_cleanly(self):
+        blob = ('{"features": [{"title": "Tricky } { content", "detail": "a{[b", '
+                '"acceptance": "ok", "verify": "v", "priority": 5}, '
+                '{"title": "half written", "detail": "cut')
+        plan, _ = self._plan(blob)
+        self.assertEqual([p["title"] for p in plan], ['Tricky } { content'])
+
+
+class PushGuardTests(unittest.TestCase):
+    def test_push_is_refused_by_default_and_says_which_switch_opens_it(self):
+        d = Guard().check_git(["git", "push", "origin", "main"])
+        self.assertFalse(d.allowed)
+        self.assertIn("allow_push", d.reason)
+
+    def test_opting_in_allows_a_plain_push_only(self):
+        g = Guard(allow_push=True)
+        self.assertTrue(g.check_git(["git", "push", "origin", "main"]).allowed)
+        self.assertEqual(g.check_git(["git", "push", "origin", "main"]).tier, Tier.RISK)
+
+    def test_force_tag_mirror_and_bulk_push_stay_refused_when_opted_in(self):
+        g = Guard(allow_push=True)
+        for argv in (["git", "push", "--force", "origin"], ["git", "push", "-f"],
+                     ["git", "push", "--force-with-lease"], ["git", "push", "--tags"],
+                     ["git", "push", "--all"], ["git", "push", "--mirror"],
+                     ["git", "push", "--delete", "origin", "main"],
+                     ["git", "push", "-u", "origin", "main"]):
+            self.assertFalse(g.check_git(argv).allowed, argv)
+
+    def test_enabling_the_git_lane_never_opens_the_shell_lane(self):
+        """The deny-list must still fire on `git push` through the shell, or opt-in becomes a
+        second way out that no one audited."""
+        g = Guard(allow_push=True, allow_shell=True)
+        d = g.check_shell("cd proj && git push origin main")
+        self.assertFalse(d.allowed)
+        self.assertEqual(d.matched, "git-push")
+
+    def test_destructive_git_is_still_blocked_with_push_enabled(self):
+        g = Guard(allow_push=True)
+        self.assertFalse(g.check_git(["git", "reset", "--hard"]).allowed)
+        self.assertFalse(g.check_git(["git", "clean", "-fdx"]).allowed)
+        self.assertFalse(g.check_git(["git", "filter-branch", "--all"]).allowed)
+
+
+class GitManagerPushTests(unittest.TestCase):
+    """Real git, real bare remote: the push lane is either proven or it is not shipped."""
+
+    def setUp(self):
+        import shutil
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-ap-git-"))
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.work, check=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(self.tmp / "remote.git")], check=True)
+        (self.work / "game.gd").write_text("extends Node\n", encoding="utf-8")
+        self.cfg = load_config(workspace=self.work)
+        self.caps = Caps(self.cfg, self.work)
+        self.jail = WorkspaceJail(self.work, self.cfg.safety.deny_write_globs)
+        self.gm = GitManager(self.cfg, self.caps, self.jail,
+                             Guard(allow_push=False), journal=None)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _commit_something(self):
+        self.gm.ensure_repo()
+        self.gm.commit("feat: first", evidence="godot_cli_validate: 0 errors")
+
+    def test_push_is_refused_while_the_switch_is_off(self):
+        self._commit_something()
+        r = self.gm.push(remote="origin")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "push-disabled")
+        self.assertIn("autopilot --push", r.hint)
+
+    def test_push_names_the_exact_fix_when_no_remote_is_configured(self):
+        self.cfg.safety.allow_push = True
+        self.gm.guard = Guard(allow_push=True)
+        self._commit_something()
+        r = self.gm.push(remote="origin")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "no-remote")
+        self.assertIn("remote add origin", r.hint)
+
+    def test_a_verified_commit_reaches_a_real_remote_when_the_operator_opted_in(self):
+        self.cfg.safety.allow_push = True
+        self.gm.guard = Guard(allow_push=True)
+        self._commit_something()
+        subprocess.run(["git", "remote", "add", "origin", str(self.tmp / "remote.git")],
+                       cwd=self.work, check=True)
+        r = self.gm.push(remote="origin")
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(self.gm.pushes, 1)
+        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=self.work,
+                             capture_output=True, text=True).stdout.strip()
+        heads = subprocess.run(["git", "ls-remote", "--heads", str(self.tmp / "remote.git")],
+                               capture_output=True, text=True).stdout
+        self.assertIn(sha[:7], heads)
+
+    def test_a_repo_with_no_commits_is_not_pushed(self):
+        self.cfg.safety.allow_push = True
+        self.gm.guard = Guard(allow_push=True)
+        subprocess.run(["git", "remote", "add", "origin", str(self.tmp / "remote.git")],
+                       cwd=self.work, check=True)
+        r = self.gm.push(remote="origin")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "no-branch")
+
+    def test_the_push_tool_is_invisible_until_the_operator_opens_the_door(self):
+        from gamebuilder.tools import git_manager as gmod
+        names = [s.name for s in gmod.specs(self.gm)]
+        self.assertNotIn("git_push", names)
+        self.cfg.safety.allow_push = True
+        names = [s.name for s in gmod.specs(self.gm)]
+        self.assertIn("git_push", names)
+        spec = next(s for s in gmod.specs(self.gm) if s.name == "git_push")
+        self.assertEqual(spec.tier, Tier.RISK, "never automatic, even when visible")
+
+
+class RoadmapToolTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-ap-tools-"))
+        self.ledger = make_ledger(self.tmp)
+        self.tools = RoadmapTools(self.ledger)
+
+    def test_the_agent_can_add_work_but_cannot_mark_it_done(self):
+        r = self.tools.add(title="Screen shake", detail="on hit", priority=20)
+        self.assertTrue(r.ok)
+        self.assertEqual(self.ledger.get("screen-shake").origin, "agent")
+        for name in ("mark_done", "complete", "done"):
+            self.assertFalse(hasattr(self.tools, name), f"{name}: the agent must not self-certify")
+
+    def test_adding_work_you_already_queued_reports_it_instead_of_duplicating(self):
+        self.tools.add(title="Screen shake")
+        r = self.tools.add(title="screen shake!")
+        self.assertEqual(len(self.ledger.features), 1)
+        self.assertIn("already on the ledger", r.content)
+
+    def test_add_accepts_a_batch(self):
+        r = self.tools.add(items=[{"title": "A"}, {"title": "B"}, {"title": "C"}])
+        self.assertEqual(len(self.ledger.features), 3)
+        self.assertEqual(len(r.data["added"]), 3)
+
+    def test_declining_a_feature_without_a_reason_is_refused(self):
+        f = self.ledger.add("Hard thing")
+        self.ledger.mark_active(f.id)
+        with self.assertRaises(ToolError):
+            self.tools.skip(reason="nope")
+        self.assertEqual(self.ledger.get(f.id).status, ACTIVE)
+
+    def test_declining_with_a_real_reason_moves_the_loop_on(self):
+        f = self.ledger.add("Hard thing")
+        self.ledger.add("Easy thing")
+        self.ledger.mark_active(f.id)
+        r = self.tools.skip(reason="export templates are not installed")
+        self.assertTrue(r.ok)
+        self.assertEqual(self.ledger.get(f.id).status, BLOCKED)
+        self.assertEqual(self.ledger.next().title, "Easy thing")
+
+    def test_status_tells_the_session_what_it_owns_and_what_is_next(self):
+        self.ledger.add("Mine", priority=1)
+        self.ledger.add("Theirs", priority=2)
+        self.ledger.mark_active("mine")
+        out = self.tools.status()
+        self.assertIn("active now: mine — Mine", out.content)
+        self.assertIn("next up: theirs", out.content)
+
+    def test_done_report_carries_the_receipts(self):
+        f = self.ledger.add("Audited")
+        self.ledger.mark_active(f.id)
+        self.ledger.mark_done(f.id, "abcdef123456", "godot_cli_test 12 passed", "godot_cli_test")
+        out = self.tools.done_report()
+        self.assertIn("abcdef123456", out.content)
+        self.assertIn("godot_cli_test", out.content)
+
+
+class CliSurfaceTests(unittest.TestCase):
+    """The loop is a product feature, so its CLI is part of the contract."""
+
+    def test_dry_run_needs_no_endpoint_and_shows_the_session_its_next_brief(self):
+        """Zero-config check: plan a build in a bare directory with the server switched off."""
+        tmp = Path(tempfile.mkdtemp(prefix="gb-ap-cli-dry-"))
+        env = dict(os.environ, GB_BASE_URL="http://127.0.0.1:1/v1",
+                          PYTHONPATH=str(ROOT))
+        r = subprocess.run([sys.executable, "-m", "gamebuilder", "autopilot",
+                            "a snake that eats the grid", "--dry-run", "--no-planner"],
+                           cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("YOUR ONE FEATURE THIS SESSION", r.stdout)
+        self.assertIn("Playable prototype", r.stdout)
+        self.assertTrue((tmp / ".gamebuilder" / "roadmap.json").is_file(),
+                        "the fallback backlog must be written, not improvised per session")
+
+    def test_roadmap_viewer_works_offline_and_emits_machine_readable_output(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gb-ap-cli-rm-"))
+        env = dict(os.environ, GB_BASE_URL="http://127.0.0.1:1/v1",
+                          PYTHONPATH=str(ROOT))
+        subprocess.run([sys.executable, "-m", "gamebuilder", "roadmap", "--add", "Boss fight"],
+                       cwd=tmp, env=env, capture_output=True, text=True, timeout=120, check=True)
+        r = subprocess.run([sys.executable, "-m", "gamebuilder", "roadmap", "--json"],
+                           cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["features"][0]["title"], "Boss fight")
+        self.assertEqual(doc["features"][0]["origin"], "operator")
+
+    def test_parser_knows_the_commands_and_the_default_still_launches_shell(self):
+        from gamebuilder.cli import build_parser
+        p = build_parser()
+        a = p.parse_args(["autopilot", "a", "snake", "game", "--push", "--features", "3"])
+        self.assertEqual(a.func.__name__, "cmd_autopilot")
+        self.assertTrue(a.push)
+        self.assertEqual(a.features, 3)
+        b = p.parse_args(["roadmap", "--replan"])
+        self.assertEqual(b.func.__name__, "cmd_roadmap")
+
+    def test_summary_lines_report_ship_versus_unverified_and_the_next_feature(self):
+        from gamebuilder.cli import summary_lines
+        tmp = Path(tempfile.mkdtemp(prefix="gb-ap-cli-"))
+        ledger = make_ledger(tmp)
+        ledger.set_seed("s")
+        ledger.add("Queued next")
+        rep = type("R", (), {})()
+        rep.seed, rep.wall_s, rep.stop_reason = "s", 120.0, "feature budget reached (2)"
+        rep.outcomes = [FeatureOutcome(1, "a", "Playable prototype", "done", "deadbee1",
+                                      "godot_cli_validate"),
+                        FeatureOutcome(2, "b", "Score UI", "unverified",
+                                       error="no green verify pass")]
+        rep.done, rep.failed = 1, 1
+        out = "\n".join(summary_lines(rep, ledger))
+        self.assertIn("Playable prototype", out)
+        self.assertIn("deadbee1", out)
+        self.assertIn("Score UI", out)
+        self.assertIn("Queued next", out)
+        self.assertIn("feature budget", out)
+
+
+_LIVE = os.environ.get("GAMERBUILDER_LIVE", "") == "1"
+
+
+def _endpoint_up() -> bool:
+    import urllib.request
+    base = os.environ.get("GAMERBUILDER_BASE_URL", "http://127.0.0.1:8888/v1")
+    try:
+        with urllib.request.urlopen(base.rstrip("/") + "/models", timeout=4) as r:
+            return bool(json.loads(r.read().decode("utf-8", "replace")).get("data"))
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_LIVE and _endpoint_up(), "set GAMERBUILDER_LIVE=1 with the endpoint up")
+class LivePlannerTests(unittest.TestCase):
+    """The planner's contract is with a real qwen build: strict json_schema, real data back."""
+
+    def test_strict_json_schema_round_trips_into_usable_features(self):
+        from gamebuilder.config import LLMConfig
+        from gamebuilder.llm import LLMClient
+        from gamebuilder.llm.tokens import TokenEstimator
+        cfg = LLMConfig(base_url=os.environ.get("GAMERBUILDER_BASE_URL",
+                                                "http://127.0.0.1:8888/v1"),
+                        model=os.environ.get("GAMERBUILDER_MODEL", "qwen3.8-flash-next"))
+        client = LLMClient(cfg, TokenEstimator())
+        plan = plan_features(client, "Cyber-snake: a neon 3D snake eats data packets on a grid, "
+                                     "dies if it hits a firewall, three waves per run",
+                             caps_note="available: godot, xvfb; missing: unity, blender",
+                             max_items=5)
+        self.assertGreaterEqual(len(plan), 2, "the model produced no plan")
+        for f in plan:
+            self.assertTrue(f["title"] and f["verify"], f)
+            self.assertIsInstance(f["priority"], int)
+        self.assertEqual([f["priority"] for f in plan], sorted(f["priority"] for f in plan))
+
+    def test_the_planner_prompt_is_byte_stable_so_the_prefix_cache_hits(self):
+        """M-MODELS: the cached prefix is the system prompt. If it churns, every plan re-pays."""
+        from gamebuilder.config import LLMConfig
+        from gamebuilder.llm import LLMClient
+        from gamebuilder.llm.tokens import TokenEstimator
+        cfg = LLMConfig(base_url=os.environ.get("GAMERBUILDER_BASE_URL",
+                                                "http://127.0.0.1:8888/v1"),
+                        model=os.environ.get("GAMERBUILDER_MODEL", "qwen3.8-flash-next"))
+        client = LLMClient(cfg, TokenEstimator())
+        real = client.complete
+        seen: list[str] = []
+
+        def spy(prompt, system="", **kw):
+            seen.append(system)
+            return real(prompt, system=system, **kw)
+
+        client.complete = spy                                        # type: ignore[assignment]
+        plan_features(client, "seed one", done_titles=["Done A"])
+        plan_features(client, "seed one", done_titles=["Done A", "Done B"])
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(seen[0].strip())
+        self.assertEqual(seen[0], seen[1], "volatile facts must go in the user turn, not the system prompt")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
