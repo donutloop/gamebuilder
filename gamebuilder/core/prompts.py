@@ -89,6 +89,10 @@ Hard rules (from AGENTS.md — these are not preferences):
   licence you have not verified, and never pull a copyrighted asset in.
 - Never claim a build, test or screenshot happened unless you called the tool that did it.
   Reporting an unverified pass as green is the worst failure mode this tool has.
+- The feature ledger (`.gamebuilder/roadmap.json`) is the queue. Start a session with
+  `roadmap_status`; leave newly-discovered work behind with `roadmap_add`; and if the assigned
+  feature cannot be done now, `roadmap_skip` it with a reason that names the obstacle and the fix.
+  Marking something done is not your call — the supervisor does that from a commit plus a verdict.
 """
 
 STYLE = """
@@ -104,8 +108,9 @@ def tool_catalogue(registry: ToolRegistry, caps: Caps) -> str:
     can never advertise a tool that does not exist."""
     by_cat = registry.by_category()
     lines: list[str] = []
-    order = ["observe", "docs", "fs", "godot", "unity", "blender", "git", "shell", "memory"]
+    order = ["observe", "docs", "roadmap", "fs", "godot", "unity", "blender", "git", "shell", "memory"]
     titles = {"observe": "Observation", "docs": "Project docs", "fs": "Files",
+              "roadmap": "Feature ledger (one feature per session)",
               "godot": "Godot (primary engine lane)", "unity": "Unity (batchmode lane)",
               "blender": "Blender (asset generation)", "git": "Git", "shell": "Shell",
               "memory": "Host safety"}

@@ -101,6 +101,13 @@ class Agent:
         self.approve_fn = approve
         self.on_event = on_event
         self.auto_approve = bool(cfg.safety.auto_approve)
+        # Role scope (see gamebuilder.core.factory). `None` = the whole team's toolkit, which is what
+        # a single-role session and the REPL get. When set, it is a hard boundary: the model sees
+        # only these schemas, and calling anything else by name is refused as `role-scope` — because
+        # "QA may not edit the code it is judging" has to be a capability fact, not a polite request.
+        self.allow_only: list[str] | None = None
+        self.role_name: str = ""
+        self.scope_refusals: list[str] = []
         self.system_prompt = ""
         self.last_verify_verdict: str = ""
         self.last_verify_tool: str = ""
@@ -145,6 +152,19 @@ class Agent:
 
     # ------------------------------------------------------------- dispatch
     def execute_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
+        if self.allow_only is not None and name not in self.allow_only:
+            self.stats["refusals"] += 1
+            if name not in self.scope_refusals:
+                self.scope_refusals.append(name)
+            owner = self.role_name or "this"
+            return ToolResult(
+                False,
+                error=f"{name} is outside the scope of the {owner} role",
+                kind="role-scope",
+                hint=f"your role's tools are: {', '.join(sorted(self.allow_only))}. "
+                     f"Ask for the work to be handed to the role that owns {name} "
+                     f"(roadmap_add a feature, or roadmap_skip with the reason) instead of "
+                     f"reaching across the team")
         spec = self.registry.get(name)
         tier = spec.tier if spec else Tier.RISK
         if self._needs_approval(name, tier):
@@ -217,7 +237,8 @@ class Agent:
         out = TurnResult()
         if user_text:
             self.session.add_message(Message.user(user_text))
-        schemas = self.registry.schemas()
+        schemas = (self.registry.schemas(only=list(self.allow_only))
+                   if self.allow_only is not None else self.registry.schemas())
         t0 = time.time()
         compacted_once = False
 

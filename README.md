@@ -58,10 +58,30 @@ model. It is **context management, toolchain integration and verification**. So:
 ```
 gamebuilder                      interactive shell in this directory
 gamebuilder run "<brief>"        one autonomous pass (CI/headless; exit code says the truth)
+gamebuilder factory "<idea>"     UNATTENDED TEAM: seed it once, it builds forever
+gamebuilder autopilot "<idea>"   the same loop with one session per feature (no role split)
+gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | mcp
 ```
+
+### The factory — one seed in, a team out
+
+`gamebuilder factory "a neon 3D snake eats data packets on a grid"` is the intended way to use this
+box. Nobody supervises it: each feature is worked by a **disposable session per role**
+(`designer → engineer → [artist] → QA → reviewer`), then the factory itself commits — with QA's
+captured verdict as `Verified-by:` evidence, never the author's summary — pushes if you passed
+`--push`, and throws every session away. State survives in git, `docs/STATE.md` and
+`./.gamebuilder/roadmap.json`; the model's context is not memory, it is scratch space.
+
+Why a team and not one agent: author ≠ verifier is enforced as *capability*, not prompt manners. QA
+has no write tools, the artist has no `fs_edit`, and no role can commit or push
+(`tests/test_factory.py` asserts all of it). Sessions run strictly one at a time, because this is
+one GB10 shared with the inference server. It never runs out of work — an empty queue triggers a
+re-plan rather than an exit; stop it with `.gamebuilder/AUTOSTOP`, Ctrl-C, `--features N` or
+`--minutes N`. Quality is a measured bar, not a mood: `--bar aaa` adds fps/frame-time/draw-call and
+"someone actually looked at it" gates, and an unmeasured gate is a breach, not a pass.
 
 Inside the shell: natural language is the interface. `/help` lists the escape hatches you
 actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screenshot`, `/commit`,
@@ -73,12 +93,14 @@ milestone count while it works.
 
 **Will:** build a polished, verified vertical slice in Godot (working today), or Unity C# where
 a Linux arm64 Editor is supplied; run compile/test/screenshot gates; generate parametric assets
-through headless Blender; keep provenance for every asset; commit milestones with evidence.
+through headless Blender; keep provenance for every asset; commit milestones with evidence; run
+unattended for days as a scoped team that refuses to ship what it cannot prove.
 
-**Won't:** produce AAA 2026 output on one node. That needs art direction, animation authoring,
-audio design, playtest-driven tuning and a content volume a single agent on one GPU cannot
-generate — and the honest version of this tool tells you that instead of shipping a grey-box
-demo and calling it a game. See `TODO.md` for the gap register with owners and estimates.
+**Won't:** ship AAA scope on one node. AAA is hundreds of people, licensed middleware and petabytes
+of hand-authored art; what this delivers is a complete small-scope game built with AAA *technique*
+hygiene — PBR with baked maps, compressed textures, R128 audio, perf budgets as tests, deterministic
+verification, asset provenance. The AAA *bar* is measured and reported (`--bar aaa`), and the parts
+still missing are itemised in `TODO.md` (M-AAA-2027) rather than waved at.
 
 ## Verification model
 

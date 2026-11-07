@@ -417,6 +417,12 @@ class LLMClient:
 
     # --------------------------------------------------------------- helpers
     def complete(self, prompt: str, system: str = "", thinking: bool | None = None,
-                 max_tokens: int | None = None) -> ChatResult:
+                 max_tokens: int | None = None,
+                 extra: dict[str, Any] | None = None) -> ChatResult:
+        """One-shot completion (no tools). `extra` is the escape hatch structured-output
+        callers need — `response_format` for strict json_schema plans — and it must be
+        forwarded here as well as in `chat`, or a caller asking for strict JSON silently
+        gets prose and the lane looks green while producing nothing."""
         msgs = ([Message.system(system)] if system else []) + [Message.user(prompt)]
-        return self.chat(msgs, tools=None, thinking=thinking, max_tokens=max_tokens)
+        return self.chat(msgs, tools=None, thinking=thinking, max_tokens=max_tokens,
+                         extra=extra)

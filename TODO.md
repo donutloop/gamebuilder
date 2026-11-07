@@ -39,6 +39,82 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       Add `vision.inspect(path|url)` + `gamebuilder vision <shot>` and a frame-capture primitive per engine
       lane. Critique must be against the GDD's Art Direction section, and an art milestone must not be
       committable without a frame in evidence.
+- [x] **M-AUTOPILOT** **Seed a game idea once; the system runs itself forever (P0 — the product shape).**
+      Operator supplies exactly one thing: a seed prompt. From then on, unattended: pick **exactly one
+      feature**, implement it, machine-verify it, `git commit` (+ push if opted in), **throw the session
+      away**, open a fresh one, re-derive the backlog from the state the last one left (git +
+      `docs/STATE.md` + `.gamebuilder/roadmap.json`), repeat. Infinite by default; bounded by explicit
+      stops (`--features`, `--minutes`, `.gamebuilder/AUTOSTOP`, Ctrl-C, memory floor). **Session amnesia
+      is the feature**: a compacted transcript is a rumour, a ledger is a fact.
+      → *verified*: `tests/test_autopilot.py` (72 tests) drives the supervisor with fake sessions and
+      asserts the failure modes: a "done" claim with no verify pass does not move the ledger; a green
+      verify with no commit does not either (both halves required); every feature gets its own session
+      file with `resume=None`; an honest `roadmap_skip` is never silently un-blocked back into the queue
+      (that bug livelocked a declined feature); same-error repeats halt while different failures back off;
+      the memory floor and PSI refuse to start another feature; push only when opted in, only for a
+      verified feature; a corrupt ledger is preserved at `.corrupt`, never wiped; the CLI plans a build in
+      a bare directory with the endpoint switched off.
+- [x] **M-FACTORY** **A virtual team, not one agent in five hats (P0).**
+      `gamebuilder factory "<idea>"` runs each feature as `designer → engineer → [artist] → QA → reviewer
+      → commit`, one disposable session per role, **strictly sequential** (one GB10, 4 sequence slots —
+      `max_concurrent_sessions == 1` is asserted, not promised). Author ≠ verifier is a capability, not a
+      policy: roles carry tool allow-lists and `Agent.execute_tool` refuses anything else as `role-scope`,
+      so QA has no write tools and the artist has no `fs_edit`. No role may commit or push — the factory
+      does it, with QA's captured verdict as evidence and the reviewer's strict-JSON `approve|changes` in
+      the path. Endless: an empty queue triggers a replan, not an exit.
+      → *verified*: `tests/test_factory.py` (39 tests) — scope refusals, role ordering, session disposal,
+      sequential execution, QA-without-verdict and review-blocked commits, the artist genuinely absent
+      (not simulated) when Blender is missing, per-role crash isolation, push opt-in, plus the quality-bar
+      battery in `core/quality.py`: zero tests passing is not green, unfinished markers block at both bars,
+      unmeasured fps blocks at `aaa`, missing asset provenance blocks.
+      **The metric the operator set — "super awesome AAA"** — is implemented as a measured bar, not an
+      adjective: `slice` gates honesty (blocking today), `aaa` adds fps / frame-time / draw-call / frame
+      gates and is scored on every feature (`--bar aaa` makes them blocking). Honest ceiling unchanged:
+      one node ships a vertical slice with AAA *technique*, never AAA *scope* — see M-AAA-2027 below.
+- [ ] **M-AAA-2027** **The tools a 2027 AAA pipeline expects and this harness does not have yet (P1).**
+      Not a wishlist — the gaps between "agent writes scripts" and "agent authors a presentable build":
+      * **Geometry/materials:** `assimp` conversion, `gltf-transform`/`gltfpack` (Draco), LOD/decimate pass,
+        Cycles bake → diffuse/normal/rough+AO, UV atlas, PBR **material authoring** (not just meshes).
+      * **Textures:** `ktx`/BasisU + `astcenc` compressed textures with a per-platform transcode test.
+      * **Image/vector:** `imagemagick` (mipmaps, atlases, normal-map from height), sprite-sheet packer.
+      * **Audio:** `sox` SFX synth, `ffmpeg loudnorm` (EBU R128), `fluidsynth` + soundfont music, piper VO,
+        mix buses + a loudness test that fails the milestone when breached.
+      * **VFX/anim:** particle/VFX-GPU authoring, video→mocap BVH → Blender retarget → FBX, importer rig config.
+      * **Engine systems:** input map, save/load + schema version, localisation table, NavMesh/pathfind,
+        dialogue graph, camera-rig and screen-shake presets, HUD/layout templates.
+      * **Frame debugging:** `renderdoccmd` capture, GPU counters, shader compile-time budget; a frame-time
+        p95 assertion, not just an average fps.
+      * **Native:** `clang`/`ccache`/`ninja` for GDExtension/C++ lanes; deterministic build IDs.
+      Honest ceiling stays in the README: AAA in 2027 is hundreds of people and licensed middleware; one GB10
+      node ships a **vertical slice with AAA technique hygiene**, never an AAA scope. Each tool added here
+      needs the gate that proves it (see M-ASSETPIPE's `GB_EXPORT_LANE_OK` precedent), not just an apt line.
+- [ ] **M-UI-2026** **Two output planes: a 2026 interface for humans, JSONL for agents (P1).**
+      The CLI may be *fancy* — that is the human plane — as long as the agent plane stays cheap and stable.
+      *Human plane:* one live status row (engine · model · ctx% from server-reported usage · MemAvailable +
+      watchdog tier · GPU util · current ledger feature · turns/tools/tokens · wall clock); verdict chips
+      (`validate ✓ 0 errors`, `tests 12/12`, `screenshot 1152×648`, `pushed a1b2c3d`) each traceable to the
+      artefact that proved it; unified diffs instead of dumped tool arguments; a spinner naming the running
+      command with elapsed time; per-feature budget visibility, so `factory` never looks like a magic box.
+      *Agent plane:* `--json` / `GB_OUTPUT=json` streaming one record per feature
+      (`{ev, feature, status, sha, verify, bar, score, breaches}`) so another agent can supervise the
+      factory without parsing colour.
+      Today the status line is a `print()` and tool calls are text lines. What an operator expects to see while
+      an agent drives a 20-minute engine pass:
+      * **One live status row**: engine · model · ctx% (server-reported, not estimated) · MemAvailable + watchdog
+        tier · GPU util · current feature from the ledger · turns/tools/tokens this session · wall clock.
+      * **Verdict chips, not paragraphs**: `validate ✓ 0 errors`, `tests 12/12`, `screenshot 1152×648`,
+        `pushed a1b2c3d` — each traceable to the artefact that proved it (path + exit code on demand).
+      * **Streaming that is readable**: reasoning collapsed behind a fold, deltas rendered incrementally, tool
+        arguments diffed (unified, ±counts) rather than dumped, and a spinner that names the *command* that is
+        running with its elapsed time — "is it stuck?" must be answerable at a glance.
+      * **Budget transparency**: per-feature turn/token budget and the cost so far, so `autopilot` never looks
+        like a magic box burning the GPU.
+      * **Machine-readable twin**: every screen available as `--json` for scripts and CI, and the same data in
+        the session log so a screenshot of the UI is never the only evidence.
+      * **Colour truth**: `rich` stays *optional*; the ANSI fallback must be as informative as the rich path, and
+        `NO_COLOR`/`TERM=dumb`/not-a-tty must degrade to plain lines without losing a field.
+      Acceptance: `tests/test_ui_lane.py` asserts the status row renders every field from a stubbed harness, that
+      a HEAVY pass shows its elapsed time and command, and that non-tty output is field-complete plain text.
 - [ ] **M-STRUCTURED** **Strict `response_format` json_schema (P1 — verified working).**
       Strict json_schema round-tripped correctly (`{"health":3,"name":"Kai"}`). Use it for machine-checkable
       plans, acceptance criteria, GDD sections and verdict parsing instead of regex-scraping prose.

@@ -90,6 +90,11 @@ class Guard:
     # is applied either way, so enabling the lane never enables `rm -rf ~`.
     allow_shell: bool = False
     require_approval_for_heavy: bool = True
+    # Publishing policy (M-GITPOLICY). Off by default, and turning it on opens exactly one door:
+    # a plain `git push <remote> <branch>` issued by the harness. Force/tag/mirror push stays
+    # refused, and the `git-push` deny rule in `_DENY` keeps applying to the shell lane either way,
+    # so the model cannot reach egress with `shell_run("git push …")`.
+    allow_push: bool = False
 
     # ---------------------------------------------------------------- policy
     def needs_approval(self, tier: Tier, auto_approve: bool = False) -> bool:
@@ -193,18 +198,45 @@ class Guard:
                 return Decision(False, Tier.HEAVY, "interactive Blender console forbidden")
         return Decision(True, Tier.HEAVY, "", "")
 
+    @staticmethod
+    def _git_subcommand(argv: list[str]) -> str:
+        for a in argv[1:]:
+            if not a.startswith("-"):
+                return a
+        return ""
+
+    def _push_policy(self, argv: list[str]) -> Decision:
+        """The one audited egress door (M-GITPOLICY). Plain push only, and only if opted in."""
+        flags = [a for a in argv[1:] if a.startswith("-")]
+        for f in flags:
+            if f in ("--force", "-f", "--force-with-lease", "--no-verify", "--delete",
+                     "-u", "--set-upstream") or f.startswith("--force="):
+                return Decision(False, Tier.RISK,
+                                f"git push {f} is refused: published history is never rewritten "
+                                f"and upstream tracking is not the agent's to change")
+        for bulk in ("--all", "--tags", "--mirror", "--prune"):
+            if bulk in flags:
+                return Decision(False, Tier.RISK,
+                                f"git push {bulk} is refused: bulk/tag/mirror publishing is a human act")
+        if not self.allow_push:
+            return Decision(False, Tier.RISK,
+                            "git push is blocked: publishing is opt-in (safety.allow_push / "
+                            "GB_ALLOW_PUSH=1), and even then only the harness pushes a commit a "
+                            "verify pass proved")
+        return Decision(True, Tier.RISK, "", "git-push-optin")
+
     def check_git(self, argv: list[str]) -> Decision:
-        joined = " ".join(argv)
-        d = self.scan_text(joined)
+        # Push is decided before the generic scan, and deliberately so: `_DENY`'s git-push rule must
+        # keep firing for the shell lane, and this lane needs to distinguish "opted-in plain push"
+        # from "force push", which is refused no matter what the config says.
+        sub = self._git_subcommand(argv)
+        if sub == "push":
+            return self._push_policy(argv)
+        d = self.scan_text(" ".join(argv))
         if not d.allowed:
             return d
-        sub = ""
-        for a in argv[1:]:
-            if a.startswith("-"):
-                continue
-            sub = a
-            break
-        if sub in ("push", "filter-branch"):
+        sub = self._git_subcommand(argv)
+        if sub == "filter-branch":
             return Decision(False, Tier.RISK,
                             f"git {sub} is blocked: publishing is a human decision "
                             f"(use the terminal outside the agent)")

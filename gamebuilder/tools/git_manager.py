@@ -7,8 +7,11 @@ commit a message claiming they passed, and the repo becomes a fiction. The loop 
 `evidence` in from the last real pass; if the agent hand-writes a commit with no
 verification behind it, this refuses and says why.
 
-`git push` is deliberately not offered at all: publishing is a human act. (The operator's
-own AGENTS.md mandates auto-push — reconciled in M-GITPOLICY behind an explicit opt-in.)
+`git push` is not offered to the model by default: publishing is a human act. When an operator opts in
+(`safety.allow_push`, i.e. `gamebuilder autopilot --push`) a single RISK-tier `git_push` tool appears —
+never automatic, always journalled — and the autopilot harness itself does the pushing after a feature's
+verified commit. Force/tag/mirror push stays refused either way, and the shell lane's `git push` deny
+rule is unaffected, so there is no second way out.
 """
 
 from __future__ import annotations
@@ -49,6 +52,8 @@ class GitManager:
         self.repo = self.jail.root
         self.last_commit: str = ""
         self.commits = 0
+        self.pushes = 0
+        self.last_push: str = ""
         self.blocked: list[str] = []
         self.last_verdict_text: str = ""         # injected by the agent loop
 
@@ -232,6 +237,59 @@ class GitManager:
                                        f"`{r.data.get('sha', '')}` {title} — {notes}\n")
         return r
 
+    def push(self, remote: str = "origin", branch: str = "") -> ToolResult:
+        """Publish the branch. Opt-in, audited, plain-push-only (M-GITPOLICY).
+
+        The agent does not normally own this call: `git_push` is registered as a RISK-tier tool
+        (never automatic) and the autopilot harness calls this directly after a feature's verified
+        commit. Every push is appended to the journal's verification log, because "it is on the
+        remote" is a claim about the outside world and needs a receipt.
+        """
+        if not self.cfg.safety.allow_push:
+            return ToolResult(
+                False,
+                error="push is disabled: publishing is a human decision",
+                kind="push-disabled",
+                hint="the operator opts in with `gamebuilder autopilot --push` (or GB_ALLOW_PUSH=1); "
+                     "nothing the model says can turn this on mid-run")
+        ok, note = self.ensure_repo(init=False)
+        if not ok:
+            return ToolResult(False, error="nothing to push: this workspace is not a git repository",
+                              kind="no-repo")
+        rc, url, _ = self._git(["remote", "get-url", remote], check=False)
+        if rc != 0 or not url.strip():
+            return ToolResult(
+                False,
+                error=f"remote '{remote}' is not configured",
+                kind="no-remote",
+                hint=f"choose the egress destination yourself, outside the agent: "
+                     f"git -C {self.repo} remote add {remote} <url>. gamebuilder will not pick a "
+                     f"server to publish somebody's game to")
+        if not branch:
+            _, branch_out, _ = self._git(["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+            branch = branch_out.strip()
+        if branch in ("", "HEAD"):
+            return ToolResult(False, error="detached/unborn HEAD: refusing to guess a branch to push",
+                              kind="no-branch", hint="checkout a branch, then push")
+        rc, out, err = self._git(["push", remote, branch], timeout=180.0, check=False)
+        blob = (out + "\n" + err).strip()
+        if rc != 0:
+            # A rejected push is usually divergence or auth, and "run it again" is the wrong advice
+            # for a diverged remote — say what to inspect instead.
+            low = blob.lower()
+            hint = ("inspect `git log @{upstream}` and rebase by hand; gamebuilder never force-pushes"
+                    if "non-fast-forward" in low or "rejected" in low or "fetch first" in low else
+                    "check credentials/network for the remote, then retry")
+            return ToolResult(False, error=blob[:600] or f"git push exit {rc}",
+                              kind="git-push-failed", hint=hint)
+        self.pushes += 1
+        self.last_push = f"{remote}/{branch}"
+        if self.journal:
+            self.journal.append("gdd", f"\n- `{time.strftime('%Y-%m-%d %H:%M')}` pushed "
+                                       f"{self.last_commit or branch} → {self.last_push}")
+        return ToolResult(True, content=f"pushed {self.last_commit or branch} → {self.last_push}",
+                          data={"remote": remote, "branch": branch}, kind="ok")
+
     def lfs_enable(self, patterns: list[str] | None = None) -> ToolResult:
         if not self.caps.have("git-lfs"):
             return ToolResult(False,
@@ -291,7 +349,7 @@ class GitManager:
 
 
 def specs(cli: GitManager) -> list[ToolSpec]:
-    return [
+    out = [
         ToolSpec("git_status", "Working-tree status: branch, HEAD, changed/untracked counts, "
                                "ahead/behind, git-lfs state.",
                  {"type": "object", "properties": {}, "additionalProperties": False},
@@ -347,3 +405,15 @@ def specs(cli: GitManager) -> list[ToolSpec]:
                                 "default": "auto"}}, "additionalProperties": False},
                  cli.gitignore, tier=Tier.WRITE, category="git"),
     ]
+    if cli.cfg.safety.allow_push:
+        # Only visible when the operator opened the door. RISK tier means it is never automatic:
+        # an unattended run gets a refusal, and the autopilot harness is the thing that pushes.
+        out.append(ToolSpec(
+            "git_push", "Publish the current branch to the configured remote. Plain push only — "
+                        "force, tag, mirror and bulk pushes are refused outright.",
+            {"type": "object", "properties": {
+                "remote": {"type": "string", "default": "origin"},
+                "branch": {"type": "string", "default": ""}}, "additionalProperties": False},
+            cli.push, tier=Tier.RISK, category="git",
+            when_to_use="After a milestone commit that the operator opted in to publish."))
+    return out
