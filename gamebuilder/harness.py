@@ -34,6 +34,7 @@ from .llm.client import LLMClient
 from .llm.tokens import TokenEstimator
 from .mcp.client import MCPManager, load_server_specs
 from .safety.guard import Guard, Tier
+from .safety.gpu import GATE as GPU_GATE
 from .safety.sandbox import WorkspaceJail
 from .safety.watchdog import MemoryWatchdog
 from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, unity_cli, vision as vision_tools
@@ -227,6 +228,8 @@ class Harness:
                 "level": s.level.label(), "paused": self.wd.paused,
                 "low_water_gib": self.wd.low_water_gib,
                 "gpu_util": gpu, "gpu_note": gpu_note,
+                # "is it stuck, or is it waiting for the device?" has to be answerable from one screen
+                "gpu_holder": GPU_GATE.holder(), "gpu_waits": GPU_GATE.snapshot()["waits"],
                 "ctx_pct": pct, "ctx_tokens": tokens, "ctx_source": src,
                 "context_limit": self.cfg.llm.context_tokens,
                 "tools": len(self.registry.names()),

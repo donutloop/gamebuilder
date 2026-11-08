@@ -319,19 +319,38 @@ class VisionReviewer:
                                    frame=frame)
         t0 = time.time()
         try:
-            res = self.client.complete(
-                prompt, system=SYSTEM, thinking=False, max_tokens=self.max_tokens,
-                images=[url],
-                extra={"response_format": {"type": "json_schema",
-                                           "json_schema": {"name": "frame_review",
-                                                           "schema": CRITIQUE_SCHEMA,
-                                                           "strict": True}}})
-        except Exception as exc:                                # noqa: BLE001 - the caller decides
-            log.debug("vision call failed", exc_info=True)
-            return VisionResult(error=f"{type(exc).__name__}: {exc}", kind="llm-error",
-                                hint="the endpoint may not accept image_url parts; check the "
-                                     "served model is multimodal before trusting any visual verdict",
-                                frame=frame)
+            from ..safety.gpu import GATE                    # device work: queue, don't stack
+            seat = GATE.heavy(
+                "vision:review",
+                timeout_s=float(getattr(getattr(self.cfg, "host", None), "gpu_wait_s", 45.0)),
+                need_quiescence=bool(getattr(getattr(self.cfg, "host", None), "gpu_admission",
+                                             True)))
+        except Exception:                                    # noqa: BLE001 - gate bug is not a refusal
+            seat = None
+        if seat is None:
+            return VisionResult(error="GPU gate unavailable", kind="gpu-busy", frame=frame)
+        with seat as permit:
+            if not permit.allowed:
+                return VisionResult(error=f"vision pass refused: {permit.reason}",
+                                    kind="gpu-busy", frame=frame,
+                                    hint="a Blender bake, an engine pass or a live completion owns "
+                                         "the GB10; retry once it drains, or widen the window with "
+                                         "GB_HOST_GPU_WAIT_S")
+            try:
+                res = self.client.complete(
+                    prompt, system=SYSTEM, thinking=False, max_tokens=self.max_tokens,
+                    images=[url],
+                    extra={"response_format": {"type": "json_schema",
+                                               "json_schema": {"name": "frame_review",
+                                                               "schema": CRITIQUE_SCHEMA,
+                                                               "strict": True}}})
+            except Exception as exc:                          # noqa: BLE001 - the caller decides
+                log.debug("vision call failed", exc_info=True)
+                return VisionResult(error=f"{type(exc).__name__}: {exc}", kind="llm-error",
+                                    hint="the endpoint may not accept image_url parts; check the "
+                                         "served model is multimodal before trusting any visual "
+                                         "verdict",
+                                    frame=frame)
         text = (getattr(res, "text", "") or "").strip()
         data = _parse_json(text)
         if data is None:

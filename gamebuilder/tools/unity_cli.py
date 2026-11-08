@@ -26,6 +26,7 @@ from typing import Any
 
 from ..caps import Caps
 from ..safety.guard import Guard, Tier
+from ..safety import gpu
 from ..safety.sandbox import WorkspaceJail
 from ..safety.watchdog import MemoryWatchdog
 from ..util.procs import ExecSpec, execute
@@ -161,7 +162,20 @@ class UnityCLI:
             as_cap_gib=self.cfg.host.unity_as_cap_gib,
             cpu_quota_pct=1600, tasks_max=1024, nice=5, idle_io=True,
             strip_display=True, log_dir=log_dir, log_stem=stem)
-        proc = execute(spec)
+        # M-GPU: the Editor opens a real GL context even in -batchmode -nographics, and a bake-sized
+        # import pass will fight the inference server for the GB10 if nothing sequences them.
+        seat = gpu.GATE.heavy(
+            f"unity:{kind or stem}",
+            timeout_s=float(getattr(self.cfg.host, "gpu_wait_s", 45.0)),
+            need_quiescence=bool(getattr(self.cfg.host, "gpu_admission", True)))
+        with seat as permit:
+            if not permit.allowed:
+                raise ToolError(f"Unity pass refused by the GPU gate: {permit.reason}",
+                                kind="gpu-busy",
+                                hint="one GB10 serves inference and the Editor: wait for the "
+                                     "running completion/device pass to finish, or widen the "
+                                     "window with GB_HOST_GPU_WAIT_S")
+            proc = execute(spec)
         text = self._read_log(log_path) or (proc.stdout + "\n" + proc.stderr)
         v = parse(text, kind=kind, exit_code=proc.exit_code if proc.exit_code >= 0 else 128 - proc.exit_code,
                   wall_s=proc.wall_s, log_path=str(log_path), truncated=proc.truncated,

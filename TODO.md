@@ -210,8 +210,30 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       human. Also needed: `pull --rebase` handling for a diverged remote.
 - [ ] **M-MULTI** **Multi-agent roles (P2):** designer/gameplay/art/QA/engineer roles over the shared
       journal, git-worktree isolation per worker, scheduled within the 4-slot ceiling.
-- [ ] **M-GPU** **GPU admission control (P1):** RAM admission exists; GPU work (Blender Cycles bake +
-      VLM critique + a running game) must serialise with inference instead of stacking on the GB10.
+- [x] **M-GPU** **GPU admission control (P1):** RAM admission existed; GPU work (Blender Cycles bake
+      + VLM frame critique + a running game) now **serialises** with inference instead of stacking on
+      the GB10. `safety/gpu.py` tracks exactly two facts — completions in flight (the client reports
+      its own, around every stream) and one **seat** for a heavy device pass — and the lanes that use
+      the device take it: `godot_cli._run`, `blender_cli._run`, `unity_cli._run`, and the vision pass.
+      Three properties are the feature, not the API:
+      * **Every wait is bounded** (default 45 s, `GB_HOST_GPU_WAIT_S`) and ends in a *named* refusal —
+        `godot:screenshot refused; GPU pass 'blender:generate' has held the seat for 12.4s` — because a
+        gate that blocks forever turns one wedged sibling into a hung factory. The godot lane returns
+        it as a verdict note naming the knob; blender/unity raise `ToolError(kind=gpu-busy)`; vision
+        returns `kind="gpu-busy"` and never calls the endpoint.
+      * **The seat survives blindness.** No `nvidia-smi`, or a probe that explodes, costs visibility
+        and never the serialisation — the seat is the point and needs no probe.
+      * **Re-entry is counted, not refused**, so a lane that screenshots inside its own engine pass
+        does not deadlock against itself; and release is guaranteed on the exception path, or a dead
+        pass would hold the device past its funeral.
+      `gamebuilder status` now answers "is it stuck, or is it waiting for the device?" with
+      `seat held by blender:generate (2 wait(s))`.
+      → *verified*: `tests/test_gpu.py` (14) — six real threads through the gate with **max observed
+      concurrency == 1** (measured, not asserted in a comment), refusal under an in-flight completion,
+      prompt bounded refusal, the seat releasing itself when inference drains, re-entry then release,
+      crash-in-pass, a exploding completion probe degrading to 0 rather than hanging, lane-level
+      refusals in the godot and blender lanes, and the client test that asserts the server saw a
+      request the gate knew about (`inflight` observed on the wire) — without which the gate is theatre.
 - [ ] **M-CI** **Headless CI job (P2):** `gamebuilder ci --milestone N`, nightly full suite, HTML report,
       artefact store.
 - [ ] **M-ZERO** **Zero-config, out-of-the-box, no learning curve (P0 — this is the product).**

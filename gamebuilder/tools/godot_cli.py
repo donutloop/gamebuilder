@@ -20,6 +20,7 @@ from typing import Any
 
 from ..caps import Caps
 from ..safety.guard import Guard, Tier
+from ..safety import gpu
 from ..safety.sandbox import WorkspaceJail
 from ..safety.watchdog import MemoryWatchdog
 from ..util.procs import ExecSpec, execute
@@ -177,10 +178,24 @@ class GodotCLI:
         full += argv
         log_dir = self.artifacts() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        proc = execute(ExecSpec(
-            argv=full, cwd=cwd or self.jail.root, timeout_s=timeout,
-            mem_max_gib=GODOT_CAP_GIB, cpu_quota_pct=800, nice=10, idle_io=True,
-            strip_display=True, env=env, log_dir=log_dir, log_stem=stem))
+        # M-GPU: a boot/screenshot pass is device work. Hold the seat for its duration and let
+        # inference drain first, rather than both pressing on the one GB10 — the observed failure
+        # is a slow completion that times out and reads like a model bug. The seat itself stays on
+        # even when quiescence is switched off: two engine passes at once is the thing to prevent.
+        seat = gpu.GATE.heavy(
+            f"godot:{kind}",
+            timeout_s=float(getattr(self.cfg.host, "gpu_wait_s", 45.0)),
+            need_quiescence=bool(getattr(self.cfg.host, "gpu_admission", True)))
+        with seat as permit:
+            if not permit.allowed:
+                return GodotVerdict(kind=kind, exit_code=-1, ok=False,
+                                    crashes=[f"refused by the GPU gate: {permit.reason}"],
+                                    notes=["one GB10: heavy device passes serialise with inference "
+                                           "(GB_HOST_GPU_WAIT_S widens the window)"])
+            proc = execute(ExecSpec(
+                argv=full, cwd=cwd or self.jail.root, timeout_s=timeout,
+                mem_max_gib=GODOT_CAP_GIB, cpu_quota_pct=800, nice=10, idle_io=True,
+                strip_display=True, env=env, log_dir=log_dir, log_stem=stem))
         text = proc.stdout + "\n" + proc.stderr
         v = parse(text, kind=kind, exit_code=proc.exit_code, wall_s=proc.wall_s,
                   command=" ".join(full))

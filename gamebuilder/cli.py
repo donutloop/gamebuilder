@@ -325,7 +325,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             ("context", f"{s['ctx_tokens']:,}/{s['context_limit']:,} ({s['ctx_pct']:.1f}% {s['ctx_source']})"),
             ("memory", f"{s['available_gib']:.1f} GiB free → {s['level']} "
                        f"(low water {s['low_water_gib']:.1f})"),
-            ("gpu", f"{s['gpu_util']:.0f}% {s['gpu_note']}"),
+            ("gpu", f"{s['gpu_util']:.0f}% {s['gpu_note']}"
+                   + (f" · seat held by {s['gpu_holder']} ({s['gpu_waits']} wait(s))"
+                      if s.get("gpu_holder") else "")),
             ("session", f"{s['session']} ({s['turns']} turns, {s['compactions']} compactions)"),
             ("progress", f"{s['milestones']} milestones · {s['assets']} assets · "
                          f"GDD {'ok' if s['gdd'] else 'missing'}"),

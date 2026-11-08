@@ -26,6 +26,7 @@ from typing import Any
 
 from ..caps import Caps
 from ..safety.guard import Guard, Tier
+from ..safety import gpu
 from ..safety.sandbox import SafetyViolation, WorkspaceJail
 from ..safety.watchdog import MemoryWatchdog
 from ..util.procs import ExecSpec, execute
@@ -115,12 +116,21 @@ class BlenderCLI:
                 f"Blender pass refused by the memory watchdog: {verdict.reason}")
             raise raise_unavailable
         log_dir = self.cfg.paths.artifacts_dir / "blender" / "logs"
-        proc = execute(ExecSpec(
-            argv=argv, cwd=self.jail.root, timeout_s=timeout,
-            mem_max_gib=max(6.0, self.cfg.host.blender_as_cap_gib or 12.0),
-            as_cap_gib=self.cfg.host.blender_as_cap_gib,
-            cpu_quota_pct=800, nice=10, idle_io=True, strip_display=True,
-            log_dir=log_dir, log_stem=stem))
+        # M-GPU: a Cycles bake is the heaviest thing this box does, and it contends with the
+        # inference server for the same GB10. One seat, inference drains first, bounded wait.
+        seat = gpu.GATE.heavy(
+            f"blender:{stem}",
+            timeout_s=float(getattr(self.cfg.host, "gpu_wait_s", 45.0)),
+            need_quiescence=bool(getattr(self.cfg.host, "gpu_admission", True)))
+        with seat as permit:
+            if not permit.allowed:
+                raise ToolError_(f"Blender pass refused by the GPU gate: {permit.reason}")
+            proc = execute(ExecSpec(
+                argv=argv, cwd=self.jail.root, timeout_s=timeout,
+                mem_max_gib=max(6.0, self.cfg.host.blender_as_cap_gib or 12.0),
+                as_cap_gib=self.cfg.host.blender_as_cap_gib,
+                cpu_quota_pct=800, nice=10, idle_io=True, strip_display=True,
+                log_dir=log_dir, log_stem=stem))
         self.runs += 1
         text = (proc.stdout or "") + "\n" + (proc.stderr or "")
         rows, err = self._parse_results(text)

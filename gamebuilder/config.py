@@ -93,6 +93,11 @@ class HostSafetyConfig:
     critical_gib: float = 10.0             # pause non-critical work below this
     emergency_gib: float = 6.0             # refuse to spawn anything at all
     poll_interval_s: float = 1.0
+    # GPU admission (M-GPU): one GB10 serves inference, Blender bakes, VLM frame reviews and the
+    # running game. A heavy device pass waits this long for the device to be quiet before it is
+    # refused — bounded, because a gate that hangs is worse than a gate that says no.
+    gpu_admission: bool = True
+    gpu_wait_s: float = 45.0
     # Per-child address-space/data caps (GiB). 0 = unlimited.
     # Unity/Mono likes to reserve enormous virtual address space, so its AS cap is
     # off by default and only `data` is bounded; blender is safe to cap tightly.

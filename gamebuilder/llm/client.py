@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
 from ..config import LLMConfig
+from ..safety import gpu                     # GPU admission: inference is device work too
 from .models import ChatResult, Message, StreamEvent, ToolCall, Usage
 from .tokens import TokenEstimator
 
@@ -266,7 +267,13 @@ class LLMClient:
                 return ChatResult(message=Message.assistant(""), aborted=True)
             try:
                 with self._sem:
-                    res = self._stream_once(payload, on_event, abort)
+                    # Inference is GPU work: while this stream is open, heavy device passes queue
+                    # behind it (and vice versa) instead of stacking on the one GB10 — M-GPU.
+                    gpu.note_completion_start()
+                    try:
+                        res = self._stream_once(payload, on_event, abort)
+                    finally:
+                        gpu.note_completion_end()
                 res.attempts = attempt
                 if res.usage and res.usage.prompt_tokens:
                     self.est.calibrate(est, res.usage.prompt_tokens)

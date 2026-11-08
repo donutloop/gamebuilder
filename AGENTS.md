@@ -17,13 +17,19 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 - Local model: `http://127.0.0.1:8888/v1`, model `qwen3.8-flash-next`, 262 144-token window,
   `MAX_NUM_SEQS=4` → never exceed 4 concurrent completions (the semaphore in `llm/client.py` is
   load-bearing, not cosmetic).
+- **One GPU, three claimants.** Heavy device passes (godot boot/screenshot, blender bake, unity
+  editor, VLM frame review) take the seat in `safety/gpu.py` and never overlap each other or a live
+  completion; the client reports its own in-flight completions, so the gate is not guessing. Any new
+  device-spawning lane must take the seat, and the wait must stay **bounded** with a named refusal —
+  an unbounded gate turns a wedged sibling into a hung factory. `tests/test_gpu.py` measures max
+  observed concurrency == 1 with real threads; keep it that way.
 - Runtime is **stdlib-only**. `psutil`/`rich` are optional enhancements and must stay optional.
 
 ## Non-negotiable engineering rules
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (396 tests, no endpoint required; +3 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
+   must be green (410 tests, no endpoint required; +3 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`) against a stub

@@ -80,7 +80,9 @@ captured verdict as `Verified-by:` evidence, never the author's summary — push
 Why a team and not one agent: author ≠ verifier is enforced as *capability*, not prompt manners. QA
 has no write tools, the artist has no `fs_edit`, and no role can commit or push
 (`tests/test_factory.py` asserts all of it). Sessions run strictly one at a time, because this is
-one GB10 shared with the inference server. It never runs out of work — an empty queue triggers a
+one GB10 shared with the inference server — and inside a session, a Blender bake, an engine boot, a
+frame review and a live completion are sequenced onto the device by a single bounded seat
+(`gamebuilder status` will tell you who holds it). It never runs out of work — an empty queue triggers a
 re-plan rather than an exit; stop it with `.gamebuilder/AUTOSTOP`, Ctrl-C, `--features N` or
 `--minutes N`. Quality is a measured bar, not a mood: `--bar aaa` adds fps/frame-time/draw-call and
 "someone actually looked at it" gates, and an unmeasured gate is a breach, not a pass.
@@ -196,7 +198,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 396 tests, no endpoint needed
+make test                                              # 410 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
