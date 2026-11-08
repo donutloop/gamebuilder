@@ -149,7 +149,7 @@ _SESSION_SEQ = [0]
 
 class RoleHarness:
     def __init__(self, workspace, brief="", roadmap=None, behaviour=None, verdicts=None,
-                 git=None, shared=None, **kwargs):
+                 git=None, shared=None, client=None, **kwargs):
         self.workspace = Path(workspace)
         self.brief = brief
         self.role = brief.split(":", 1)[-1].split(":")[0].strip() if ":" in brief else "?"
@@ -158,7 +158,11 @@ class RoleHarness:
         self.journal = type("J", (), {"write_state": lambda s, summary, meta=None: None,
                                       "append": lambda s, k, t: Path("x")})()
         self.git = git if git is not None else FakeGit({})
-        self.client = ReviewClient(verdicts or ["approve"], shared=shared)
+        # Injectable so a test can put the *reviewer's* client on the table without touching the
+        # role agents': the reviewer answers through it, and whether a silent reviewer can buy a
+        # commit is exactly the thing worth asserting.
+        self.client = client if (client is not None and self.role == "reviewer") \
+            else ReviewClient(verdicts or ["approve"], shared=shared)
         self.shutdown_called = False
         self.cfg = load_config(workspace=self.workspace)
         self.sessions_dir = self.workspace / ".gamebuilder" / "sessions"
@@ -182,16 +186,17 @@ class RoleHarness:
 class TeamFactory:
     """Builds one RoleHarness per role call and records the whole run."""
 
-    def __init__(self, behaviour=None, verdicts=None, git=None):
+    def __init__(self, behaviour=None, verdicts=None, git=None, client=None):
         self.behaviour = behaviour or {}
         self.verdicts = verdicts
+        self.client = client
         self.git = git
         self.built: list[RoleHarness] = []
         self.shared = {"calls": 0}
 
     def __call__(self, **kwargs):
         h = RoleHarness(behaviour=self.behaviour, verdicts=self.verdicts, git=self.git,
-                        shared=self.shared, **kwargs)
+                        shared=self.shared, client=self.client, **kwargs)
         self.built.append(h)
         return h
 
@@ -285,6 +290,75 @@ class _TeamCase(unittest.TestCase):
         _, ledger, gf = make(self.tmp)
         ledger.add(title, detail=detail, acceptance=acceptance, priority=priority)
         return ledger, gf
+
+
+class ReviewerConsentTests(_TeamCase):
+    """The reviewer's silence is a veto, not a signature.
+
+    The old code failed *open*: dead endpoint, raised exception, or a model that answered "looks
+    fine!" in prose all produced `approve`. That made the one role whose job is to stop a bad commit
+    satisfiable by being unavailable — and the sha proved nothing about whether anybody read the
+    diff. These assert the refusal direction instead.
+    """
+
+    class Dead:
+        def complete(self, *a, **k):
+            raise ConnectionError("endpoint is down")
+
+    class Prose:
+        def complete(self, *a, **k):
+            return type("R", (), {"text": "looks fine to me, ship it"})()
+
+    class Silent:
+        def complete(self, *a, **k):
+            return type("R", (), {"text": ""})()
+
+    class Bare:
+        """A client object with no `complete` at all — the reviewer technically exists, in name only."""
+
+    def _run(self, client):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, client=client)
+        _, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        return rep, git
+
+    def test_a_reviewer_that_cannot_be_reached_does_not_sign_the_commit(self):
+        rep, git = self._run(self.Dead())
+        self.assertEqual(rep.done, 0, "an unreachable reviewer shipped a feature")
+        self.assertEqual(rep.outcomes[0].status, "unverified")
+        self.assertIn("reviewer could not answer", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [], "nobody read the diff, so nothing may be committed")
+
+    def test_prose_from_the_reviewer_is_not_a_verdict(self):
+        rep, git = self._run(self.Prose())
+        self.assertEqual(rep.done, 0)
+        self.assertIn("no parseable verdict", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+
+    def test_an_empty_answer_is_refused_rather_than_read_as_assent(self):
+        rep, git = self._run(self.Silent())
+        self.assertEqual(rep.done, 0)
+        self.assertEqual(git.commits, [])
+
+    def test_a_reviewer_with_no_client_is_a_refusal_not_a_default_approval(self):
+        rep, git = self._run(self.Bare())
+        self.assertEqual(rep.done, 0)
+        self.assertIn("no reviewer client", rep.outcomes[0].flags_text
+                      if hasattr(rep.outcomes[0], "flags_text") else " ".join(rep.outcomes[0].flags))
+        self.assertEqual(git.commits, [])
+
+    def test_a_real_approve_still_ships_the_feature(self):
+        # The refusal direction must not become a permanent stop: a reviewer that answers `approve`
+        # on a captured verdict still gets its commit.
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        _, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
+        self.assertEqual(len(git.commits), 1)
 
 
 class EvidenceGateTests(_TeamCase):

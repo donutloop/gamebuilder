@@ -84,7 +84,10 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    (`kind=role-scope`), not just in the prompt: QA cannot edit what it judges, the artist has no
    `fs_edit`, and **no role may commit or push** — asserted in `tests/test_factory.py`.
 3. **The commit is the factory's act.** Evidence is QA's machine-captured verdict, never the
-   author's summary; the reviewer's `changes` (strict json_schema) stops a commit.
+   author's summary; the reviewer's `changes` (strict json_schema) stops a commit — and so does the
+   reviewer's *silence*. A dead endpoint, an exception or prose instead of JSON must never read as
+   `approve` (`ReviewerConsentTests`): refusing costs a feature, approving on nothing ships a lie
+   with a sha on it. There is no fail-open path out of a review that was asked for.
 4. **A feature is done only with a sha + a captured verdict.** Same-error repeats halt the loop
    (a broken box); different failures back off and try the next feature. Do not turn that into
    "retry forever" or "halt on any streak" — both were wrong in earlier drafts.

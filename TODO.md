@@ -2,17 +2,41 @@
 
 Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
 
-- [~] **M0** Scaffolding: package layout, `pyproject`, config layer, CLI parser, `doctor` host probe
+- [x] **M0** Scaffolding: package layout, `pyproject`, config layer, CLI parser, `doctor` host probe
+      → *verified*: `gamebuilder --help` parses every subcommand under subprocess
+      (`tests/test_ui_lane.py::VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`
+      walks the real parser), `tests/test_config_surface.py`, `tests/test_install_audit.py`.
 - [x] **M1** LLM client: stdlib SSE, delta tool_call reassembly, `reasoning` channel, `enable_thinking` toggle, backoff, 4-slot semaphore
       → *verified*: 21 offline tests + 8 live tests against `qwen3.8-flash-next` (`tests/test_llm.py`, `tests/test_live_endpoint.py`)
 - [x] **M4b** MCP lane (Blender addon / Unity AI Assistant bridge): stdlib JSON-RPC stdio + streamable-HTTP
       → *verified*: 21 tests vs `tests/fakes/mock_mcp_server.py`, incl. hang/dead-server/500/SSE paths
-- [ ] **M2** Session + context: JSONL entry tree, `CompactionEntry`, 70% trigger, `docs/STATE.md` writer, cut-point/keep-recent
-- [ ] **M3** Safety: path jail, command guard, headless-only enforcement, memory watchdog (tiers + admission control)
-- [ ] **M4** Tools: fs, shell, git_manager, unity_cli + log parser, blender_cli + `docs/ASSETS.md` provenance, docs
-- [ ] **M5** Agent loop: Observe→Plan→Act→Verify, batched edits, circuit breaker→`docs/ERRORS.md`, milestone commits
-- [ ] **M6** REPL: raw-mode line editor, live status bar (RAM/GPU/ctx%/milestone), slash commands, approvals, `/think`
-- [ ] **M7** Templates (blender/unity), stdlib unit tests, README, end-to-end verification
+- [x] **M2** Session + context: JSONL entry tree, `CompactionEntry`, 70% trigger, `docs/STATE.md` writer, cut-point/keep-recent
+      → *verified*: `core/session.py` (tree with `parent`, `add_compaction(summary, first_kept_id, …)`),
+      `core/context.py` (trigger reads server-reported `prompt_tokens` when the endpoint gives them,
+      estimate otherwise), `Journal.write_state`. `tests/test_core.py::ContextTests` + `::JournalTests`.
+- [x] **M3** Safety: path jail, command guard, headless-only enforcement, memory watchdog (tiers + admission control)
+      → *verified*: `safety/sandbox.py::WorkspaceJail` rejects traversal, absolute paths, symlink and
+      sibling-prefix escapes (`tests/test_core.py::JailTests`); deny-list and permission defaults in
+      `::GuardTests` / `::PermissionDefaultTests`; `safety/watchdog.py` tiers + `admission()`; plus the
+      device seat (`safety/gpu.py`, `tests/test_gpu.py`) and the evidence gate (`core/evidence.py`).
+- [x] **M4** Tools: fs, shell, git_manager, unity_cli + log parser, blender_cli + `docs/ASSETS.md` provenance, docs
+      → *verified*: `tests/test_asset_lane.py`, `tests/test_godot_lane.py` (real 4.7.2 arm64),
+      `tests/test_ui_lane.py`; the Unity lane is a driver only — see M7 for the template gap.
+- [x] **M5** Agent loop: Observe→Plan→Act→Verify, batched edits, circuit breaker→`docs/ERRORS.md`, milestone commits
+      → *verified*: `core/agent.py` + `core/circuit.py` (`tests/test_core.py::AgentLoopTests`), and the
+      unattended variants in `tests/test_autopilot.py` / `tests/test_factory.py`. Verification is the
+      honesty boundary: a commit needs `last_verify_verdict` *and* a captured evidence record.
+- [x] **M6** REPL: raw-mode line editor, live status bar (RAM/GPU/ctx%/milestone), slash commands, approvals, `/think`
+      → *verified*: `ui/repl.py` (readline history + completion), `ui/status.py` (tiered row that keeps
+      the clock at 48 columns), `tests/test_ui_lane.py` spawns the real `gamebuilder shell`, and
+      `tests/test_ui_planes.py` asserts what the row is allowed to claim.
+- [~] **M7** Templates (blender/unity), stdlib unit tests, README, end-to-end verification
+      → *partly*: `templates/godot/` (`gb_lint.gd`, `gb_assert.gd`, `gb_harness.gd`) and
+      `templates/blender/` (`generate_mesh.py`, `generate_batch.py`) exist and are exercised by the real
+      lanes; the unit-test/README/end-to-end parts are green. **Open:** there is no `templates/unity/`
+      — no C# harness ships, so `unity_cli` can compile a project but cannot assert on one. Unity is in
+      `toolchain.UNSUPPORTED` on arm64, so this stays open honestly rather than closing on a lane that
+      cannot be run here.
 - [x] **M-GODOT** **`godot_cli` — the engine that actually works on this box (P0, highest value).**
       → *verified*: 21 tests in `tests/test_godot_lane.py` against real Godot 4.7.2 arm64, incl. import,
       script-coverage lint, boot validate, assertion harness, perf monitors, PNG frame capture, guard.

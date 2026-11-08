@@ -483,7 +483,14 @@ class GameFactory:
 
     # ------------------------------------------------------------- structured
     def _review(self, harness, feature: Feature, out: FeatureOutcome) -> tuple[str, str]:
-        """Ask for a strict-JSON verdict. If that is unavailable, fail open to approve-with-note."""
+        """Ask for a strict-JSON verdict. **No verdict is not consent** — it is a refusal.
+
+        This used to fail *open*: a dead endpoint, an exception, or a model that answered in prose
+        all produced `approve`, so the one role whose entire job is to stop a bad commit became the
+        easiest thing in the loop to satisfy. The reviewer's absence of an answer now blocks, in
+        the same direction as the evidence gate and the vision lane: refusing costs a feature, while
+        approving on nothing ships a lie with a sha on it.
+        """
         client = getattr(harness, "client", None)
         diff = ""
         git = getattr(harness, "git", None)
@@ -494,8 +501,8 @@ class GameFactory:
             except Exception:                                   # noqa: BLE001
                 diff = ""
         if client is None or not hasattr(client, "complete"):
-            out.flags.append("review skipped: no client")
-            return "approve", "no reviewer client"
+            out.flags.append("no reviewer client → the commit is refused, not waved through")
+            return "changes", "reviewer had no client: nobody read this diff"
         try:
             res = client.complete(
                 f"Feature: {feature.title}\nAcceptance: {feature.acceptance or 'see GDD'}\n\n"
@@ -511,12 +518,12 @@ class GameFactory:
             data = _json.loads(blob[start:end + 1]) if 0 <= start < end else {}
             verdict = str(data.get("verdict") or "").lower()
             if verdict not in ("approve", "changes"):
-                out.flags.append("review verdict unparseable → treated as approve")
-                return "approve", "unparseable review verdict"
+                out.flags.append("review verdict unparseable → refused")
+                return "changes", f"reviewer gave no parseable verdict: {blob[:160]!r}"
             return verdict, str(data.get("reason") or "")[:400]
         except Exception as exc:                                # noqa: BLE001
-            out.flags.append(f"review failed open: {type(exc).__name__}")
-            return "approve", f"reviewer unavailable: {exc}"
+            out.flags.append(f"reviewer unavailable → refused ({type(exc).__name__})")
+            return "changes", f"reviewer could not answer: {type(exc).__name__}: {exc}"
 
     # ------------------------------------------------------- quality evidence
     def _record_evidence(self, qa: RoleRun, feature: Feature):
