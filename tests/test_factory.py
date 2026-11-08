@@ -103,6 +103,10 @@ class FakeGit:
         self.behaviour = behaviour
         self.commits: list[tuple[str, str]] = []
         self.pushes: list[str] = []
+        # M-SNAPSHOT: the same shape the real lane exposes, so the factory's checkpoint/rollback calls
+        # are exercised rather than skipped by a hasattr guard. `checkpoint_fails` mirrors a lane that
+        # cannot freeze the tree; `rollback_ok` lets a test force the refusal path.
+        self.checkpoints: list[dict] = []
 
     def diff(self, staged=False, path="", max_lines=400):
         return ToolResult(True, content=self.behaviour.get("diff", ""))
@@ -118,6 +122,32 @@ class FakeGit:
     def push(self, remote="origin", branch=""):
         self.pushes.append(remote)
         return ToolResult(True, content=f"pushed → {remote}/main")
+
+    def checkpoint(self, label=""):
+        if self.behaviour.get("checkpoint_fails"):
+            return ToolResult(False, error="not a git repository", kind="no-repo")
+        cid = f"cp-{len(self.checkpoints) + 1:06d}"
+        self.checkpoints.append({"id": cid, "label": label, "files": 42})
+        return ToolResult(True, content=f"checkpoint {cid} abc123def — 42 files ({label})",
+                          data={"sha": "abc123def" + cid, "checkpoint": cid, "files": 42})
+
+    def checkpoints(self, last=10):
+        return ToolResult(True, content="\n".join(c["id"] for c in self.checkpoints[-int(last):])
+                          or "no checkpoints recorded",
+                          data={"count": len(self.checkpoints), "usable": len(self.checkpoints)})
+
+    def rollback(self, to="", reason="", remove_new=False):
+        if not self.checkpoints or self.behaviour.get("rollback_refuses"):
+            return ToolResult(False, error="no recorded checkpoint", kind="no-checkpoint",
+                              hint="make one first")
+        target = next((c for c in reversed(self.checkpoints) if c["id"] == to), self.checkpoints[-1])
+        undo = self.checkpoint(label=f"pre-rollback to {target['id']}")
+        return ToolResult(True,
+                          content=f"rolled back to {target['id']} — 42 files restored\n"
+                                  f"the state before this rollback is {undo.data['checkpoint']}",
+                          data={"sha": target["id"], "checkpoint": target["id"], "restored": 42,
+                                "left": 0, "removed": 0, "kept": 0,
+                                "undo": undo.data["checkpoint"]})
 
 
 class ReviewClient:
@@ -645,10 +675,62 @@ class FactoryPipelineTests(_TeamCase):
         ledger, gf = self._feat()
         gf.harness_factory = team
         gf.run("s", max_features=1)
-        self.assertEqual(team.roles[:4], ["designer", "engineer", "qa", "reviewer"])
+        # The release lane shows up too (it takes the feature's checkpoint and its commit); the roles
+        # are asserted in order on their own, because that is what "a team, sequentially" claims.
+        self.assertEqual([r for r in team.roles if r != "release"][:4],
+                         ["designer", "engineer", "qa", "reviewer"])
         self.assertTrue(all(h.shutdown_called for h in team.built), "sessions are disposable")
         self.assertEqual(len({h.session.path for h in team.built}), len(team.built),
                          "one session per role, never a shared transcript")
+
+    def test_a_checkpoint_is_taken_before_any_role_touches_the_tree(self):
+        # The net has to exist before the fall. If the checkpoint were taken after the roles, a
+        # feature that corrupted 200 files would have nothing to go back to.
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("s", max_features=1)
+        self.assertEqual(len(git.checkpoints), 1, [c["label"] for c in git.checkpoints])
+        self.assertIn("before ", git.checkpoints[0]["label"])
+        self.assertEqual(team.roles[0], "release", "the lane opens before the first role runs")
+
+    def test_rollback_on_fail_only_moves_on_a_captured_nonzero_exit(self):
+        # Green-but-unproven features keep their work; a verify pass that *exited non-zero* is the
+        # machine fact that reverts them. Both are refusals — only one is a regression.
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": dict(GOOD_QA, verify_exit=3)}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.rollback_on_fail = True
+        rep = gf.run("s", max_features=1)
+        out = rep.outcomes[0]
+        self.assertEqual(out.status, "reverted", out.error)
+        self.assertIn("verify exited 3", out.error)
+        self.assertTrue(any("pre-rollback" in c["label"] for c in git.checkpoints),
+                        "the state before the revert must itself be restorable")
+        self.assertEqual(out.verify_exit, 3, "the exit code that decided it is on the record")
+
+    def test_rollback_on_fail_leaves_an_unproven_feature_alone(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": dict(GOOD_QA, verify_no_log=True)}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.rollback_on_fail = True
+        rep = gf.run("s", max_features=1)
+        out = rep.outcomes[0]
+        self.assertEqual(out.status, "unverified")
+        self.assertFalse(any("pre-rollback" in c["label"] for c in git.checkpoints),
+                         "nothing proved the tree is worse — reverting here would destroy the work")
+        self.assertTrue(any("snapshot --rollback" in f for f in out.flags), out.flags)
+
+    def test_the_commit_path_still_closes_its_git_lane(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("s", max_features=1)
+        self.assertIsNone(gf._release_harness, "the feature's git lane must not outlive the feature")
 
     def test_qa_without_a_machine_verdict_never_commits(self):
         git = FakeGit({})

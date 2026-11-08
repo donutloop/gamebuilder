@@ -65,6 +65,7 @@ gamebuilder doctor               what is installed, what is missing, what to do 
 gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
 gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
+gamebuilder snapshot [--list | --rollback ID]  whole-project undo, untracked files included
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | mcp
 ```
@@ -217,6 +218,27 @@ circuit breaker stops the loop after the *same* failure twice, writes the diagno
 `docs/ERRORS.md`, and waits for `/strategy` — because an agent repeating a failing command
 against an engine is the single most expensive way to burn an afternoon.
 
+### Undo a feature (`gamebuilder snapshot`)
+
+```
+$ gamebuilder snapshot "before the shader rewrite"
+  checkpoint cp-000002 4f9c1ab23 — 118 files
+  roll back with: gamebuilder snapshot --rollback cp-000002
+$ gamebuilder snapshot --rollback cp-000002 --reason "shader rewrite tanked the frame rate"
+  restored cp-000002 — 118 files restored, 4 newer files left in place
+  the state before this rollback is cp-000003      ← the revert is itself undoable
+```
+
+This is the case `git stash` cannot cover: untracked files — new scripts, downloaded assets — are exactly
+what a bad agent run leaves behind, and exactly what a checkpoint must keep. The checkpoint is built in a
+scratch git index, so your index and HEAD are never touched; rollback uses `git read-tree -u --reset`
+because `reset --hard` and `clean -fd` are guard-blocked and that block must not be walkable around. Only
+a *recorded* id can be restored, files created after the checkpoint are reported rather than deleted, and
+`.gamebuilder/**` (evidence ledger, checkpoint registry, engine logs) is neither snapshot material nor
+deletion material. `gamebuilder factory --rollback-on-fail` wires it into the loop — and reverts only on
+QA's captured non-zero engine exit; a feature that merely failed to prove itself keeps its work, because
+"we could not check" and "it is broken" are different facts.
+
 ### The ledger: claims are written down, then checked
 
 What is trusted is a string the model typed, so it is never the only source. At the moment an
@@ -248,7 +270,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 488 tests, no endpoint needed
+make test                                              # 518 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

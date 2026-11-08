@@ -146,7 +146,10 @@ class NarrationTests(unittest.TestCase):
     # ---- 1. visible *while* it runs: the regression this file exists for ----
     def test_the_running_role_and_its_in_flight_tool_are_on_screen(self):
         rep, feed, stream, gf = team_run(self.tmp)
-        in_flight = strip(gf.harness_factory.built[0].agent.seen_in_flight[0])
+        # `built[0]` is the feature's git lane (it takes the checkpoint before anybody edits), so the
+        # role session is looked up by role rather than by position.
+        designer = next(h for h in gf.harness_factory.built if h.role == "designer")
+        in_flight = strip(designer.agent.seen_in_flight[0])
         self.assertIn("feature 1", in_flight)
         self.assertIn("designer", in_flight)
         self.assertIn("⚙ godot_cli_test", in_flight)      # the tool holding the box, right now

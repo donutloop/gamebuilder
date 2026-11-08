@@ -114,6 +114,25 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             return "commit · nothing to write"
         return f"committed {sha[:9]}" if sha else "committed ?"
 
+    if name == "git_checkpoint":
+        n = d.get("files")
+        cid = str(d.get("checkpoint") or "")
+        # The count is the useful part: "a checkpoint exists" is worthless if it silently captured
+        # nothing, which is exactly what `git stash` does to untracked files.
+        return f"checkpoint {cid} {n} files" if isinstance(n, int) else "checkpoint ?"
+
+    if name == "git_rollback":
+        if not ok:
+            return f"rollback ✗ {kind or 'refused'}"
+        return (f"restored {d.get('checkpoint') or '?'} "
+                f"({d.get('restored', '?')} files, undo {d.get('undo') or '?'})")
+
+    if name == "git_checkpoints":
+        n, usable = d.get("count"), d.get("usable")
+        if not isinstance(n, int):
+            return "checkpoints ?"
+        return f"checkpoints {usable}/{n}" + (" ⚠gc'd" if isinstance(usable, int) and usable < n else "")
+
     if name == "git_push":
         return f"pushed {str(d.get('sha') or d.get('pushed') or '')[:9] or '?'}" if ok \
             else f"push refused [{kind or 'refused'}]"

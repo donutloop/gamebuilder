@@ -195,7 +195,8 @@ class GameFactory:
                  review_rounds: int = 1,
                  bar: str | None = None,
                  progress: Progress | None = None,
-                 evidence: Any = None):
+                 evidence: Any = None,
+                 rollback_on_fail: bool = False):
         self.cfg = cfg
         self.roadmap = roadmap
         self.harness_factory = harness_factory
@@ -210,7 +211,11 @@ class GameFactory:
         self.roles = roles or ROLES
         self.review_rounds = max(0, int(review_rounds))
         self.bar = bar                                  # None -> cfg.quality.bar
+        # M-SNAPSHOT: revert a feature that provably broke the build. Off by default — a feature that
+        # merely *failed to prove itself* keeps its work, because those are different facts.
+        self.rollback_on_fail = bool(rollback_on_fail)
         self._release_error: str = ""
+        self._release_harness: Any = None      # one git lane per feature (checkpoint + commit + revert)
         self.autopilot: Autopilot | None = None
         # Sequential by construction, and *measured*: one GB10 serving inference cannot afford two
         # engine passes at once, and the whole point of role sessions is that they queue. The
@@ -278,6 +283,85 @@ class GameFactory:
 
     # -------------------------------------------------------------- pipeline
     def _feature_pipeline(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
+        """One feature, with a way back.
+
+        The team is about to edit an unknown number of files, so the first thing the feature does is
+        take a whole-project checkpoint (tracked, staged and untracked — `git stash` ignores exactly
+        the new files that matter). With `rollback_on_fail` the loop also *uses* that net, but only on
+        a machine-captured fact: QA's engine pass exited non-zero. An unverified feature is left
+        exactly where it is, because "we could not prove it" is not the same fact as "it is broken".
+        """
+        try:
+            taken = self._checkpoint(f"before {feature.id}: {feature.title}")
+            out = self._run_feature_rounds(ap, feature, seed)
+            out.checkpoint = taken            # the net the roles never saw being hung
+            self._maybe_rollback(out, feature)
+            return out
+        finally:
+            # One lane for the whole feature — checkpoint, commit, rollback — closed exactly here.
+            # The release block closes it too; this is the net for the paths that never get there
+            # (a declined feature, a refusal), which is where a leaked watchdog thread used to live.
+            self._close_release_lane()
+
+    def _checkpoint(self, label: str) -> str:
+        """Freeze the project; return the checkpoint id, or "" when there is no lane to do it with."""
+        git = self._git_lane()
+        try:
+            if git is None or not hasattr(git, "checkpoint"):
+                return ""
+            res = git.checkpoint(label)
+            if not getattr(res, "ok", False):
+                self.progress.line(f"  checkpoint refused: {getattr(res, 'error', '')[:140]}")
+                return ""
+            line = (getattr(res, "content", "") or "").splitlines()
+            self.progress.line("  " + (line[0] if line else "checkpoint taken"))
+            return str(getattr(res, "data", {}).get("checkpoint") or "")
+        except Exception as exc:                                # noqa: BLE001 - a net that cannot be
+            log.debug("checkpoint failed", exc_info=True)       # rigged must not stop the build
+            self.progress.line(f"  checkpoint unavailable: {type(exc).__name__}")
+            return ""
+        finally:
+            # Closed here, deliberately: the invariant is that one session holds the box at a time
+            # (`max_concurrent_sessions == 1`), and a lane left open across the role sessions would
+            # quietly double it. A checkpoint is three git calls, not a long-lived resource.
+            self._close_release_lane()
+
+    def _maybe_rollback(self, out: FeatureOutcome, feature: Feature) -> None:
+        if out.status == "done" or not self.rollback_on_fail or not out.checkpoint:
+            return
+        if out.verify_exit in (None, 0):
+            # Nothing proved the tree is worse, so nothing gets thrown away. The operator still has
+            # the id, which is the difference between a net and a hair trigger.
+            out.flags.append(f"left as-is (nothing proved a regression); rollback available: "
+                             f"gamebuilder snapshot --rollback {out.checkpoint}")
+            return
+        git = self._git_lane()
+        try:
+            if git is None or not hasattr(git, "rollback"):
+                out.flags.append(f"no rollback lane; restore with: gamebuilder snapshot --rollback "
+                                 f"{out.checkpoint}")
+                return
+            res = git.rollback(to=out.checkpoint,
+                               reason=f"feature {feature.id} left the verify pass failing "
+                                      f"(exit {out.verify_exit})")
+            if getattr(res, "ok", False):
+                data = getattr(res, "data", {}) or {}
+                out.status = "reverted"
+                out.error = (f"reverted to {out.checkpoint}: verify exited {out.verify_exit}; "
+                             f"the state before the revert is {data.get('undo') or '?'}")
+                out.flags.append(out.error[:200])
+                self.progress.line(f"  ⚠ reverted to {out.checkpoint} "
+                                   f"(verify exited {out.verify_exit}; undo {data.get('undo')})")
+            else:
+                out.flags.append(f"rollback refused: {getattr(res, 'error', '')[:160]}")
+        except Exception as exc:                                # noqa: BLE001
+            log.debug("rollback failed", exc_info=True)
+            out.flags.append(f"rollback failed: {type(exc).__name__}")
+        finally:
+            # Same reason as the checkpoint lane: never hold a session while another one runs.
+            self._close_release_lane()
+
+    def _run_feature_rounds(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
         out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
         t_start = time.time()
         self.roadmap.mark_active(feature.id, session="factory")
@@ -329,6 +413,12 @@ class GameFactory:
         # ---- the commit is the factory's act, on evidence the roles produced ----
         qa = next((r for r in reversed(qa_runs) if r.role == "qa" and r.verify_tool), None)
         review = next((r for r in reversed(qa_runs) if r.role == "reviewer"), None)
+        if qa is not None:
+            # The machine fact the rollback decision is allowed to rest on: the exit code of the pass
+            # QA's own session ran, not the sentence QA ended with.
+            recs = [c for c in (qa.captures or []) if getattr(c, "tool", "") == qa.verify_tool]
+            if recs:
+                out.verify_exit = getattr(recs[-1], "exit_code", None)
         if declined_by:
             out.status = "skipped"
             out.flags.append("declined by " + ", ".join(declined_by[:1]))
@@ -750,7 +840,13 @@ class GameFactory:
         return sha, ""
 
     def _git_lane(self):
-        """Commit through the same harness the roles used, so the jail/watchdog still apply."""
+        """Commit through the same harness the roles used, so the jail/watchdog still apply.
+
+        One lane per feature, not per call: a harness carries a watchdog thread and an HTTP client, so
+        the checkpoint at the start and the commit at the end share it, and the pipeline closes it.
+        """
+        if self._release_harness is not None:
+            return getattr(self._release_harness, "git", None)
         try:
             h = self.harness_factory(workspace=self.workspace, brief="factory: release",
                                      engine="auto", resume=None, yes=True, mcp_enabled=False,

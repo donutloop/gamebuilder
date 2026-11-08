@@ -417,6 +417,62 @@ def cmd_acceptance(args: argparse.Namespace) -> int:
     return worst
 
 
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """`gamebuilder snapshot` — the whole-project undo button, with its receipt.
+
+    Three modes, one command: take a checkpoint (default), list them (`--list`), or go back to one
+    (`--rollback`). Listing verifies each object still exists, because a checkpoint that gc collected
+    is not a way back and saying so is the difference between a safety net and a feeling of one.
+    """
+    from .caps import Caps
+    from .safety.guard import Guard
+    from .safety.sandbox import WorkspaceJail
+    from .tools.git_manager import GitManager
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    jail = WorkspaceJail(ws, cfg.safety.deny_write_globs)
+    guard = Guard(extra_deny=tuple(cfg.safety.extra_deny),
+                  allow_shell=cfg.safety.allow_shell,
+                  allow_push=cfg.safety.allow_push,
+                  require_approval_for_heavy=cfg.safety.require_approval_for_heavy)
+    gm = GitManager(cfg, Caps(cfg, ws), jail, guard, None)
+
+    def render(res) -> int:
+        if args.json:
+            print(json.dumps({"ok": bool(res.ok), "error": res.error, "kind": res.kind,
+                              "hint": res.hint, "data": res.data,
+                              "content": res.content}, indent=2, default=str))
+            return 0 if res.ok else 1
+        if not res.ok:
+            print(f"  {t.red}✗ {res.error}{t.reset}")
+            if res.hint:
+                print(f"  {t.muted}{res.hint}{t.reset}")
+            return 1
+        for line in (res.content or "").splitlines():
+            print(f"  {line}")
+        return 0
+
+    if args.list:
+        res = gm.checkpoints(last=args.last)
+        if args.json:
+            # Scripts read this, so the shape is the registry's own rows plus whether each object is
+            # still in the store. usable=false is the answer to 'can I still go back to this?'.
+            rows = res.data.get("rows") or []
+            print(json.dumps({"ok": bool(res.ok), "count": len(rows), "checkpoints": rows}, indent=2))
+            return 0 if res.ok else 1
+        return render(res)
+    if args.rollback is not None:
+        rc = render(gm.rollback(to=args.rollback, reason=args.reason or "",
+                                remove_new=bool(args.remove_new)))
+        if rc == 0 and not args.json:
+            print(f"  {t.muted}HEAD did not move and the previous state was checkpointed first — "
+                  f"`gamebuilder snapshot --list` shows both{t.reset}")
+        return rc
+    return render(gm.checkpoint(label=args.label or ""))
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     t = _theme(args)
     h = Harness.build(workspace=args.dir or os.getcwd(), mcp_enabled=False)
@@ -633,6 +689,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_tools)
 
     sp = common(sub.add_parser(
+        "snapshot", help="checkpoint the whole project, list checkpoints, or roll back to one"))
+    sp.add_argument("label", nargs="?", default="",
+                    help="what this checkpoint is for (default: snapshot)")
+    sp.add_argument("--list", action="store_true", help="list recorded checkpoints and verify them")
+    sp.add_argument("--last", type=int, default=10, help="how many to list (default 10)")
+    sp.add_argument("--rollback", metavar="ID", default=None,
+                    help="restore this checkpoint (id or sha prefix; empty string = newest)")
+    sp.add_argument("--reason", default="", help="why, recorded in the pre-rollback checkpoint")
+    sp.add_argument("--remove-new", action="store_true",
+                    help="with --rollback, also delete files created after the checkpoint "
+                         "(never the .gamebuilder audit trail)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_snapshot)
+
+    sp = common(sub.add_parser(
         "acceptance", help="show each feature's planned 'done' and whether anything checked it"))
     sp.add_argument("feature", nargs="?", default="",
                     help="feature id or a word from its title (default: what is active/next)")
@@ -710,6 +781,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json-lines", action="store_true",
                     help="agent plane: one JSON object per event on stdout, no human narration "
                          "(also GB_OUTPUT=json)")
+    sp.add_argument("--rollback-on-fail", action="store_true",
+                    help="revert a feature whose own verify pass exited non-zero, back to the "
+                         "checkpoint taken before it started (the pre-revert state is itself "
+                         "checkpointed, so this is undoable)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_factory)
 
@@ -896,7 +971,8 @@ def cmd_factory(args: argparse.Namespace) -> int:
     feed = _make_feed(args, quiet=getattr(args, "quiet", False))
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
                      reporter=lambda m: feed.line(m), review_rounds=args.review_rounds,
-                     bar=getattr(args, "bar", "") or None, progress=feed)
+                     bar=getattr(args, "bar", "") or None, progress=feed,
+                     rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)))
 
     if args.dry_run:
         nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
@@ -1025,7 +1101,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
     known = {"shell", "run", "doctor", "init", "status", "tools", "vision", "evidence",
-             "acceptance", "autopilot", "factory", "roadmap", "--version", "--help", "-h"}
+             "acceptance", "snapshot", "autopilot", "factory", "roadmap", "--version", "--help",
+             "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

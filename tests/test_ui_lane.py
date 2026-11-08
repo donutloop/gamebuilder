@@ -23,6 +23,8 @@ import inspect
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -834,6 +836,78 @@ class EvidenceStatusRowTests(unittest.TestCase):
         row = self._row()
         self.assertIn("1 problem(s)", row)
         self.assertIn("never existed", row)
+
+
+@unittest.skipUnless(shutil.which("git"), "no git binary on this host")
+class SnapshotCliTests(unittest.TestCase):
+    """`gamebuilder snapshot` is the operator's way back; its exit codes are the contract.
+
+    Run as a subprocess against a real repo, because the point of the command is that a human types it
+    *after* the agent has already broken something — the last moment at which a mock could have caught
+    a bug. `--json` is parsed rather than eyeballed: scripts read it.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-snap-cli-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self._git("init", "-q")
+        self._git("config", "user.email", "gb@test")
+        self._git("config", "user.name", "gb")
+        (self.tmp / "scripts").mkdir()
+        (self.tmp / "scripts" / "player.gd").write_text("func jump(): pass\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "init")
+
+    def _git(self, *args):
+        return subprocess.run(["git", *args], cwd=str(self.tmp), capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _cli(self, *args):
+        env = {**os.environ, "NO_COLOR": "1", "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        return subprocess.run([sys.executable, "-m", "gamebuilder", "snapshot", *args],
+                              cwd=str(self.tmp), capture_output=True, text=True,
+                              env=env, timeout=180)
+
+    def test_the_default_takes_one_and_the_number_is_reusable(self):
+        proc = self._cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("checkpoint cp-", proc.stdout)
+        self.assertIn("roll back with: gamebuilder snapshot --rollback", proc.stdout)
+        cid = re.search(r"cp-\d{6}", proc.stdout).group(0)
+        listing = self._cli("--list")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(cid, listing.stdout)
+
+    def test_rolling_back_an_id_nobody_recorded_exits_one_and_names_the_route(self):
+        self._cli()
+        proc = self._cli("--rollback", "deadbeef", "--reason", "curiosity")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("no recorded checkpoint", proc.stdout)
+        self.assertIn("snapshot --list", proc.stdout)
+
+    def test_a_broken_feature_can_be_unmade_and_the_undo_is_printed(self):
+        self._cli()                                        # the loop's pre-feature checkpoint
+        (self.tmp / "scripts" / "player.gd").write_text("garbage\n", encoding="utf-8")
+        proc = self._cli("--rollback", "cp-000001", "--reason", "feature broke the build")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((self.tmp / "scripts" / "player.gd").read_text(encoding="utf-8"),
+                         "func jump(): pass\n")
+        self.assertIn("cp-000002", proc.stdout, "the state before the revert must be restorable")
+        # and the undo genuinely holds the broken state, so a wrong revert is not a dead end
+        back = self._cli("--rollback", "cp-000002", "--reason", "oops, put it back")
+        self.assertEqual(back.returncode, 0, back.stdout + back.stderr)
+        self.assertEqual((self.tmp / "scripts" / "player.gd").read_text(encoding="utf-8"),
+                         "garbage\n")
+
+    def test_json_mode_is_parseable_because_a_script_reads_it(self):
+        self._cli()
+        proc = self._cli("--list", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["count"], 1)
+        self.assertEqual(doc["checkpoints"][0]["id"], "cp-000001")
+        self.assertEqual(doc["checkpoints"][0]["usable"], True)
+        self.assertIn("ts", doc["checkpoints"][0], "a snapshot with no timestamp cannot be audited")
 
 
 if __name__ == "__main__":

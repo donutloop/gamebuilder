@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (488 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (518 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
@@ -57,7 +57,19 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
      setting — those are refusals, not prompts.
 3. **A tool call must never crash the loop.** Raise `ToolError(kind=…, hint=…)`; the registry turns
    it into a `ToolResult` the model can act on. Hints must name the fix — the model reads them.
-4. **Verify tools are the honesty boundary.** Do not add a commit path that bypasses
+4. **Whole-project rollback is reversible, never merely destructive** (`git_checkpoint` /
+   `git_checkpoints` / `git_rollback`, `gamebuilder snapshot`). A checkpoint builds a commit object in a
+   **scratch `GIT_INDEX_FILE`** (never the operator's index, never HEAD — both asserted against a real
+   git), which is what lets it capture *untracked* files: the `git stash` gap that loses exactly the new
+   scripts and downloaded assets a bad run leaves behind. Rollback restores with
+   `git read-tree -u --reset <sha>` (HEAD unmoved; `reset --hard` / `clean -fd` stay guard-blocked and
+   this lane must not be a way around them), only ever to an id **recorded in
+   `.gamebuilder/checkpoints.jsonl`**, and it checkpoints the current state *first* so the revert has its
+   own undo. Files created after the checkpoint are reported, not deleted, unless `remove_new`; and
+   `.gamebuilder/**` is neither snapshot material nor deletion material — the loop may never eat its own
+   receipts. `git_rollback` is `Tier.RISK`: never auto-approved, so an unattended loop reverts only
+   through its own audited lane. `tests/test_snapshots.py` + `SnapshotCliTests` hold all of this.
+5. **Verify tools are the honesty boundary.** Do not add a commit path that bypasses
    `last_verify_verdict`. Zero tests passing is *not* green; a `--headless --quit` exit code alone
    is *not* proof (it misses unreferenced scripts — hence the lint pass in `godot_cli.validate`).
    A visual claim is not proof either: a screenshot only counts once `vision_inspect` has critiqued
@@ -69,7 +81,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    claim before it commits and binds the sha after, and a record whose artefact is missing, never
    existed, or drifted is a refusal (`evidence ledger: …`), not a warning. If you are tempted to
    build a commit path that takes an `evidence` string from the model, you are rebuilding the hole.
-5. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
+6. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
    (`godot_log.py` filters by project path). Fingerprint stability is what the circuit breaker
    depends on.
 

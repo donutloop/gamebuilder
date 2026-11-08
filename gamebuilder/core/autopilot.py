@@ -126,6 +126,12 @@ class FeatureOutcome:
     added_features: int = 0
     quality: dict[str, Any] = field(default_factory=dict)     # quality-bar scorecard, if measured
     flags: list[str] = field(default_factory=list)
+    # The whole-project checkpoint taken before this feature started (M-SNAPSHOT). An id, never a
+    # bare sha the model could invent; `--rollback-on-fail` only ever restores a recorded one.
+    checkpoint: str = ""
+    # QA's engine exit code as captured — the machine fact that decides whether the tree is
+    # demonstrably worse, rather than the model's prose about it being worse.
+    verify_exit: int | None = None
 
     @property
     def ok(self) -> bool:

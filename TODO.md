@@ -247,8 +247,33 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       `gamebuilder init --only godot-templates` + `godot_cli.export <preset>` → Linux/Windows/Web artefacts.
 - [ ] **M-NATIVE** **Native C++/Rust + web lanes (P2):** raylib/SDL3 (needs clang/ninja/ccache/cargo) and
       a Three.js/Babylon + Vitest/Playwright lane (node/npm present) — the most fully-headless-testable stack.
-- [ ] **M-SNAPSHOT** **Whole-project checkpoint/rollback (P1):** an agent must be able to attempt a risky
+- [x] **M-SNAPSHOT** **Whole-project checkpoint/rollback (P1):** an agent must be able to attempt a risky
       change across hundreds of asset/script files and revert it atomically.
+      **Done and verified: `GitManager.checkpoint/checkpoints/rollback` + the `git_checkpoint`,
+      `git_checkpoints`, `git_rollback` tools + `gamebuilder snapshot`; 17 tests in
+      `tests/test_snapshots.py` and 4 in `tests/test_ui_lane.py::SnapshotCliTests`, all against a real
+      git binary (a checkpoint lane only tested against a fake is not a safety net).**
+      - Scratch `GIT_INDEX_FILE` (`read-tree -m HEAD` → `add -A -- . :!.gamebuilder` → `write-tree` →
+        `commit-tree`, index unlinked in `finally`) so untracked work is captured — the `git stash` gap —
+        while HEAD provably does not move and the operator's index stays empty.
+      - Registry `.gamebuilder/checkpoints.jsonl` (`cp-000001`, label, ts, file count, dirty flag); a torn
+        trailing line is skipped without erasing history; every object is `cat-file -e` verified and a
+        collected one is flagged `OBJECT GONE (gc'd) — this is no longer a way back` before you need it.
+      - Refusals: unrecorded id → `unknown-checkpoint` (hint names `snapshot --list`); current state not
+        saveable → `rollback-blocked` with the tree untouched; gc'd target → `checkpoint-gone` with nothing
+        restored. Restores via `git read-tree -u --reset`; the pre-revert state is checkpointed first, so a
+        wrong revert is undoable (tested by reverting twice and reading the file back).
+      - Files created after the checkpoint survive unless `remove_new=True`; `.gamebuilder/**` is excluded
+        from both snapshot material and deletion material — ledger and registry survive a `--remove-new`
+        rollback (asserted).
+      - `git_rollback` is `Tier.RISK` (never automatic even with full permission — asserted), and the guard
+        still blocks `reset --hard` / `clean -fd` when called through this same lane (asserted).
+      - Chipped on both planes: `checkpoint cp-000007 118 files`, `restored cp-000001 (3 files,
+        undo cp-000002)`, `checkpoints 2/3 ⚠gc'd`, `rollback ✗ checkpoint-gone`.
+      - **Wired into the loop**: `factory` takes a checkpoint before each feature (one git lane per
+        feature, closed in a `finally` so no watchdog thread leaks) and `--rollback-on-fail` reverts only on
+        QA's captured non-zero engine exit — an unproven feature keeps its work and prints the id for a
+        manual restore. Peak session concurrency is still asserted at 1.
 - [ ] **M-GITPOLICY** **Reconcile the operator's push mandate with the guard (P1).**
       The existing AGENTS.md says *"Always push the commit: `git push origin HEAD`"* and my guard blocks
       `push` outright. Decide: opt-in `safety.allow_push` (default off, per-project, audited) vs. push stays

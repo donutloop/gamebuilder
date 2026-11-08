@@ -32,7 +32,10 @@ log = logging.getLogger("gamebuilder.tools")
 #: never reported (see `ui/chips.py`).
 CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_passed",
                        "tests_failed", "fps", "frame_ms", "draw_calls", "assets", "bytes",
-                       "breaches", "monitors", "blank", "severity", "pushed", "noop", "path"})
+                       "breaches", "monitors", "blank", "severity", "pushed", "noop", "path",
+                       # checkpoints (M-SNAPSHOT): ids and counts, never paths beyond `path`
+                       "checkpoint", "files", "dirty", "count", "usable", "restored",
+                       "left", "removed", "kept", "undo"})
 
 
 class ToolError(Exception):

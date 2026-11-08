@@ -131,6 +131,36 @@ class ChipTests(unittest.TestCase):
         self.assertIn("committed a1b2c3d", self.measure("git_commit", {"sha": "a1b2c3d4e5f6"}))
         self.assertIn("nothing to write", self.measure("git_commit", {"sha": "", "noop": True}))
 
+    # ---- M-SNAPSHOT: the undo button has to be visible at the moment it is pressed ----
+    def test_a_checkpoint_says_how_much_it_froze(self):
+        self.assertEqual(chips.chip("git_checkpoint", True, "checkpoint", head="cp-000007",
+                                    data={"checkpoint": "cp-000007", "files": 118, "dirty": True}),
+                         "checkpoint cp-000007 118 files")
+
+    def test_a_checkpoint_that_captured_nothing_admits_it(self):
+        # "a checkpoint exists" is worthless if it silently froze nothing — that is the `git stash`
+        # failure mode this whole lane exists to avoid, so the chip says so rather than looking fine.
+        self.assertEqual(chips.chip("git_checkpoint", True, "checkpoint", head="cp-000001",
+                                    data={"checkpoint": "cp-000001"}),
+                         "checkpoint ?")
+
+    def test_a_rollback_says_where_it_went_and_what_the_undo_is(self):
+        # Watching an unattended loop revert your work is frightening unless the line answers both
+        # questions: where it went, and that you can come back.
+        self.assertEqual(
+            chips.chip("git_rollback", True, "rollback",
+                       data={"checkpoint": "cp-000001", "restored": 3, "undo": "cp-000002"}),
+            "restored cp-000001 (3 files, undo cp-000002)")
+
+    def test_a_collected_checkpoint_is_warned_about_before_it_is_needed(self):
+        self.assertEqual(chips.chip("git_checkpoints", True, "checkpoints",
+                                    data={"count": 3, "usable": 2}),
+                         "checkpoints 2/3 ⚠gc'd")
+
+    def test_a_refused_rollback_names_the_refusal(self):
+        self.assertEqual(chips.chip("git_rollback", False, "checkpoint-gone"),
+                         "rollback ✗ checkpoint-gone")
+
     def test_a_tool_with_nothing_measured_to_say_produces_no_chip_and_no_crash(self):
         self.assertEqual(chips.chip("fs_write", ok=True, data=None), "")
 
