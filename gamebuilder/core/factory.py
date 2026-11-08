@@ -30,8 +30,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .acceptance import Report as AcceptanceReport
+from .acceptance import (
+    ask as ask_acceptance, criteria_from, fingerprint as criteria_fingerprint, is_current,
+    load_report, path_for, summarise as summarise_acceptance, write_report)
 from .autopilot import Autopilot, FeatureOutcome, Progress
-from .evidence import EvidenceLedger
+from .evidence import Artefact, EvidenceLedger
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
 from .roadmap import BLOCKED, Feature, Roadmap
 
@@ -174,6 +178,7 @@ class RoleRun:
     session: str = ""
     refused: list[str] = field(default_factory=list)
     captures: list = field(default_factory=list)        # core/evidence.py Records the engine produced
+    acceptance: str = ""                                # the acceptance review's one-line tally
 
 
 class GameFactory:
@@ -285,6 +290,7 @@ class GameFactory:
             order = list(roles)
             if round_no:                       # a rework pass: only the fixer, then QA again
                 order = ["engineer", "qa", "reviewer"]
+            accepted = False
             for name in order:
                 role = self.roles.get(name)
                 if role is None:
@@ -302,9 +308,19 @@ class GameFactory:
                 if self._is_declined(feature):
                     declined_by.append(role.name)
                     break
-                if run.role == "reviewer" and run.review == "changes" and round_no < self.review_rounds:
-                    out.flags.append("reviewer requested changes → one rework pass")
+                if run.role == "reviewer":
+                    if run.review == "changes" and round_no < self.review_rounds:
+                        out.flags.append("reviewer requested changes → one rework pass")
+                        break
+                    # An approving review ends the review, full stop. Falling out of the inner loop
+                    # here used to start another round: every feature the reviewer *accepted* then
+                    # ran the whole team again — a second engineer session, a second engine pass,
+                    # a second inference stream, on a box where each of those is the expensive one.
+                    # `review_rounds: 1` silently meant "do the feature twice".
+                    accepted = True
                     break
+            if accepted or declined_by:
+                break
                 if run.role == "qa" and not run.verify_tool:
                     out.flags.append("qa captured no machine verdict")
             if declined_by:
@@ -337,7 +353,7 @@ class GameFactory:
                 self.progress.refused(out.status, out.error)
                 return out
             diff_text = self._working_diff(git)
-            ev = self._evidence(qa, diff_text, t_start)
+            ev = self._evidence(qa, diff_text, t_start, feature)
             sc = QualityBar.from_cfg(self.cfg, self.bar).assess(ev, feature_visual=self._needs_art(feature))
             out.quality = {"bar": sc.bar, "score": sc.score, "possible": sc.possible,
                            "passed": sc.passed, "breaches": sc.breaches, "notes": sc.notes}
@@ -423,6 +439,11 @@ class GameFactory:
             run.refused = list(getattr(agent, "scope_refusals", []))
             if role.name == "reviewer":
                 run.review, run.note = self._review(harness, feature, out)
+            if role.name == "qa":
+                # QA judged the feature with the engine in front of it; asking *now* is the only
+                # moment the criteria can be answered against that capture. Asking later would be
+                # asking a stranger to confirm a story.
+                run.acceptance = self._acceptance_review(harness, feature, run, out)
             self.progress.role_end(role.name, turns=run.turns, tool_calls=run.tool_calls,
                                    ok=not (run.note or run.review == "changes"),
                                    note=self._role_note(run),
@@ -452,6 +473,8 @@ class GameFactory:
         bits = []
         if run.review == "changes":
             bits.append("reviewer requested changes")
+        if run.acceptance:
+            bits.append(run.acceptance)
         if run.refused:
             bits.append("asked for tools outside its scope: " + ", ".join(run.refused[:3]))
         if run.note:
@@ -525,6 +548,49 @@ class GameFactory:
             out.flags.append(f"reviewer unavailable → refused ({type(exc).__name__})")
             return "changes", f"reviewer could not answer: {type(exc).__name__}: {exc}"
 
+    def _acceptance_review(self, harness, feature: Feature, run: RoleRun,
+                           out: FeatureOutcome) -> str:
+        """Have QA's own session answer each planned criterion, as data, while its evidence is hot.
+
+        Returns a one-line tally for the feed. The *gate* lives in the quality bar, which reads the
+        written report back off disk — so this method may fail, return nothing, or be skipped, and
+        the feature still cannot ship on the strength of it. No report means the gate reports every
+        criterion as unchecked.
+        """
+        expected = criteria_from(feature)
+        if not expected:
+            return ""
+        client = getattr(harness, "client", None)
+        diff = ""
+        git = getattr(harness, "git", None)
+        if git is not None:
+            try:
+                d = git.diff(max_lines=400)
+                diff = d.content if getattr(d, "ok", False) else ""
+            except Exception:                                   # noqa: BLE001
+                diff = ""
+        frame, _size = self._latest_frame(0.0)
+        state = self._frame_review_state(frame)
+        frame_note = (f"{frame} reviewed, severity={state.get('frame_severity') or 'ok'}"
+                      if state.get("frame_reviewed") else "")
+        model = getattr(getattr(harness, "cfg", None), "llm", None)
+        rep = ask_acceptance(client, feature=feature, expected=expected, verdict=run.verdict,
+                             diff=diff, frame_note=frame_note,
+                             model=getattr(model, "model", "") or "")
+        if rep is None:
+            out.flags.append(f"acceptance: {len(expected)} criteria went unanswered"
+                             + ("" if client is not None and hasattr(client, "complete")
+                                else " (no client on QA's session)"))
+            return summarise_acceptance(None, expected)
+        try:
+            write_report(self.workspace, rep)
+        except OSError as exc:                                  # noqa: BLE001 - no file, no verdict
+            out.flags.append(f"acceptance report could not be written: {exc}")
+            return summarise_acceptance(None, expected)
+        if rep.blocking:
+            out.flags.append("acceptance defects: " + "; ".join(d.summary for d in rep.blocking[:2])[:180])
+        return summarise_acceptance(rep, expected)
+
     # ------------------------------------------------------- quality evidence
     def _record_evidence(self, qa: RoleRun, feature: Feature):
         """Write down the claim before making it permanent, so it can be checked, not believed.
@@ -542,6 +608,13 @@ class GameFactory:
             rec.feature = (feature.title or feature.id)[:120]
             if not rec.role:
                 rec.role = "qa"
+            # The acceptance verdict is part of what the claim rests on, so it is hashed with the
+            # engine log rather than quoted from the transcript: rewriting the file between capture
+            # and commit then shows up as drift, which is the whole point of capturing it.
+            if criteria_from(feature):
+                path = path_for(self.workspace, str(getattr(feature, "id", "") or ""))
+                if path.is_file() and not any(a.kind == "acceptance" for a in rec.artefacts):
+                    rec.artefacts.append(Artefact.capture("acceptance", path))
             return self.evidence.append(rec)
         except Exception:                                   # noqa: BLE001 - refused, never faked
             log.exception("evidence record could not be written")
@@ -554,7 +627,8 @@ class GameFactory:
         except Exception:                                       # noqa: BLE001
             return ""
 
-    def _evidence(self, qa: RoleRun, diff_text: str, t_start: float) -> Evidence:
+    def _evidence(self, qa: RoleRun, diff_text: str, t_start: float,
+                  feature: Feature | None = None) -> Evidence:
         passed, failed = parse_verdict(qa.verdict)
         metrics = parse_metrics(qa.verdict)
         frame, size = self._latest_frame(t_start)
@@ -569,7 +643,34 @@ class GameFactory:
                         frame_path=frame, frame_bytes=size, diff_text=diff_text,
                         changed_code=len(code), assets_added=len(assets),
                         assets_with_provenance=(min(len(assets), prov) if prov is not None else 0),
-                        **self._frame_review_state(frame))
+                        **self._frame_review_state(frame),
+                        **self._acceptance_state(feature))
+
+    def _acceptance_state(self, feature: Feature | None) -> dict[str, Any]:
+        """Read the acceptance verdict back off disk — the gate is answered by artefacts, not memory.
+
+        The numbers come from the file QA's session wrote, and it only counts if its recorded
+        criterion fingerprint matches what the ledger asks for now. An edited or stale report is
+        reported as unchecked rather than believed.
+        """
+        expected = criteria_from(feature) if feature is not None else []
+        if not expected:
+            return {}
+        fid = str(getattr(feature, "id", "") or "")
+        try:
+            rep = load_report(self.workspace, fid) if fid else None
+        except Exception:                                       # noqa: BLE001 - evidence gathering
+            rep = None
+        if rep is None or rep.expected_fp != criteria_fingerprint(expected):
+            return {"acceptance_expected": len(expected), "acceptance_reviewed": False,
+                    "acceptance_unevaluated": len(expected), "acceptance_unmet": len(expected),
+                    "acceptance_path": str(path_for(self.workspace, fid)) if fid else ""}
+        return {"acceptance_expected": len(expected),
+                "acceptance_met": rep.met, "acceptance_unmet": rep.unmet,
+                "acceptance_unevaluated": rep.unevaluated,
+                "acceptance_blocking": len(rep.blocking),
+                "acceptance_reviewed": is_current(self.workspace, fid, expected),
+                "acceptance_path": str(path_for(self.workspace, fid))}
 
     @staticmethod
     def _frame_review_state(frame: str) -> dict[str, Any]:

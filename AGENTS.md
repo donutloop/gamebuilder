@@ -29,11 +29,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (433 tests here — the nine in `tests/test_live_endpoint.py` run when the local
+   must be green (488 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
-   shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`) against a stub
+   shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`, `gamebuilder
+   evidence`, `gamebuilder acceptance`) against a stub
    endpoint: the operator's
    own command line used to be the untested corner where an API-drift bug
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
@@ -90,7 +91,16 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    with a sha on it. There is no fail-open path out of a review that was asked for.
 4. **A feature is done only with a sha + a captured verdict.** Same-error repeats halt the loop
    (a broken box); different failures back off and try the next feature. Do not turn that into
-   "retry forever" or "halt on any streak" — both were wrong in earlier drafts.
+   "retry forever" or "halt on any streak" — both were wrong in earlier drafts. The plan's own
+   acceptance criteria are part of that verdict (`core/acceptance.py`, strict json_schema): asked
+   while QA's capture is hot, written to `.gamebuilder/acceptance/<feature>.json`, hashed into the
+   evidence record, and read back by the quality bar. A `met: true` with an empty `evidence` is not
+   credited, and a report whose criterion fingerprint no longer matches the ledger is stale — not
+   convenient. A feature with *no* agreed criteria is not blocked by this gate; "nothing was agreed"
+   and "everything passed" are different claims.
+   An approving review ends the review: the round loop must not fall through into another full
+   round, or `review_rounds: 1` silently means "run the whole team twice" (asserted in
+   `test_an_approving_reviewer_does_not_run_the_team_twice`).
 5. **Push stays opt-in and plain-only.** `safety.allow_push` (CLI `--push`) opens one audited door;
    force/tag/mirror/`-u` push is refused unconditionally and the shell lane's `git push` deny rule
    stays armed either way (`Guard._push_policy`).

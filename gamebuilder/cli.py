@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -314,6 +315,108 @@ def _evidence_row(ws: Path) -> tuple[str, str]:
                         + "  (gamebuilder evidence --verify to re-hash)")
 
 
+def cmd_acceptance(args: argparse.Namespace) -> int:
+    """`gamebuilder acceptance` — the plan's "done", answered or not, per feature.
+
+    Reads the ledger's criteria and the verdict the QA session wrote, and prints one row per
+    criterion: was it answered, was it ticked, and what was it ticked *with*. Exit codes follow the
+    vision lane's contract, because the two questions are the same shape: 0 = nothing outstanding
+    (or no criteria were agreed), 1 = criteria unmet / unanswered / a blocking defect, 2 = there is
+    no ledger or no such feature to ask about — i.e. no verdict exists to read.
+    """
+    from .core import acceptance as AC
+    from .core.roadmap import Roadmap
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    ledger = Roadmap(cfg.paths.artifacts_dir / "roadmap.json", cfg.paths.docs_dir / "ROADMAP.md")
+    if not ledger.load():
+        print(f"{t.red}no roadmap here:{t.reset} {cfg.paths.artifacts_dir / 'roadmap.json'}\n"
+              f"  {t.muted}nothing has been planned, so nothing has acceptance criteria to check"
+              f"{t.reset}")
+        return 2
+
+    want = (args.feature or "").strip()
+    feats = list(getattr(ledger, "features", []) or [])
+    if want:
+        feats = [f for f in feats
+                 if f.id == want or want.lower() in (f.title or "").lower()
+                 or want.lower() in (f.id or "").lower()]
+        if not feats:
+            print(f"{t.red}no such feature:{t.reset} {want}  {t.muted}"
+                  f"`gamebuilder roadmap` lists what is queued{t.reset}")
+            return 2
+    else:
+        # The useful default: what is being built now, then what is next. Not the whole history.
+        live = [f for f in feats if getattr(f, "status", "") == "active"]
+        feats = (live or [f for f in feats if getattr(f, "status", "") != "done"] or feats)[-5:]
+
+    rows, worst = [], 0
+    for f in feats:
+        expected = AC.criteria_from(f)
+        rep = AC.load_report(ws, f.id) if expected else None
+        breaches = AC.breaches(rep, expected)
+        worst = max(worst, 1 if breaches else 0)
+        rows.append({"feature": f.id, "title": f.title, "status": getattr(f, "status", ""),
+                     "criteria": expected, "report": rep.to_dict() if rep else None,
+                     "tally": AC.summarise(rep, expected), "breaches": breaches})
+
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+        return worst
+
+    if not rows:
+        print(f"{t.muted}no features on the ledger{t.reset}")
+        return 0
+    for row in rows:
+        head = (f"{t.bold}{row['title']}{t.reset} {t.muted}[{row['feature']}] "
+                f"{row['status']}{t.reset}")
+        print(head)
+        if not row["criteria"]:
+            print(f"  {t.muted}acceptance · none agreed for this feature — the planner gave no "
+                  f"criteria, so there is nothing to gate on{t.reset}")
+            print(f"  {t.yellow}fix it in the plan: gamebuilder roadmap --replan, or edit "
+                  f".gamebuilder/roadmap.json{t.reset}")
+            continue
+        if row["report"] is None:
+            print(f"  {t.yellow}{row['tally']}{t.reset}  {t.muted}the factory asks QA this while its "
+                  f"verify capture is hot; it has not been asked for this feature{t.reset}")
+            # Say *which* ones went unchecked. "2 criteria unreviewed" is a statistic; the words
+            # are the thing the operator (or the next session) can act on.
+            for c in row["criteria"]:
+                print(f"  {t.muted}? {c}{t.reset}")
+        else:
+            r = row["report"]
+            for c in r["criteria"]:
+                ok = bool(c.get("met")) and " ".join(str(c.get("evidence") or "").split())
+                mark = f"{t.green}✓{t.reset}" if ok else f"{t.red}✗{t.reset}"
+                ev = " ".join(str(c.get("evidence") or "").split())
+                print(f"  {mark} {c['text']}")
+                if c.get("met") and not ev:
+                    print(f"    {t.yellow}ticked with no evidence — not credited{t.reset}")
+                elif ev:
+                    print(f"    {t.muted}↳ {ev[:120]}{t.reset}")
+            for d in (r.get("defects") or []):
+                if str(d.get("severity") or "").lower() in ("minor", "major", "blocking"):
+                    print(f"  {t.red}defect[{d['severity']}]{t.reset} {d['summary']}")
+            if r.get("summary"):
+                print(f"  {t.muted}{r['summary'][:200]}{t.reset}")
+            print(f"  {t.muted}model={r.get('model') or '?'} · {r.get('tokens', 0)} tok · "
+                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(r.get('ts') or 0))}{t.reset}")
+        for b in row["breaches"]:
+            print(f"  {t.red}✗ {b}{t.reset}")
+        print()
+
+    if worst:
+        print(f"{t.red}at least one feature has criteria it cannot show{t.reset}  "
+              f"{t.muted}the report is .gamebuilder/acceptance/<feature>.json; deleting it makes the "
+              f"factory ask again{t.reset}")
+    else:
+        print(f"{t.muted}every criterion in this window was answered with evidence{t.reset}")
+    return worst
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     t = _theme(args)
     h = Harness.build(workspace=args.dir or os.getcwd(), mcp_enabled=False)
@@ -528,6 +631,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+
+    sp = common(sub.add_parser(
+        "acceptance", help="show each feature's planned 'done' and whether anything checked it"))
+    sp.add_argument("feature", nargs="?", default="",
+                    help="feature id or a word from its title (default: what is active/next)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_acceptance)
 
     sp = common(sub.add_parser(
         "evidence", help="read the claims the loop has made, and re-check their artefacts"))
@@ -915,7 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
     known = {"shell", "run", "doctor", "init", "status", "tools", "vision", "evidence",
-             "autopilot", "factory", "roadmap", "--version", "--help", "-h"}
+             "acceptance", "autopilot", "factory", "roadmap", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

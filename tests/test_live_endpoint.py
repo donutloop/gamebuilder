@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -171,6 +172,46 @@ class LiveEndpointTest(unittest.TestCase):
                            "a verdict with nothing observed is not a look")
         self.assertIn(res.critique.get("severity"), ("ok", "minor", "blocking"))
         self.assertTrue((tmp / "frames" / "probe.png.review.json").is_file())
+
+
+    def test_j_the_served_model_answers_acceptance_criteria_as_schema_data(self):
+        """M-STRUCTURED is only real if *this* endpoint honours strict json_schema for the acceptance
+        lane — the offline suite proves the payload shape and the refusal paths, this proves the
+        served model returns rows we can gate a commit on. Nothing here is asserted about the model's
+        *taste*: only that it answers each criterion with an evidence string or a `met: false`.
+        """
+        from gamebuilder.config import load_config
+        from gamebuilder.core import acceptance as A
+
+        tmp = Path(tempfile.mkdtemp(prefix="gb-live-accept-"))
+        cfg = load_config(workspace=tmp)
+        cfg.llm = LLMConfig(base_url=BASE, model=MODEL, max_retries=1, request_timeout_s=180.0,
+                            max_completion_tokens=512)
+
+        class Feat:
+            id, title = "f-snake-jump", "Snake can jump"
+            acceptance = "space makes the snake jump; the snake cannot jump twice in midair"
+
+        feat = Feat()
+        expected = A.criteria_from(feat)
+        self.assertEqual(len(expected), 2, "the splitter must feed the real endpoint real criteria")
+
+        rep = A.ask(self.client, feature=feat, expected=expected,
+                    verdict="godot_cli_test: 4 passed, 0 failed\n"  # the capture QA would hand it
+                            "test_jump.gd:test_space_jumps PASS\n"
+                            "test_jump.gd:test_double_jump_blocked FAIL",
+                    diff="+func _unhandled_input(e):\n+    if e.is_action_pressed('jump'): jump()\n")
+        self.assertIsNotNone(rep, "the endpoint gave no schema answer — the gate would refuse")
+        self.assertEqual(len(rep.criteria), 2, "one row per criterion, or the review is not an answer")
+        for c in rep.criteria:
+            if c.met:
+                self.assertTrue(" ".join(c.evidence.split()),
+                                f"`{c.text}` was ticked with nothing to point at")
+        self.assertTrue(rep.expected_fp)
+        A.write_report(tmp, rep)
+        back = A.load_report(tmp, feat.id)
+        self.assertEqual(back.expected_fp, rep.expected_fp, "the file is the verdict, not the terminal")
+        self.assertGreater(rep.tokens, 0, "a review that cost nothing was not asked")
 
 
 if __name__ == "__main__":

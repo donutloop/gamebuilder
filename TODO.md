@@ -165,9 +165,31 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       Acceptance: `tests/test_ui_planes.py` asserts the row's fields, the tiering at 100/80/64/48
       columns, the chip semantics including the no-measurement case, and that the JSONL plane is
       parseable end-to-end from the shipped CLI; `tests/test_ui_lane.py` keeps the shell assertions.
-- [ ] **M-STRUCTURED** **Strict `response_format` json_schema (P1 — verified working).**
-      Strict json_schema round-tripped correctly (`{"health":3,"name":"Kai"}`). Use it for machine-checkable
-      plans, acceptance criteria, GDD sections and verdict parsing instead of regex-scraping prose.
+- [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
+      Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
+      (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**
+      (`acceptance_review`, `core/acceptance.py`). The last one is the one that mattered: the planner
+      already wrote "coins increment score" into the ledger and nothing ever checked it, so a feature
+      shipped because the engineer's own tests went green.
+      Now QA's session answers one row per criterion, with an `evidence` string, and:
+      * `met: true` with an empty `evidence` is **not credited** — an unevidenced tick is the model
+        agreeing with itself;
+      * no report (dead endpoint, prose instead of JSON, `{"criteria": []}`) is **no verdict**, and
+        the quality bar reports every criterion as unchecked rather than reading silence as consent;
+      * the report records the sha256 of the criterion list it answered, so a reworded criterion makes
+        yesterday's verdict stale, and the file is hashed into the evidence record — rewriting it after
+        capture shows up as drift and stops the commit;
+      * `major`/`blocking` defects refuse at every bar; a feature with **no** agreed criteria is not
+        blocked by this gate (nothing was agreed is not the same claim as everything passed).
+      → *verified*: 28 tests in `tests/test_acceptance.py` (schema strictness, the five ways a tick is
+      not a check, the stale-report case), 11 in `tests/test_factory.py::AcceptanceGateTests` (the whole
+      route: ledger → QA → disk → quality bar → gate, including a verdict rewritten after capture),
+      8 CLI tests in `tests/test_ui_lane.py::AcceptanceCliTests` (`gamebuilder acceptance`, exit codes
+      0/1/2), and one live test (`test_j_the_served_model_answers_acceptance_criteria_as_schema_data`).
+      **Captured on this box** (483 tok, 4.4 s): given a verify log with one PASS and one FAIL, the
+      served model returned `met: true` with `test_jump.gd:test_space_jumps PASS`, `met: false` for the
+      midair-double-jump criterion, and a `major` defect ("Double jump prevention logic is failing the
+      acceptance test", repro included) — i.e. it read the failing test and refused, unprompted.
 - [x] **M-EVIDENCE** **Evidence ledger / anti-hallucination gate (P0).**
       `.gamebuilder/evidence.jsonl`, written by **the lane that ran the engine pass** (the Agent
       captures at verify time, hashes the log the pass just wrote) and read back by

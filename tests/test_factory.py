@@ -149,7 +149,7 @@ _SESSION_SEQ = [0]
 
 class RoleHarness:
     def __init__(self, workspace, brief="", roadmap=None, behaviour=None, verdicts=None,
-                 git=None, shared=None, client=None, **kwargs):
+                 git=None, shared=None, client=None, qa_client=None, **kwargs):
         self.workspace = Path(workspace)
         self.brief = brief
         self.role = brief.split(":", 1)[-1].split(":")[0].strip() if ":" in brief else "?"
@@ -160,9 +160,14 @@ class RoleHarness:
         self.git = git if git is not None else FakeGit({})
         # Injectable so a test can put the *reviewer's* client on the table without touching the
         # role agents': the reviewer answers through it, and whether a silent reviewer can buy a
-        # commit is exactly the thing worth asserting.
-        self.client = client if (client is not None and self.role == "reviewer") \
-            else ReviewClient(verdicts or ["approve"], shared=shared)
+        # commit is exactly the thing worth asserting. Same for QA's acceptance review, which is
+        # asked while QA's session — and its captured verdict — are still alive.
+        if client is not None and self.role == "reviewer":
+            self.client = client
+        elif qa_client is not None and self.role == "qa":
+            self.client = qa_client
+        else:
+            self.client = ReviewClient(verdicts or ["approve"], shared=shared)
         self.shutdown_called = False
         self.cfg = load_config(workspace=self.workspace)
         self.sessions_dir = self.workspace / ".gamebuilder" / "sessions"
@@ -186,17 +191,18 @@ class RoleHarness:
 class TeamFactory:
     """Builds one RoleHarness per role call and records the whole run."""
 
-    def __init__(self, behaviour=None, verdicts=None, git=None, client=None):
+    def __init__(self, behaviour=None, verdicts=None, git=None, client=None, qa_client=None):
         self.behaviour = behaviour or {}
         self.verdicts = verdicts
         self.client = client
+        self.qa_client = qa_client
         self.git = git
         self.built: list[RoleHarness] = []
         self.shared = {"calls": 0}
 
     def __call__(self, **kwargs):
         h = RoleHarness(behaviour=self.behaviour, verdicts=self.verdicts, git=self.git,
-                        shared=self.shared, client=self.client, **kwargs)
+                        shared=self.shared, client=self.client, qa_client=self.qa_client, **kwargs)
         self.built.append(h)
         return h
 
@@ -342,6 +348,31 @@ class ReviewerConsentTests(_TeamCase):
         self.assertEqual(rep.done, 0)
         self.assertEqual(git.commits, [])
 
+    def test_an_approving_reviewer_does_not_run_the_team_twice(self):
+        # `review_rounds: 1` used to mean "run the whole team twice": the round loop only stopped
+        # on `changes`, so an accepted feature still got a second engineer session, a second engine
+        # pass and a second inference stream. On the one GB10 that was a doubling of every feature.
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=FakeGit({}), verdicts=["approve"])
+        _, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
+        for role in ("designer", "engineer", "qa", "reviewer"):
+            self.assertEqual(team.roles.count(role), 1,
+                             f"{role} ran {team.roles.count(role)} times for one feature: {team.roles}")
+
+    def test_a_rework_round_still_happens_exactly_once(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=FakeGit({}),
+                          verdicts=["changes", "approve"])
+        _, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
+        self.assertEqual(team.roles.count("reviewer"), 2, "one review, one rework, one re-review")
+        self.assertEqual(team.roles.count("qa"), 2, "QA judges the rework, not just the first attempt")
+        self.assertEqual(team.roles.count("designer"), 1,
+                         "a rework pass sends the fixer back, not the whole team")
+
     def test_a_reviewer_with_no_client_is_a_refusal_not_a_default_approval(self):
         rep, git = self._run(self.Bare())
         self.assertEqual(rep.done, 0)
@@ -359,6 +390,148 @@ class ReviewerConsentTests(_TeamCase):
         rep = gf.run("neon snake", max_features=1)
         self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
         self.assertEqual(len(git.commits), 1)
+
+
+class AcceptanceGateTests(_TeamCase):
+    """The plan's own "done" gets a vote, and silence from it stops the commit.
+
+    These run the real `GameFactory` with QA's session answering the strict acceptance schema, so
+    what is under test is the whole route: criteria off the ledger → asked while QA's capture is
+    hot → written to disk → read back into the quality bar → gate. A fake that simply approves would
+    hide every one of the five refusals below.
+    """
+
+    CRITERIA = "coins increment score; sound plays on pickup"
+
+    class AccClient:
+        """QA's acceptance reviewer. `reply=None` means the endpoint never answers usefully."""
+
+        def __init__(self, reply=None, raises=None):
+            self.reply, self.raises = reply, raises
+            self.prompts: list[str] = []
+
+        def complete(self, prompt, system="", thinking=None, max_tokens=None, extra=None, **kw):
+            self.prompts.append(prompt)
+            if self.raises:
+                raise self.raises
+            from gamebuilder.llm.models import ChatResult, Message, Usage
+            return ChatResult(
+                message=Message.assistant(self.reply if isinstance(self.reply, str) else ""),
+                model="stub", usage=Usage(prompt_tokens=200, completion_tokens=100))
+
+    def blob(self, met=(True, True), evidence=("test_coins.gd:test_score",
+                                               "test_coins.gd:test_sound"), severity="none"):
+        return json.dumps({
+            "criteria": [{"text": t, "met": m, "evidence": e} for t, m, e in zip(
+                ["coins increment score", "sound plays on pickup"], met, evidence)],
+            "defects": [] if severity == "none" else [
+                {"summary": "pickup sound never plays", "severity": severity,
+                 "repro": "collect a coin with sound on"}],
+            "summary": "judged against the verify log"})
+
+    def _run(self, qa_client, acceptance=CRITERIA, git=None):
+        git = git if git is not None else FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, qa_client=qa_client)
+        _, gf = self._feat(acceptance=acceptance)
+        gf.harness_factory = team
+        return gf.run("neon snake", max_features=1), git, gf
+
+    def test_criteria_nobody_answered_stop_the_commit(self):
+        rep, git, _ = self._run(self.AccClient(reply="everything looks great to me"))
+        self.assertEqual(rep.done, 0, "criteria went unchecked and the feature shipped anyway")
+        self.assertEqual(rep.outcomes[0].status, "unverified")
+        self.assertIn("acceptance criteria", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+
+    def test_a_dead_endpoint_is_refused_rather_than_read_as_assent(self):
+        rep, git, _ = self._run(self.AccClient(raises=ConnectionError("endpoint down")))
+        self.assertEqual(rep.done, 0)
+        self.assertIn("acceptance", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+
+    def test_every_criterion_answered_with_evidence_ships_the_feature(self):
+        rep, git, _ = self._run(self.AccClient(reply=self.blob()))
+        self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
+        self.assertEqual(len(git.commits), 1)
+
+    def test_a_tick_with_nothing_to_point_at_is_not_a_check(self):
+        rep, git, _ = self._run(self.AccClient(
+            reply=self.blob(evidence=("test_coins.gd:test_score", "   "))))
+        self.assertEqual(rep.done, 0, "an unevidenced `met` was enough to ship")
+        self.assertIn("not met", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+
+    def test_one_unmet_criterion_refuses_even_though_the_tests_are_green(self):
+        rep, git, _ = self._run(self.AccClient(reply=self.blob(met=(True, False))))
+        self.assertEqual(rep.done, 0)
+        self.assertIn("1 of 2 acceptance criteria", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+
+    def test_a_blocking_defect_refuses_with_every_criterion_ticked(self):
+        rep, git, _ = self._run(self.AccClient(reply=self.blob(severity="blocking")))
+        self.assertEqual(rep.done, 0)
+        self.assertIn("blocking defect", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+
+    def test_the_verdict_is_captured_as_an_artefact_not_quoted_from_a_transcript(self):
+        rep, git, gf = self._run(self.AccClient(reply=self.blob()))
+        self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
+        rec = gf.evidence.records()[0]
+        kinds = [a.kind for a in rec.artefacts]
+        self.assertIn("acceptance", kinds,
+                      "the acceptance verdict must be hashed like the log it sits on top of")
+        acc = next(a for a in rec.artefacts if a.kind == "acceptance")
+        self.assertTrue(acc.sha256 and not acc.missing)
+
+    def test_a_verdict_rewritten_after_capture_is_drift_not_a_detail(self):
+        """The tamper case for this lane: the file existed at capture and said something else by commit."""
+        rep0, git, gf = self._run(self.AccClient(reply=self.blob()))
+        self.assertEqual(rep0.done, 1)
+        git2, gf2 = FakeGit({}), None
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git2,
+                           qa_client=self.AccClient(reply=self.blob()))
+        _, gf2 = self._feat(title="Tampered", acceptance=self.CRITERIA)
+        gf2.harness_factory = team
+        original = gf2._record_evidence
+
+        def tamper(qa, feature):
+            rec = original(qa, feature)
+            p = Path(str(gf2.workspace)) / ".gamebuilder" / "acceptance" / f"{feature.id}.json"
+            if p.is_file():
+                p.write_text(p.read_text(encoding="utf-8").replace('"met": true', '"met": false'),
+                             encoding="utf-8")
+            return rec
+
+        gf2._record_evidence = tamper
+        rep = gf2.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 0, "the verdict was rewritten after we hashed it, and it shipped")
+        self.assertIn("evidence ledger", rep.outcomes[0].error)
+        self.assertEqual(git2.commits, [])
+
+    def test_a_report_written_for_other_words_is_stale_rather_than_convenient(self):
+        from gamebuilder.core import acceptance as A
+        _, gf = self._feat(acceptance=self.CRITERIA)
+        fid = gf.roadmap.open_features()[0].id
+        stale = A.Report(feature_id=fid, title="Coin pickup",
+                         criteria=[A.Criterion("coins increment score", True, "test_coins")],
+                         defects=[], summary="last week's run",
+                         expected=["coins increment score"],
+                         expected_fp=A.fingerprint(["coins increment score"]))
+        A.write_report(self.tmp, stale)
+        rep, git, _ = self._run(self.AccClient(reply=None))      # nothing new gets written
+        self.assertEqual(rep.done, 0)
+        self.assertEqual(git.commits, [])
+
+    def test_a_feature_with_no_agreed_criteria_is_not_blocked_by_this_gate(self):
+        rep, git, _ = self._run(self.AccClient(reply=None), acceptance="")
+        self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
+        self.assertEqual(len(git.commits), 1)
+
+    def test_qa_is_asked_once_per_feature_and_sees_its_own_verify_output(self):
+        acc = self.AccClient(reply=self.blob())
+        self._run(acc)
+        self.assertEqual(len(acc.prompts), 1, "one feature, one acceptance review — it is billed")
+        self.assertIn("12 passed", acc.prompts[0], "QA is asked against the capture it just made")
 
 
 class EvidenceGateTests(_TeamCase):

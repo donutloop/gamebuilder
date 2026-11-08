@@ -50,6 +50,15 @@ class Evidence:
     frame_reviewed: bool = False
     frame_blank: bool = False
     frame_severity: str = ""          # "" | ok | minor | blocking
+    # The planned "done", answered as data (core/acceptance.py). `acceptance_expected == 0` means no
+    # criteria were agreed for this feature — which is not the same claim as criteria that passed.
+    acceptance_expected: int = 0
+    acceptance_met: int = 0
+    acceptance_unmet: int = 0
+    acceptance_unevaluated: int = 0
+    acceptance_blocking: int = 0
+    acceptance_reviewed: bool = False     # a report exists and answers *these* criteria
+    acceptance_path: str = ""
     diff_text: str = ""
     changed_code: int = 0
     assets_added: int = 0
@@ -188,6 +197,21 @@ class QualityBar:
               applies=bool(ev.frame_path and ev.frame_reviewed))
 
         aaa_only = self.bar != "aaa"
+        # Acceptance criteria are the one gate the *plan* wrote, so nobody gets to skip them by
+        # not-looking. Both halves block at every bar when criteria were agreed for the feature:
+        # absence of an answer is a breach (the same policy as the frame *review*, but stricter —
+        # these words came from the roadmap, not from a keyword guesser), and so is an answer that
+        # says the feature half-works. A `met: true` with no evidence string is not counted as met.
+        check("acceptance", ev.acceptance_reviewed and ev.acceptance_unevaluated == 0
+              and ev.acceptance_unmet == 0,
+              (lambda: f"{ev.acceptance_unevaluated} of {ev.acceptance_expected} acceptance criteria "
+                       f"were never answered") if ev.acceptance_unevaluated
+              else (lambda: f"{ev.acceptance_unmet} of {ev.acceptance_expected} acceptance criteria "
+                            "are not met (or were ticked without evidence)"),
+              applies=ev.acceptance_expected > 0)
+        check("acceptance-no-blocking", ev.acceptance_blocking == 0,
+              lambda: f"{ev.acceptance_blocking} blocking defect(s) reported against the criteria",
+              applies=ev.acceptance_expected > 0)
         check("fps", ev.fps is not None and ev.fps >= self.min_fps,
               (lambda: "fps not measured") if ev.fps is None
               else (lambda: f"fps {ev.fps:.1f} < {self.min_fps:.0f}"),

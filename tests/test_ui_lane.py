@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -679,6 +680,114 @@ class EvidenceCliTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["tool"], "godot_cli_validate")
         self.assertEqual(rows[0]["artefacts"][0]["kind"], "verify-log")
+
+
+class AcceptanceCliTests(unittest.TestCase):
+    """`gamebuilder acceptance` as an operator types it — the exit code is the claim.
+
+    The screen exists so "did anybody check the criteria" is answerable without reading the source
+    or trusting a transcript. So the assertions are about the code it exits with: 0 answered with
+    evidence, 1 something unchecked, 2 there is nothing here to ask about.
+    """
+
+    CRITERIA = "coins increment score; sound plays on pickup"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        (self.root / ".gamebuilder").mkdir(parents=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "NO_COLOR": "1", "COLUMNS": "140", "PYTHONPATH": str(ROOT)})
+        return subprocess.run([sys.executable, "-m", "gamebuilder", *argv],
+                              capture_output=True, text=True, timeout=120, env=env,
+                              cwd=str(self.root))
+
+    def _feature(self, acceptance=CRITERIA, title="Coin pickup"):
+        from gamebuilder.core.roadmap import Roadmap
+        led = Roadmap(self.root / ".gamebuilder" / "roadmap.json",
+                      self.root / "docs" / "ROADMAP.md")
+        led.set_seed("neon snake")
+        f = led.add(title, acceptance=acceptance)
+        led.save()
+        return f
+
+    def _report(self, f, met=(True, True), evidence=("test_coins.gd:score",
+                                                     "test_coins.gd:sound"), defects=None):
+        from gamebuilder.core import acceptance as A
+        expected = A.criteria_from(f)
+        rep = A.Report(feature_id=f.id, title=f.title,
+                       criteria=[A.Criterion(t, m, e) for t, m, e in zip(expected, met, evidence)],
+                       defects=defects or [], summary="judged against the verify log",
+                       expected=expected, expected_fp=A.fingerprint(expected),
+                       model="qwen3.8-flash-next", tokens=483, wall_s=4.4, ts=time.time())
+        A.write_report(self.root, rep)
+        return rep
+
+    def test_a_project_with_no_plan_says_there_is_nothing_to_check(self):
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("no roadmap", r.stdout)
+
+    def test_criteria_nobody_answered_exit_nonzero_and_say_so(self):
+        self._feature()
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, "unchecked criteria must not read as done\n" + r.stdout)
+        self.assertIn("coins increment score", r.stdout)
+        self.assertIn("UNREVIEWED", r.stdout)
+        self.assertNotIn("\x1b", r.stdout)                       # piped: no escapes
+
+    def test_a_fully_answered_feature_exits_zero(self):
+        f = self._feature()
+        self._report(f)
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("answered with evidence", r.stdout)
+        self.assertIn("test_coins.gd:score", r.stdout, "the evidence is shown, not just the tick")
+
+    def test_a_tick_with_no_evidence_exits_one_and_names_the_problem(self):
+        f = self._feature()
+        self._report(f, evidence=("test_coins.gd:score", "  "))
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ticked with no evidence", r.stdout)
+
+    def test_a_blocking_defect_is_printed_with_its_severity(self):
+        from gamebuilder.core import acceptance as A
+        f = self._feature()
+        self._report(f, defects=[A.Defect("pickup sound never plays", "blocking",
+                                          "collect a coin with sound on")])
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("defect[blocking]", r.stdout)
+        self.assertIn("pickup sound never plays", r.stdout)
+
+    def test_a_feature_with_no_criteria_is_reported_rather_than_hidden(self):
+        self._feature(acceptance="")
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("none agreed", r.stdout)
+        self.assertIn("roadmap", r.stdout, "it must name where to fix the plan")
+
+    def test_an_unknown_feature_is_a_named_miss_not_an_empty_screen(self):
+        self._feature()
+        r = self._run("acceptance", "definitely-not-here", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("no such feature", r.stdout)
+
+    def test_json_is_machine_readable_for_a_supervising_agent(self):
+        f = self._feature()
+        self._report(f, met=(True, False))
+        r = self._run("acceptance", "--dir", str(self.root), "--json")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        rows = json.loads(r.stdout)
+        self.assertEqual(rows[0]["feature"], f.id)
+        self.assertEqual(rows[0]["criteria"], ["coins increment score", "sound plays on pickup"])
+        self.assertTrue(rows[0]["breaches"])
+        self.assertEqual(rows[0]["report"]["model"], "qwen3.8-flash-next")
 
 
 class EvidenceStatusRowTests(unittest.TestCase):

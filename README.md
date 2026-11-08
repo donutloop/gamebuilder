@@ -63,6 +63,7 @@ gamebuilder autopilot "<idea>"   the same loop with one session per feature (no 
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
 gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
+gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | mcp
@@ -156,6 +157,36 @@ answer was "nothing is rendering". A 1×1 or 200-byte "screenshot" is rejected b
 ever billed, which is the classic way a visual gate gets faked. Exit codes: 0 nothing blocking,
 1 the frame is blank/blocking, 2 no verdict at all (endpoint down, no frame, not an image).
 
+### Checking the plan's "done" (`gamebuilder acceptance`)
+
+The planner writes acceptance criteria into the ledger ("coins increment score; sound plays on
+pickup"). Printing them into the engineer's brief was where their life ended — nothing ever checked
+them, so "done" meant the tests the engineer chose to write went green. Now QA's own session answers
+each criterion as **data** while its verify capture is hot:
+
+```bash
+gamebuilder acceptance                               # what is active/next, criterion by criterion
+gamebuilder acceptance "coin pickup" --json          # for a supervising process
+```
+
+```
+Coin pickup [coin-pickup] planned
+  ✓ coins increment score
+    ↳ test_coins.gd:test_score
+  ✗ sound plays on pickup
+    ticked with no evidence — not credited
+  ✗ 1 of 2 acceptance criteria are not met (or were ticked without evidence)
+```
+
+Three rules, in the same direction as the evidence ledger: a `met: true` with nothing to point at is
+not credited; no report at all (dead endpoint, prose instead of JSON, `{"criteria": []}`) means
+*nothing was checked*, and the quality bar says so instead of reading silence as consent; and the
+report is bound to the exact criterion words it answered, so rewording a criterion makes the old
+verdict stale rather than convenient. The file is hashed into the evidence record, which means
+rewriting it after capture shows up as drift and stops the commit. Exit codes: 0 every criterion
+answered with evidence (or none were agreed), 1 something is unchecked or a blocking defect was
+reported, 2 there is no ledger here to ask about.
+
 ## What it will and won't pretend to do
 
 **Will:** build a polished, verified vertical slice in Godot (working today), or Unity C# where
@@ -197,6 +228,7 @@ still say what the pass said, and the commit carries `Evidence-Id:` beside `Veri
 gamebuilder evidence                  # the last few claims and their artefacts
 gamebuilder evidence --verify         # re-hash everything: exit 1 if a receipt no longer says it
 gamebuilder evidence --json           # for a supervising agent, not for colour
+gamebuilder acceptance "coin pickup"  # the criteria the plan set, and what answered them
 ```
 
 Four ways a milestone used to lie are now refusals that name themselves: nothing on disk behind
@@ -216,7 +248,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 433 tests, no endpoint needed
+make test                                              # 488 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
