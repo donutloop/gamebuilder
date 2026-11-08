@@ -111,6 +111,9 @@ class Agent:
         self.system_prompt = ""
         self.last_verify_verdict: str = ""
         self.last_verify_tool: str = ""
+        # Captured at the moment the engine spoke, never transcribed later (see core/evidence.py).
+        self.verifications: list = []
+        self.ledger = None                                       # EvidenceLedger, set by the harness
         self.current_milestone: str = ""
         self.abort = threading.Event()
         self.stats = {"turns": 0, "tool_calls": 0, "prompt_tokens": 0,
@@ -210,6 +213,7 @@ class Agent:
             if res.ok:
                 self.last_verify_verdict = (res.content or "")[:1200]
                 self.last_verify_tool = name
+                self.note_verification(name, res)
             else:
                 self.last_verify_verdict = ""
         if name in COMMIT_TOOLS and res.ok:
@@ -217,9 +221,62 @@ class Agent:
             self.session.add_milestone(str(args.get("title") or args.get("message") or "")[:160],
                                        str(res.data.get("sha", "")),
                                        self.last_verify_verdict[:400] or str(args.get("evidence", "")))
+            self.note_commit(str(res.data.get("sha", "")))
         self.ctx.record_tool_result(name, res.ok, res.kind, res.fingerprint,
                                     res.content or res.error)
         return res
+
+    # -------------------------------------------------------------- evidence
+    def note_verification(self, name: str, res: ToolResult) -> None:
+        """Freeze what the engine produced while it is still there to read.
+
+        Captured here, at the only moment we know the file we are looking at is the file that pass
+        wrote: the thing later trusted is a *string the model types into a commit message*, and by
+        then the log may be edited, deleted, or from an entirely different pass. Hashing now is what
+        makes "tests pass" answerable after the fact (M-EVIDENCE). A pass that wrote no log is
+        captured as an artefact-less record — it then fails its own `reasons()` check, which is the
+        point: an unsourced claim cannot be recorded as a source.
+        """
+        from .evidence import Artefact, Record
+
+        v = (res.meta or {}).get("verdict")
+        data = res.data or {}
+        arts: list = []
+        log_path = str(getattr(v, "log_path", "") or data.get("log") or "")
+        if log_path:
+            arts.append(Artefact.capture("verify-log", log_path))
+        png = str(data.get("png") or "")
+        if png:
+            arts.append(Artefact.capture("frame", png))
+        tally = getattr(v, "tests", None)
+        rec = Record(ts=time.time(), tool=name, role=self.role_name or "",
+                     exit_code=(None if v is None else int(getattr(v, "exit_code", 0) or 0)),
+                     wall_s=float(getattr(v, "wall_s", 0.0) or res.duration_s or 0.0),
+                     verdict=(res.content or "")[:2000],
+                     tests_passed=int(getattr(tally, "passed", 0) or 0),
+                     tests_failed=int(getattr(tally, "failed", 0) or 0),
+                     metrics={str(k): float(x) for k, x in
+                               (getattr(v, "monitors", None) or {}).items() if isinstance(x, (int, float))},
+                     artefacts=arts,
+                     notes=[str(c)[:200] for c in (getattr(v, "crashes", None) or [])[:3]])
+        self.verifications.append(rec)
+        if len(self.verifications) > 20:
+            self.verifications = self.verifications[-20:]
+        return None
+
+    def last_verification(self):
+        """The newest captured verification, or None — the factory commits against this."""
+        return self.verifications[-1] if self.verifications else None
+
+    def note_commit(self, sha: str) -> None:
+        """Bind the newest capture to the commit it justified, in the ledger, appended not edited."""
+        rec = self.last_verification()
+        if rec is None or not sha or self.ledger is None:
+            return
+        try:
+            self.ledger.bind(rec, sha)
+        except Exception:                                       # noqa: BLE001 - auditing never breaks a run
+            log.exception("could not bind evidence %s to %s", rec.id, sha)
 
     # ------------------------------------------------------------ streaming
     def _emit(self, ev: StreamEvent) -> None:

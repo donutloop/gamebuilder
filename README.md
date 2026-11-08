@@ -63,6 +63,7 @@ gamebuilder autopilot "<idea>"   the same loop with one session per feature (no 
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
 gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
+gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | mcp
 ```
@@ -165,6 +166,24 @@ circuit breaker stops the loop after the *same* failure twice, writes the diagno
 `docs/ERRORS.md`, and waits for `/strategy` — because an agent repeating a failing command
 against an engine is the single most expensive way to burn an afternoon.
 
+### The ledger: claims are written down, then checked
+
+What is trusted is a string the model typed, so it is never the only source. At the moment an
+engine pass returns, the Agent hashes the log that pass just wrote and appends a record to
+`.gamebuilder/evidence.jsonl`; the factory may not commit until those artefacts exist, hash, and
+still say what the pass said, and the commit carries `Evidence-Id:` beside `Verified-by:`.
+
+```bash
+gamebuilder evidence                  # the last few claims and their artefacts
+gamebuilder evidence --verify         # re-hash everything: exit 1 if a receipt no longer says it
+gamebuilder evidence --json           # for a supervising agent, not for colour
+```
+
+Four ways a milestone used to lie are now refusals that name themselves: nothing on disk behind
+"tests pass"; a log path the pass only claimed to write; a log edited or deleted after capture;
+and a non-zero exit code wearing a green tally as a costume. Records are appended, never edited —
+the sha is bound by a second line — because an audit trail you can rewrite in place is a rumour.
+
 ## Engine status on this host
 
 | Lane | State |
@@ -177,7 +196,7 @@ against an engine is the single most expensive way to burn an afternoon.
 ## Tests
 
 ```bash
-make test                                              # 367 tests, no endpoint needed
+make test                                              # 396 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

@@ -23,6 +23,7 @@ from .caps import Caps
 from .config import AppConfig, load_config
 from .core.agent import Agent
 from .core.circuit import CircuitBreaker, Policy
+from .core.evidence import LEDGER_FILE, EvidenceLedger
 from .core.context import ContextManager
 from .core.journal import Journal
 from .core.session import Session
@@ -152,6 +153,9 @@ class Harness:
                       breaker, engine=engine, detected=detected, mcp=mcp,
                       approve=approve, on_event=on_event)
         agent.auto_approve = cfg.safety.auto_approve
+        # The agent writes its own receipts: the ledger is appended by the lane that ran the pass,
+        # never by whoever later wants the commit (core/evidence.py).
+        agent.ledger = EvidenceLedger(cfg.paths.artifacts_dir / LEDGER_FILE)
         agent.prepare(brief)
         if not session.entries:
             session.header(brief[:80] or "gamebuilder session", cfg.llm.model, brief, engine)

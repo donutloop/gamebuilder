@@ -294,6 +294,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _evidence_row(ws: Path) -> tuple[str, str]:
+    """One status row: what the loop last proved, and whether the receipt still says that.
+
+    Deliberately cheap — no re-hashing here, that is `evidence --verify`'s job — because this runs
+    on the same screen an operator glances at while an engine pass is mid-boot.
+    """
+    from .core.evidence import LEDGER_FILE, EvidenceLedger
+
+    ledger = EvidenceLedger(Path(ws) / ".gamebuilder" / LEDGER_FILE)
+    rec = ledger.latest()
+    if rec is None:
+        return "evidence", "none recorded (nothing has been verified and committed)"
+    problems = rec.reasons()
+    state = (f"{len(problems)} problem(s): {problems[0][:60]}" if problems else "provable"
+             if rec.green else "not provable")
+    return "evidence", (f"{rec.id} {rec.tool}".ljust(34)
+                        + f"{rec.sha[:8] or 'unbound':<10} {state}"
+                        + "  (gamebuilder evidence --verify to re-hash)")
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     t = _theme(args)
     h = Harness.build(workspace=args.dir or os.getcwd(), mcp_enabled=False)
@@ -311,6 +331,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                          f"GDD {'ok' if s['gdd'] else 'missing'}"),
             ("tools", f"{s['tools']} registered"),
         ]
+        rows.append(_evidence_row(Path(args.dir or os.getcwd()).expanduser().resolve()))
         w = max(len(k) for k, _ in rows)
         for k, v in rows:
             print(f"  {t.muted}{k:<{w}}{t.reset}  {v}")
@@ -394,6 +415,47 @@ def cmd_vision(args: argparse.Namespace) -> int:
             pass
 
 
+def cmd_evidence(args: argparse.Namespace) -> int:
+    """`gamebuilder evidence` — read the loop's claims back, and check them while reading.
+
+    The ledger is written by the lane that ran the engine pass; this command only reads it, and it
+    re-hashes every artefact as it goes. A claim whose log has moved is reported as unprovable and
+    exits non-zero, so it can be used as a CI gate and not just as a screen.
+    """
+    from .core.evidence import LEDGER_FILE, EvidenceLedger
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    ledger = EvidenceLedger(cfg.paths.artifacts_dir / LEDGER_FILE)
+    records = ledger.records(limit=max(1, int(args.last or 5)))
+
+    def problems_for(r):
+        # `--verify` re-reads and re-hashes every artefact; without it the recorded state is enough.
+        return ledger.check(r) if args.verify else r.reasons()
+
+    if args.json:
+        print(json.dumps([r.to_dict() for r in records], indent=2, default=str))
+        return 0 if all(problems_for(r) == [] for r in records) else 1
+    if not records:
+        print(f"{t.muted}no claims recorded — nothing has been verified and committed from "
+              f"{ws} yet{t.reset}")
+        return 0
+    bad = 0
+    for r in records:
+        problems = problems_for(r)
+        bad += 1 if problems else 0
+        mark = f"{t.green}✓{t.reset}" if not problems else f"{t.red}✗{t.reset}"
+        print(f"{mark} {ledger.render(r, problems)}")
+        print()
+    if bad:
+        print(f"{t.red}{bad} claim(s) in this window are not provable{t.reset}"
+              f"  {t.muted}the artefacts above are the receipt; without them it is opinion{t.reset}")
+        return 1
+    print(f"{t.muted}{len(records)} claim(s), every artefact still says what the pass said{t.reset}")
+    return 0
+
+
 def cmd_shell(args: argparse.Namespace) -> int:
     from .ui.repl import REPL
     h = Harness.build(workspace=args.dir or os.getcwd(), brief=args.brief or "",
@@ -464,6 +526,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+
+    sp = common(sub.add_parser(
+        "evidence", help="read the claims the loop has made, and re-check their artefacts"))
+    sp.add_argument("--last", type=int, default=5, help="how many records to show (default 5)")
+    sp.add_argument("--verify", action="store_true",
+                    help="re-hash every artefact and exit 1 if a claim is no longer provable")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_evidence)
 
     sp = common(sub.add_parser(
         "vision", help="ask the multimodal model what a captured frame actually shows"))
@@ -807,8 +877,8 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "vision", "autopilot",
-             "factory", "roadmap", "--version", "--help", "-h"}
+    known = {"shell", "run", "doctor", "init", "status", "tools", "vision", "evidence",
+             "autopilot", "factory", "roadmap", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

@@ -48,6 +48,7 @@ class RoleAgent:
         self.scope_refusals: list[str] = []
         self.last_verify_verdict = ""
         self.last_verify_tool = ""
+        self.verifications: list = []          # what a real Agent captures (core/evidence.py)
         self.briefs: list[str] = []
 
     def run(self, brief: str = "", max_turns: int = 60, abort: threading.Event | None = None,
@@ -71,10 +72,30 @@ class RoleAgent:
         if spec.get("verify"):
             self.last_verify_verdict = spec["verify"]
             self.last_verify_tool = spec.get("verify_tool", "godot_cli_validate")
+            self.verifications = [self._capture(self.last_verify_tool, spec)]
         if spec.get("commit"):
             self.session.add_milestone(f"feat: {role}", spec["commit"], "self-certified")
         return TurnResult(turns=spec.get("turns", 3), tool_calls=spec.get("calls", 4),
                           tokens_prompt=1200, tokens_completion=300, wall_s=2.0)
+
+    def _capture(self, tool: str, spec: dict):
+        """Mirror what the real lane does at verify time: write the log, hash it, keep the Record.
+
+        `verify_no_log` reproduces the case the evidence gate exists for — a verdict with nothing
+        behind it — and `verify_failing_log` the case where the log is real but says exit 3.
+        """
+        from gamebuilder.core.evidence import Artefact, Record
+        if spec.get("verify_no_log"):
+            return Record(tool=tool, exit_code=0, verdict=spec["verify"],
+                          artefacts=[Artefact.capture("verify-log",
+                                                      str(self.harness.workspace / "gone.log"))])
+        log = self.harness.workspace / ".gamebuilder" / "logs" / f"{tool}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(spec["verify"], encoding="utf-8")
+        return Record(tool=tool, exit_code=int(spec.get("verify_exit", 0)), wall_s=1.5,
+                      verdict=spec["verify"],
+                      tests_passed=int(spec.get("verify_passed", 0)),
+                      artefacts=[Artefact.capture("verify-log", log)])
 
 
 class FakeGit:
@@ -250,7 +271,9 @@ class RoleScopeTests(unittest.TestCase):
         self.assertNotIn("blender_cli_generate", set(F.ROLES["engineer"].allow))
 
 
-class FactoryPipelineTests(unittest.TestCase):
+class _TeamCase(unittest.TestCase):
+    """Shared rig: a tmp workspace, one feature on the ledger, the real factory object."""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-fac-"))
 
@@ -263,6 +286,98 @@ class FactoryPipelineTests(unittest.TestCase):
         ledger.add(title, detail=detail, acceptance=acceptance, priority=priority)
         return ledger, gf
 
+
+class EvidenceGateTests(_TeamCase):
+    """The commit gate that exists because QA's final message is a *string the model typed*.
+
+    `verified` used to mean "QA's transcript contained a tally". These tests make it mean "an
+    artefact exists, hashes, and still says what the pass said" — and that its absence is a refusal
+    naming the missing thing, never a warning.
+    """
+
+    def test_a_verdict_with_nothing_behind_it_does_not_reach_git(self):
+        git = FakeGit({})
+        qa = dict(GOOD_QA, verify_no_log=True)
+        team = TeamFactory(behaviour={"qa": qa}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 0, "an unsourced claim shipped — the gate is decorative")
+        out = rep.outcomes[0]
+        self.assertEqual(out.status, "unverified")
+        self.assertIn("evidence ledger", out.error)
+        self.assertIn("never existed", out.error)
+        self.assertEqual(git.commits, [], "nothing was provable, so nothing may be committed")
+
+    def test_a_nonzero_exit_code_is_not_green_however_green_the_tally_reads(self):
+        git = FakeGit({})
+        qa = dict(GOOD_QA, verify_exit=3)
+        team = TeamFactory(behaviour={"qa": qa}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 0)
+        self.assertIn("exited 3", rep.outcomes[0].error)
+
+    def test_the_claim_is_written_down_and_bound_to_the_commit_it_earned(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
+        recs = gf.evidence.records()
+        self.assertEqual(len(recs), 1, "one claim, one line")
+        rec = recs[0]
+        self.assertEqual(rec.sha, "sha000001", "the claim must name the commit it became")
+        self.assertEqual(rec.tool, "godot_cli_test")
+        self.assertEqual(rec.exit_code, 0)
+        self.assertEqual(gf.evidence.check(rec), [])
+        self.assertTrue(rec.artefacts and rec.artefacts[0].sha256,
+                        "the verify log is hashed, not merely named")
+
+    def test_a_log_that_vanishes_between_capture_and_commit_stops_the_commit(self):
+        """The tamper case: the pass really did run, and the file behind it is gone by the time the
+        claim is made permanent. Believing it anyway is how a black screen ships as art."""
+        git = FakeGit({})
+
+        class SabotageTeam(TeamFactory):
+            def __call__(self, **kwargs):
+                h = super().__call__(**kwargs)
+                if h.role == "qa":
+                    original = h.agent.run
+
+                    def run(*a, **k):
+                        out = original(*a, **k)
+                        for rec in h.agent.verifications:
+                            for art in rec.artefacts:
+                                Path(art.path).unlink(missing_ok=True)      # the log disappears
+                        return out
+                    h.agent.run = run
+                return h
+
+        team = SabotageTeam(behaviour={"qa": GOOD_QA}, git=git)
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 0, "a vanished log must not buy a commit")
+        self.assertIn("gone", rep.outcomes[0].error)
+        self.assertEqual(git.commits, [])
+
+    def test_the_ledger_survives_a_torn_line_and_keeps_its_history(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=FakeGit({}))
+        ledger, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("neon snake", max_features=1)
+        with open(gf.evidence.path, "a", encoding="utf-8") as fh:
+            fh.write('{"id": "ev-999999", "too')               # power cut mid-write
+        recs = gf.evidence.records()
+        self.assertEqual(len(recs), 1, "a torn line must not erase the claim that was provable")
+        self.assertEqual(recs[0].id, "ev-000001")
+
+
+class FactoryPipelineTests(_TeamCase):
+
     def test_the_happy_path_commits_with_qas_verdict_not_the_engineers(self):
         git = FakeGit({})
         team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
@@ -270,7 +385,10 @@ class FactoryPipelineTests(unittest.TestCase):
         gf.harness_factory = team
         rep = gf.run("neon snake", max_features=1)
         self.assertEqual(rep.done, 1, [o.__dict__ for o in rep.outcomes])
-        self.assertEqual(git.commits[0][1], "godot_cli_test: 12 passed, 0 failed")
+        evidence = git.commits[0][1]
+        self.assertIn("godot_cli_test: 12 passed, 0 failed", evidence)
+        self.assertIn("Evidence-Id: ev-000001", evidence,
+                      "the commit must name the ledger record its artefacts live in")
         self.assertTrue(git.commits[0][0].startswith("feat: Player can jump"))
         self.assertEqual(ledger.features[0].status, DONE)
         self.assertEqual(ledger.features[0].sha, "sha000001")

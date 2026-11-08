@@ -145,9 +145,32 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
 - [ ] **M-STRUCTURED** **Strict `response_format` json_schema (P1 — verified working).**
       Strict json_schema round-tripped correctly (`{"health":3,"name":"Kai"}`). Use it for machine-checkable
       plans, acceptance criteria, GDD sections and verdict parsing instead of regex-scraping prose.
-- [ ] **M-EVIDENCE** **Evidence ledger / anti-hallucination gate (P0).**
-      No milestone commit, and no claim of "build/tests pass", without a machine-captured artefact: exit code
-      + parsed log path + test-XML hash. The loop must be able to *disbelieve* the model.
+- [x] **M-EVIDENCE** **Evidence ledger / anti-hallucination gate (P0).**
+      `.gamebuilder/evidence.jsonl`, written by **the lane that ran the engine pass** (the Agent
+      captures at verify time, hashes the log the pass just wrote) and read back by
+      `gamebuilder evidence [--last N] [--verify] [--json]`. A claim may not become a commit unless
+      its artefacts exist, hash, and still say what the pass said — so the four ways a milestone
+      used to lie are now refusals that name themselves:
+      * nothing on disk behind "tests pass" → *no artefact was captured: the claim has no source*;
+      * a log path the pass only claimed to write → *… never existed*;
+      * a log edited or deleted after capture → *… changed after capture / is gone* (this is what
+        `--verify` re-hashes, and what `qa`'s captured record is checked against before the factory
+        may commit);
+      * a non-zero exit wearing a green tally → *godot_cli_test exited 3*, never green.
+      The factory appends the claim **before** committing and binds the sha afterwards — appended,
+      never edited, because an audit trail you can rewrite in place is a rumour — and the commit
+      trailer carries `Evidence-Id: ev-000042` beside `Verified-by:`. `gamebuilder status` grew an
+      `evidence` row that reads "none recorded" on an unproven project instead of looking clean.
+      → *verified*: `tests/test_evidence.py` (15) — capture-at-verify-time hashing, the four refusals,
+      append-only ids surviving a torn line, bind-not-edit, audit drift, and the Agent's
+      `note_commit` binding; five new gate tests in `tests/test_factory.py::EvidenceGateTests` — an
+      unsourced QA verdict never reaches `git`, a captured log that **vanishes between capture and
+      commit** stops the release (the tamper case), exit 3 is not green, the shipped claim is bound
+      to its sha; `tests/test_ui_lane.py` (9) drives the shipped `gamebuilder evidence` in a
+      subprocess — including `--verify` exiting 1 — and the status row's four states.
+      *Still open:* test-XML/artefact hashing beyond the single verify log (Unity's compile log and
+      the Blender export-lane token are captured as logs, not yet as parsed artefacts), and a
+      `git_note` so the ledger id survives a rewrite of history.
 - [ ] **M-PLAYTEST** **Deterministic bot playtests as the acceptance gate (P1).**
       Fixed seed + tick-stepped input injection + scripted playthrough + invariant assertions (score, deaths,
       collision, wave-gating), crash/ANR capture, and perf budgets expressed as tests (min fps, max frame

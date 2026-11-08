@@ -32,6 +32,8 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from gamebuilder.caps import Caps
+from gamebuilder.config import load_config
 from gamebuilder.core.agent import Agent
 from gamebuilder.harness import Harness
 from gamebuilder.llm.models import ChatResult, Message, StreamEvent, ToolCall, Usage
@@ -595,6 +597,129 @@ class VisionCliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("NEVER REVIEWED", r.stdout)
         self.assertIn("unchecked", r.stdout)
+
+
+class EvidenceCliTests(unittest.TestCase):
+    """`gamebuilder evidence` as CI would run it: the claims screen, and the drift gate.
+
+    The command is only worth having if `--verify` can fail a build — a claims screen that always
+    exits 0 is decoration next to a model that is already fluent at saying "tests pass".
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "NO_COLOR": "1", "COLUMNS": "140", "PYTHONPATH": str(ROOT)})
+        return subprocess.run([sys.executable, "-m", "gamebuilder", *argv],
+                              capture_output=True, text=True, timeout=120, env=env,
+                              cwd=str(self.root))
+
+    def _ledger(self):
+        from gamebuilder.core.evidence import LEDGER_FILE
+        cfg = load_config(workspace=self.root)
+        return cfg.paths.artifacts_dir / LEDGER_FILE
+
+    def _record(self, missing: bool = False):
+        from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
+        log = self.root / ".gamebuilder" / "logs" / "validate.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("godot_cli_validate: PASS exit=0\n", encoding="utf-8")
+        ledger = EvidenceLedger(self._ledger())
+        rec = Record(tool="godot_cli_validate", exit_code=0, ts=1.0, role="qa",
+                     feature="Player can jump",
+                     artefacts=[Artefact.capture("verify-log", self.root / "gone.log" if missing
+                                                 else log)])
+        return ledger, ledger.append(rec), log
+
+    def test_an_unverified_project_says_so_instead_of_looking_clean(self):
+        r = self._run("evidence", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no claims recorded", r.stdout)
+
+    def test_a_recorded_claim_renders_its_artefacts(self):
+        ledger, rec, _ = self._record()
+        r = self._run("evidence", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn(rec.id, r.stdout)
+        self.assertIn("verify-log", r.stdout)
+        self.assertIn("every artefact is present", r.stdout)
+        self.assertNotIn("\x1b", r.stdout)
+
+    def test_verify_catches_a_log_that_disappeared_after_the_claim(self):
+        ledger, rec, log = self._record()
+        log.unlink()
+        r = self._run("evidence", "--dir", str(self.root), "--verify")
+        self.assertEqual(r.returncode, 1, "a claim whose receipt is gone must fail the gate")
+        self.assertIn("is gone", r.stdout)
+        self.assertIn("NOT PROVABLE", r.stdout)
+        self.assertIn("not provable", r.stdout)
+
+    def test_an_unsourced_claim_fails_even_without_rehashing(self):
+        self._record(missing=True)
+        r = self._run("evidence", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("never existed", r.stdout)
+
+    def test_json_is_machine_readable_for_a_supervising_agent(self):
+        self._record()
+        r = self._run("evidence", "--dir", str(self.root), "--json")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        rows = json.loads(r.stdout)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["tool"], "godot_cli_validate")
+        self.assertEqual(rows[0]["artefacts"][0]["kind"], "verify-log")
+
+
+class EvidenceStatusRowTests(unittest.TestCase):
+    """The one-screen status row about evidence must not read 'all clear' when nothing was proven."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _row(self):
+        from gamebuilder.cli import _evidence_row
+        return _evidence_row(self.root)[1]
+
+    def _record(self, **kw):
+        from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
+        log = self.root / ".gamebuilder" / "logs" / "v.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("PASS", encoding="utf-8")
+        led = EvidenceLedger(self.root / ".gamebuilder" / "evidence.jsonl")
+        return led.append(Record(tool="godot_cli_test", exit_code=0,
+                                 artefacts=[Artefact.capture("verify-log", log)], **kw))
+
+    def test_an_unproven_project_says_none_recorded(self):
+        self.assertIn("none recorded", self._row())
+
+    def test_a_bound_claim_reads_as_provable_and_names_the_id(self):
+        rec = self._record(sha="a1b2c3d4e5")
+        row = self._row()
+        self.assertIn(rec.id, row)
+        self.assertIn("provable", row)
+        self.assertIn("--verify", row, "the deep check must be one command away, not buried")
+
+    def test_an_unbound_claim_is_visible_as_unbound_not_as_a_sha(self):
+        self._record(sha="")
+        self.assertIn("unbound", self._row())
+
+    def test_a_claim_missing_its_artefact_shows_the_problem_on_the_screen(self):
+        from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
+        led = EvidenceLedger(self.root / ".gamebuilder" / "evidence.jsonl")
+        led.append(Record(tool="godot_cli_validate", exit_code=0,
+                          artefacts=[Artefact.capture("verify-log", self.root / "nope.log")]))
+        row = self._row()
+        self.assertIn("1 problem(s)", row)
+        self.assertIn("never existed", row)
 
 
 if __name__ == "__main__":

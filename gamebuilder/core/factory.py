@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .autopilot import Autopilot, FeatureOutcome, Progress
+from .evidence import EvidenceLedger
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
 from .roadmap import BLOCKED, Feature, Roadmap
 
@@ -172,6 +173,7 @@ class RoleRun:
     note: str = ""
     session: str = ""
     refused: list[str] = field(default_factory=list)
+    captures: list = field(default_factory=list)        # core/evidence.py Records the engine produced
 
 
 class GameFactory:
@@ -187,7 +189,8 @@ class GameFactory:
                  roles: dict[str, Role] | None = None,
                  review_rounds: int = 1,
                  bar: str | None = None,
-                 progress: Progress | None = None):
+                 progress: Progress | None = None,
+                 evidence: Any = None):
         self.cfg = cfg
         self.roadmap = roadmap
         self.harness_factory = harness_factory
@@ -210,6 +213,25 @@ class GameFactory:
         self.live_sessions = 0
         self.max_concurrent_sessions = 0
         self.session_events: list[dict[str, Any]] = []
+        self._ledger = evidence                              # core/evidence.py ledger, lazily built
+
+    # ---------------------------------------------------------------- evidence
+    @property
+    def evidence(self):
+        """The append-only claim ledger (`.gamebuilder/evidence.jsonl`).
+
+        Built lazily and never required at construction time, because the factory is also driven
+        with stub configs in tests — and a missing artefacts path must not make the whole loop
+        unconstructable.
+        """
+        if self._ledger is None:
+            from .evidence import LEDGER_FILE, EvidenceLedger
+            try:
+                root = Path(self.cfg.paths.artifacts_dir)
+            except Exception:                               # noqa: BLE001 - stub cfgs are fair game
+                root = self.workspace / ".gamebuilder"
+            self._ledger = EvidenceLedger(root / LEDGER_FILE)
+        return self._ledger
 
     # ------------------------------------------------- session bookkeeping
     def _session_opened(self, label: str) -> None:
@@ -327,7 +349,23 @@ class GameFactory:
                 return out
             if sc.notes:
                 out.flags.append("below AAA bar: " + "; ".join(sc.notes[:2]))
-            sha, pushed = self._commit_release(git, feature, out, qa.verdict)
+            # The evidence gate: the claim may not become permanent unless the artefacts behind it
+            # are on disk, hashable, and still say what the pass said (core/evidence.py).
+            rec = self._record_evidence(qa, feature)
+            problems = EvidenceLedger.check(rec) if rec is not None else [
+                "no captured verification: QA ran no engine pass we can still read"]
+            if problems:
+                out.status = "unverified"
+                out.error = "evidence ledger: " + "; ".join(problems[:3])
+                out.flags.append(out.error[:200])
+                self.progress.refused(out.status, out.error)
+                return out
+            sha, pushed = self._commit_release(git, feature, out, qa.verdict, evidence_id=rec.id)
+            if sha:
+                try:
+                    self.evidence.bind(rec, sha)
+                except Exception:                               # noqa: BLE001 - auditing never blocks a release
+                    log.exception("could not bind evidence %s to %s", rec.id, sha)
         finally:
             self._close_release_lane()
         if not sha:
@@ -377,6 +415,7 @@ class GameFactory:
                 timer.start()
             res = agent.run(brief, max_turns=budget, abort=ev)
             run.turns, run.tool_calls = res.turns, res.tool_calls
+            run.captures = list(getattr(agent, "verifications", []) or [])
             if res.error:
                 run.note = res.error
             run.verdict = str(getattr(agent, "last_verify_verdict", "") or "")
@@ -480,6 +519,27 @@ class GameFactory:
             return "approve", f"reviewer unavailable: {exc}"
 
     # ------------------------------------------------------- quality evidence
+    def _record_evidence(self, qa: RoleRun, feature: Feature):
+        """Write down the claim before making it permanent, so it can be checked, not believed.
+
+        The record is QA's own capture — the bytes QA's engine pass left behind — never a
+        reconstruction from QA's final prose. No capture means no commit: the caller refuses with
+        "no captured verification", which is the whole point of the gate.
+        """
+        try:
+            captures = list(qa.captures or [])
+            recs = [c for c in captures if getattr(c, "tool", "") == qa.verify_tool] or captures
+            if not recs:
+                return None
+            rec = recs[-1]
+            rec.feature = (feature.title or feature.id)[:120]
+            if not rec.role:
+                rec.role = "qa"
+            return self.evidence.append(rec)
+        except Exception:                                   # noqa: BLE001 - refused, never faked
+            log.exception("evidence record could not be written")
+            return None
+
     def _working_diff(self, git) -> str:
         try:
             d = git.diff(max_lines=600)
@@ -556,11 +616,14 @@ class GameFactory:
 
     # ---------------------------------------------------------------- commit
     def _commit_release(self, git, feature: Feature, out: FeatureOutcome,
-                        verdict: str) -> tuple[str, str]:
+                        verdict: str, evidence_id: str = "") -> tuple[str, str]:
         """Commit carrying the machine-captured verdict as evidence; push only if opted in."""
         msg = f"feat: {feature.title[:70]}"
+        trail = (verdict or "")[:900] or "factory pipeline verified"
+        if evidence_id:
+            trail = f"Evidence-Id: {evidence_id}\n{trail}"
         try:
-            r = git.commit(msg, evidence=(verdict or "")[:900] or "factory pipeline verified")
+            r = git.commit(msg, evidence=trail)
         except Exception as exc:                                # noqa: BLE001
             out.error = f"commit raised {type(exc).__name__}: {exc}"
             return "", ""

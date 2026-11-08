@@ -23,7 +23,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (367 tests, no endpoint required; +3 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
+   must be green (396 tests, no endpoint required; +3 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`) against a stub
@@ -56,6 +56,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    **those bytes** (sha256 + mtime must match the review artefact), and a review that says
    `blank`/`severity=blocking` refuses at *every* quality bar. Never let a frame's existence stand
    in for having looked at it — a 400 KiB black screen passes a byte-size gate happily.
+   Evidence is captured **by the lane that ran the pass**, never transcribed afterwards
+   (`core/evidence.py`): the Agent hashes the engine log at verify time, the factory appends the
+   claim before it commits and binds the sha after, and a record whose artefact is missing, never
+   existed, or drifted is a refusal (`evidence ledger: …`), not a warning. If you are tempted to
+   build a commit path that takes an `evidence` string from the model, you are rebuilding the hole.
 5. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
    (`godot_log.py` filters by project path). Fingerprint stability is what the circuit breaker
    depends on.
