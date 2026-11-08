@@ -173,9 +173,23 @@ class REPL:
     # -------------------------------------------------------------- streaming
     def _on_event(self, ev: StreamEvent) -> None:
         self.renderer.event(ev)
-        if ev.kind == "delta" and self.status.enabled:
-            self.status.update_live(f"thinking… {self.h.agent.stats['turns']} turns, "
-                                    f"{self.h.agent.stats['completion_tokens']} tok")
+        if self.status.enabled:
+            # The one question during a 40-second Godot import is "is it stuck or is it working".
+            # `current_tool` is maintained by Agent.execute_tool, so it names the process that is
+            # actually holding the box, not the one the model said it wanted a turn ago.
+            stats = self.h.agent.stats
+            tool = getattr(self.h.agent, "current_tool", "") or ""
+            if ev.kind == "tool_start":
+                tool = ev.tool_name
+            elif ev.kind == "tool_end":
+                tool = ""
+            label = (f"⚙ {tool} — {stats['turns']} turns, {stats['completion_tokens']} tok"
+                     if tool else
+                     f"thinking… {stats['turns']} turns, {stats['completion_tokens']} tok")
+            if ev.kind == "delta":
+                self.status.update_live(label)
+            elif ev.kind in ("tool_start", "tool_end"):
+                self.status.begin_live(label)
         if self._outer_event is not None:
             self._outer_event(ev)          # Agent._emit already fences this handler
 
@@ -244,6 +258,7 @@ class REPL:
         self.abort.clear()
         self.running = True
         self.h.agent.abort = self.abort
+        self.renderer.start_turn()
         self.status.begin_live("requesting the model…")
         t0 = time.time()
         try:
@@ -275,9 +290,12 @@ class REPL:
         self.status.end_live()
         self.renderer.reset()
 
-        for ev in getattr(res, "events", []):
-            self.renderer.tool_result(ev["tool"], ev["ok"], ev["kind"], ev.get("head", ""),
-                                      ev.get("dur", 0.0))
+        # Tools were already narrated live as each one finished (the whole point of `tool_end`);
+        # replay them here only if that path did not fire, or the operator sees every call twice.
+        if not self.renderer.live_tool_lines:
+            for ev in getattr(res, "events", []):
+                self.renderer.tool_result(ev["tool"], ev["ok"], ev["kind"], ev.get("head", ""),
+                                          ev.get("dur", 0.0), ev.get("data") or {})
         if res.aborted:
             print(f"  {self.t.yellow}aborted{self.t.reset}")
         if res.halted:

@@ -372,7 +372,7 @@ class Agent:
                     out.tool_calls += 1
                     out.events.append({"tool": call.name, "ok": False, "kind": "bad-arguments",
                                        "fp": "truncated-arguments", "dur": 0.0,
-                                       "head": tool_res.error})
+                                       "head": tool_res.error, "data": {}})
                     self._emit(StreamEvent("tool_end", tool_name=call.name, ok=False,
                                            dur=0.0, reason="bad-arguments",
                                            text=tool_res.error[:400]))
@@ -388,6 +388,7 @@ class Agent:
                 self._emit(StreamEvent("tool_end", tool_name=call.name, ok=bool(tool_res.ok),
                                        dur=float(tool_res.duration_s or 0.0),
                                        reason="" if tool_res.ok else (tool_res.kind or ""),
+                                       data=tool_res.chip_data(),
                                        text=(tool_res.content or tool_res.error or "")[:400]))
                 halt = self.breaker.observe(call.name, tool_res, args)
                 if halt.halted:
@@ -401,7 +402,8 @@ class Agent:
                 self.session.add_message(Message.tool_result(call.id, body, name=call.name))
                 out.events.append({"tool": call.name, "ok": tool_res.ok, "kind": tool_res.kind,
                                    "fp": tool_res.fingerprint, "dur": tool_res.duration_s,
-                                   "head": (tool_res.content or tool_res.error or "")[:600]})
+                                   "head": (tool_res.content or tool_res.error or "")[:600],
+                                   "data": tool_res.chip_data()})
                 if halt.halted:
                     break
 

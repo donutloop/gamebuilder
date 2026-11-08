@@ -169,5 +169,8 @@ class StreamEvent:
     finish_reason: str = ""
     # tool_end payload (defaults keep every existing emitter untouched)
     ok: bool = True
+    # A whitelisted slice of the tool result's `data` (see ui/chips.CHIP_KEYS): enough for a
+    # measured chip, bounded so the event stream never ships a whole diff to a terminal.
+    data: dict[str, Any] = field(default_factory=dict)
     dur: float = 0.0
     reason: str = ""             # ToolResult.kind when the tool failed

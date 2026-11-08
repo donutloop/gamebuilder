@@ -112,36 +112,35 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       needs the gate that proves it (see M-ASSETPIPE's `GB_EXPORT_LANE_OK` precedent), not just an apt line.
 - [~] **M-UI-2026** **Two output planes: a 2026 interface for humans, JSONL for agents (P1).**
       The CLI may be *fancy* — that is the human plane — as long as the agent plane stays cheap and stable.
-      *Done so far* (`ui/factory_feed.py` + `tests/test_factory_feed.py`): the unattended lanes name the
-      role and the in-flight tool on one volatile line with turns/tokens/budget/MemAvailable, stamp every
-      committed line with the clock, bill each tool call to the role that ran it, and emit no escapes off a
-      TTY. *Still open:* the shell's live row, verdict chips, and the streaming `--json` agent plane (today
-      `--json` is an end-of-run report, not a per-feature stream).
-      *Human plane:* one live status row (engine · model · ctx% from server-reported usage · MemAvailable +
-      watchdog tier · GPU util · current ledger feature · turns/tools/tokens · wall clock); verdict chips
-      (`validate ✓ 0 errors`, `tests 12/12`, `screenshot 1152×648`, `pushed a1b2c3d`) each traceable to the
-      artefact that proved it; unified diffs instead of dumped tool arguments; a spinner naming the running
-      command with elapsed time; per-feature budget visibility, so `factory` never looks like a magic box.
-      *Agent plane:* `--json` / `GB_OUTPUT=json` streaming one record per feature
-      (`{ev, feature, status, sha, verify, bar, score, breaches}`) so another agent can supervise the
-      factory without parsing colour.
-      Today the status line is a `print()` and tool calls are text lines. What an operator expects to see while
-      an agent drives a 20-minute engine pass:
-      * **One live status row**: engine · model · ctx% (server-reported, not estimated) · MemAvailable + watchdog
-        tier · GPU util · current feature from the ledger · turns/tools/tokens this session · wall clock.
-      * **Verdict chips, not paragraphs**: `validate ✓ 0 errors`, `tests 12/12`, `screenshot 1152×648`,
-        `pushed a1b2c3d` — each traceable to the artefact that proved it (path + exit code on demand).
-      * **Streaming that is readable**: reasoning collapsed behind a fold, deltas rendered incrementally, tool
-        arguments diffed (unified, ±counts) rather than dumped, and a spinner that names the *command* that is
-        running with its elapsed time — "is it stuck?" must be answerable at a glance.
-      * **Budget transparency**: per-feature turn/token budget and the cost so far, so `autopilot` never looks
-        like a magic box burning the GPU.
-      * **Machine-readable twin**: every screen available as `--json` for scripts and CI, and the same data in
-        the session log so a screenshot of the UI is never the only evidence.
-      * **Colour truth**: `rich` stays *optional*; the ANSI fallback must be as informative as the rich path, and
-        `NO_COLOR`/`TERM=dumb`/not-a-tty must degrade to plain lines without losing a field.
-      Acceptance: `tests/test_ui_lane.py` asserts the status row renders every field from a stubbed harness, that
-      a HEAVY pass shows its elapsed time and command, and that non-tty output is field-complete plain text.
+      *Done* (`ui/factory_feed.py`, `ui/chips.py`, `ui/status.py`, `tests/test_factory_feed.py`,
+      `tests/test_ui_planes.py`):
+      * **Unattended lanes** name the role and the in-flight tool on one volatile line with
+        turns/tokens/budget/MemAvailable, stamp every committed line with the clock, bill each tool
+        call to the role that ran it, and emit no escapes off a TTY.
+      * **The shell's live row** now carries engine · model · MemAvailable + watchdog tier · ctx %
+        (server-reported when the endpoint reports) · GPU util · the GPU seat holder · the current
+        ledger feature · turns/tool calls/tokens this session · wall clock + session elapsed. It is
+        *tiered*: an 80-column window loses the asset count and the brand before it loses the clock,
+        which is the field that answers "is it stuck" (`StatusBarRowTests`).
+      * **Verdict chips** (`ui/chips.py`): `tests 12/12 ✓`, `validate ✓ 0 errors`,
+        `frame 1152×648 UNREVIEWED`, `committed a1b2c3d`, `vision ✗ blocking`. A chip is printed only
+        from the tool's own `data` (whitelisted keys) or from the engine's own prose; nothing was
+        measured ⇒ `tests ?/0  (no tally — that is not green)`, never a plausible 0/0.
+      * **The agent plane**: `--json-lines` / `GB_OUTPUT=json` on `autopilot` and `factory` replaces
+        the human screen with one JSON object per event (`feature`, `role_start`, `tool`, `role_end`,
+        `quality`, `released`, `refused`, `stopped`, closing `report`) so a supervisor never parses
+        colour or English. `report.exit_code` is asserted equal to the process exit code.
+      *Reasoning is folded, deltas stream incrementally, and a HEAVY pass announces itself on a pipe
+      the moment it starts.*
+      *Still open:* unified diffs for tool arguments instead of truncated dumps; a spinner that names
+      the *argv* of the running subprocess (the feed names the tool and its elapsed time, not the
+      command line); per-feature budget in the shell row (the factory feed has elapsed-vs-budget, the
+      shell does not); `rich`-path parity checks (the ANSI fallback is currently the only path).
+      *Colour truth:* `rich` stays optional; `NO_COLOR`/`TERM=dumb`/not-a-tty degrade to plain lines
+      without losing a field — asserted, not assumed.
+      Acceptance: `tests/test_ui_planes.py` asserts the row's fields, the tiering at 100/80/64/48
+      columns, the chip semantics including the no-measurement case, and that the JSONL plane is
+      parseable end-to-end from the shipped CLI; `tests/test_ui_lane.py` keeps the shell assertions.
 - [ ] **M-STRUCTURED** **Strict `response_format` json_schema (P1 — verified working).**
       Strict json_schema round-tripped correctly (`{"health":3,"name":"Kai"}`). Use it for machine-checkable
       plans, acceptance criteria, GDD sections and verdict parsing instead of regex-scraping prose.

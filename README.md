@@ -110,11 +110,29 @@ pipe the feed never emits escapes anyway, and an engine pass still announces its
 starts. `tests/test_factory_feed.py` pins all of it — including "what is on screen *while* a role
 is mid-tool", which is the assertion that the old output could not pass.
 
+**Supervise it from another agent** with `--json-lines` (or `GB_OUTPUT=json`) on either unattended
+command: stdout becomes one JSON object per event — `feature`, `role_start`, `tool`, `role_end`,
+`quality`, `released`, `refused`, then a closing `report` whose `exit_code` is asserted to equal the
+process exit code. It *replaces* the human plane rather than sharing stdout with it, so a supervisor
+never has to strip colour, spinners or English:
+
+```bash
+gamebuilder factory "neon snake" --json-lines | jq -c 'select(.ev=="refused") | {status, error}'
+```
+
 Inside the shell: natural language is the interface. `/help` lists the escape hatches you
 actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screenshot`, `/commit`,
 `/milestone`, `/compact`, `/think off`, `/auto on`, `/strategy <plan>`, `/abort`, `/quit`.
-Ctrl-C aborts a running turn; the status bar keeps showing free RAM, context %, GPU and
-milestone count while it works.
+Ctrl-C aborts a running turn; the status bar keeps showing free RAM + watchdog tier, context %,
+the GPU seat holder, the ledger feature being built, turns/tool calls/tokens spent and the wall
+clock while it works — and it is tiered, so an 80-column ssh window loses the asset count before it
+loses the clock (`tests/test_ui_planes.py` asserts that at 100, 80, 64 and 48 columns).
+
+Each finished tool prints a **verdict chip** built only from what the engine actually reported:
+`tests 12/12 ✓`, `validate ✓ 0 errors`, `frame 1152×648 UNREVIEWED`, `committed a1b2c3d`,
+`vision ✗ blocking`. Nothing measured renders as `tests ?/0  (no tally — that is not green)`;
+a tidy 0/0 would be an invention, and an operator who cannot tell "no tests" from "zero tests" has
+no reason to believe the rest of the line.
 
 ### Looking at the game (`gamebuilder vision`)
 
@@ -198,7 +216,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 410 tests, no endpoint needed
+make test                                              # 433 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

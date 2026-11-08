@@ -176,9 +176,14 @@ class ChatLaneTests(unittest.TestCase):
                                  {"text": "read it"}])
         self.assertNotIn("fatal:", out)
         self.assertEqual(len(fake.calls), 2)
-        self.assertIn("⚙ fs_read", out)                        # announced before the call
-        self.assertIn("✓ fs_read", out)                        # verdict after it
-        self.assertIn("lines 1-1", out)                        # real tool output, not prose
+        # The verdict now lands on the same row as the announcement (`⚙ fs_read ✓ 0.0s …`), because
+        # narrating live replaced the post-turn replay that used to repeat the name on its own line.
+        # One row per call, name and mark both on it, is what an operator scans.
+        rows = [l for l in out.splitlines() if "fs_read" in l]
+        self.assertEqual(len(rows), 1, out)
+        self.assertIn("⚙ fs_read", rows[0])                    # announced before the call
+        self.assertIn("✓", rows[0])                            # verdict on that same row
+        self.assertIn("lines 1-1", rows[0])                    # real tool output, not prose
 
     def test_status_live_line_advances_while_streaming(self):
         _, out = self._drive("hi", [{"text": "streaming"}], status_enabled=True)

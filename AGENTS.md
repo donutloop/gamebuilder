@@ -29,7 +29,8 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (410 tests, no endpoint required; +3 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
+   must be green (433 tests here — the nine in `tests/test_live_endpoint.py` run when the local
+   endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`) against a stub

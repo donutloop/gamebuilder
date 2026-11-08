@@ -1,0 +1,145 @@
+"""Verdict chips: one glanceable truth per tool call, each traceable to the artefact behind it.
+
+The shell lane used to print `✓ godot_cli_test 3.4s GODOT TEST: PASS exit=0 wall=3.2s log=412l`
+— which is the tool's own prose, at a width nobody can scan across twenty calls, and it reads the
+same whether 12 tests passed or the suite quietly ran none. A chip says the *measured* thing:
+`tests 12/12`, `validate ✓ 0 errors`, `frame 1152×648 UNREVIEWED`, `pushed a1b2c3d`.
+
+Two rules, because a chip is a claim:
+
+* **A number is printed only if it was read.** No tally in the output ⇒ `tests ?/0`, never a
+  plausible 0/0 — an absent measurement is the thing an operator must see, not a pass.
+* **The chip is derived from the tool's own result**, never from the model's summary of it, and
+  `--verbose`/`--explain` prints the artefact path and exit code that backs it.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from ..tools.base import CHIP_KEYS                                    # noqa: F401 - re-exported
+
+_ERRORS = re.compile(r"errors?:\s*(\d+)", re.I)
+_WARN = re.compile(r"warnings?:\s*(\d+)", re.I)
+_EXIT = re.compile(r"exit=(-?\d+)")
+_TALLY_PASSED = [re.compile(r"passed=(\d+)", re.I), re.compile(r"(\d+)\s+passed", re.I),
+                 re.compile(r"passed[:\s=]+(\d+)", re.I)]
+_TALLY_FAILED = [re.compile(r"failed=(\d+)", re.I), re.compile(r"(\d+)\s+failed", re.I),
+                 re.compile(r"failed[:\s=]+(\d+)", re.I)]
+_FPS = re.compile(r"\bfps[:=\s]+([0-9.]+)", re.I)
+
+
+def _first(rx: list[re.Pattern], text: str) -> int | None:
+    for r in rx:
+        m = r.search(text or "")
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _dims(data: dict[str, Any], head: str) -> tuple[int, int]:
+    """Frame dimensions, read from the tool's data or from the PNG header — never guessed."""
+    w, h = data.get("width"), data.get("height")
+    if isinstance(w, int) and isinstance(h, int) and w and h:
+        return w, h
+    png = str(data.get("png") or data.get("frame") or "")
+    if png:
+        try:
+            from ..core.vision import image_dims
+            p = Path(png)
+            if p.is_file():
+                got = image_dims(p.read_bytes())
+                if got:
+                    return got[0], got[1]
+        except Exception:                                       # noqa: BLE001 - a chip may say "?"
+            pass
+    return 0, 0
+
+
+def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
+         data: dict[str, Any] | None = None) -> str:
+    """One chip, or "" when there is nothing measured to say. `name` is the tool name."""
+
+    d = {k: v for (k, v) in (data or {}).items() if k in CHIP_KEYS}
+    text = head or ""
+
+    if name in ("godot_cli_validate", "godot_cli_lint", "unity_cli_compile"):
+        n = _first([_ERRORS], text)
+        short = {"godot_cli_lint": "lint", "unity_cli_compile": "compile"}.get(name, "validate")
+        if n is None:
+            return f"{short} {'✓' if ok else '✗'} ? errors"           # absence, not a zero
+        return f"{short} {'✓' if n == 0 else '✗'} {n} errors"
+
+    if name in ("godot_cli_test", "unity_cli_test"):
+        p, f = _first(_TALLY_PASSED, text), _first(_TALLY_FAILED, text)
+        p = p if p is not None else int(d.get("tests_passed") or 0)
+        f = f if f is not None else int(d.get("tests_failed") or 0)
+        if p == 0 and f == 0 and "0 passed" not in text.lower():
+            return "tests ?/0  (no tally — that is not green)"
+        return f"tests {p}/{p + f} {'✓' if f == 0 and p > 0 else '✗'}"
+
+    if name == "godot_cli_smoke":
+        code = _first([_EXIT], text)
+        return f"boot {'✓' if code == 0 else '✗'} exit={code if code is not None else '?'}"
+
+    if name == "godot_cli_screenshot":
+        w, h = _dims(d, text)
+        shot = f"frame {w}×{h}" if w and h else "frame ?"
+        png = str(d.get("png") or "")
+        if png:
+            try:
+                from ..core.vision import review_path
+                shot += " reviewed" if review_path(png).is_file() else " UNREVIEWED"
+            except Exception:                                   # noqa: BLE001 - cosmetic at worst
+                pass
+        return shot
+
+    if name == "godot_cli_profile":
+        fps = d.get("fps") if isinstance(d.get("fps"), (int, float)) else None
+        if fps is None:
+            m = _FPS.search(text)
+            fps = float(m.group(1)) if m else None
+        breach = d.get("breaches") or []
+        return (f"fps {fps:.0f}" if isinstance(fps, float) else "fps ?") + \
+            (f" ⚠{len(breach)} budget" if breach else "")
+
+    if name in ("git_commit", "git_milestone"):
+        sha = str(d.get("sha") or "")
+        if d.get("noop"):
+            return "commit · nothing to write"
+        return f"committed {sha[:9]}" if sha else "committed ?"
+
+    if name == "git_push":
+        return f"pushed {str(d.get('sha') or d.get('pushed') or '')[:9] or '?'}" if ok \
+            else f"push refused [{kind or 'refused'}]"
+
+    if name == "vision_inspect":
+        if not ok and kind in ("no-frame", "degenerate-frame", "not-an-image", "unavailable",
+                               "outside-jail"):
+            return f"vision ✗ {kind}"
+        blank = bool(d.get("blank"))
+        sev = str(d.get("severity") or ("blocking" if blank else "")).lower()
+        return f"vision {'✗ ' + sev if sev in ('blocking', 'minor') else '✓ ok'}"
+
+    if name in ("blender_cli_generate", "blender_cli_generate_many"):
+        n = d.get("assets")
+        return f"meshes {n}" if isinstance(n, int) else "meshes ?"
+
+    if name == "shell_run":
+        code = _first([_EXIT], text)
+        return f"exit={code if code is not None else '?'}"
+
+    return ""
+
+
+def chip_data(result: Any) -> dict[str, Any]:
+    """Whitelisted slice of a `ToolResult.data` — safe to put on an event."""
+    try:
+        return result.chip_data() if hasattr(result, "chip_data") else {}
+    except Exception:                                    # noqa: BLE001 - never break a turn
+        return {}

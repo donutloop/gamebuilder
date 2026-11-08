@@ -573,6 +573,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="start a new ledger from this seed (existing ledger is kept as .bak)")
     sp.add_argument("--quiet", action="store_true",
                     help="no live line and no per-tool chatter; keep the stamped ledger lines only")
+    sp.add_argument("--json-lines", action="store_true",
+                    help="agent plane: stdout becomes one JSON object per event (also "
+                         "GB_OUTPUT=json); replaces the human narration, does not join it")
     sp.add_argument("--json", action="store_true", help="machine-readable run report")
     sp.set_defaults(func=cmd_autopilot)
 
@@ -594,6 +597,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reset", action="store_true")
     sp.add_argument("--quiet", action="store_true",
                     help="no live line and no per-tool chatter; keep the stamped ledger lines only")
+    sp.add_argument("--json-lines", action="store_true",
+                    help="agent plane: one JSON object per event on stdout, no human narration "
+                         "(also GB_OUTPUT=json)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_factory)
 
@@ -648,23 +654,37 @@ def _autopilot_setup(args: argparse.Namespace, t, *, colour_env: bool = True):
             "caps": caps, "planner": planner, "endpoint_ok": ok, "endpoint_msg": msg}
 
 
+def _machine_plane(args: argparse.Namespace) -> bool:
+    """`--json-lines` or `GB_OUTPUT=json`: stdout becomes one JSON object per event, nothing else.
+
+    The point is that another agent can supervise the factory without parsing colour, spinners or
+    prose — and without the human plane quietly changing shape under it.
+    """
+    return bool(getattr(args, "json_lines", False)) or os.environ.get("GB_OUTPUT", "").lower() \
+        in ("json", "jsonl")
+
+
 def _make_feed(args: argparse.Namespace, *, quiet: bool = False):
     """The narration object the unattended lanes render through.
 
     `--quiet` keeps every committed line (stamped, so a `tee` log is still a timeline) and drops
     only the volatile ones: the repaint, the heartbeat and the per-tool lines. That is the
     difference between "I can read what it did" and "I can tell it is alive", so it is a flag and
-    not a rewrite.
+    not a rewrite. `--json-lines`/`GB_OUTPUT=json` replaces the human plane with the machine one.
     """
     from .ui.factory_feed import FactoryFeed
 
+    machine = _machine_plane(args)
     if quiet:
-        return FactoryFeed(theme=_theme(args), enabled=False, quiet_s=0.0, tool_lines=False)
-    return FactoryFeed(theme=_theme(args))
+        return FactoryFeed(theme=_theme(args), enabled=False, quiet_s=0.0, tool_lines=False,
+                           machine=machine)
+    return FactoryFeed(theme=_theme(args), machine=machine)
 
 
 def _feed_hint(feed, t, *, quiet: bool = False) -> str:
     """One line telling the operator what they are about to see — and what they turned off."""
+    if getattr(feed, "machine", False):
+        return ""
     if quiet:
         return (f"  {t.muted}--quiet: stamped ledger lines only, no live activity line{t.reset}")
     if not feed.enabled:
@@ -720,18 +740,26 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         print(loop.brief(seed or ledger.seed or "(no seed supplied)", nxt))
         return 0
 
-    print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
-          f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
+    if not feed.machine:
+        print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
+              f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
     try:
         rep = loop.run(seed, max_features=args.features, max_minutes=args.minutes,
                        push=True if args.push else None)
     finally:
         feed.stop_role()
-    print()
-    for line in summary_lines(rep, ledger, theme=t):
-        print(line)
-    if args.json:
+    if feed.machine:
+        # one closing record, same plane as every line above it
+        feed._emit_json({"ev": "report", "seed": rep.seed, "stop_reason": rep.stop_reason,
+                        "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
+                        "exit_code": rep.exit_code(),
+                        "outcomes": [o.__dict__ for o in rep.outcomes]})
+    else:
+        print()
+        for line in summary_lines(rep, ledger, theme=t):
+            print(line)
+    if args.json and not feed.machine:
         print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
                           "wall_s": round(rep.wall_s, 1), "done": rep.done,
                           "failed": rep.failed,
@@ -786,18 +814,25 @@ def cmd_factory(args: argparse.Namespace) -> int:
         except (ValueError, OSError):                       # pragma: no cover
             pass
 
-    print(f"{t.bold}gamebuilder factory{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
-          f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
+    if not feed.machine:
+        print(f"{t.bold}gamebuilder factory{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
+              f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
     try:
         rep = gf.run(seed, max_features=args.features, max_minutes=args.minutes,
                      push=True if args.push else None)
     finally:
         feed.stop_role()
-    print()
-    for line in summary_lines(rep, ledger, theme=t):
-        print(line)
-    if args.json:
+    if feed.machine:
+        feed._emit_json({"ev": "report", "seed": rep.seed, "stop_reason": rep.stop_reason,
+                        "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
+                        "exit_code": rep.exit_code(),
+                        "outcomes": [o.__dict__ for o in rep.outcomes]})
+    else:
+        print()
+        for line in summary_lines(rep, ledger, theme=t):
+            print(line)
+    if args.json and not feed.machine:
         print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
                           "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
                           "outcomes": [o.__dict__ for o in rep.outcomes]}, indent=2))

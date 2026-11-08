@@ -21,6 +21,7 @@ or a formatting bug must degrade the narration, never take a feature — or the 
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import sys
 import threading
@@ -28,6 +29,7 @@ import time
 from typing import Any, Callable
 
 from ..util.term import Theme, display_width, human_dur, is_tty, make_theme, term_width, truncate_to
+from . import chips
 
 log = logging.getLogger("gamebuilder.ui.factory")
 
@@ -70,6 +72,7 @@ class FactoryFeed:
                  clock: Callable[[], float] = time.time,
                  heartbeat_s: float = 0.5, quiet_s: float = 25.0, slow_tool_s: float = 8.0,
                  tool_lines: bool = True, width: int | None = None,
+                 machine: bool = False,
                  mem_probe: Callable[[], float] = _mem_available_gib):
         self.stream = stream if stream is not None else sys.stdout
         self.enabled = is_tty(self.stream) if enabled is None else bool(enabled)
@@ -81,6 +84,9 @@ class FactoryFeed:
         self.tool_lines = bool(tool_lines)
         self.width = int(width) if width else 0        # 0 = measure the terminal we are writing to
         self.mem_probe = mem_probe
+        # The agent plane (M-UI-2026): one JSON object per event on stdout, no colour, no CR, so
+        # another process can supervise the factory without parsing a human screen.
+        self.machine = bool(machine)
         # ---- volatile state: the beat thread and the agent thread both write, hence _lock
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -132,6 +138,8 @@ class FactoryFeed:
         self.stop_role()
         t = self.t
         fid = getattr(feature, "id", "") or "?"
+        self._emit_json({"ev": "feature", "seq": seq, "feature": fid, "title": feature.title,
+                         "team": list(roles)})
         self._commit(f"{t.bold}▸ feature {seq}{t.reset} · {t.cyan}{feature.title}{t.reset} "
                      f"{t.muted}[{fid}]{t.reset}")
         self._commit(f"            team: {' → '.join(roles)}", stamp=False)
@@ -152,6 +160,8 @@ class FactoryFeed:
         if limit_s:
             budget += f" / {human_dur(limit_s)}"
         t = self.t
+        self._emit_json({"ev": "role_start", "role": role, "title": title, "turns": int(turns),
+                        "budget_s": round(float(limit_s), 1)})
         self._commit(f"{t.blue}▶{t.reset} {t.bold}{role}{t.reset} {t.muted}— "
                      f"{truncate_to(title, 60)}{t.reset}{budget}")
         self._start_beat()
@@ -174,6 +184,9 @@ class FactoryFeed:
         if note:
             bits.append(f"{t.yellow}{truncate_to(' '.join(note.split()), 90)}{t.reset}")
         self._commit(" · ".join(bits))
+        self._emit_json({"ev": "role_end", "role": role, "ok": bool(ok), "turns": int(turns),
+                        "tool_calls": int(tool_calls), "wall_s": round(float(elapsed), 2),
+                        "verify": verify[:200], "note": note[:200]})
         with self._lock:
             self._role, self._tool, self._stats = "", "", {}
 
@@ -199,6 +212,12 @@ class FactoryFeed:
             dur = float(getattr(ev, "dur", 0.0) or 0.0)
             ok = bool(getattr(ev, "ok", True))
             head = " ".join((getattr(ev, "text", "") or "").split())[:110]
+            self._emit_json({"ev": "tool", "role": self._role, "tool": ev.tool_name, "ok": ok,
+                            "kind": getattr(ev, "reason", "") or "", "dur_s": round(dur, 3),
+                            "head": head,
+                            "chip": chips.chip(ev.tool_name, ok=ok,
+                                                kind=getattr(ev, "reason", "") or "",
+                                                head=head, data=getattr(ev, "data", None) or {})})
             with self._lock:
                 row = self._tools.setdefault(ev.tool_name, [0, 0, 0.0])
                 row[0] += 1
@@ -223,23 +242,49 @@ class FactoryFeed:
 
     @_fenced
     def quality(self, score) -> None:
+        self._emit_json({"ev": "quality", "bar": getattr(score, "bar", ""),
+                        "score": getattr(score, "score", 0),
+                        "possible": getattr(score, "possible", 0),
+                        "breaches": list(getattr(score, "breaches", []) or []),
+                        "notes": list(getattr(score, "notes", []) or []),
+                        "ok": bool(getattr(score, "ok", True))})
         self._commit(f"  {score.line()}")
 
     @_fenced
     def released(self, sha: str, pushed: str = "") -> None:
         t = self.t
+        self._emit_json({"ev": "released", "sha": sha, "pushed": pushed})
         self._commit(f"  {t.green}✓ released{t.reset} {t.muted}{(sha or '')[:9]}{t.reset}"
                      + (f" → {pushed}" if pushed else ""))
 
     @_fenced
     def refused(self, status: str, error: str) -> None:
         t = self.t
+        self._emit_json({"ev": "refused", "status": status or "unverified",
+                        "error": " ".join((error or "").split())[:300]})
         self._commit(f"  {t.red}✗ {status or 'unverified'}{t.reset} "
                      f"{t.muted}{truncate_to(' '.join((error or '').split()), 110)}{t.reset}")
 
     @_fenced
     def stopped(self, reason: str) -> None:
+        self._emit_json({"ev": "stopped", "reason": reason})
         self._commit(f"{self.t.yellow}■ {reason}{self.t.reset}")
+
+    def _emit_json(self, record: dict[str, Any]) -> None:
+        """The machine-readable twin of a feed line — one JSON object per line, nothing else.
+
+        A supervising agent should not have to strip colour or guess at a spinner to answer "did
+        feature 7 ship, and on what evidence". Off unless `GB_OUTPUT=json`/`--json-lines`, because
+        the human plane must not become someone else's parser input by accident.
+        """
+        if not self.machine:
+            return
+        try:
+            rec = {"ts": round(float(self.clock()), 3), **record}
+            self.stream.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            self.stream.flush()
+        except Exception:                                       # noqa: BLE001 - the loop outranks the plane
+            log.debug("machine plane write failed", exc_info=True)
 
     # ------------------------------------------------------------- heartbeat
     def _start_beat(self) -> None:
@@ -301,6 +346,8 @@ class FactoryFeed:
 
     # ------------------------------------------------------------------ paint
     def _commit(self, text: str, stamp: bool = True) -> None:
+        if self.machine:
+            return                       # the human plane stays silent; the JSONL plane is stdout
         with self._lock:
             if self._broken:
                 return

@@ -27,6 +27,13 @@ from ..safety.guard import Tier
 
 log = logging.getLogger("gamebuilder.tools")
 
+#: Keys a UI may read out of `ToolResult.data` to build a measured chip. Anything a chip wants has
+#: to be named here, so the event stream stays small and the UI cannot invent a number the lane
+#: never reported (see `ui/chips.py`).
+CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_passed",
+                       "tests_failed", "fps", "frame_ms", "draw_calls", "assets", "bytes",
+                       "breaches", "monitors", "blank", "severity", "pushed", "noop", "path"})
+
 
 class ToolError(Exception):
     """Raised by tools; surfaces to the model as a tool error, not a crash."""
@@ -61,6 +68,16 @@ class ToolResult:
         if self.hint:
             parts.append(f"HINT: {self.hint}")
         return "\n".join(parts)
+
+    def chip_data(self) -> dict[str, Any]:
+        """Whitelisted slice of `data` for the UI (chips, live line, JSONL plane).
+
+        Bounded deliberately: `data` can hold a whole diff, and an event stream that carries it
+        turns a progress line into a memory leak. Anything a chip needs must be named here.
+        """
+        if not isinstance(self.data, dict):
+            return {}
+        return {k: v for k, v in self.data.items() if k in CHIP_KEYS}
 
     def json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False)[:2000]
