@@ -71,6 +71,42 @@ Rules for this session:
 """
 
 
+class Progress:
+    """The narration contract for the unattended lanes — and its no-op implementation.
+
+    Lives in the core lane so the loop never has to import the UI to say nothing; the CLI injects
+    `gamebuilder.ui.factory_feed.FactoryFeed`, which implements exactly these methods. Two rules
+    for any implementation: callable from any thread, and never raise. A terminal that cannot be
+    written to is a reason to stop narrating, never a reason to lose a feature.
+    """
+
+    def line(self, text: str) -> None: pass
+    def banner(self, text: str) -> None: pass
+    def feature(self, seq: int, feature: "Feature", roles: list[str]) -> None: pass
+    def role_start(self, role: str, title: str = "", *, turns: int = 0, limit_s: float = 0.0,
+                   stats: dict[str, Any] | None = None) -> None: pass
+    def role_end(self, role: str, *, turns: int = 0, tool_calls: int = 0, note: str = "",
+                 ok: bool = True, verify: str = "") -> None: pass
+    def role_skipped(self, role: str, reason: str) -> None: pass
+    def event(self, ev: Any) -> None: pass
+    def quality(self, score: Any) -> None: pass
+    def released(self, sha: str, pushed: str = "") -> None: pass
+    def refused(self, status: str, error: str) -> None: pass
+    def stopped(self, reason: str) -> None: pass
+    def stop_role(self) -> None: pass
+
+    def sink(self, outer: Callable[[Any], None] | None = None) -> Callable[[Any], None]:
+        """An `on_event` handler that feeds this progress sink and chains whatever was installed."""
+        def on_event(ev) -> None:
+            self.event(ev)
+            if outer is not None:
+                try:
+                    outer(ev)
+                except Exception:                                 # noqa: BLE001 - UI never kills the loop
+                    log.debug("chained event sink raised", exc_info=True)
+        return on_event
+
+
 @dataclass
 class FeatureOutcome:
     seq: int
@@ -130,6 +166,7 @@ class Autopilot:
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.time,
                  workspace: Path | None = None,
+                 progress: Progress | None = None,
                  pipeline: Callable[["Autopilot", Feature, str], "FeatureOutcome"] | None = None):
         self.cfg = cfg
         self.roadmap = roadmap
@@ -137,6 +174,9 @@ class Autopilot:
         self.planner = planner
         self.host_probe = host_probe or _host_pressure
         self.reporter = reporter or (lambda m: print(m))
+        # One narration object per run, shared with the team pipeline. The default is the no-op,
+        # so tests and library callers stay silent and nothing here ever depends on a terminal.
+        self.progress = progress or Progress()
         self.sleep = sleep
         self.clock = clock
         self.workspace = Path(workspace or cfg.paths.workspace)
@@ -174,9 +214,11 @@ class Autopilot:
             self.cfg.autopilot.push = True
 
         self.roadmap.set_seed(seed)
+        # Say what it took the seed first: the planner pass is a model call, and an operator
+        # watching a cold start should see the seed before the loop disappears into it.
+        self.reporter(f"seed: {seed[:100]}")
         if not self.roadmap.features:
             self._bootstrap_backlog(seed)
-        self.reporter(f"seed: {seed[:100]}")
         self.reporter(f"backlog: {self.roadmap.stats()['open']} open features · "
                       f"push {'on' if push_enabled else 'off'}")
 
@@ -188,6 +230,7 @@ class Autopilot:
             stop = self._stop_reason(max_features, max_minutes, t0, consecutive_failures)
             if stop:
                 rep.stop_reason = stop
+                self.progress.stopped(stop)
                 break
             feature = self.roadmap.next()
             if feature is None:
@@ -344,13 +387,18 @@ class Autopilot:
             brief = self.brief(seed, feature)
 
             limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0
+            turns_budget = int(self.cfg.autopilot.max_turns_per_feature)
+            self.progress.feature(seq, feature, ["session"])
+            self.progress.role_start("session", feature.title, turns=turns_budget,
+                                     limit_s=limit, stats=getattr(harness.agent, "stats", None))
+            harness.agent.on_event = self.progress.sink(getattr(harness.agent, "on_event", None))
             if limit > 0:
                 timer = threading.Timer(limit, ev.set)
                 timer.daemon = True
                 timer.start()
-            res = harness.agent.run(brief,
-                                    max_turns=int(self.cfg.autopilot.max_turns_per_feature),
-                                    abort=ev)
+            res = harness.agent.run(brief, max_turns=turns_budget, abort=ev)
+            self.progress.role_end("session", turns=res.turns, tool_calls=res.tool_calls,
+                                   ok=not (res.error or res.halted), note=res.error or res.halt_reason)
 
             # ---- the verdict is assembled from artefacts, never from the model's summary ----
             new_commits = [e for e in session.entries[before:] if e.type == "milestone"]
@@ -405,12 +453,14 @@ class Autopilot:
             log.exception("feature %s crashed the session", feature.id)
             out.status = "error"
             out.error = f"{type(exc).__name__}: {exc}"
+            self.progress.role_end("session", ok=False, note=out.error)
             self.roadmap.mark_failed(feature.id, out.error)
             return out
         finally:
             if timer is not None:
                 timer.cancel()
             self._current = None
+            self.progress.stop_role()
             if harness is not None:
                 try:
                     harness.shutdown()

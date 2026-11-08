@@ -83,6 +83,29 @@ re-plan rather than an exit; stop it with `.gamebuilder/AUTOSTOP`, Ctrl-C, `--fe
 `--minutes N`. Quality is a measured bar, not a mood: `--bar aaa` adds fps/frame-time/draw-call and
 "someone actually looked at it" gates, and an unmeasured gate is a breach, not a pass.
 
+What you see while it runs — one line per event with the clock on it, and one volatile line that
+names the role and the **tool currently holding the box** (turns, tokens, elapsed vs budget, free
+RAM). Silence used to be the product's worst bug: a Blender batch and a wedged run looked identical.
+
+```
+[09:14:02] ▸ feature 3 · Pickup spawner with a cooldown [pickup-spawner]
+            team: designer → engineer → qa → reviewer
+[09:14:02] ▶ designer — designs the feature and writes its acceptance criteria ≤8 turns / 2m00s
+[09:14:41] ✓ designer · 6t 3c 39s · docs_write_gdd ✓ 0s
+[09:14:41] ▶ engineer — implements the feature ≤18 turns / 2m00s
+[09:16:03]   ✗ ⚙ godot_cli_validate 8.4s [godot-error] scripts/pickup.gd:12: expected "="
+[09:17:20] ✓ engineer · 14t 11c 1m39s · godot_cli_validate ✓ 6s
+[09:17:20] ▶ qa — runs the engine's own checks and reports the verdict ≤8 turns / 2m00s
+[09:18:11] ✓ qa · 5t 6c 51s · godot_cli_test: 12 passed, 0 failed
+[09:18:11]   bar[slice] 6/6 (100%)
+[09:18:12]   ✓ released 1a2b3c4d5
+```
+
+`--quiet` keeps those stamped lines and drops the volatile ones (for `cron` and `| tee`); over a
+pipe the feed never emits escapes anyway, and an engine pass still announces itself the moment it
+starts. `tests/test_factory_feed.py` pins all of it — including "what is on screen *while* a role
+is mid-tool", which is the assertion that the old output could not pass.
+
 Inside the shell: natural language is the interface. `/help` lists the escape hatches you
 actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screenshot`, `/commit`,
 `/milestone`, `/compact`, `/think off`, `/auto on`, `/strategy <plan>`, `/abort`, `/quit`.

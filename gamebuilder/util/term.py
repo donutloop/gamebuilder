@@ -65,16 +65,31 @@ def display_width(s: str) -> int:
 
 
 def truncate_to(s: str, width: int, ell: str = "…") -> str:
+    """Cut to a *display* width, counting what the terminal actually draws.
+
+    Counting escape characters as columns was the old bug, and it had two halves: a coloured line
+    came out half its intended length, and cutting inside an escape sequence left a bare ESC on
+    screen — which swallows the following characters until the next terminator. So sequences are
+    copied whole and cost nothing, exactly as `display_width` treats them.
+    """
     if display_width(s) <= width:
         return s
-    out, used = [], 0
-    limit = width - display_width(ell)
-    for ch in s:
+    out, used, i = [], 0, 0
+    limit = max(width - display_width(ell), 0)
+    n = len(s)
+    while i < n:
+        m = _ANSI_RE.match(s, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        ch = s[i]
         w = 2 if _wide(ch) else 1
-        if used + w > max(limit, 0):
+        if used + w > limit:
             break
         out.append(ch)
         used += w
+        i += 1
     return "".join(out) + ell
 
 
@@ -181,6 +196,18 @@ class Spinner:
             self.stream.write("\r\x1b[K")
             self.stream.flush()
         return False
+
+
+def human_dur(secs: float) -> str:
+    """Seconds as the unit a human reads: 40s, 3m05s, 1h04m (sub-second is not a duration)."""
+    secs = max(0.0, float(secs))
+    if secs < 90:
+        return f"{secs:.0f}s"
+    m, s = divmod(int(secs), 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
 
 
 def human_gib(kib: float) -> str:
