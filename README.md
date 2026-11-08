@@ -62,6 +62,7 @@ gamebuilder factory "<idea>"     UNATTENDED TEAM: seed it once, it builds foreve
 gamebuilder autopilot "<idea>"   the same loop with one session per feature (no role split)
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
+gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | mcp
 ```
@@ -112,6 +113,28 @@ actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screensho
 Ctrl-C aborts a running turn; the status bar keeps showing free RAM, context %, GPU and
 milestone count while it works.
 
+### Looking at the game (`gamebuilder vision`)
+
+The endpoint is multimodal and the agent now uses it: a frame goes over as OpenAI `image_url`
+parts and comes back as **data**, not prose — `blank`, `readable`, `observed`, `matches_brief`,
+`missing[]`, `severity`, `fix` — judged against `docs/GDD.md`'s own *Art Direction* words rather
+than anyone's taste.
+
+```bash
+gamebuilder vision                                   # newest .gamebuilder/frames/*.png
+gamebuilder vision shot.png --ask "is the HUD readable at this size"
+gamebuilder vision --probe --json                    # lane state: which frames nobody has reviewed
+```
+
+Each review is written beside the frame as `<frame>.review.json` with the frame's sha256, so it is
+evidence and not a terminal flash: re-capture the frame and the old critique stops counting. The
+same lane runs inside the loop as `vision_inspect`, and the quality bar refuses a visual claim
+nobody looked at (`frame-reviewed`, blocking at `aaa`) — while a review that says *blank/black* or
+`severity=blocking` refuses at **any** bar, because that is the case where we looked and the honest
+answer was "nothing is rendering". A 1×1 or 200-byte "screenshot" is rejected before the endpoint is
+ever billed, which is the classic way a visual gate gets faked. Exit codes: 0 nothing blocking,
+1 the frame is blank/blocking, 2 no verdict at all (endpoint down, no frame, not an image).
+
 ## What it will and won't pretend to do
 
 **Will:** build a polished, verified vertical slice in Godot (working today), or Unity C# where
@@ -132,7 +155,8 @@ Observe → Plan → Act → Verify
                     │              │
                     │              ├─ godot_cli_validate  (script-coverage lint + headless boot)
                     │              ├─ godot_cli_test      (GB_RESULT tally; 0 tests ≠ green)
-                    │              └─ godot_cli_screenshot(xvfb + GL, real PNG)
+                    │              ├─ godot_cli_screenshot(xvfb + GL, real PNG)
+                    │              └─ vision_inspect      (critique of those pixels, sha-bound)
                     └─ batch your edits, then one verify pass
 ```
 
@@ -153,8 +177,8 @@ against an engine is the single most expensive way to burn an afternoon.
 ## Tests
 
 ```bash
-make test                                              # 108 tests, no endpoint needed
-make live                                              # against the real local model
+make test                                              # 367 tests, no endpoint needed
+make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
 ```

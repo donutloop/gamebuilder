@@ -418,11 +418,18 @@ class LLMClient:
     # --------------------------------------------------------------- helpers
     def complete(self, prompt: str, system: str = "", thinking: bool | None = None,
                  max_tokens: int | None = None,
-                 extra: dict[str, Any] | None = None) -> ChatResult:
+                 extra: dict[str, Any] | None = None,
+                 images: list[str] | None = None) -> ChatResult:
         """One-shot completion (no tools). `extra` is the escape hatch structured-output
         callers need — `response_format` for strict json_schema plans — and it must be
         forwarded here as well as in `chat`, or a caller asking for strict JSON silently
-        gets prose and the lane looks green while producing nothing."""
-        msgs = ([Message.system(system)] if system else []) + [Message.user(prompt)]
+        gets prose and the lane looks green while producing nothing.
+
+        `images` are ready-to-send URLs (`data:` or http) attached as multimodal parts on the
+        user turn. A vision call that silently degraded to text would still return a fluent
+        description of a frame nobody sent, so the caller must see the parts on the wire.
+        """
+        msgs = ([Message.system(system)] if system else []) + [Message.user(prompt,
+                                                                            images=images)]
         return self.chat(msgs, tools=None, thinking=thinking, max_tokens=max_tokens,
                          extra=extra)

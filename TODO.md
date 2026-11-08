@@ -33,12 +33,34 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       mixed-type ternaries, `@onready`, CanvasLayer ordering, overlay `mouse_filter = 2`,
       `hint_screen_texture`, `render_mode unshaded`). Acceptance: agent edits a `.gd`, `validate` returns
       file:line diagnostics, loop fixes them, milestone commits only on green.
-- [ ] **M-VISION** **See the game: screenshot → multimodal critique loop (P0).**
-      Verified: the endpoint accepts `image_url` parts and bills `multimodal_tokens.image` (1×1 white PNG →
-      answered "white"). Without this the agent is authoring art blind and "looks good" is unverifiable.
-      Add `vision.inspect(path|url)` + `gamebuilder vision <shot>` and a frame-capture primitive per engine
-      lane. Critique must be against the GDD's Art Direction section, and an art milestone must not be
-      committable without a frame in evidence.
+- [x] **M-VISION** **See the game: screenshot → multimodal critique loop (P0).**
+      A frame now goes to the endpoint as OpenAI `image_url` parts and comes back as
+      **strict json_schema data** — `blank`, `readable`, `observed`, `matches_brief`, `missing[]`,
+      `severity`, `fix` — judged against the GDD's own `## Art Direction` words, never against taste,
+      and written beside the frame as `<frame>.review.json` carrying the frame's sha256.
+      Surfaces: `vision_inspect` / `vision_status` tools (QA + artist carry them; QA's prompt now says
+      screenshot → `vision_inspect`, and a blank frame is FAIL whatever the tests say) and
+      `gamebuilder vision [shot] [--ask …] [--probe] [--json]`, which goes through the *same*
+      `VisionTools` the agent calls — a debug command may not print a greener answer.
+      The refusals are the feature: a 1×1 or 200-byte "screenshot" is rejected **before** the endpoint
+      is billed, a non-image is rejected, an unparseable reply is **no verdict** rather than a default
+      "looks fine", and the quality bar gained `frame-reviewed` (blocking at `aaa`, note at `slice`)
+      plus `frame-not-blank` (blocking at **any** bar — the case where we looked and the answer was
+      "nothing is rendering"). A review counts only for the bytes on disk: re-capture the frame and
+      the old critique stops being evidence.
+      → *verified*: `tests/test_vision.py` (30 tests) — the parts-array payload, `thinking=False`, the
+      strict schema, the GDD text reaching the prompt, all four refusal kinds, the sha256/mtime
+      invalidation, watchdog refusal costing no inference slot, jail refusal of an outside frame, and
+      the quality gate at both bars; `tests/test_ui_lane.VisionCliTests` (6) run the shipped command in
+      a subprocess (incl. the exit-code contract 0/1/2 and the artefact left on disk); and
+      `tests/test_live_endpoint.py::test_i` against the real `qwen3.8-flash-next` — captured verdict on
+      a 160×160 pseudo-random card: "random multicolored static noise … no discernible shapes",
+      `matches_brief=false`, severity `blocking`, 494 tokens in 4.4 s.
+      *Still open:* a capture primitive for the Unity lane (Godot's `screenshot` is the one in use), and
+      reading `blank` back into the artist's own loop rather than only QA's. Not yet captured on this box:
+      one real `godot_cli_screenshot` → `vision_inspect` pass on `cybersnake3d` — the watchdog refused the
+      3 GiB engine pass at ~11.5 GiB MemAvailable (correctly, per the host floor), so the on-project frame
+      review is still an unrun test rather than a claim.
 - [x] **M-AUTOPILOT** **Seed a game idea once; the system runs itself forever (P0 — the product shape).**
       Operator supplies exactly one thing: a seed prompt. From then on, unattended: pick **exactly one
       feature**, implement it, machine-verify it, `git commit` (+ push if opted in), **throw the session

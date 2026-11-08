@@ -17,6 +17,7 @@ Two nets here, deliberately different kinds:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import inspect
 import io
@@ -487,6 +488,113 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         self.assertIn("▶ session", out)              # the single disposable session, by name
         self.assertEqual(r.returncode, 1)
         self.assertTrue(PAYLOADS, "the loop never reached the model")
+
+
+class VisionCliTests(unittest.TestCase):
+    """`gamebuilder vision` as typed, against a stub VLM — plus the routing bug it could hide.
+
+    A command missing from `main`'s zero-config whitelist is silently re-routed to
+    `gamebuilder shell <that-word>`, which is how a whole subcommand can exist, be documented, and
+    never run. The whitelist is checked against the real parser here rather than by eye.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        (self.root / ".gamebuilder" / "frames").mkdir(parents=True)
+        from .test_vision import make_png
+        self.frame = make_png(self.root / ".gamebuilder" / "frames" / "last.png")
+        self.addCleanup(self._tmp.cleanup)
+
+    def _serve(self, reply: str):
+        from .test_vision import serve
+        return serve({"reply": reply})
+
+    def _run(self, *argv: str, base_url: str = "") -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_BASE_URL": base_url or self.url,
+                    "GB_MODEL": "stub-vlm",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "NO_COLOR": "1", "COLUMNS": "140"})
+        forced = os.environ.get("GAMEBUILDER_BIN")
+        if forced:
+            cmd = forced.split()
+        else:
+            cmd = [sys.executable, "-m", "gamebuilder"]
+            env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run([*cmd, *argv], capture_output=True, text=True,
+                              timeout=120, env=env, cwd=str(self.root))
+
+    @property
+    def url(self) -> str:
+        return getattr(self, "_url", "http://127.0.0.1:1/v1")
+
+    def test_every_subcommand_is_reachable_without_becoming_a_shell_brief(self):
+        from gamebuilder.cli import build_parser
+        p = build_parser()
+        action = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+        env = dict(os.environ, NO_COLOR="1")
+        env.setdefault("PYTHONPATH", str(ROOT))
+        for name in action.choices:
+            if name.startswith("-"):
+                continue
+            r = subprocess.run([sys.executable, "-m", "gamebuilder", name, "--help"],
+                               capture_output=True, text=True, timeout=60, env=env)
+            self.assertIn(f"gamebuilder {name}", r.stdout,
+                          f"`gamebuilder {name} --help` did not reach its own parser: "
+                          f"add it to main()'s known-command whitelist\n{r.stdout[:200]}")
+
+    def test_the_command_reviews_a_frame_and_leaves_the_artefact_behind(self):
+        from .test_vision import CRITIQUE
+        srv = self._serve(json.dumps(CRITIQUE))
+        self.addCleanup(srv.shutdown)
+        self._url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        r = self._run("vision", "--dir", str(self.root), "--json")
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["severity"], "minor")
+        self.assertEqual(data["observed"], "a red square on a dark field")
+        review = self.frame.with_name(self.frame.name + ".review.json")
+        self.assertTrue(review.is_file(), "the critique must be evidence on disk, not a terminal flash")
+        self.assertEqual(json.loads(review.read_text())["frame_sha256"], data["sha256"])
+
+    def test_a_black_frame_exits_nonzero_however_green_the_tests_are(self):
+        from .test_vision import CRITIQUE
+        srv = self._serve(json.dumps(dict(CRITIQUE, blank=True, severity="blocking",
+                                          observed="solid black")))
+        self.addCleanup(srv.shutdown)
+        self._url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        r = self._run("vision", str(self.frame.relative_to(self.root)), "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("BLOCKING", r.stdout)
+        self.assertNotIn("\x1b", r.stdout)                     # piped: no escapes
+
+    def test_a_placeholder_png_is_refused_before_the_endpoint_is_billed(self):
+        from .test_vision import make_png, serve
+        tiny = make_png(self.root / ".gamebuilder" / "frames" / "fake.png", 1, 1, noise=False)
+        srv = serve({"reply": "{}"})
+        self.addCleanup(srv.shutdown)
+        r = self._run("vision", str(tiny.relative_to(self.root)), "--dir", str(self.root),
+                      base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("too small", r.stdout)
+        from .test_vision import _Handler
+        self.assertEqual(_Handler.calls, [], "a frame that is not a frame must never be sent")
+
+    def test_a_dead_endpoint_is_a_named_failure_not_a_crash_or_a_pass(self):
+        r = self._run("vision", "--dir", str(self.root),
+                      base_url="http://127.0.0.1:1/v1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertIn("✗", r.stdout)
+
+    def test_probe_admits_that_nobody_has_looked_at_the_frames(self):
+        r = self._run("vision", "--probe", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("NEVER REVIEWED", r.stdout)
+        self.assertIn("unchecked", r.stdout)
 
 
 if __name__ == "__main__":

@@ -35,7 +35,7 @@ from .mcp.client import MCPManager, load_server_specs
 from .safety.guard import Guard, Tier
 from .safety.sandbox import WorkspaceJail
 from .safety.watchdog import MemoryWatchdog
-from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, unity_cli
+from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, unity_cli, vision as vision_tools
 from .tools.base import ToolRegistry
 from .util.term import Theme, make_theme
 
@@ -138,6 +138,11 @@ class Harness:
             registry.extend(unity_cli.specs(uc))
         bl = blender_cli.BlenderCLI(cfg, caps, jail, wd, guard, journal, mcp=mcp)
         registry.extend(blender_cli.specs(bl))
+
+        # Registered unconditionally, refusing at call time: the tool catalogue the model sees must
+        # not change between turns just because the endpoint flickered.
+        vt = vision_tools.VisionTools(cfg, caps, jail, wd, guard, journal)
+        registry.extend(vision_tools.specs(vt))
 
         session = cls._open_session(cfg, resume, brief, engine)
         ctx = ContextManager(cfg, est, journal=journal, client=client)

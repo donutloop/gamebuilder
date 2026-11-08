@@ -334,6 +334,66 @@ def cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_vision(args: argparse.Namespace) -> int:
+    """`gamebuilder vision [frame]` — the same lane the agent calls, from the command line.
+
+    Deliberately routed through `tools.vision.VisionTools` rather than a CLI-only code path: the
+    jail, the capability probe and the fail-closed parse are the honesty boundary, and a debug
+    command that bypassed them would print a greener answer than the agent would ever get.
+
+    Exit codes: 0 reviewed and nothing blocking, 1 reviewed and the frame is blank/blocking,
+    2 no verdict at all (endpoint down, no frame, not an image, unreadable reply).
+    """
+    from .core.journal import Journal
+    from .llm.client import LLMClient
+    from .llm.tokens import TokenEstimator
+    from .safety.sandbox import WorkspaceJail
+    from .safety.watchdog import MemoryWatchdog
+    from .tools.vision import VisionTools
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    cfg.ensure_dirs()
+    caps = Caps(cfg, ws)
+    jail = WorkspaceJail(ws, cfg.safety.deny_write_globs)
+    wd = MemoryWatchdog.from_cfg(cfg.host)
+    client = LLMClient(cfg.llm, TokenEstimator(cfg.ctx.chars_per_token))
+    vt = VisionTools(cfg, caps, jail, wd, None, Journal(cfg, jail), client=client)
+    try:
+        if args.probe:
+            res = vt.status()
+            if args.json:
+                print(json.dumps({"ok": res.ok, "content": res.content,
+                                  **(res.data or {})}, indent=2, default=str))
+            else:
+                print(res.content)
+            return 0 if res.ok else 1
+        res = vt.inspect(path=args.frame or "", question=args.ask or "", brief=args.brief or "",
+                        against_gdd=bool(args.against_gdd))
+        if args.json:
+            print(json.dumps({"ok": res.ok, "kind": res.kind, "error": res.error,
+                            "hint": res.hint, **(res.data or {})}, indent=2, default=str))
+        elif res.ok:
+            print(f"{t.cyan}frame{t.reset} {args.frame or '(newest)'}  {t.muted}{cfg.llm.model}"
+                  f"{t.reset}")
+            print(res.content)
+        else:
+            print(f"{t.red}✗ {res.error or res.kind or 'no verdict'}{t.reset}")
+            if res.content:
+                print(res.content)          # a blocking review still has the observation to show
+            if res.hint:
+                print(f"  {t.muted}→ {res.hint}{t.reset}")
+        if res.kind == "vision-blocking":
+            return 1
+        return 0 if res.ok else 2
+    finally:
+        try:
+            wd.stop()
+        except Exception:                                       # noqa: BLE001 - teardown never fails a run
+            pass
+
+
 def cmd_shell(args: argparse.Namespace) -> int:
     from .ui.repl import REPL
     h = Harness.build(workspace=args.dir or os.getcwd(), brief=args.brief or "",
@@ -404,6 +464,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+
+    sp = common(sub.add_parser(
+        "vision", help="ask the multimodal model what a captured frame actually shows"))
+    sp.add_argument("frame", nargs="?", default="",
+                    help="PNG/JPEG under the project (default: newest .gamebuilder/frames/*.png)")
+    sp.add_argument("--ask", "--question", dest="ask", default="",
+                    help="what to answer specifically about the frame")
+    sp.add_argument("--brief", default="", help="what the feature is supposed to show")
+    sp.add_argument("--no-gdd", dest="against_gdd", action="store_false",
+                    help="do not judge the frame against docs/GDD.md Art Direction")
+    sp.add_argument("--probe", action="store_true",
+                    help="report the vision lane instead of reviewing: endpoint, frames, "
+                         "which ones have never been looked at")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_vision)
 
     sp = common(sub.add_parser(
         "autopilot", help="unattended build loop: one seed in, one verified feature per disposable "
@@ -732,8 +807,8 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "autopilot", "factory",
-             "roadmap", "--version", "--help", "-h"}
+    known = {"shell", "run", "doctor", "init", "status", "tools", "vision", "autopilot",
+             "factory", "roadmap", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

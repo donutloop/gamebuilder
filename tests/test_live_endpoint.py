@@ -7,6 +7,7 @@ Run deliberately:  GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpo
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import threading
@@ -132,6 +133,44 @@ class LiveEndpointTest(unittest.TestCase):
             t.join(200)
         self.assertEqual(len(results), 4)
         self.assertTrue(all(r.ok for r in results), [r.error for r in results])
+
+    def test_i_the_served_model_actually_describes_a_frame(self):
+        """M-VISION is only real if *this* endpoint takes image parts and reads them — the offline
+        suite proves the payload shape, this proves the served model. Captured verdict on this
+        host: it described a 160×160 pseudo-random noise card as "random multicolored static
+        noise … no discernible shapes", so a black or missing-texture frame cannot pass for art."""
+        import struct
+        import zlib
+        from gamebuilder.core.vision import VisionReviewer
+
+        w = h = 160
+
+        def chunk(t, d):
+            return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+        rows = [b"\x00" + b"".join(hashlib.md5(f"{y}:{x}".encode()).digest()[:3] for x in range(w))
+                for y in range(h)]
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(b"".join(rows)))
+               + chunk(b"IEND", b""))
+        import tempfile
+        from gamebuilder.config import load_config
+        tmp = Path(tempfile.mkdtemp(prefix="gb-live-vision-"))
+        frame = tmp / "frames" / "probe.png"
+        frame.parent.mkdir(parents=True, exist_ok=True)
+        frame.write_bytes(png)
+
+        cfg = load_config(workspace=tmp)
+        cfg.llm = LLMConfig(base_url=BASE, model=MODEL, max_retries=1, request_timeout_s=180.0,
+                            max_completion_tokens=320)
+        res = VisionReviewer(cfg, self.client).review(frame, brief="a colour test card",
+                                                     question="what colours and shapes are visible?")
+        self.assertTrue(res.ok, f"{res.kind}: {res.error} | hint: {res.hint}")
+        self.assertGreater(len(res.critique.get("observed", "")), 20,
+                           "a verdict with nothing observed is not a look")
+        self.assertIn(res.critique.get("severity"), ("ok", "minor", "blocking"))
+        self.assertTrue((tmp / "frames" / "probe.png.review.json").is_file())
 
 
 if __name__ == "__main__":

@@ -85,7 +85,7 @@ ROLES: dict[str, Role] = {
         OBSERVE + ("fs_write", "fs_mkdir",
                    "blender_cli_generate", "blender_cli_generate_many", "blender_cli_inspect",
                    "blender_cli_scene_info", "blender_cli_status", "godot_cli_import",
-                   "docs_append", "roadmap_add", "roadmap_skip"),
+                   "vision_inspect", "docs_append", "roadmap_add", "roadmap_skip"),
         "You are the **technical artist**. Produce the geometry/materials {title!r} needs with "
         "`blender_cli_generate_many` (one Blender process for the whole batch) inside the triangle "
         "budget in the GDD, then `godot_cli_import`. Provenance is recorded for you in docs/ASSETS.md; "
@@ -96,11 +96,13 @@ ROLES: dict[str, Role] = {
         "qa", "runs the engine's own checks and reports the verdict",
         tuple(t for t in OBSERVE if t != "fs_write") + (
             "godot_cli_validate", "godot_cli_lint", "godot_cli_test", "godot_cli_smoke",
-            "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
+            "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status", "vision_inspect",
             "unity_cli_test", "blender_cli_status", "roadmap_skip"),
         "You are **QA**. Decide whether {title!r} works: `godot_cli_validate`, then the test lane "
-        "(`godot_cli_test`), then a `godot_cli_smoke` boot (and `godot_cli_screenshot` if the "
-        "feature is visual). Read the code, do NOT edit it — you have no write tools and faking a "
+        "(`godot_cli_test`), then a `godot_cli_smoke` boot, and for anything the player can see a "
+        "`godot_cli_screenshot` followed by `vision_inspect` on that frame — a visual claim with no "
+        "critique behind it is not a pass, and a blank or black frame is a FAIL whatever the tests "
+        "say. Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
         "FAIL and the command that decided it.",
@@ -499,7 +501,24 @@ class GameFactory:
                         draw_calls=metrics.get("draw_calls"),
                         frame_path=frame, frame_bytes=size, diff_text=diff_text,
                         changed_code=len(code), assets_added=len(assets),
-                        assets_with_provenance=(min(len(assets), prov) if prov is not None else 0))
+                        assets_with_provenance=(min(len(assets), prov) if prov is not None else 0),
+                        **self._frame_review_state(frame))
+
+    @staticmethod
+    def _frame_review_state(frame: str) -> dict[str, Any]:
+        """Did anyone with eyes look at *this* frame? Absence is reported, never assumed."""
+        if not frame:
+            return {}
+        try:
+            from .vision import load_review, review_is_current
+            if not review_is_current(frame):
+                return {"frame_reviewed": False}
+            rv = load_review(frame) or {}
+            return {"frame_reviewed": True,
+                    "frame_blank": bool(rv.get("blank")),
+                    "frame_severity": str(rv.get("severity") or "").lower()}
+        except Exception:                                       # noqa: BLE001 - evidence gathering
+            return {"frame_reviewed": False}
 
     def _latest_frame(self, t_start: float) -> tuple[str, int]:
         """A frame captured *during this feature* — an old screenshot proves nothing about new code."""

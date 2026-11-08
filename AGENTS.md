@@ -23,14 +23,17 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (330 tests, no endpoint required; +2 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
+   must be green (367 tests, no endpoint required; +3 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
-   shell`, `gamebuilder factory`, `gamebuilder autopilot`) against a stub endpoint: the operator's
+   shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`) against a stub
+   endpoint: the operator's
    own command line used to be the untested corner where an API-drift bug
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
    reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
-   unattended lanes' output.
+   unattended lanes' output. A subcommand missing from `cli.main()`'s zero-config whitelist is
+   silently re-routed to `gamebuilder shell <word>` — the whitelist is checked against the real
+   parser, not by eye (`VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`).
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
    symlink escapes and sibling-prefix escapes (see `tests/test_core.JailTests`). Guard decisions
    return `Decision`; raise with `guard.require(...)`. The permission model is asserted in
@@ -49,6 +52,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 4. **Verify tools are the honesty boundary.** Do not add a commit path that bypasses
    `last_verify_verdict`. Zero tests passing is *not* green; a `--headless --quit` exit code alone
    is *not* proof (it misses unreferenced scripts — hence the lint pass in `godot_cli.validate`).
+   A visual claim is not proof either: a screenshot only counts once `vision_inspect` has critiqued
+   **those bytes** (sha256 + mtime must match the review artefact), and a review that says
+   `blank`/`severity=blocking` refuses at *every* quality bar. Never let a frame's existence stand
+   in for having looked at it — a 400 KiB black screen passes a byte-size gate happily.
 5. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
    (`godot_log.py` filters by project path). Fingerprint stability is what the circuit breaker
    depends on.

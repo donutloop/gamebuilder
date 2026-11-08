@@ -45,6 +45,11 @@ class Evidence:
     draw_calls: float | None = None
     frame_path: str = ""
     frame_bytes: int = 0
+    # Was *this* frame looked at? `frame_reviewed` means a critique exists for the exact bytes on
+    # disk (sha + mtime match), so a review of yesterday's screenshot cannot satisfy the gate.
+    frame_reviewed: bool = False
+    frame_blank: bool = False
+    frame_severity: str = ""          # "" | ok | minor | blocking
     diff_text: str = ""
     changed_code: int = 0
     assets_added: int = 0
@@ -170,6 +175,17 @@ class QualityBar:
         check("frame", bool(ev.frame_path) and ev.frame_bytes >= self.min_frame_bytes,
               "visual feature with no captured frame",
               aaa=True, applies=bool(feature_visual or self.bar == "aaa"))
+        # The critique, not just the PNG: a 400 KB black screen passes a byte-size gate happily.
+        # Absence of a review is blocking at the aaa bar only (same policy as the frame itself),
+        # but a review that *says* blank/black/blocking is a breach at any bar — that is the case
+        # where we looked and the honest answer was "nothing is rendering".
+        check("frame-reviewed", bool(ev.frame_reviewed),
+              "captured frame has never been reviewed (vision_inspect it before committing)",
+              aaa=True, applies=bool((ev.frame_path and (feature_visual or self.bar == "aaa"))))
+        check("frame-not-blank", not (ev.frame_blank or ev.frame_severity == "blocking"),
+              (lambda: "the reviewer saw a blank/black frame" if ev.frame_blank
+                       else f"the frame review came back severity={ev.frame_severity}"),
+              applies=bool(ev.frame_path and ev.frame_reviewed))
 
         aaa_only = self.bar != "aaa"
         check("fps", ev.fps is not None and ev.fps >= self.min_fps,

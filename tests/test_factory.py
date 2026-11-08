@@ -461,10 +461,14 @@ class QualityBarTests(unittest.TestCase):
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    # "Green" here means *measured*, and at the aaa bar that includes someone having looked at the
+    # frame: `frame_reviewed` is the vision lane's claim (see tests/test_vision.py for the gate
+    # itself), so this fixture carries it the way a real QA pass would after `vision_inspect`.
     GREEN = Evidence(verify_tool="godot_cli_test",
                      verdict="godot_cli_test: 12 passed, 0 failed", tests_passed=12,
                      tests_failed=0, changed_code=2,
                      frame_path=".gamebuilder/frames/last.png", frame_bytes=118_000,
+                     frame_reviewed=True, frame_severity="ok",
                      diff_text="+++ b/scripts/player.gd\n+var score := 0")
 
     def test_zero_tests_passing_is_not_green_at_any_bar(self):

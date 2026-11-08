@@ -32,7 +32,7 @@ from ..util.term import Theme, display_width, human_dur, is_tty, make_theme, ter
 log = logging.getLogger("gamebuilder.ui.factory")
 
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
-HEAVY_PREFIXES = ("godot_cli_", "unity_cli_", "blender_cli_", "shell_run")
+HEAVY_PREFIXES = ("godot_cli_", "unity_cli_", "blender_cli_", "shell_run", "vision_")
 
 
 def _mem_available_gib() -> float:
