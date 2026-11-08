@@ -427,5 +427,67 @@ class ShellEndToEndTests(unittest.TestCase):
         self.assertTrue(list(session_dir.glob("*.jsonl")), "the turn was not journalled")
 
 
+class UnattendedLaneEndToEndTests(unittest.TestCase):
+    """The unattended lanes as an operator types them, against the stub endpoint.
+
+    Every other autopilot/factory test builds the loop object in-process, so the shipped command
+    line — argparse surface, the feed injection, the banner — was executed by nobody. That is how
+    `gamebuilder autopilot "<seed>"` could die on a `NameError` in its own banner line while the
+    whole suite stayed green. This is the invocation from the README, run for real.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        PAYLOADS.clear()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubVLM)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.shutdown)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
+                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "AUTOPILOT_IDLE_S": "1",
+                    "NO_COLOR": "1", "COLUMNS": "140"})
+        # Same two paths as the shell test: the checkout, or the *installed* console script, which
+        # is a separate tree and must import from site-packages rather than here.
+        forced = os.environ.get("GAMEBUILDER_BIN")
+        if forced:
+            cmd, _ = forced.split(), env.pop("PYTHONPATH", None)
+        else:
+            cmd = [sys.executable, "-m", "gamebuilder"]
+            env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run([*cmd, *argv], capture_output=True, text=True,
+                              timeout=240, env=env, cwd=str(self.root))
+
+    def test_factory_narrates_each_role_and_reports_the_verdict_it_earned(self):
+        r = self._run("factory", "a neon snake with mesh enemies", "--dir", str(self.root),
+                      "--no-planner", "--features", "1", "--review-rounds", "0", "--turns", "2")
+        out = r.stdout
+        self.assertNotIn("Traceback", out + r.stderr)
+        self.assertIn("gamebuilder factory", out)
+        self.assertRegex(out, r"\[\d{2}:\d{2}:\d{2}\] ▸ feature 1")        # when it started
+        self.assertIn("▶ designer", out)                                # who is up
+        self.assertIn("▶ qa", out)                                      # who is up
+        self.assertIn("0 feature(s) shipped", out)                      # the stub verifies nothing
+        self.assertNotIn("\x1b", out)                                   # NO_COLOR really respected
+        self.assertEqual(r.returncode, 1, f"nothing was verified; the code must say so:\n{out}")
+
+    def test_autopilot_starts_narrates_and_exits_with_the_honest_code(self):
+        r = self._run("autopilot", "a neon snake", "--dir", str(self.root),
+                      "--no-planner", "--features", "1", "--turns", "2")
+        out = r.stdout
+        self.assertNotIn("Traceback", out + r.stderr)
+        self.assertIn("gamebuilder autopilot", out)
+        self.assertRegex(out, r"\[\d{2}:\d{2}:\d{2}\] ▸ feature 1")
+        self.assertIn("▶ session", out)              # the single disposable session, by name
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(PAYLOADS, "the loop never reached the model")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

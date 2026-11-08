@@ -88,8 +88,13 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       Honest ceiling stays in the README: AAA in 2027 is hundreds of people and licensed middleware; one GB10
       node ships a **vertical slice with AAA technique hygiene**, never an AAA scope. Each tool added here
       needs the gate that proves it (see M-ASSETPIPE's `GB_EXPORT_LANE_OK` precedent), not just an apt line.
-- [ ] **M-UI-2026** **Two output planes: a 2026 interface for humans, JSONL for agents (P1).**
+- [~] **M-UI-2026** **Two output planes: a 2026 interface for humans, JSONL for agents (P1).**
       The CLI may be *fancy* — that is the human plane — as long as the agent plane stays cheap and stable.
+      *Done so far* (`ui/factory_feed.py` + `tests/test_factory_feed.py`): the unattended lanes name the
+      role and the in-flight tool on one volatile line with turns/tokens/budget/MemAvailable, stamp every
+      committed line with the clock, bill each tool call to the role that ran it, and emit no escapes off a
+      TTY. *Still open:* the shell's live row, verdict chips, and the streaming `--json` agent plane (today
+      `--json` is an end-of-run report, not a per-feature stream).
       *Human plane:* one live status row (engine · model · ctx% from server-reported usage · MemAvailable +
       watchdog tier · GPU util · current ledger feature · turns/tools/tokens · wall clock); verdict chips
       (`validate ✓ 0 errors`, `tests 12/12`, `screenshot 1152×648`, `pushed a1b2c3d`) each traceable to the

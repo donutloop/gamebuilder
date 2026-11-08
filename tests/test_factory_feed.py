@@ -1,0 +1,619 @@
+"""Can an operator watch the unattended lanes? This file is the machine's answer.
+
+The bug these tests exist for: `gamebuilder factory` printed one `team:` line per feature and then
+said nothing until the feature's result row. A role session is minutes long — a Godot import, a
+Blender batch, an 18-turn engineer — so "running the engine" and "wedged forever" produced the same
+terminal, and nobody could answer "what is it doing *right now*".
+
+What is asserted, in the order it hurts:
+
+1. **While a role holds the box** the stream already names the role and the tool executing. The
+   snapshot is taken from inside the fake session, before `Agent.run()` returns, so a feed that
+   only narrates after the fact fails here.
+2. **The beat keeps moving when nothing else does** — elapsed against budget, turns, tokens, RAM —
+   by repaint on a TTY and by throttled plain lines on a pipe.
+3. **Every committed line carries the clock**, so `… | tee run.log` is a timeline afterwards.
+4. **A pipe sees no escapes at all**: a repaint into `tee` is garbage.
+5. **A terminal that breaks cannot break the run**, and a role that dies cannot leak its spinner.
+6. **`Agent` really emits `tool_end`** — without that event the UI is blind for exactly the longest
+   part of a turn, and no amount of rendering downstream fixes it.
+
+All sessions are fakes on an injected clock; nothing here sleeps and nothing needs an endpoint.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from gamebuilder.core.agent import TurnResult                                # noqa: E402
+from gamebuilder.core.factory import GameFactory                             # noqa: E402
+from gamebuilder.harness import Harness                                      # noqa: E402
+from gamebuilder.llm.models import StreamEvent                               # noqa: E402
+from gamebuilder.ui.factory_feed import FactoryFeed                          # noqa: E402
+from gamebuilder.util.term import Theme                                      # noqa: E402
+
+from .test_core import make_fixture                                          # noqa: E402
+from .test_factory import GOOD_QA, FakeGit, RoleAgent, RoleHarness, TeamFactory, make  # noqa: E402
+from .test_ui_lane import StreamingClient                                    # noqa: E402
+
+STAMP = re.compile(r"\[\d{2}:\d{2}:\d{2}\]")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+NOW = [1_700_000_000.0]
+
+
+def strip(s: str) -> str:
+    return ANSI.sub("", s)
+
+
+def last_paint(raw: str) -> str:
+    """The volatile line as it stood after everything else was written (split before stripping)."""
+    return strip(raw.rsplit("\r\x1b[2K", 1)[-1])
+
+
+def beats(out: str) -> list[str]:
+    """Heartbeat lines committed to a pipe — the proof-of-life channel."""
+    return [l for l in out.splitlines() if l.lstrip().startswith(".. ")]
+
+
+def make_feed(stream, *, enabled: bool = True, quiet: bool = False,
+              width: int = 160) -> FactoryFeed:
+    """A feed on a buffer with a hand-driven clock and a heartbeat that beats only when told."""
+    return FactoryFeed(theme=Theme(enabled=enabled), stream=stream, enabled=enabled,
+                       clock=lambda: NOW[0], heartbeat_s=3600.0,        # never race the assertions
+                       quiet_s=0.0 if quiet else 25.0, tool_lines=not quiet,
+                       width=width, mem_probe=lambda: 96.5)
+
+
+# ------------------------------------------------------------------ fakes ---
+class LiveAgent(RoleAgent):
+    """A role session that emits what a real `Agent` emits — and records what the operator could
+    see at the moment a tool was still in flight."""
+
+    def __init__(self, session, behaviour, harness, stream):
+        super().__init__(session, behaviour, harness)
+        self.stream = stream
+        self.stats = {"turns": 0, "tool_calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+        self.seen_in_flight: list[str] = []
+
+    def run(self, brief: str = "", max_turns: int = 60, abort=None,
+            steering=None) -> TurnResult:
+        emit = getattr(self, "on_event", None) or (lambda ev: None)
+        self.stats.update({"turns": 3, "prompt_tokens": 9100, "completion_tokens": 420})
+        emit(StreamEvent("delta", text="writing the pickup spawner "))
+        emit(StreamEvent("tool_start", tool_name="godot_cli_test"))
+        self.seen_in_flight.append(self.stream.getvalue())        # ← the point of this whole file
+        emit(StreamEvent("tool_end", tool_name="godot_cli_test", ok=True, dur=12.5,
+                         text="godot_cli_test: 12 passed, 0 failed"))
+        return super().run(brief, max_turns=max_turns, abort=abort)
+
+
+class LiveHarness(RoleHarness):
+    def __init__(self, *a, stream=None, **kw):
+        super().__init__(*a, **kw)
+        self.agent = LiveAgent(self.session, kw.get("behaviour") or {}, self, stream)
+
+
+class LiveTeam(TeamFactory):
+    def __init__(self, *a, stream=None, **kw):
+        super().__init__(*a, **kw)
+        self.stream = stream
+
+    def __call__(self, **kwargs):
+        h = LiveHarness(stream=self.stream, behaviour=self.behaviour, verdicts=self.verdicts,
+                        git=self.git, shared=self.shared, **kwargs)
+        self.built.append(h)
+        return h
+
+
+def team_run(tmp: Path, feed=None, *, stream=None, enabled=True, quiet=False, behaviour=None,
+             git=None, title="Player can jump", harness_factory=None):
+    """One feature through the whole team, narrated by a feed the caller can inspect."""
+    stream = stream if stream is not None else io.StringIO()
+    cfg, ledger, gf = make(tmp)
+    cfg.autopilot.minutes_per_feature = 2.0            # 2 min/feature ÷ 5 roles = 24 s per role
+    ledger.add(title)
+    gf.harness_factory = harness_factory or LiveTeam(
+        stream=stream, behaviour=behaviour or {"qa": GOOD_QA}, verdicts=["approve"],
+        git=git or FakeGit({}))
+    feed = feed or make_feed(stream, enabled=enabled, quiet=quiet)
+    gf.progress = feed
+    gf.reporter = lambda m: feed.line(m)
+    try:
+        rep = gf.run("neon snake", max_features=1)
+    finally:
+        feed.stop_role()
+    return rep, feed, stream, gf
+
+
+class NarrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-feed-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        NOW[0] = 1_700_000_000.0
+
+    # ---- 1. visible *while* it runs: the regression this file exists for ----
+    def test_the_running_role_and_its_in_flight_tool_are_on_screen(self):
+        rep, feed, stream, gf = team_run(self.tmp)
+        in_flight = strip(gf.harness_factory.built[0].agent.seen_in_flight[0])
+        self.assertIn("feature 1", in_flight)
+        self.assertIn("designer", in_flight)
+        self.assertIn("⚙ godot_cli_test", in_flight)      # the tool holding the box, right now
+        self.assertIn("9,520 tok", in_flight)             # and what it has cost so far
+        self.assertEqual(rep.done, 1, "narration must not change the verdict")
+
+    def test_the_live_line_carries_elapsed_time_turns_tokens_and_the_host(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.role_start("engineer", "implements the feature", turns=18, limit_s=120.0,
+                        stats={"turns": 4, "prompt_tokens": 9000, "completion_tokens": 800})
+        NOW[0] += 47.0
+        feed.beat()
+        raw = stream.getvalue()
+        out = last_paint(raw)
+        self.assertIn("engineer", out)
+        self.assertIn("implements the feature", out)
+        self.assertIn("turn 4/18", out)
+        self.assertIn("9,800 tok", out)
+        self.assertIn("47s/2m00s", out)                   # elapsed against the role's budget
+        self.assertIn("RAM 96.5Gi", out)
+        self.assertIn("waiting on the model", out)
+        self.assertIn("\r\x1b[2K", raw)                   # it really is a repaint, not a reprint
+
+    def test_silence_still_produces_a_beat(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.role_start("qa", "runs the engine's own checks")
+        before = stream.getvalue()
+        NOW[0] += 30.0
+        feed.beat()
+        self.assertNotEqual(before, stream.getvalue(), "the beat must move on its own")
+        self.assertIn("30s", strip(stream.getvalue()))
+
+    def test_tool_durations_are_billed_to_the_role_that_ran_them(self):
+        rep, feed, stream, gf = team_run(self.tmp)
+        lines = strip(stream.getvalue()).splitlines()
+        qa = [l for l in lines if "✓ qa" in l or "✗ qa" in l]
+        self.assertTrue(qa, "the QA role never closed its line")
+        bill = qa[-1]
+        self.assertIn("godot_cli_test", bill)
+        self.assertIn("12s", bill)                       # the 12.5 s pass, billed to the role
+        self.assertIn("3t 4c", bill)
+
+    def test_every_committed_line_carries_the_clock(self):
+        rep, feed, stream, gf = team_run(self.tmp)
+        lines = [l for l in strip(stream.getvalue()).splitlines() if l.strip()]
+        stamped = [l for l in lines if STAMP.search(l)]
+        self.assertGreaterEqual(len(stamped), 6, f"too little narration: {lines}")
+        unstamped = [l for l in lines if not STAMP.search(l)]
+        self.assertTrue(all("team:" in l for l in unstamped),
+                        f"only the roster under a feature header may be unstamped: {unstamped}")
+
+    def test_a_role_that_dies_closes_the_live_region_and_says_why(self):
+        class BoomAgent(LiveAgent):
+            def run(self, brief="", max_turns=60, abort=None, steering=None):
+                raise RuntimeError("blender exploded")
+
+        class BoomHarness(RoleHarness):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.agent = BoomAgent(self.session, kw.get("behaviour") or {}, self, None)
+
+        class BoomTeam(TeamFactory):
+            def __call__(self, **kwargs):
+                h = BoomHarness(behaviour=self.behaviour, verdicts=self.verdicts, git=self.git,
+                                shared=self.shared, **kwargs)
+                self.built.append(h)
+                return h
+
+        with self.assertLogs("gamebuilder.factory", "ERROR") as logs:
+            rep, feed, stream, gf = team_run(
+                self.tmp, harness_factory=BoomTeam(behaviour={"qa": GOOD_QA}, git=FakeGit({})))
+        self.assertTrue(any("blender exploded" in m for m in logs.output),
+                        "the crash must also be a logged diagnostic, not just a screen line")
+        out = strip(stream.getvalue())
+        self.assertIn("blender exploded", out)
+        self.assertIn("✗", out)
+        self.assertFalse(feed._live, "the volatile region outlived its role")
+        self.assertIsNone(feed._thread, "the heartbeat thread outlived its role")
+
+    def test_a_narrow_terminal_loses_the_prose_not_the_tool(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True, width=64)
+        feed.role_start("engineer", "implements the feature exactly as designed",
+                        turns=18, limit_s=120.0,
+                        stats={"turns": 4, "prompt_tokens": 9000, "completion_tokens": 800})
+        feed.event(StreamEvent("tool_start", tool_name="godot_cli_validate"))
+        NOW[0] += 47.0
+        feed.beat()
+        out = last_paint(stream.getvalue())
+        self.assertIn("engineer", out)
+        self.assertIn("⚙ godot_cli_validate", out)          # the fact that matters stays
+        self.assertIn("47s/2m00s", out)
+        self.assertNotIn("implements the feature", out)      # the prose is what gives way
+
+    def test_the_heartbeat_thread_is_gone_when_the_role_ends(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.role_start("artist", "produces the meshes")
+        th = feed._thread
+        self.assertIsNotNone(th)
+        feed.stop_role()
+        self.assertIsNone(feed._thread)
+        self.assertFalse(th.is_alive(), "a heartbeat thread outlived its role")
+        feed.stop_role()                                   # idempotent: the loop calls it from finally
+
+    def test_a_broken_terminal_degrades_instead_of_killing_the_feature(self):
+        class Exploding:
+            """A pipe that dies mid-run — `less`, a closed ssh, a full tmpfs on `tee`."""
+
+            def __init__(self, limit=8):
+                self.limit, self.n, self.buf = limit, 0, io.StringIO()
+
+            def write(self, s):
+                self.n += 1
+                if self.n > self.limit:
+                    raise OSError("stream closed")
+                self.buf.write(s)
+
+            def flush(self):
+                pass
+
+            def isatty(self):
+                return True
+
+            def getvalue(self):
+                return self.buf.getvalue()
+
+        stream = Exploding()
+        feed = make_feed(stream, enabled=True)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rep, feed, _s, gf = team_run(self.tmp, feed=feed, stream=stream)
+        self.assertEqual(rep.outcomes[0].status, "done",
+                         "a broken feed must never change what the loop shipped")
+        self.assertTrue(feed._broken)
+        self.assertFalse(feed._live)
+        self.assertIn("narration off", err.getvalue(),
+                      "losing the terminal must be said out loud, not silently swallowed")
+    def test_a_role_with_a_missing_toolchain_is_skipped_by_name_and_reason(self):
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Add a mesh-based enemy with material variants")   # art keywords → artist joins
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        gf.harness_factory = LiveTeam(stream=stream, behaviour={"qa": GOOD_QA},
+                                      verdicts=["approve"], git=FakeGit({}))
+        gf.progress = feed
+        gf.reporter = lambda m: feed.line(m)
+        gf._caps_present = lambda needs: False          # this box has no Blender, say so
+        gf.run("neon snake", max_features=1)
+        out = strip(stream.getvalue())
+        self.assertIn("artist: skipped — no blender on this box", out)
+        self.assertNotIn("▶ artist", out, "a skipped role must not open a session")
+
+
+class PipedOutputTests(unittest.TestCase):
+    """`gamebuilder factory … | tee run.log`: no escapes, and still enough to read afterwards."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-feed-pipe-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        NOW[0] = 1_700_000_000.0
+
+    def test_a_pipe_sees_no_escapes_and_no_carriage_returns(self):
+        rep, feed, stream, gf = team_run(self.tmp, enabled=False)
+        raw = stream.getvalue()
+        self.assertNotIn("\x1b", raw)
+        self.assertNotIn("\r", raw)
+        self.assertIn("feature 1", raw)
+        self.assertIn("qa", raw)
+        self.assertIn("godot_cli_test", raw)              # the tool bill survives without a TTY
+
+    def test_quiet_keeps_the_timeline_and_drops_the_chatter(self):
+        rep, feed, stream, gf = team_run(self.tmp, enabled=False, quiet=True)
+        out = stream.getvalue()
+        self.assertNotIn("\x1b", out)
+        self.assertIn("feature 1", out)
+        self.assertNotIn("⚙", out)
+        feed.role_start("engineer", "implements the feature")
+        NOW[0] += 600.0
+        feed.beat()
+        self.assertEqual(beats(feed.stream.getvalue()), [],
+                         "--quiet must not emit heartbeat lines")
+
+    def test_a_long_role_reports_for_itself_on_a_pipe(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=False)
+        feed.quiet_s = 30.0
+        feed.role_start("engineer", "implements the feature", turns=18,
+                        stats={"turns": 2, "completion_tokens": 300})
+        feed.beat()                                       # too soon: stay quiet
+        NOW[0] += 31.0
+        feed.beat()                                       # 31 s of silence: say something
+        NOW[0] += 5.0
+        feed.beat()                                       # too soon again: stay quiet
+        out = stream.getvalue()
+        self.assertEqual(len(beats(out)), 1, out)
+        self.assertIn("turn 2/18", out)
+        self.assertNotIn("\x1b", out)
+
+    def test_an_engine_pass_announces_itself_the_moment_it_starts(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=False)
+        feed.quiet_s = 30.0
+        feed.role_start("engineer", "implements the feature")
+        feed.event(StreamEvent("tool_start", tool_name="godot_cli_import"))
+        self.assertIn("⚙ starting godot_cli_import", stream.getvalue())
+        feed.event(StreamEvent("tool_start", tool_name="fs_read"))
+        self.assertNotIn("fs_read", stream.getvalue(), "cheap tools are not worth a line")
+
+
+class DefaultProgressTests(unittest.TestCase):
+    """Injecting nothing keeps the pre-feed contract — or the tests above prove nothing."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-feed-default-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+
+    def test_the_feed_implements_the_whole_narration_contract(self):
+        """The loops call `Progress`; the CLI hands them a `FactoryFeed`. Drift between the two is
+        an `AttributeError` deep inside a role session — the same class of bug the shell lane
+        shipped once, so it is checked here rather than discovered at 4 a.m. mid-feature."""
+        from gamebuilder.core.autopilot import Progress
+        missing = [n for n in dir(Progress)
+                   if not n.startswith("_") and not hasattr(FactoryFeed, n)]
+        self.assertEqual(missing, [], f"FactoryFeed does not implement the Progress contract: {missing}")
+
+    def test_the_loop_still_prints_the_team_and_the_quality_verdict(self):
+        lines: list[str] = []
+        cfg, ledger, _ = make(self.tmp)
+        ledger.add("Player can jump")
+        gf = GameFactory(cfg, ledger, harness_factory=TeamFactory(
+            behaviour={"qa": GOOD_QA}, verdicts=["approve"], git=FakeGit({})),
+            reporter=lines.append, sleep=lambda s: None, workspace=self.tmp)
+        gf.run("neon snake", max_features=1)
+        self.assertTrue(any(l.strip().startswith("team: designer → engineer") for l in lines),
+                        lines)
+        self.assertTrue(any("quality" in l.lower() or "bar" in l.lower() for l in lines), lines)
+        self.assertFalse(any("\x1b" in l for l in lines), "the silent default emits no escapes")
+
+
+# ------------------------------------------------ the Agent side of the fix ---
+class ToolEndEventTests(unittest.TestCase):
+    """`tool_end` is the root cause of the silence.
+
+    Before it existed, the UI learned a tool had run only when the whole turn came back — so for
+    the minutes an engine pass takes, the terminal could not distinguish "importing" from "wedged".
+    These run a real `Harness` and a real `Agent`, not a mock of them.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.h = Harness.build(workspace=self.root, brief="narration test", mcp_enabled=False)
+        self.addCleanup(self.h.shutdown)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, turns, events):
+        client = StreamingClient(turns)
+        self.h.agent.client = client
+        self.h.ctx.client = client
+        self.h.client = client
+        self.h.agent.on_event = events.append
+        self.h.agent.run("do the thing", max_turns=4)
+        return client
+
+    def test_tool_completion_reaches_the_ui_with_its_result_and_duration(self):
+        events: list[StreamEvent] = []
+        self._run([{"tools": [("fs_read", {"path": "project.godot"})], "text": ""},
+                   {"text": "done"}], events)
+        kinds = [e.kind for e in events]
+        self.assertIn("tool_start", kinds, "the agent stopped announcing the start of a tool")
+        self.assertIn("tool_end", kinds, "the agent stopped announcing the end of a tool")
+        self.assertLess(kinds.index("tool_start"), kinds.index("tool_end"))
+        end = [e for e in events if e.kind == "tool_end"][0]
+        self.assertEqual(end.tool_name, "fs_read")
+        self.assertTrue(end.ok)
+        self.assertIn("[application]", end.text)
+        self.assertGreaterEqual(end.dur, 0.0)
+
+    def test_a_failing_tool_is_announced_as_a_failure_with_its_kind(self):
+        events: list[StreamEvent] = []
+        self._run([{"tools": [("fs_read", {"path": "/etc/passwd"})], "text": ""},
+                   {"text": "done"}], events)
+        end = [e for e in events if e.kind == "tool_end"][-1]
+        self.assertFalse(end.ok, "a jail refusal must not arrive as a success")
+        self.assertEqual(end.reason, "sandbox")
+        self.assertIn("passwd", end.text)
+
+    def test_the_feed_renders_a_failing_tool_without_being_told_to(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        events: list[StreamEvent] = []
+        client = StreamingClient([{"tools": [("fs_read", {"path": "/etc/passwd"})], "text": ""},
+                                  {"text": "done"}])
+        self.h.agent.client = client
+        self.h.ctx.client = client
+        self.h.client = client
+        self.h.agent.on_event = feed.sink(events.append)
+        feed.role_start("qa", "runs the engine's own checks")
+        self.h.agent.run("do the thing", max_turns=4)
+        feed.stop_role()
+        out = strip(stream.getvalue())
+        self.assertIn("✗", out)
+        self.assertIn("fs_read", out)
+        self.assertIn("sandbox", out)
+        # the chained sink still fires: the REPL relies on chaining surviving a re-install
+        self.assertTrue([e for e in events if e.kind == "tool_end"])
+
+
+# ------------------------------------------------ the CLI lane that runs it ---
+class _Rep:
+    """A finished run: one feature, no verified commit, honest exit code."""
+
+    def __init__(self, done=0):
+        from gamebuilder.core.autopilot import FeatureOutcome
+        self.seed = "neon snake"
+        self.stop_reason = "feature budget reached (1)"
+        self.wall_s = 61.5
+        # a real FeatureOutcome, because `--json` serialises `o.__dict__`
+        self.outcomes = [FeatureOutcome(
+            seq=1, feature_id="player-can-jump", title="Player can jump",
+            status="done" if done else "unverified", sha="deadbeef" if done else "",
+            verify_tool="godot_cli_test", turns=21, tool_calls=28,
+            error="" if done else "QA produced no verdict")]
+        self._done = done
+
+    @property
+    def done(self):
+        return self._done
+
+    @property
+    def failed(self):
+        return len(self.outcomes) - self._done
+
+    def exit_code(self):
+        return 0 if self._done else 1
+
+
+class CliNarrationTests(unittest.TestCase):
+    """`gamebuilder factory` as typed, with everything below the CLI replaced.
+
+    The lane above `Autopilot`/`GameFactory` had no test at all, and that is where an
+    `NameError: ws` in the autopilot banner lived — every autopilot test constructs the loop
+    object directly, so the one function an operator actually runs was never executed.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-feed-cli-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        NOW[0] = 1_700_000_000.0
+        from gamebuilder import cli
+        self.cli = cli
+        self.cfg, self.ledger, _ = make(self.tmp)
+        self.ledger.add("Player can jump")
+        self._setup = cli._autopilot_setup
+        cli._autopilot_setup = lambda args, t, **kw: {
+            "seed": "neon snake", "ws": self.tmp, "cfg": self.cfg, "ledger": self.ledger,
+            "client": None, "caps": None, "planner": None,
+            "endpoint_ok": True, "endpoint_msg": "fake"}
+        self.addCleanup(lambda: setattr(cli, "_autopilot_setup", self._setup))
+
+    def _args(self, argv):
+        return self.cli.build_parser().parse_args(argv)
+
+    def _run_factory(self, argv, done=0):
+        from gamebuilder import cli
+        captured = {}
+        feature = self.ledger.features[0]
+
+        class FakeGameFactory:
+            def __init__(self, cfg, ledger, **kw):
+                captured["kw"] = kw
+                self.autopilot = None
+
+            def run(self, seed, max_features=0, max_minutes=0.0, push=None):
+                p = captured["kw"]["progress"]
+                self.autopilot = type("AP", (), {"abort": threading.Event()})()
+                p.feature(1, feature, ["designer", "engineer", "qa", "reviewer"])
+                p.role_start("qa", "runs the engine's own checks", turns=8, limit_s=24.0)
+                p.event(StreamEvent("tool_start", tool_name="godot_cli_test"))
+                p.event(StreamEvent("tool_end", tool_name="godot_cli_test", ok=False, dur=9.0,
+                                    reason="test-failed", text="3 tests failed"))
+                p.role_end("qa", turns=3, tool_calls=4)
+                p.refused("unverified", "QA produced no machine-captured verdict")
+                captured["kw"]["reporter"]("[   1] FAIL Player can jump")
+                return _Rep(done=done)
+
+        import gamebuilder.core.factory as F
+        real = F.GameFactory
+        F.GameFactory = FakeGameFactory
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                rc = cli.cmd_factory(self._args(argv))
+        finally:
+            F.GameFactory = real
+        return rc, buf.getvalue(), captured
+
+    def test_the_command_narrates_the_team_and_stays_honest_about_the_result(self):
+        rc, out, captured = self._run_factory(["factory", "neon", "snake", "--dir", str(self.tmp),
+                                               "--no-planner", "--features", "1"])
+        self.assertIsNone(captured["kw"]["planner"])      # --no-planner reached the loop
+        self.assertIsInstance(captured["kw"]["progress"], FactoryFeed)
+        self.assertIn("gamebuilder factory", out)
+        self.assertIn("feature 1", out)
+        self.assertIn("qa", out)
+        self.assertIn("godot_cli_test", out)
+        self.assertIn("test-failed", out)
+        self.assertIn("0 feature(s) shipped", out)
+        self.assertIn("62s", out)                         # the wall clock, not "0.0 min"
+        self.assertNotIn("0.0 min", out)
+        self.assertEqual(rc, 1, "nothing verified: the exit code must say so")
+
+    def test_quiet_still_prints_a_stamped_timeline(self):
+        rc, out, captured = self._run_factory(["factory", "neon", "snake", "--dir", str(self.tmp),
+                                               "--no-planner", "--features", "1", "--quiet"])
+        self.assertFalse(captured["kw"]["progress"].enabled)
+        self.assertFalse(captured["kw"]["progress"].tool_lines)
+        self.assertNotIn("\x1b", out)
+        self.assertTrue(STAMP.search(out), f"--quiet must keep the timeline:\n{out}")
+        self.assertIn("feature 1", out)
+
+    def test_json_report_is_still_parseable_after_the_narration(self):
+        rc, out, captured = self._run_factory(["factory", "neon", "snake", "--dir", str(self.tmp),
+                                               "--no-planner", "--features", "1", "--json"])
+        blob = out[out.index("{"):]
+        data = json.loads(blob)
+        self.assertEqual(data["stop_reason"], "feature budget reached (1)")
+        self.assertEqual(data["outcomes"][0]["status"], "unverified")
+
+    def test_the_autopilot_banner_does_not_raise(self):
+        """Regression: the banner referenced a local (`ws`) that this function does not define."""
+        from gamebuilder import cli
+        import gamebuilder.core.autopilot as A
+        real = A.Autopilot
+        seen = {}
+
+        class FakeAutopilot:
+            def __init__(self, cfg, ledger, **kw):
+                seen["kw"] = kw
+                self.abort = threading.Event()
+                self.stop_reason = ""
+
+            def run(self, seed, max_features=0, max_minutes=0.0, push=None):
+                self.kw_progress = seen["kw"]["progress"]
+                seen["kw"]["progress"].line("backlog: 1 open features")
+                return _Rep(done=1)
+
+        A.Autopilot = FakeAutopilot
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                rc = cli.cmd_autopilot(self._args(["autopilot", "neon", "snake", "--dir",
+                                                   str(self.tmp), "--no-planner", "--features",
+                                                   "1"]))
+        finally:
+            A.Autopilot = real
+        out = buf.getvalue()
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("NameError", out)
+        self.assertIn("gamebuilder autopilot", out)
+        self.assertIn("backlog: 1 open features", out)
+        self.assertIsInstance(seen["kw"]["progress"], FactoryFeed)
+        self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

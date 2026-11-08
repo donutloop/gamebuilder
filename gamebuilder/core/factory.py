@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .autopilot import Autopilot, FeatureOutcome
+from .autopilot import Autopilot, FeatureOutcome, Progress
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
 from .roadmap import BLOCKED, Feature, Roadmap
 
@@ -134,6 +134,30 @@ REVIEW_SCHEMA = {
 }
 
 
+class TeamProgress(Progress):
+    """Default narration for the team lane: the few lines the factory has always printed.
+
+    It exists so injecting nothing keeps the old behaviour byte-for-byte. The CLI swaps in
+    `ui.factory_feed.FactoryFeed`, which adds the timestamps, the per-role timing and the live
+    "what is it doing right now" line — see that module for why silence was the bug.
+    """
+
+    def __init__(self, reporter: Callable[[str], None]):
+        self.reporter = reporter
+
+    def line(self, text: str) -> None:
+        self.reporter(text)
+
+    def feature(self, seq: int, feature: Feature, roles: list[str]) -> None:
+        self.reporter(f"      team: {' → '.join(roles)}")
+
+    def role_skipped(self, role: str, reason: str) -> None:
+        self.reporter(f"      {role}: {reason}")
+
+    def quality(self, score) -> None:
+        self.reporter(f"      {score.line()}")
+
+
 @dataclass
 class RoleRun:
     role: str
@@ -160,13 +184,17 @@ class GameFactory:
                  workspace: Path | None = None,
                  roles: dict[str, Role] | None = None,
                  review_rounds: int = 1,
-                 bar: str | None = None):
+                 bar: str | None = None,
+                 progress: Progress | None = None):
         self.cfg = cfg
         self.roadmap = roadmap
         self.harness_factory = harness_factory
         self.planner = planner
         self.host_probe = host_probe
         self.reporter = reporter or (lambda m: print(m))
+        # One narration object for the whole run; the same instance is handed to the supervisor it
+        # drives, so a feature line and the role lines underneath it come from one renderer.
+        self.progress = progress or TeamProgress(self.reporter)
         self.sleep = sleep
         self.workspace = Path(workspace or cfg.paths.workspace)
         self.roles = roles or ROLES
@@ -200,7 +228,8 @@ class GameFactory:
             push: bool | None = None) -> Any:
         ap = Autopilot(self.cfg, self.roadmap, harness_factory=self.harness_factory,
                        planner=self.planner, host_probe=self.host_probe,
-                       reporter=self.reporter, sleep=self.sleep, workspace=self.workspace)
+                       reporter=self.reporter, sleep=self.sleep, workspace=self.workspace,
+                       progress=self.progress)
         ap.pipeline = self._feature_pipeline
         self.autopilot = ap
         return ap.run(seed, max_features=max_features, max_minutes=max_minutes, push=push)
@@ -224,7 +253,7 @@ class GameFactory:
         t_start = time.time()
         self.roadmap.mark_active(feature.id, session="factory")
         roles = self.roles_for(feature)
-        self.reporter(f"      team: {' → '.join(roles)}")
+        self.progress.feature(len(ap.outcomes) + 1, feature, roles)
         qa_runs: list[RoleRun] = []
         declined_by: list[str] = []
 
@@ -238,7 +267,8 @@ class GameFactory:
                     continue
                 if role.needs and not self._caps_present(role.needs):
                     out.flags.append(f"{name} skipped: needs {', '.join(role.needs)}")
-                    self.reporter(f"      {name}: skipped — no {', '.join(role.needs)} on this box")
+                    self.progress.role_skipped(
+                        name, f"skipped — no {', '.join(role.needs)} on this box")
                     continue
                 run = self._run_role(ap, feature, seed, role, out)
                 qa_runs.append(run)
@@ -262,14 +292,16 @@ class GameFactory:
         if declined_by:
             out.status = "skipped"
             out.flags.append("declined by " + ", ".join(declined_by[:1]))
+            self.progress.refused(out.status, " ".join(out.flags[-1:]))
             return out
         if qa is None or not qa.verify_tool:
-            out.status = "unverified"
-            out.error = "QA produced no machine-captured verdict"
+            out.status, out.error = "unverified", "QA produced no machine-captured verdict"
+            self.progress.refused(out.status, out.error)
             return out
         if review is not None and review.review == "changes":
             out.status = "unverified"
             out.error = f"review blocked the commit: {review.note[:200]}"
+            self.progress.refused(out.status, out.error)
             return out
 
         # ---- the quality gate: measured from artefacts, before anything is committed ----
@@ -278,16 +310,18 @@ class GameFactory:
             if git is None:
                 out.status, out.error = "unverified", (self._release_error
                                                         or "no git lane available to commit")
+                self.progress.refused(out.status, out.error)
                 return out
             diff_text = self._working_diff(git)
             ev = self._evidence(qa, diff_text, t_start)
             sc = QualityBar.from_cfg(self.cfg, self.bar).assess(ev, feature_visual=self._needs_art(feature))
             out.quality = {"bar": sc.bar, "score": sc.score, "possible": sc.possible,
                            "passed": sc.passed, "breaches": sc.breaches, "notes": sc.notes}
-            self.reporter(f"      {sc.line()}")
+            self.progress.quality(sc)
             if not sc.ok:
                 out.status = "unverified"
                 out.error = "quality bar: " + "; ".join(sc.breaches[:3])
+                self.progress.refused(out.status, out.error)
                 return out
             if sc.notes:
                 out.flags.append("below AAA bar: " + "; ".join(sc.notes[:2]))
@@ -297,6 +331,7 @@ class GameFactory:
         if not sha:
             out.status = "unverified"
             out.error = out.error or "the release step produced no commit"
+            self.progress.refused(out.status, out.error)
             return out
         out.status, out.sha, out.verify_tool = "done", sha, qa.verify_tool
         out.pushed = pushed
@@ -304,6 +339,7 @@ class GameFactory:
         out.turns = sum(r.turns for r in qa_runs)
         out.tool_calls = sum(r.tool_calls for r in qa_runs)
         out.session = next((r.session for r in reversed(qa_runs) if r.session), "")
+        self.progress.released(sha, pushed)
         self.roadmap.mark_done(feature.id, sha, qa.verdict, qa.verify_tool)
         return out
 
@@ -319,6 +355,7 @@ class GameFactory:
             harness = ap._build_harness(feature, out, label=role.name)
             if harness is None:
                 run.note = out.error or "session could not start"
+                self.progress.role_end(role.name, ok=False, note=run.note)
                 return run
             self._session_opened(role.name)
             run.session = str(harness.session.path)
@@ -327,6 +364,11 @@ class GameFactory:
             brief = self._role_brief(role, feature, seed)
             budget = min(int(role.turns), int(self.cfg.autopilot.max_turns_per_feature))
             limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
+            # The operator's only view of a minutes-long role session is this line and the beat that
+            # keeps it moving: without it "running Blender" and "wedged" are the same terminal.
+            self.progress.role_start(role.name, role.title, turns=budget, limit_s=limit,
+                                      stats=getattr(agent, "stats", None))
+            agent.on_event = self.progress.sink(getattr(agent, "on_event", None))
             if limit > 0:
                 timer = threading.Timer(limit, ev.set)
                 timer.daemon = True
@@ -340,22 +382,50 @@ class GameFactory:
             run.refused = list(getattr(agent, "scope_refusals", []))
             if role.name == "reviewer":
                 run.review, run.note = self._review(harness, feature, out)
+            self.progress.role_end(role.name, turns=run.turns, tool_calls=run.tool_calls,
+                                   ok=not (run.note or run.review == "changes"),
+                                   note=self._role_note(run),
+                                   verify=self._role_verdict(run))
             return run
         except Exception as exc:                                # noqa: BLE001 - one role dies, team continues
             log.exception("role %s crashed on %s", role.name, feature.id)
             run.note = f"{type(exc).__name__}: {exc}"
             out.flags.append(f"{role.name} crashed: {run.note[:80]}")
+            self.progress.role_end(role.name, ok=False, note=run.note)
             return run
         finally:
             if timer is not None:
                 timer.cancel()
             ap._current = None
+            self.progress.stop_role()
             if harness is not None:
                 try:
                     harness.shutdown()
                 except Exception:                               # noqa: BLE001
                     log.debug("role harness shutdown raised", exc_info=True)
                 self._session_closed(role.name)
+
+    @staticmethod
+    def _role_note(run: RoleRun) -> str:
+        """One line on what went wrong, in the words the role itself used."""
+        bits = []
+        if run.review == "changes":
+            bits.append("reviewer requested changes")
+        if run.refused:
+            bits.append("asked for tools outside its scope: " + ", ".join(run.refused[:3]))
+        if run.note:
+            bits.append(run.note)
+        return "; ".join(bits)
+
+    @staticmethod
+    def _role_verdict(run: RoleRun) -> str:
+        """The captured verdict, without repeating the tool that produced it twice."""
+        if not run.verify_tool:
+            return ""
+        text = " ".join((run.verdict or "").split())
+        if text.lower().startswith(run.verify_tool.lower()):
+            return text[:90]
+        return f"{run.verify_tool}: {text}"[:90]
 
     def _role_brief(self, role: Role, feature: Feature, seed: str) -> str:
         ctx = [f"Game seed: {seed[:400]}",

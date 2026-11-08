@@ -424,6 +424,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="plan and show the next feature + the brief the session gets; run nothing")
     sp.add_argument("--reset", action="store_true",
                     help="start a new ledger from this seed (existing ledger is kept as .bak)")
+    sp.add_argument("--quiet", action="store_true",
+                    help="no live line and no per-tool chatter; keep the stamped ledger lines only")
     sp.add_argument("--json", action="store_true", help="machine-readable run report")
     sp.set_defaults(func=cmd_autopilot)
 
@@ -443,6 +445,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true",
                     help="print the team roster and the engineer's brief; run nothing")
     sp.add_argument("--reset", action="store_true")
+    sp.add_argument("--quiet", action="store_true",
+                    help="no live line and no per-tool chatter; keep the stamped ledger lines only")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_factory)
 
@@ -497,6 +501,32 @@ def _autopilot_setup(args: argparse.Namespace, t, *, colour_env: bool = True):
             "caps": caps, "planner": planner, "endpoint_ok": ok, "endpoint_msg": msg}
 
 
+def _make_feed(args: argparse.Namespace, *, quiet: bool = False):
+    """The narration object the unattended lanes render through.
+
+    `--quiet` keeps every committed line (stamped, so a `tee` log is still a timeline) and drops
+    only the volatile ones: the repaint, the heartbeat and the per-tool lines. That is the
+    difference between "I can read what it did" and "I can tell it is alive", so it is a flag and
+    not a rewrite.
+    """
+    from .ui.factory_feed import FactoryFeed
+
+    if quiet:
+        return FactoryFeed(theme=_theme(args), enabled=False, quiet_s=0.0, tool_lines=False)
+    return FactoryFeed(theme=_theme(args))
+
+
+def _feed_hint(feed, t, *, quiet: bool = False) -> str:
+    """One line telling the operator what they are about to see — and what they turned off."""
+    if quiet:
+        return (f"  {t.muted}--quiet: stamped ledger lines only, no live activity line{t.reset}")
+    if not feed.enabled:
+        return (f"  {t.muted}no TTY: plain stamped lines, no live repaint — correct for "
+                f"`| tee`, Ctrl-C finishes this feature then stops{t.reset}")
+    return (f"  {t.muted}stamped clock on every line; the live line names the role and the tool "
+            f"holding the box right now · Ctrl-C finishes this feature, then stops{t.reset}")
+
+
 def cmd_autopilot(args: argparse.Namespace) -> int:
     import signal
 
@@ -514,15 +544,15 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
               f"or set GB_BASE_URL.{t.reset}", file=sys.stderr)
         return 3
 
+    feed = _make_feed(args, quiet=getattr(args, "quiet", False))
     loop = Autopilot(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
-                     reporter=lambda m: print(m))
+                     reporter=lambda m: feed.line(m), progress=feed)
 
     def on_sigint(signum, frame):                          # noqa: ANN001 - signal handler
         if loop.abort.is_set():
-            print(f"\n{t.red}stopping hard{t.reset}", file=sys.stderr)
+            feed.stopped("hard stop requested — not waiting for the session")
             raise SystemExit(130)
-        print(f"\n  {t.yellow}finishing this feature, then stopping{t.reset} "
-              f"(Ctrl-C again to quit now)")
+        feed.stopped("finishing this feature, then stopping (Ctrl-C again to quit now)")
         loop.stop("interrupted")
 
     if hasattr(signal, "SIGINT"):
@@ -543,12 +573,16 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         print(loop.brief(seed or ledger.seed or "(no seed supplied)", nxt))
         return 0
 
-    print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{ws} · {cfg.llm.model} · "
+    print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
           f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
-    rep = loop.run(seed, max_features=args.features, max_minutes=args.minutes,
-                   push=True if args.push else None)
+    feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
+    try:
+        rep = loop.run(seed, max_features=args.features, max_minutes=args.minutes,
+                       push=True if args.push else None)
+    finally:
+        feed.stop_role()
     print()
-    for line in summary_lines(rep, ledger):
+    for line in summary_lines(rep, ledger, theme=t):
         print(line)
     if args.json:
         print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
@@ -574,9 +608,10 @@ def cmd_factory(args: argparse.Namespace) -> int:
         print(f"{t.red}endpoint not usable:{t.reset} {parts['endpoint_msg']}", file=sys.stderr)
         return 3
 
+    feed = _make_feed(args, quiet=getattr(args, "quiet", False))
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
-                     reporter=lambda m: print(m), review_rounds=args.review_rounds,
-                     bar=getattr(args, "bar", "") or None)
+                     reporter=lambda m: feed.line(m), review_rounds=args.review_rounds,
+                     bar=getattr(args, "bar", "") or None, progress=feed)
 
     if args.dry_run:
         nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
@@ -592,8 +627,10 @@ def cmd_factory(args: argparse.Namespace) -> int:
 
     def on_sigint(signum, frame):                          # noqa: ANN001 - signal handler
         if gf.autopilot is not None and gf.autopilot.abort.is_set():
+            feed.stopped("hard stop requested — not waiting for the role session")
             raise SystemExit(130)
         if gf.autopilot is not None:
+            feed.stopped("finishing this feature, then stopping (Ctrl-C again to quit now)")
             gf.autopilot.stop("interrupted")
 
     if hasattr(signal, "SIGINT"):
@@ -604,10 +641,14 @@ def cmd_factory(args: argparse.Namespace) -> int:
 
     print(f"{t.bold}gamebuilder factory{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
           f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
-    rep = gf.run(seed, max_features=args.features, max_minutes=args.minutes,
-                 push=True if args.push else None)
+    feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
+    try:
+        rep = gf.run(seed, max_features=args.features, max_minutes=args.minutes,
+                     push=True if args.push else None)
+    finally:
+        feed.stop_role()
     print()
-    for line in summary_lines(rep, ledger):
+    for line in summary_lines(rep, ledger, theme=t):
         print(line)
     if args.json:
         print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
@@ -616,11 +657,17 @@ def cmd_factory(args: argparse.Namespace) -> int:
     return rep.exit_code()
 
 
-def summary_lines(rep, ledger) -> list[str]:
-    from .util.term import make_theme
-    t = make_theme(True)
-    out = [f"  {t.green}{rep.done} feature(s) shipped{t.reset}, {rep.failed} without a verified commit "
-           f"in {rep.wall_s / 60:.1f} min"]
+def summary_lines(rep, ledger, theme=None) -> list[str]:
+    from .util.term import human_dur, make_theme
+    # The old `make_theme(True)` colourised the summary even into a pipe or a `tee` log: escapes
+    # in a file are not decoration, they are corruption. Same rule as the feed — colour only when
+    # a terminal is reading.
+    t = theme or make_theme()
+    turns = getattr(rep, "turns", 0) or sum(o.turns for o in rep.outcomes)
+    calls = getattr(rep, "tool_calls", 0) or sum(o.tool_calls for o in rep.outcomes)
+    out = [f"  {t.green}{rep.done} feature(s) shipped{t.reset}, {rep.failed} without a verified "
+           f"commit in {human_dur(rep.wall_s)}"
+           + (f" · {turns} turns · {calls} tool calls" if turns else "")]
     for o in rep.outcomes:
         if o.ok:
             out.append(f"  {t.green}✓{t.reset} {o.title[:60]:<60} {t.muted}{o.sha} "

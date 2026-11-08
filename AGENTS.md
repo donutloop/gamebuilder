@@ -23,11 +23,14 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (305 tests, no endpoint required; +2 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
+   must be green (330 tests, no endpoint required; +2 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
-   that constructs the REPL (and the only one that spawns the real `gamebuilder shell` against a
-   stub endpoint): the shell lane used to be the untested corner where an API-drift bug
-   (`Agent.run(on_event=…)`, a kwarg that never existed) reached a human instead of CI.
+   that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
+   shell`, `gamebuilder factory`, `gamebuilder autopilot`) against a stub endpoint: the operator's
+   own command line used to be the untested corner where an API-drift bug
+   (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
+   reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
+   unattended lanes' output.
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
    symlink escapes and sibling-prefix escapes (see `tests/test_core.JailTests`). Guard decisions
    return `Decision`; raise with `guard.require(...)`. The permission model is asserted in
@@ -72,6 +75,12 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
 6. **The quality bar (`core/quality.py`) refuses with named breaches.** `slice` gates honesty
    (green verify, real test tally, no unfinished-code markers, asset provenance); `aaa` adds
    fps/frame-time/draw-call/frame gates. Absence of a measurement is a breach, never a pass.
+7. **The run must be watchable, and that is a tested property.** `Agent` emits `tool_start` *and*
+   `tool_end`, `ui/factory_feed.FactoryFeed` turns those into one live line naming the role and the
+   tool holding the box, and every committed line carries the clock — a minutes-long engine pass and
+   a wedged run may not look the same. The feed is a sink: it never raises into the loop, it starts
+   no thread past its role, and off a TTY it emits no escapes at all
+   (`tests/test_factory_feed.py`, `tests/test_ui_lane.UnattendedLaneEndToEndTests`).
 
 ## Godot gotchas already paid for (do not re-learn them)
 
