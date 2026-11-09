@@ -29,13 +29,17 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (518 tests here — the ten in `tests/test_live_endpoint.py` run when the local
-   endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
+   must be green (616 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
+   `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
+   settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
+   binary — a template that does not parse fails there, not in production. Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`, `gamebuilder
-   evidence`, `gamebuilder acceptance`) against a stub
-   endpoint: the operator's
+   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`) against a stub
+   endpoint (`gamebuilder godot`'s own CLI tests are in `tests/test_godot_lane.py`, next to the
+   lane they exercise). The operator's
    own command line used to be the untested corner where an API-drift bug
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
    reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
@@ -130,11 +134,40 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
   harness force-loads every script (`templates/godot/gb_lint.gd`).
+- **…and the same hole for scenes**: an unreferenced `.tscn` with a missing `[ext_resource]`
+  target also exits 0 and prints nothing, because nothing loads that scene. `--quit` is not a
+  project check. `godot_project.scan_project` (offline) plus the lint's force-`load()` of
+  `.tscn`/`.tres` are the two independent oracles; a missing texture that exists but will not
+  decode is caught by neither the exit code nor the scan, only by the engine's `load()`.
+- `godot_cli_validate` may replay a green verdict (`[cached]`, `data["cached"]`) while the project
+  fingerprint is unchanged. Fingerprint *content*, never mtime — rewriting identical bytes must not
+  cost an engine pass, and the fingerprint must be taken **after** the passes (validate itself runs
+  an import when `.godot/` is absent, so a pre-pass fingerprint never matches a later probe).
+- `class_name` resolution needs an import pass first → `_ensure_imported()` before lint/test. A
+  cache that *exists but predates a new* `class_name` is the nasty variant: it looks like a parse
+  error in the author's file. The check is offline (`global_script_class_cache.cfg` vs declared
+  names), which is what makes `godot_cli_eval "Score.new()"` work on first try.
+- `Object.get_signal_list()` on an instantiated `Button` reports only Object/Node signals, so a
+  real `pressed` connection looks illegal. Ask `ClassDB.class_has_signal(class, signal)`; for the
+  "it emits:" hint reverse `class_get_signal_list()` first or you list 12 inherited noise signals
+  and truncate the answer.
+- Writing `.tscn` by hand is where agents fail silently: a child needs `owner` set **after**
+  `add_child`, a saved connection needs `CONNECT_PERSIST`, and a `PackedScene.pack()` of a node
+  still parented to the temporary tree produces a file with the whole tree duplicated inside it.
+  That is why `godot_cli_scene` exists (`templates/godot/gb_scene.gd`).
+- A `-> Variant` function whose block can end without a value is a *parse* error, so a generated
+  eval wrapper must append its own `return null` — otherwise the agent is told to fix a file it
+  cannot edit (`tools/gb_eval_gen.gd`).
+- Godot 4.7 rejects a block that mixes tabs with spaces, so every generated snippet is normalised
+  to tabs before it is spliced into a template that already uses tabs.
 - `script.reload()` on a script with live instances errors → do not reload.
-- `class_name` resolution needs an import pass first → `_ensure_imported()` before lint/test.
 - Tests report via a single `GB_RESULT {json}` line; zero tests exits 3 and must not be treated
   as success.
 - Screenshots need `xvfb-run` + OpenGL (llvmpipe); `--headless` gives you no GL context.
+- With the inference server resident, this box idles at ~10.4 GiB MemAvailable — right on the
+  watchdog's 10.0 GiB floor — so a 0.5 GiB admission ask fails at random. `tests/test_ui_lane.py`
+  pins `GB_CRITICAL_GIB` for its spawned lanes (`LANE_HEADROOM`); the guard's own refusal stays
+  asserted in the watchdog tests. Do not "fix" this by lowering the product floor.
 - Verified binary on this host: `Godot_v4.7.2-stable_linux.arm64` under
   `~/Workspace/Playground/prototype_omega/`.
 

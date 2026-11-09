@@ -149,6 +149,41 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
         n = d.get("assets")
         return f"meshes {n}" if isinstance(n, int) else "meshes ?"
 
+    # ---- the Godot reading lanes: free passes still get a line, or the feed looks idle
+    # while the agent is actually auditing a whole project (rule 7: a running loop and a
+    # wedged one may not look the same).
+    if name == "godot_cli_audit":
+        e, w = d.get("errors"), d.get("warnings")
+        if not isinstance(e, int):
+            return "audit ?"
+        return f"audit {'✓' if e == 0 else '✗'} {e} errors" + (f" {w} warn" if w else "")
+
+    if name == "godot_cli_inspect":
+        t = str(d.get("target") or "?")
+        n = d.get("nodes")
+        if isinstance(n, int):
+            return f"inspect {t} {n} nodes"
+        for key in ("referenced_by", "actions", "scenes", "scripts", "counts"):
+            if isinstance(d.get(key), (list, dict)):
+                return f"inspect {t} {len(d[key])}"
+        return f"inspect {t}"
+
+    if name == "godot_cli_scene":
+        op = str(d.get("op") or "?")
+        n = d.get("nodes")
+        if not ok:
+            return f"scene {op} ✗"
+        return f"scene {op} ✓" + (f" {n} nodes" if isinstance(n, int) else "")
+
+    if name == "godot_cli_eval":
+        if not ok:
+            return f"eval ✗ {kind or 'failed'}"
+        v = str(d.get("value") or "")
+        return f"eval → {v[:28]}" if v else "eval → <no value>"
+
+    if name == "godot_cli_project_setting":
+        return "setting ✓" if ok else f"setting ✗ {kind or 'refused'}"
+
     if name == "shell_run":
         code = _first([_EXIT], text)
         return f"exit={code if code is not None else '?'}"

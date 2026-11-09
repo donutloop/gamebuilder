@@ -44,6 +44,38 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       with a syntactically broken `scripts/bad.gd` in the tree, because `--quit` only compiles scripts a
       loaded scene references. `validate()` therefore runs two passes: a force-`load()` lint of every `.gd`
       (regression-tested: reports `res://scripts/bad.gd:2`) and the boot pass. Worth upstreaming to their AGENTS.md.
+      **Same hole, second shape (measured):** an unreferenced `scenes/levels.tscn` whose `[ext_resource]`
+      points at a script and a texture that do not exist also exits **0** and prints nothing — the scene is
+      never loaded, so nothing ever resolves those paths. `validate()` now adds a third, engine-free pass
+      (`godot_project.scan_project`, exposed as `godot_cli_audit`) that parses `project.godot`/`.tscn`/`.tres`
+      and names `file:line` + the missing `res://`; the lint pass force-`load()`s scenes and resources too, so
+      there are two independent oracles. The test asserting it is
+      `tests/test_godot_lane.SceneIntegrityTests.test_validate_fails_even_though_the_boot_pass_passes`
+      (`boot_ok: true`, `scan_ok: false` — that pair is the whole point).
+- [x] **M-GODOT-WORKFLOW** **The agent could only ever rebuild the whole project blind (P1).**
+      Everything readable about a project went through an engine boot, and the only write path for a scene
+      was `fs_write` of `.tscn` text. Both were fixed on the same principle: the engine already knows the
+      answer, so ask the engine instead of making the model guess.
+      *read*: `godot_cli_inspect` (project/scenes/scene/scripts/settings/input/refs) and `godot_cli_audit`
+      are offline — no engine, no GPU seat, no tokens — and answer "what script is on this node", "who
+      references this file before I rename it", "is the input map playable".
+      *author*: `godot_cli_scene` (create/add/set/attach/connect/remove) writes scenes through
+      `PackedScene.pack()` + `ResourceSaver.save()`, so a malformed `.tscn` is not a thing the model can
+      produce; a wrong property name comes back with the real ones, a wrong signal with the engine's own list.
+      *probe*: `godot_cli_eval` runs a snippet inside the project (scene booted, N frames pumped, timeout,
+      snippet-relative line numbers) so "what does this function actually return" is one call, not a guess.
+      *settings*: `godot_cli_project_setting` edits `project.godot` (main scene, autoload, input binding)
+      and proves an input binding by reading `InputMap` back inside the engine — a hand-written
+      `physical_keycode` that Godot cannot parse used to be silently unplayable.
+      *cost*: an unchanged project replays the last green verdict (`[cached]`, fingerprint over everything
+      the engine reads) instead of re-taking the one GPU seat; `godot_cli_test(only=…)` narrows a run and
+      says so (`narrowed: true`, "not the whole suite").
+      → *verified*: 47 offline tests in `tests/test_godot_project.py` + the engine-backed classes in
+      `tests/test_godot_lane.py` (`SceneIntegrity`, `SceneAuthoring`, `Eval`, `Inspect`, `ValidateCache`,
+      `TestFilterAndProfile`, `ProjectSetting`, `TemplateParse`, `Chip`) against real Godot 4.7.2 arm64.
+      *Still open:* scene **instancing** (`[ext_resource type="PackedScene"]` nesting) is read by the scan
+      but not written by `scene_op`; and `godot_cli_eval` refuses `OS.*`/`DirAccess.remove_absolute` by
+      pattern, which is a policy on a trusted-lane tool, not a sandbox.
 - [x] **M-VISION (capture half)** Frame capture works: `xvfb-run` + OpenGL 4.5 **llvmpipe** produced a real
       1152×648 PNG of a scene. Remaining: the `vision.inspect` tool that feeds frames to the multimodal model.
       Verified today: `Godot_v4.7.2-stable_linux.arm64` runs `--headless --script` on this node, and the

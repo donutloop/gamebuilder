@@ -37,11 +37,38 @@ Godot 4 / GDScript rules (violating these is the usual cause of a failed milesto
   `uniform sampler2D screen_texture : hint_screen_texture, repeat_disable, filter_nearest;`.
 - CanvasLayer ordering: HUD below post-process (HUD = 5, CRT/post = 10).
 - Every overlay `ColorRect` sets `mouse_filter = 2` (IGNORE) or it silently eats input.
+- A node created at runtime is not in the saved scene. Build the scene with
+  `godot_cli_scene` (op=create/add/set/attach/connect) instead of writing `.tscn` text:
+  children need `owner` set *after* `add_child` and connections need CONNECT_PERSIST, and
+  both fail silently when hand-rolled (`_load` of a scene is also the only time Godot
+  complains about a missing `[ext_resource]` — see the gate note below).
 - After adding a file with `class_name`, or any new `.obj/.fbx/.png/.tres`, run
   `godot_cli_import` before validating, or the global class cache is stale and you get a
   wall of phantom "parse error"s.
-- `godot_cli_validate` is the gate. It force-loads every `.gd`; the plain
-  `--headless --quit` shortcut in some docs does NOT compile unreferenced scripts.
+- GDScript has no `try`, no multiline string adjacency (`"a" "b"` is a parse error — use `+`),
+  and it refuses a block that mixes tabs with spaces.
+
+The verify gate, and why the obvious shortcut is not one:
+- `godot_cli_validate` is the gate. `$GODOT --headless --quit` — the gate in some project
+  AGENTS.md files — only compiles scripts a loaded scene references. Measured on this box: a
+  syntactically broken `scripts/bad.gd` and a `scenes/levels.tscn` pointing at a script and a
+  texture that do not exist BOTH exit 0 with no output. The gate force-loads every .gd, .tscn
+  and .tres instead, and adds an offline scan that names the missing file and the line.
+- `godot_cli_audit` costs nothing (no engine, no GPU seat, no tokens). Run it before an
+  expensive pass, and right after touching a scene by hand.
+- Calling `godot_cli_validate` again with nothing edited replays the last verdict and says
+  `[cached]` — it does not take the GPU seat twice. It is not a fresh measurement: if you
+  suspect state other than the files matters, pass `force=True`.
+- `godot_cli_eval` answers runtime questions in one call. Use it instead of guessing what a
+  function returns, whether `InputMap.has_action("jump")`, or how many children a scene has
+  after 30 frames. A guessed fact about runtime behaviour is the fiction this harness exists
+  to catch.
+- `godot_cli_inspect(target='scene'|'refs'|'input'|'scripts')` is how you read a project:
+  the node tree with real classes and attached scripts, who references a file (ask BEFORE a
+  rename or delete), the input map. Free, like the audit.
+- `godot_cli_project_setting` writes `project.godot` (autoloads, input bindings, main scene)
+  as data, keeps the human's comments, and reads an input binding back through `InputMap` to
+  prove the engine can parse it. Do not hand-edit `project.godot`.
 """
 
 UNITY_RULES = """
@@ -68,9 +95,11 @@ Work loop — every turn is one of Observe, Plan, Act, Verify. Do not skip Verif
 3. ACT — make ALL the edits for the step (`fs_write` for new files, `fs_edit` for changes),
    then trigger exactly ONE compile/validate. Generate art with `blender_cli_generate_many`
    (one Blender process, not one per asset) and let the triangle budget decimate for you.
-4. VERIFY — `godot_cli_validate` (or `unity_cli_compile`), then the test lane
-   (`godot_cli_test` / `unity_cli_test`). Only a parsed verdict counts. On failure, read the
-   reported file at the reported line and fix the first error; do not guess-patch.
+4. VERIFY — `godot_cli_audit` first because it is free, then `godot_cli_validate` (or
+   `unity_cli_compile`), then the test lane (`godot_cli_test` / `unity_cli_test`). Only a
+   parsed verdict counts. `godot_cli_test(only=…)` narrows a run while you iterate — but a
+   narrowed green is not a suite green, and the commit needs the unfiltered one. On failure,
+   read the reported file at the reported line and fix the first error; do not guess-patch.
 5. COMMIT — `git_milestone` with the verdict text as `evidence`. Nothing commits while the
    verify pass is red, and no milestone claim is credible without that evidence.
 

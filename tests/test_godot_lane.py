@@ -51,9 +51,20 @@ func test_wrong_math() -> void:
 \ts.add(3)
 \tGB.expect_eq(s.double(), 99, "deliberately wrong")
 ''',
-    "scenes/main.tscn": '''[gd_scene load_steps=2 format=3]
+    "scripts/main.gd": '''extends Node2D
+var score := Score.new()
+
+func _ready() -> void:
+	score.add(1)
+''',
+    "scenes/main.tscn": '''[gd_scene load_steps=3 format=3]
 [ext_resource type="Script" path="res://scripts/score.gd" id="1"]
+[ext_resource type="Script" path="res://scripts/main.gd" id="2"]
 [node name="Main" type="Node2D"]
+script = ExtResource("2")
+[node name="HUD" type="CanvasLayer" parent="."]
+[node name="Score" type="Label" parent="HUD"]
+text = "0"
 ''',
     "gb_assert.gd": None,                     # filled from the shipped template
 }
@@ -133,7 +144,7 @@ class ValidateGateTest(unittest.TestCase):
     def test_a_green_project_validates(self):
         r = self.cli.validate(verbose=False)
         self.assertTrue(r.ok, r.content)
-        self.assertIn("Both passes green", r.content)
+        self.assertIn("All three passes green", r.content)
 
     def test_b_unreferenced_broken_script_is_caught(self):
         """THE regression this whole design turns on.
@@ -279,6 +290,515 @@ class ScaffoldTest(unittest.TestCase):
         self.assertFalse(r.ok)
         self.assertEqual(r.kind, "no-presets")
         self.assertIn("export_presets.cfg", r.hint)
+
+
+
+@need_godot
+class SceneIntegrityTests(unittest.TestCase):
+    """The gate must catch a broken scene, not only a broken script.
+
+    Measured on this box with Godot 4.7.2 arm64: `scenes/levels.tscn` whose [ext_resource] points
+    at a script and a texture that do not exist makes `$GODOT --headless --quit` exit **0** and
+    print nothing, because nothing ever loads that scene. Before the offline scan, the verify gate
+    therefore green-lit a project that crashes the moment the level is entered.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-scene-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.cli = make_cli(self.tmp, self.proj)
+        (self.proj / "scenes" / "levels.tscn").write_text(
+            "[gd_scene load_steps=3 format=3]\n"
+            '[ext_resource type="Script" path="res://scripts/ghost.gd" id="1"]\n'
+            '[ext_resource type="Texture2D" path="res://assets/missing.png" id="2"]\n'
+            '[node name="Levels" type="Node2D"]\n'
+            'script = ExtResource("1")\n', encoding="utf-8")
+
+    def test_audit_names_the_file_the_line_and_the_missing_target(self):
+        r = self.cli.audit()
+        self.assertFalse(r.ok)
+        self.assertIn("levels.tscn", r.content)
+        self.assertIn("res://scripts/ghost.gd", r.content)
+        self.assertIn("res://assets/missing.png", r.content)
+        self.assertIn(":2", r.content, "the reported line is the [ext_resource] line")
+
+    def test_validate_fails_even_though_the_boot_pass_passes(self):
+        """THE regression: boot green + scan red must not be allowed to commit."""
+        r = self.cli.validate(verbose=False)
+        self.assertFalse(r.ok)
+        self.assertTrue(r.data["boot_ok"], "the engine itself still says the project boots")
+        self.assertFalse(r.data["scan_ok"], "and the gate still refuses")
+        self.assertIn("project scan", r.content)
+
+    def test_the_engine_side_lint_sees_it_too(self):
+        """Two independent oracles: the in-engine load() also refuses the broken scene."""
+        r = self.cli.lint_scripts()
+        self.assertFalse(r.ok, "the engine's own load() of the scene must fail the pass")
+        self.assertIn("levels.tscn", r.content)
+
+    def test_fixing_the_references_turns_the_gate_green(self):
+        (self.proj / "scripts" / "ghost.gd").write_text(
+            "extends Node2D\nfunc ready_it() -> void:\n\tpass\n", encoding="utf-8")
+        (self.proj / "assets").mkdir(exist_ok=True)
+        import base64
+        (self.proj / "assets" / "missing.png").write_bytes(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))
+        r = self.cli.validate(verbose=False)
+        self.assertTrue(r.ok, r.content)
+
+
+@need_godot
+class TemplateParseTests(unittest.TestCase):
+    """A template that does not parse makes every lane silently fail — so parse them in CI.
+
+    This is not ceremony: while writing these lanes three of the templates shipped with GDScript
+    errors (adjacent string literals, `DirAccess.file_exists` called statically, and
+    `ClassDB.is_parent_class_included`, which does not exist). Each one made its lane report a
+    mysterious "Parse error" instead of the project's real errors.
+    """
+
+    def test_every_shipped_template_parses_with_the_real_engine(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gb-tpl-"))
+        proj = build_fixture(tmp, with_failing_test=False)
+        cli = make_cli(tmp, proj)
+        for name in ("gb_lint.gd", "gb_harness.gd", "gb_scene.gd"):
+            rel = cli._ensure_script(name)
+            v = cli._run([cli.binary(), "--headless", "--path", str(proj), "--check-only",
+                          "--script", rel], 60.0, "check", f"tpl-{name}")
+            self.assertTrue(v.ok, f"{name} does not parse:\n{v.brief()}")
+
+    def test_the_eval_template_parses_after_composition(self):
+        from gamebuilder.tools import godot_project as gproj
+        tmp = Path(tempfile.mkdtemp(prefix="gb-tpl2-"))
+        proj = build_fixture(tmp, with_failing_test=False)
+        cli = make_cli(tmp, proj)
+        (proj / "tools").mkdir(exist_ok=True)
+        tmpl = (ROOT / "gamebuilder" / "templates" / "godot" / "gb_eval.gd").read_text()
+        for snippet in ("return 1 + 1", "for i in 3:\n\tprint(i)",
+                        "func h(n):\n\treturn n\n\nfunc _gb_user():\n\treturn h(1)"):
+            src, _, _ = gproj.build_eval_source(tmpl, snippet)
+            (proj / "tools" / "gb_eval_gen.gd").write_text(src, encoding="utf-8")
+            v = cli._run([cli.binary(), "--headless", "--path", str(proj), "--check-only",
+                          "--script", "tools/gb_eval_gen.gd"], 60.0, "check", "tpl-eval")
+            self.assertTrue(v.ok, f"snippet {snippet!r} produced an unparseable script:\n{v.brief()}")
+
+
+@need_godot
+class InspectTests(unittest.TestCase):
+    """Introspection must not cost an engine boot — that is the whole reason it exists."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-insp-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def test_no_engine_process_is_spawned(self):
+        from gamebuilder.tools import godot_cli as gc
+        real = gc.execute
+        calls = []
+        def spy(spec):
+            calls.append(spec.argv)
+            raise AssertionError("inspect/audit must not spawn the engine")
+        gc.execute = spy
+        try:
+            for r in (self.cli.inspect("project"), self.cli.inspect("scenes"),
+                      self.cli.inspect("scene", "scenes/main.tscn"),
+                      self.cli.inspect("scripts"), self.cli.inspect("input"),
+                      self.cli.inspect("refs", "scripts/score.gd"), self.cli.audit()):
+                self.assertTrue(r.ok, r.content or r.error)
+        finally:
+            gc.execute = real
+        self.assertEqual(calls, [])
+
+    def test_the_node_tree_comes_back_with_classes_and_scripts(self):
+        r = self.cli.inspect("scene", "scenes/main.tscn")
+        self.assertIn("Main", r.content)
+        self.assertIn("«Node2D»", r.content)
+        self.assertIn("HUD/Score", r.content, "children are addressed as the engine addresses them")
+        self.assertIn("res://scripts/main.gd", r.content, "the attached script is shown")
+
+    def test_unknown_scene_names_the_scenes_that_do_exist(self):
+        r = self.cli.inspect("scene", "scenes/nope.tscn")
+        self.assertFalse(r.ok)
+        self.assertIn("main.tscn", r.hint)
+
+    def test_refs_answers_before_a_rename_not_after(self):
+        r = self.cli.inspect("refs", "scripts/score.gd")
+        self.assertIn("main.tscn", r.content)
+        r2 = self.cli.inspect("refs", "scripts/lonely.gd")
+        self.assertIn("nothing in the project references", r2.content)
+
+    def test_an_unplayable_input_map_is_said_out_loud(self):
+        r = self.cli.inspect("input")
+        self.assertIn("no input actions", r.content)
+
+
+@need_godot
+class SceneAuthoringTests(unittest.TestCase):
+    """`.tscn` written by the engine cannot be malformed — the point of the lane."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-auth-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def test_create_add_and_connect_round_trip(self):
+        r = self.cli.scene_op("create", "res://scenes/hud.tscn", type="CanvasLayer", name="Hud")
+        self.assertTrue(r.ok, r.content)
+        r = self.cli.scene_op("add", "res://scenes/hud.tscn", parent=".", name="Score",
+                              type="Label", props="text:0")
+        self.assertTrue(r.ok, r.content)
+        self.assertIn("Hud/Score", r.content)
+        body = (self.proj / "scenes" / "hud.tscn").read_text()
+        self.assertIn('parent="."', body, "written the way the editor writes it")
+        # the child must survive an actual load, not just be present in the text
+        again = self.cli.scene_op("list", "res://scenes/hud.tscn")
+        self.assertEqual([n["path"] for n in again.data["node_list"]], ["Hud", "Hud/Score"])
+
+    def test_a_property_that_does_not_exist_names_the_real_ones(self):
+        self.cli.scene_op("create", "res://scenes/lbl.tscn", type="Label", name="L")
+        r = self.cli.scene_op("set", "res://scenes/lbl.tscn", node="L", props="textt:hello")
+        self.assertFalse(r.ok)
+        self.assertIn("has no property 'textt'", r.content)
+
+    def test_connecting_to_a_missing_handler_is_refused_not_silently_dropped(self):
+        self.cli.scene_op("create", "res://scenes/btn.tscn", type="Control", name="Root")
+        self.cli.scene_op("add", "res://scenes/btn.tscn", parent=".", name="Go", type="Button")
+        r = self.cli.scene_op("connect", "res://scenes/btn.tscn", node="Go", signal="pressed",
+                              to=".", method="not_written_yet")
+        self.assertFalse(r.ok)
+        self.assertIn("not_written_yet", r.content)
+
+    def test_a_signal_the_node_does_not_emit_lists_the_ones_it_does(self):
+        self.cli.scene_op("create", "res://scenes/b2.tscn", type="Control", name="Root")
+        self.cli.scene_op("add", "res://scenes/b2.tscn", parent=".", name="Go", type="Button")
+        r = self.cli.scene_op("connect", "res://scenes/b2.tscn", node="Go", signal="nope",
+                              to=".", method="_not_there")
+        self.assertFalse(r.ok)
+        self.assertIn("pressed", r.content, "the engine's own signal list comes back")
+
+    def test_attaching_a_script_that_cannot_load_is_refused(self):
+        self.cli.scene_op("create", "res://scenes/att.tscn", type="Node2D", name="Root")
+        r = self.cli.scene_op("attach", "res://scenes/att.tscn", node="Root",
+                              script="res://scripts/absent.gd")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "not-found")
+
+    def test_an_unknown_op_is_told_what_the_options_are(self):
+        r = self.cli.scene_op("teleport", "res://scenes/main.tscn")
+        self.assertFalse(r.ok)
+        self.assertIn("create", r.hint)
+
+    def test_authored_scene_passes_the_full_gate(self):
+        self.cli.scene_op("create", "res://scenes/ship.tscn", type="Node2D", name="Ship")
+        self.cli.scene_op("add", "res://scenes/ship.tscn", parent=".", name="Sprite",
+                          type="Sprite2D", props="position:10,20")
+        self.assertTrue(self.cli.validate(force=True).ok, "the written file must be loadable")
+
+
+@need_godot
+class EvalTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-eval-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def test_a_value_comes_back(self):
+        r = self.cli.eval_code("var s = Score.new()\ns.add(3)\nreturn s.double()")
+        self.assertTrue(r.ok, r.content)
+        self.assertEqual(r.data["value"], "6", "3 added, doubled — the engine, not an assumption")
+        self.assertEqual(r.data["type"], "int")
+
+    def test_a_bare_expression_is_enough(self):
+        r = self.cli.eval_code("2 ** 10")
+        self.assertTrue(r.ok, r.content)
+        self.assertEqual(r.data["value"], "1024")
+
+    def test_a_runtime_error_is_a_failure_and_names_the_snippet_line(self):
+        r = self.cli.eval_code("var n = 5\nreturn n.not_a_property")
+        self.assertFalse(r.ok, "null with an error is never presented as success")
+        self.assertIn("snippet line 2", r.content)
+
+    def test_a_snippet_that_returns_nothing_does_not_count_as_a_pass(self):
+        r = self.cli.eval_code("print('side effect only')")
+        self.assertFalse(r.ok)
+        self.assertIn("proves nothing", r.content)
+
+    def test_a_hanging_snippet_is_killed_and_reported(self):
+        r = self.cli.eval_code("var i = 0\nwhile true:\n\ti += 1\nreturn i", timeout_s=4)
+        self.assertFalse(r.ok)
+        self.assertIn("timeout", r.content.lower())
+
+    def test_the_lane_is_not_a_second_shell(self):
+        for bad in ('OS.execute("/bin/echo", ["hi"])', "OS.create_process(['ls'])",
+                    'DirAccess.remove_absolute("res://scripts/score.gd")'):
+            r = self.cli.eval_code(bad)
+            self.assertFalse(r.ok)
+            self.assertEqual(r.kind, "eval-refused", bad)
+
+    def test_the_scene_is_boots_before_the_snippet_runs(self):
+        r = self.cli.eval_code("return root.get_child_count()",
+                               scene="res://scenes/main.tscn", frames=3)
+        self.assertTrue(r.ok, r.content)
+        self.assertGreater(int(r.data["value"]), 0)
+
+
+@need_godot
+class ValidateCacheTests(unittest.TestCase):
+    """A green verdict may be replayed while the bytes are the same; a new engine pass is not free."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-cache-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.cli = make_cli(self.tmp, self.proj)
+        self.assertTrue(self.cli.validate(verbose=False).ok)
+
+    def _count_passes(self, fn):
+        from gamebuilder.tools import godot_cli as gc
+        real, seen = gc.execute, []
+        def spy(spec):
+            seen.append(" ".join(spec.argv))
+            return real(spec)
+        gc.execute = spy
+        try:
+            fn()
+        finally:
+            gc.execute = real
+        return seen
+
+    def test_an_unchanged_project_runs_no_engine(self):
+        argv = self._count_passes(lambda: self.cli.validate(verbose=False))
+        self.assertEqual(argv, [], "nothing changed, so nothing should have run")
+
+    def test_a_replayed_verdict_says_it_is_replayed(self):
+        r = self.cli.validate(verbose=False)
+        self.assertTrue(r.data["cached"])
+        self.assertIn("[cached]", r.content)
+
+    def test_an_edit_forces_a_real_pass(self):
+        (self.proj / "scripts" / "extra.gd").write_text(
+            "extends RefCounted\nfunc two() -> int:\n\treturn 2\n", encoding="utf-8")
+        seen: list = []
+        result: list = []
+        from gamebuilder.tools import godot_cli as gc
+        real = gc.execute
+        def spy(spec):
+            seen.append(" ".join(spec.argv))
+            return real(spec)
+        gc.execute = spy
+        try:
+            result.append(self.cli.validate(verbose=False))
+        finally:
+            gc.execute = real
+        self.assertTrue(seen, "a new script must be re-linted, not replayed")
+        self.assertNotIn("[cached]", result[0].content)
+
+    def test_touching_a_file_without_changing_it_does_not_cost_a_pass(self):
+        f = self.proj / "scripts" / "score.gd"
+        f.write_text(f.read_text(), encoding="utf-8")
+        self.assertTrue(self.cli.validate(verbose=False).data["cached"])
+
+    def test_force_always_runs(self):
+        argv = self._count_passes(lambda: self.cli.validate(verbose=False, force=True))
+        self.assertTrue(argv)
+
+
+@need_godot
+class TestFilterAndProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-tf-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=True)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def test_a_narrowed_run_is_reported_as_narrowed(self):
+        r = self.cli.run_tests(only="test_score_ok")
+        self.assertTrue(r.ok, r.content)
+        self.assertEqual(r.data["tests"]["total"], 2)
+        self.assertTrue(r.data["narrowed"])
+        self.assertIn("not the whole suite", r.content)
+
+    def test_the_full_run_still_sees_the_failing_test(self):
+        r = self.cli.run_tests()
+        self.assertFalse(r.ok)
+        self.assertFalse(r.data["narrowed"])
+        self.assertEqual(r.data["tests"]["total"], 3)
+
+    def test_frame_times_come_back_as_a_distribution_not_an_average(self):
+        r = self.cli.profile(seconds=0.4)
+        self.assertIn("p95", r.data["frame_ms"], "an average alone hides the hitch")
+        for key in ("avg", "p50", "p95", "p99", "max"):
+            self.assertIn(key, r.data["frame_ms"])
+        self.assertIn("not a frame-rate measurement", r.content,
+                      "headless frame times must not be sold as measurements")
+
+    def test_a_wedged_suite_is_stopped_by_its_own_deadline(self):
+        (self.proj / "tests" / "test_wedge.gd").write_text(
+            "extends RefCounted\nfunc test_never_ends() -> void:\n\twhile true:\n"
+            "\t\tpass\n", encoding="utf-8")
+        r = self.cli.run_tests(timeout=30)
+        self.assertFalse(r.ok)
+
+
+@need_godot
+class ProjectSettingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-set-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def test_a_binding_is_read_back_by_the_engine(self):
+        r = self.cli.project_setting("input_bind", action="jump", key_name="space")
+        self.assertTrue(r.ok, r.content)
+        self.assertTrue(r.data["bound"])
+        self.assertIn("InputEventKey", r.data["engine_readback"])
+        self.assertIn("32", r.data["engine_readback"])
+        # and the engine agrees the project now has that action
+        check = self.cli.eval_code('return InputMap.has_action("jump")')
+        self.assertEqual(check.data["value"], "true")
+
+    def test_setting_a_res_path_that_does_not_exist_is_refused(self):
+        r = self.cli.project_setting("set", key="application/run/main_scene",
+                                      value="res://scenes/nowhere.tscn")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "not-found")
+
+    def test_an_autoload_of_a_missing_script_is_refused(self):
+        r = self.cli.project_setting("autoload", autoload="Events",
+                                      path="res://autoload/events.gd")
+        self.assertFalse(r.ok)
+        self.assertIn("does not exist", r.error)
+
+    def test_a_real_autoload_lands_in_the_file_and_the_scan(self):
+        (self.proj / "autoload").mkdir(exist_ok=True)
+        (self.proj / "autoload" / "events.gd").write_text(
+            "extends Node\nsignal scored(n: int)\n", encoding="utf-8")
+        r = self.cli.project_setting("autoload", autoload="Events",
+                                      path="res://autoload/events.gd")
+        self.assertTrue(r.ok, r.content)
+        self.assertIn('Events="*res://autoload/events.gd"',
+                      (self.proj / "project.godot").read_text())
+        self.assertTrue(self.cli.audit().ok, "a working autoload must not trip the audit")
+
+    def test_an_unknown_key_is_told_what_is_accepted(self):
+        r = self.cli.project_setting("input_bind", action="jump", key_name="bananna")
+        self.assertFalse(r.ok)
+        self.assertIn("space", r.hint)
+
+
+
+@need_godot
+class ChipTests(unittest.TestCase):
+    """The live feed is the operator's only view of an unattended run, so a lane that reports a
+    number must put that number on the screen — and must never put a dict there instead."""
+
+    def setUp(self):
+        from gamebuilder.ui.chips import chip
+        self.chip = chip
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-chip-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def test_every_new_lane_has_a_measured_chip(self):
+        cases = [
+            (self.cli.audit(), "godot_cli_audit", "audit"),
+            (self.cli.inspect("scene", "scenes/main.tscn"), "godot_cli_inspect", "inspect scene"),
+            (self.cli.inspect("refs", "scripts/score.gd"), "godot_cli_inspect", "inspect refs"),
+            (self.cli.eval_code("return 6 * 7"), "godot_cli_eval", "eval"),
+            (self.cli.scene_op("create", "res://scenes/c.tscn", type="Node2D", name="C"),
+             "godot_cli_scene", "scene create"),
+            (self.cli.project_setting("input_bind", action="jump", key_name="space"),
+             "godot_cli_project_setting", "setting"),
+        ]
+        for r, name, head in cases:
+            c = self.chip(name, ok=r.ok, kind=r.kind or "", head=r.content, data=r.chip_data())
+            self.assertTrue(c, f"{name} produced no chip at all")
+            self.assertTrue(c.startswith(head), f"{name} chip {c!r} does not name the lane")
+            self.assertNotIn("{", c, f"{name} leaked raw JSON into the feed: {c!r}")
+            self.assertNotIn("\n", c, f"{name} chip is not one line: {c!r}")
+
+    def test_a_failed_lane_shows_the_refusal_kind_not_a_zero(self):
+        r = self.cli.eval_code('OS.execute("/bin/ls", [])')
+        c = self.chip("godot_cli_eval", ok=r.ok, kind=r.kind or "", head=r.content,
+                      data=r.chip_data())
+        self.assertIn("✗", c)
+        self.assertIn("eval-refused", c)
+
+    def test_the_chip_carries_nothing_the_lane_never_measured(self):
+        r = self.cli.audit()
+        d = r.chip_data()
+        self.assertNotIn("project", d, "an absolute path is not a measurement")
+        self.assertIsInstance(d["errors"], int)
+
+    def test_a_cached_verdict_is_visible_on_the_feed(self):
+        self.cli.validate(verbose=False)
+        r = self.cli.validate(verbose=False)
+        self.assertTrue(r.data["cached"])
+        self.assertIn("[cached]", r.content,
+                      "the feed must not present a replayed verdict as a fresh measurement")
+
+
+
+@need_godot
+class GodotCliLaneTests(unittest.TestCase):
+    """`gamebuilder godot …` — the same lane the agent calls, from an operator's keyboard.
+
+    The point of these is the *wiring*: the command must go through the Harness registry (so the
+    guard, the jail and the capability probe apply), the read views must not need an engine pass,
+    and a red audit must exit non-zero so it can be a CI gate and not only a screen.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-cli-"))
+        self.proj = build_fixture(self.tmp, with_failing_test=False)
+
+    def _run(self, *argv: str, timeout: int = 240):
+        import os
+        import subprocess
+        env = dict(os.environ)
+        env.update({"PYTHONPATH": str(ROOT), "NO_COLOR": "1", "COLUMNS": "120",
+                    "GB_CRITICAL_GIB": "1"})   # as in test_ui_lane: the guard is tested elsewhere
+        return subprocess.run([sys.executable, "-m", "gamebuilder", "godot", *argv],
+                              capture_output=True, text=True, timeout=timeout,
+                              env=env, cwd=str(self.proj))
+
+    def test_a_read_view_answers_and_exits_zero(self):
+        r = self._run("tree", "scenes/main.tscn")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Main/HUD/Score", r.stdout)
+        self.assertIn("res://scripts/main.gd", r.stdout)
+
+    def test_an_unplayable_input_map_is_said_out_loud(self):
+        r = self._run("input")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no input actions", r.stdout)
+
+    def test_a_red_audit_exits_nonzero_naming_the_missing_file(self):
+        (self.proj / "scenes" / "levels.tscn").write_text(
+            '[gd_scene load_steps=2 format=3]\n'
+            '[ext_resource type="Script" path="res://scripts/ghost.gd" id="1"]\n'
+            '[node name="Levels" type="Node2D"]\nscript = ExtResource("1")\n', encoding="utf-8")
+        r = self._run("audit")
+        self.assertEqual(r.returncode, 1, "an audit that found a problem must fail a pipeline")
+        self.assertIn("res://scripts/ghost.gd", r.stdout)
+
+    def test_an_unknown_verb_is_exit_2_not_a_traceback(self):
+        r = self._run("teleport")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("usage:", (r.stdout + r.stderr).lower())
+
+    def test_the_command_is_reachable_without_becoming_a_shell_brief(self):
+        # `gamebuilder godot` with no verb must print the project, not open a shell on the word.
+        r = self._run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("main scene", r.stdout.lower())
+
+    def test_json_output_carries_the_lane_own_verdict(self):
+        r = self._run("audit", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        import json
+        doc = json.loads(r.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["errors"], 0)
 
 
 if __name__ == "__main__":

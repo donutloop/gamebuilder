@@ -24,10 +24,18 @@ var _seconds: float = 2.0
 var _res := Vector2i(1280, 720)
 var _exit_code: int = 0
 var _reporter: Node = null
+var _deadline: float = 0.0
+var _finished := false
 
 
 func _init() -> void:
 	_parse_args()
+	# A GDScript runtime error aborts `_init` and a SceneTree script that never reaches quit()
+	# runs forever — holding the GPU seat until the wall-clock kill. The deadline turns that
+	# (minutes of a wedged box) into a named failure in seconds.
+	if _deadline > 0.0:
+		var watchdog := create_timer(_deadline)
+		watchdog.timeout.connect(_on_deadline)
 	match _mode:
 		"profile":
 			await _run_profile()
@@ -35,7 +43,17 @@ func _init() -> void:
 			await _run_screenshot()
 		_:
 			await _run_tests()
+	_finished = true
 	quit(_exit_code)
+
+
+func _on_deadline() -> void:
+	if _finished:
+		return
+	printerr("GB_HARNESS: the %s pass never finished within %.0fs — a test looped forever, " % [_mode, _deadline] +
+			 "awaited something that never arrives, or the engine wedged. No GB_RESULT was " +
+			 "produced, so this is a failure, not a pass.")
+	quit(4)
 
 
 func _parse_args() -> void:
@@ -61,6 +79,8 @@ func _parse_args() -> void:
 			_frames = int(a.trim_prefix("--frames="))
 		elif a.begins_with("--seconds="):
 			_seconds = float(a.trim_prefix("--seconds="))
+		elif a.begins_with("--deadline="):
+			_deadline = float(a.trim_prefix("--deadline="))
 		elif a.begins_with("--resolution="):
 			var parts: PackedStringArray = a.trim_prefix("--resolution=").split("x")
 			if parts.size() == 2:
@@ -197,10 +217,32 @@ func _run_profile() -> void:
 		if res != null:
 			root.add_child(res.instantiate())
 	var samples := 0
+	# Per-frame samples, not just an average: an average frame time hides the hitch, and a
+	# hitch every 20 frames is exactly what a player calls "the game feels bad". The CLI's perf
+	# budgets are asserted against p95/max as well as the mean for that reason.
+	var frames_ms: Array[float] = []
+	var last := Time.get_ticks_usec()
 	var t0 := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - t0 < int(_seconds * 1000.0):
 		await process_frame
+		var now := Time.get_ticks_usec()
+		frames_ms.append((now - last) / 1000.0)
+		last = now
 		samples += 1
+
+	var stats := {}
+	if not frames_ms.is_empty():
+		var sorted_frames := frames_ms.duplicate()
+		sorted_frames.sort()
+		var total := 0.0
+		for f in frames_ms:
+			total += f
+		stats = {"count": frames_ms.size(),
+			"avg": total / frames_ms.size(),
+			"p50": sorted_frames[int(sorted_frames.size() * 0.50)],
+			"p95": sorted_frames[mini(sorted_frames.size() - 1, int(sorted_frames.size() * 0.95))],
+			"p99": sorted_frames[mini(sorted_frames.size() - 1, int(sorted_frames.size() * 0.99))],
+			"max": sorted_frames[sorted_frames.size() - 1]}
 
 	var monitors := {}
 	var wanted := ["TIME_FPS", "TIME_PROCESS", "TIME_PHYSICAL_PROCESS", "OBJECT_COUNT",
@@ -223,13 +265,22 @@ func _run_profile() -> void:
 						monitors["FrameTime"] = 1000.0 / val
 				"RENDER_TOTAL_PRIMITIVES":
 					monitors["DrawCallsPrimitives"] = val
+				"RENDER_TOTAL_DRAW_CALLS_IN_FRAME":
+					monitors["DrawCalls"] = val
 				"OBJECT_COUNT":
 					monitors["ObjectCount"] = val
 				"MEMORY_STATIC":
 					monitors["StaticMemory"] = val
-	print("%s %s" % [RESULT_PREFIX, JSON.stringify({"monitors": monitors,
-		"note": "samples=%d over %.1fs (headless: GPU counters may read 0 without a renderer)"
-			% [samples, _seconds]})])
+	if stats.has("p95"):
+		# The budget names a p95 in milliseconds; headless has no vsync, so these are only
+		# comparable with the `gl=true` (xvfb) run — the CLI says so when they are not.
+		monitors["FrameTimeP95"] = float(stats["p95"])
+		monitors["FrameTimeMax"] = float(stats["max"])
+	var where := " (xvfb/GL run)" if DisplayServer.get_name() != "headless" else ""
+	var note := "samples=%d over %.1fs%s (headless: GPU counters may read 0 without a renderer, " % [samples, _seconds, where]
+	note += "and frame times are uncapped without a display)"
+	print("%s %s" % [RESULT_PREFIX, JSON.stringify({"monitors": monitors, "frame_ms": stats,
+		"note": note})])
 
 
 # -------------------------------------------------------------------- screenshot

@@ -1,0 +1,447 @@
+"""Offline tests for `godot_project` — the structural read that needs no engine.
+
+These run with Godot absent. That is the point: the lane's whole claim is that a missing
+`[ext_resource]` target, a bad `parent=` and an autoload pointing at nothing are knowable from
+the bytes on disk, before an engine pass is spent (and before the GPU seat is taken from
+inference).
+
+Fixtures are real Godot 4.7 serialisation, transcribed from what the engine itself writes — the
+one case that made this module's existence necessary is reproduced verbatim in
+`BrokenSceneTests`: a scene referencing a script and a texture that do not exist, which
+`$GODOT --headless --quit` reports nothing about.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from gamebuilder.tools import godot_project as gp                         # noqa: E402
+
+PROJECT_GODOT = """config_version=5
+
+[application]
+
+config/name="Fixture"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+"""
+
+MAIN_TSCN = """[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/main.gd" id="1_aaa"]
+
+[node name="Main" type="Node2D"]
+script = ExtResource("1_aaa")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="Score" type="Label" parent="HUD"]
+text = "0"
+
+[node name="Button" type="Button" parent="HUD"]
+
+[connection signal="pressed" from="HUD/Button" to="." method="on_pressed"]
+"""
+
+MAIN_GD = """extends Node2D
+class_name Main
+signal scored(points: int)
+
+@onready var label: Label = $HUD/Score
+
+func _ready() -> void:
+\tvar cfg = load("res://assets/config.tres")
+\tprint(cfg)
+
+func on_pressed() -> void:
+\tscored.emit(1)
+"""
+
+
+def workspace() -> Path:
+    return Path(tempfile.mkdtemp(prefix="gb-proj-"))
+
+
+def write(proj: Path, rel: str, text: str) -> Path:
+    p = proj / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def base_project(extra: dict[str, str] | None = None) -> Path:
+    proj = workspace() / "project"
+    write(proj, "project.godot", PROJECT_GODOT)
+    write(proj, "scenes/main.tscn", MAIN_TSCN)
+    write(proj, "scripts/main.gd", MAIN_GD)
+    write(proj, "assets/config.tres", '[gd_resource type="Resource" format=3]\n\n[resource]\n')
+    for rel, text in (extra or {}).items():
+        write(proj, rel, text)
+    return proj
+
+
+class SettingsParseTests(unittest.TestCase):
+    def test_flat_keys_and_quoted_values(self):
+        s = gp.parse_settings(PROJECT_GODOT)
+        self.assertEqual(gp.get_setting(s, "application/config/name"), "Fixture")
+        self.assertEqual(gp.get_setting(s, "application/run/main_scene"), "res://scenes/main.tscn")
+
+    def test_multiline_input_action_survives(self):
+        text = PROJECT_GODOT + '\n[input]\n\njump={\n"deadzone": 0.5,\n"events": [Object(InputEventKey,"resource_local_to_scene":false,"physical_keycode":32)]\n}\n'
+        s = gp.parse_settings(text)
+        self.assertIn("input/jump", s)
+        self.assertIn("physical_keycode", s["input/jump"])
+
+    def test_comments_are_ignored_and_an_unterminated_value_does_not_swallow_the_file(self):
+        text = ("; a comment\n# another\nconfig_version=5\n[application]\n"
+                'config/name="C"\n\n[audio]\n\ndriver/enable_output=false\n')
+        s = gp.parse_settings(text)
+        self.assertEqual(gp.get_setting(s, "application/config/name"), "C")
+        self.assertEqual(s.get("audio/driver/enable_output"), "false")
+        # an unterminated bracket is a truncated hand-edit: it must not raise, and everything
+        # before it must still be readable
+        broken = "[application]\nconfig/name=\"C\"\nweird=[1,2\nmore\n"
+        self.assertEqual(gp.get_setting(gp.parse_settings(broken), "application/config/name"), "C")
+
+
+class SettingsWriteTests(unittest.TestCase):
+    def test_set_preserves_comments_and_other_keys(self):
+        text = '; human note\n[application]\nconfig/name="X"   \n# keep me\n[rendering]\n'
+        out, msg = gp.set_setting_text(text, "display/window/size/viewport_width", "1600")
+        self.assertIn("; human note", out)
+        self.assertIn("# keep me", out)
+        self.assertIn('config/name="X"', out)
+        self.assertIn("window/size/viewport_width=1600", out)
+        self.assertIn("created [display]", msg)
+
+    def test_replace_in_place_and_idempotence(self):
+        out, _ = gp.set_setting_text(PROJECT_GODOT, "application/config/name", '"Other"')
+        self.assertIn('config/name="Other"', out)
+        self.assertNotIn('config/name="Fixture"', out)
+        out2, msg2 = gp.set_setting_text(out, "application/config/name", '"Other"')
+        self.assertIn("already set", msg2)
+        self.assertEqual(out2.count("config/name="), 1, "must not duplicate the key")
+
+    def test_unset(self):
+        out, msg = gp.set_setting_text(PROJECT_GODOT, "application/run/main_scene", "", unset=True)
+        self.assertNotIn("run/main_scene", out)
+        self.assertIn("removed", msg)
+
+    def test_key_without_section_is_refused(self):
+        with self.assertRaises(ValueError):
+            gp.set_setting_text(PROJECT_GODOT, "main_scene", "1")
+
+    def test_input_bind_writes_the_canonical_event_and_keeps_existing(self):
+        first, msg = gp.bind_input_text(PROJECT_GODOT, "jump",
+                                        [gp.input_event_key_text(gp.key_constant("space"))])
+        self.assertIn("Object(InputEventKey", first)
+        self.assertIn('"physical_keycode":32', first)
+        second, msg2 = gp.bind_input_text(first, "jump",
+                                          [gp.input_event_key_text(gp.key_constant("d"))])
+        self.assertIn('"physical_keycode":68', second)
+        self.assertIn('"physical_keycode":32', second)   # the earlier binding survives
+        self.assertEqual(second.count('"physical_keycode"'), 2)
+        third, msg3 = gp.bind_input_text(second, "jump",
+                                         [gp.input_event_key_text(gp.key_constant("space"))])
+        self.assertIn("already had those bindings", msg3)
+        self.assertEqual(third.count('"physical_keycode"'), 2, "no duplicate events")
+
+    def test_key_names_map_to_godot_constants(self):
+        self.assertEqual(gp.key_constant("space"), 32)
+        self.assertEqual(gp.key_constant("A"), 65)
+        self.assertEqual(gp.key_constant("escape"), 4194305)
+        self.assertIsNone(gp.key_constant("not-a-key"))
+
+
+class SceneParseTests(unittest.TestCase):
+    def setUp(self):
+        self.proj = base_project()
+        self.sc = gp.parse_scene(self.proj / "scenes/main.tscn", "scenes/main.tscn",
+                                 "res://scenes/main.tscn")
+
+    def test_node_tree_is_resolved_with_scripts(self):
+        paths = [n.path for n in self.sc.nodes]
+        # Godot addresses children *relative to the root*, and the root's own name is not part of
+        # the path — `get_node("HUD/Score")`, not "Main/HUD/Score". The parser keeps the engine's
+        # semantics so a path copied out of here can be pasted into get_node().
+        self.assertEqual(paths, ["Main", "Main/HUD", "Main/HUD/Score", "Main/HUD/Button"],
+                         "paths are root-inclusive, the way the engine lane prints and addresses them")
+        self.assertEqual(self.sc.nodes[0].script, "res://scripts/main.gd")
+        self.assertEqual(self.sc.nodes[2].type, "Label")
+
+    def test_tree_lines_are_indented_and_named(self):
+        lines = self.sc.tree_lines()
+        self.assertIn("HUD/Score", lines[2])
+        self.assertTrue(lines[2].startswith("  "), "depth is shown by indentation")
+        self.assertTrue(any("signal HUD/Button.pressed -> " in l and "on_pressed" in l
+                            for l in lines))
+
+    def test_connections_are_read(self):
+        self.assertEqual(self.sc.connections[0].signal, "pressed")
+        self.assertEqual(self.sc.connections[0].method, "on_pressed")
+
+
+class ScriptScanTests(unittest.TestCase):
+    def test_scripts_are_summarised(self):
+        scan = gp.scan_project(base_project())
+        info = scan.scripts["res://scripts/main.gd"]
+        self.assertEqual(info.class_name, "Main")
+        self.assertEqual(info.extends, "Node2D")
+        self.assertIn("scored", info.signals)
+        self.assertIn("on_pressed", info.funcs)
+        self.assertIn("res://assets/config.tres", info.refs)
+
+
+class BrokenSceneTests(unittest.TestCase):
+    """The reason this module exists — measured against Godot 4.7.2 arm64.
+
+    `$GODOT --headless --quit` exits 0 and prints nothing for this project, because nothing ever
+    loads `scenes/levels.tscn`. An agent can therefore ship a scene whose script and texture do
+    not exist and watch the verify gate go green.
+    """
+
+    def setUp(self):
+        self.proj = base_project({
+            "scenes/levels.tscn": '[gd_scene load_steps=3 format=3]\n'
+                                  '[ext_resource type="Script" path="res://scripts/ghost.gd" id="1"]\n'
+                                  '[ext_resource type="Texture2D" path="res://assets/missing.png" id="2"]\n'
+                                  '[node name="Levels" type="Node2D"]\n'
+                                  'script = ExtResource("1")\n',
+        })
+        self.scan = gp.scan_project(self.proj)
+        self.codes = {p.code for p in self.scan.problems}
+
+    def test_missing_ext_resources_are_errors_with_lines(self):
+        self.assertFalse(self.scan.ok)
+        hits = [p for p in self.scan.errors() if p.code == "missing-ext-resource"]
+        self.assertEqual(len(hits), 2)
+        self.assertEqual({h.line for h in hits}, {2, 3}, "the reported line is the [ext_resource]")
+        self.assertTrue(all("levels.tscn" in h.file for h in hits))
+        self.assertTrue(all("godot_cli" in h.hint or "reference" in h.hint for h in hits))
+
+    def test_brief_names_the_problem_without_being_asked(self):
+        self.assertIn("ghost.gd", self.scan.brief())
+
+    def test_load_of_a_missing_resource_in_code_is_caught(self):
+        proj = base_project({"scripts/uses.gd": 'extends RefCounted\nfunc f():\n'
+                                                '\treturn load("res://scripts/absent.gd")\n'})
+        codes = {p.file: p.code for p in gp.scan_project(proj).errors()}
+        self.assertEqual(codes.get("scripts/uses.gd"), "missing-loaded-resource")
+
+
+class StructuralProblemTests(unittest.TestCase):
+    def codes(self, rel: str, text: str) -> set[str]:
+        proj = base_project({rel: text})
+        return {p.code for p in gp.scan_project(proj).problems}
+
+    def test_bad_parent_reference(self):
+        self.assertIn("bad-node-parent", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D" parent="Ghost"]\n'))
+
+    def test_duplicate_node_names(self):
+        self.assertIn("duplicate-node", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            '[node name="B" type="Node2D" parent="A"]\n'
+            '[node name="B" type="Node2D" parent="A"]\n'))
+
+    def test_slash_in_node_name(self):
+        self.assertIn("bad-node-name", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            '[node name="UI/Score" type="Label" parent="A"]\n'))
+
+    def test_script_ext_resource_declared_but_missing(self):
+        self.assertIn("unknown-ext-resource-id", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\nscript = ExtResource("nope")\n'))
+
+    def test_script_attached_to_a_non_script_resource(self):
+        self.assertIn("wrong-resource-type", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[ext_resource type="Texture2D" path="res://assets/config.tres" '
+            'id="t"]\n[node name="A" type="Node2D"]\nscript = ExtResource("t")\n'))
+
+    def test_connection_to_a_node_that_is_not_there(self):
+        self.assertIn("bad-connection", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            '[connection signal="ready" from="Ghost" to="." method="f"]\n'))
+
+    def test_malformed_header(self):
+        self.assertIn("malformed-scene", self.codes("scenes/bad.tscn", 'node name="A"\n'))
+
+    def test_load_steps_mismatch_is_a_warning_not_a_block(self):
+        proj = base_project({"scenes/extra.tscn":
+                             '[gd_scene load_steps=9 format=3]\n[node name="A" type="Node2D"]\n'})
+        scan = gp.scan_project(proj)
+        self.assertTrue(scan.ok, "a wrong load_steps must not block a milestone")
+        self.assertIn("load-steps-mismatch", {p.code for p in scan.warnings()})
+
+
+class ProjectLevelProblemTests(unittest.TestCase):
+    def test_main_scene_that_does_not_exist(self):
+        proj = base_project()
+        (proj / "scenes/main.tscn").unlink()
+        codes = {p.code for p in gp.scan_project(proj).errors()}
+        self.assertIn("missing-main-scene", codes)
+
+    def test_autoload_must_be_an_existing_script(self):
+        proj = base_project()
+        write(proj, "autoload/events.gd", "extends Node\n")
+        write(proj, "autoload/quiet.gd", "extends Node\n")
+        text = (proj / "project.godot").read_text() + (
+            "\n[autoload]\n\n"
+            'Events="*res://autoload/events.gd"\n'
+            'Broken="res://autoload/gone.gd"\n'
+            'Quiet="res://autoload/quiet.gd"\n')
+        write(proj, "project.godot", text)
+        scan = gp.scan_project(proj)
+        by_code = {p.code for p in scan.problems}
+        self.assertIn("autoload-missing", by_code, "the non-existent one is an error")
+        self.assertIn("autoload-not-enabled", by_code,
+                      "an autoload without the leading * is declared but never loaded")
+        self.assertNotIn("res://autoload/events.gd", scan.orphans, "an autoload counts as used")
+        self.assertIn("Events", scan.autoloads)
+
+    def test_duplicate_class_names_are_caught(self):
+        proj = base_project({"scripts/other.gd": "extends RefCounted\nclass_name Main\n"})
+        self.assertIn("duplicate-class-name", {p.code for p in gp.scan_project(proj).errors()})
+
+    def test_stale_class_cache_is_reported_as_a_warning(self):
+        proj = base_project()
+        (proj / ".godot").mkdir()
+        write(proj, ".godot/global_script_class_cache.cfg", "list=Array([])\n")
+        scan = gp.scan_project(proj)
+        self.assertIn("stale-import", {p.code for p in scan.warnings()})
+        self.assertTrue(scan.ok, "a stale cache is a warning, not a blocked milestone")
+
+    def test_a_class_the_cache_already_knows_is_not_reported(self):
+        proj = base_project()
+        (proj / ".godot").mkdir()
+        write(proj, ".godot/global_script_class_cache.cfg", 'list=Array([{ "name": "Main" }])\n')
+        self.assertNotIn("stale-import", {p.code for p in gp.scan_project(proj).problems})
+
+    def test_bad_renderer_name(self):
+        proj = base_project()
+        write(proj, "project.godot", (proj / "project.godot").read_text() +
+              '\n[rendering]\n\nrenderer/rendering_method="vulkan_next"\n')
+        self.assertIn("bad-rendering-method", {p.code for p in gp.scan_project(proj).errors()})
+
+    def test_no_project_is_actionable(self):
+        scan = gp.scan_project(workspace())
+        self.assertFalse(scan.ok)
+        self.assertEqual(scan.problems[0].code, "no-project")
+        self.assertIn("godot_cli_new_project", scan.problems[0].hint)
+
+
+class ReachabilityTests(unittest.TestCase):
+    def test_unreferenced_scene_and_orphan_script_are_info_only(self):
+        proj = base_project({"scenes/dead.tscn": '[gd_scene format=3]\n[node name="D" type="Node2D"]\n',
+                             "scripts/unused.gd": "extends RefCounted\nfunc x():\n\treturn 1\n"})
+        scan = gp.scan_project(proj)
+        self.assertTrue(scan.ok, "dead weight is a note, never a blocked commit")
+        self.assertIn("scenes/dead.tscn", scan.unreachable)
+        self.assertIn("scripts/unused.gd", scan.orphans)
+
+    def test_a_script_used_by_a_class_name_is_not_an_orphan(self):
+        proj = base_project({"scripts/spawner.gd": "extends Node2D\nfunc f():\n"
+                                                  "\tvar m = Main.new()\n\treturn m\n"})
+        scan = gp.scan_project(proj)
+        self.assertNotIn("scripts/main.gd", scan.orphans)
+
+    def test_our_own_harness_files_are_not_orphans(self):
+        proj = base_project({"tools/gb_harness.gd": "extends SceneTree\nfunc _init():\n\tquit(0)\n"})
+        self.assertNotIn("tools/gb_harness.gd", gp.scan_project(proj).orphans)
+
+    def test_the_generated_eval_scratch_file_is_invisible(self):
+        proj = base_project({"tools/gb_eval_gen.gd": "extends SceneTree\nfunc _init():\n\tquit(0)\n"})
+        scan = gp.scan_project(proj)
+        self.assertNotIn("res://tools/gb_eval_gen.gd", scan.scripts)
+        self.assertNotIn("tools/gb_eval_gen.gd", scan.orphans)
+
+
+class FingerprintTests(unittest.TestCase):
+    def test_same_bytes_same_id(self):
+        proj = base_project()
+        a = gp.project_fingerprint(proj)
+        write(proj, "scripts/main.gd", MAIN_GD)            # rewrite identical content
+        self.assertEqual(a, gp.project_fingerprint(proj),
+                         "touching a file without changing it must not force an engine pass")
+
+    def test_a_real_edit_changes_it(self):
+        proj = base_project()
+        a = gp.project_fingerprint(proj)
+        write(proj, "scripts/extra.gd", "extends RefCounted\n")
+        self.assertNotEqual(a, gp.project_fingerprint(proj))
+        write(proj, "project.godot", PROJECT_GODOT.replace("Fixture", "Other"))
+        self.assertNotEqual(a, gp.project_fingerprint(proj))
+
+
+class EvalSourceTests(unittest.TestCase):
+    TEMPLATE = (ROOT / "gamebuilder" / "templates" / "godot" / "gb_eval.gd").read_text()
+
+    def build(self, code, **kw):
+        return gp.build_eval_source(self.TEMPLATE, code, **kw)
+
+    def test_statements_are_nested_into_the_user_function(self):
+        src, offset, top = self.build("var s = 1\nreturn s + 1")
+        self.assertFalse(top)
+        self.assertIn("func _gb_user(", src)
+        self.assertIn("\treturn s + 1", src.split("func _gb_user(", 1)[1])
+        self.assertNotIn("__GB_USER_CODE__", src)
+        self.assertGreater(offset, 0)
+
+    def test_a_statement_only_snippet_still_returns_something(self):
+        """The wrapper has to close itself. Godot refuses to compile a function whose block can
+        end without a value, and the error would name `tools/gb_eval_gen.gd` — a generated file
+        the author cannot edit — instead of answering the question that was asked."""
+        src, _, _ = self.build("print('side effect only')")
+        self.assertIn("\treturn null", src.split("func _gb_user(", 1)[1])
+
+    def test_a_bare_expression_becomes_a_return(self):
+        src, _, _ = self.build("InputMap.has_action('jump')")
+        self.assertIn("return InputMap.has_action('jump')", src)
+
+    def test_mixed_indentation_is_normalised_to_tabs(self):
+        src, _, _ = self.build("for i in 3:\n        print(i)")
+        block = src.split("func _gb_user(", 1)[1]
+        self.assertNotIn("    ", block, "Godot 4.7 refuses spaces where the file uses tabs")
+
+    def test_line_offset_points_at_the_snippet_not_the_wrapper(self):
+        src, offset, _ = self.build("var a = 1\nvar b = 2\nreturn a + b")
+        lines = src.split("\n")
+        self.assertEqual(lines[offset].strip(), "var a = 1",
+                         "generated line N + (-offset) must name the author's own line")
+
+    def test_top_level_script_mode_appends_and_keeps_their_gb_user(self):
+        src, offset, top = self.build("func helper(n):\n\treturn n\n\nfunc _gb_user():\n\treturn 7")
+        self.assertTrue(top)
+        self.assertIn("func helper(n):", src)
+        self.assertEqual(src.count("func _gb_user("), 1, "our stub must be dropped in script mode")
+
+    def test_dangerous_snippets_are_refused_before_the_engine_runs(self):
+        for bad in ('OS.execute("/bin/sh", ["-c","ls"])', 'DirAccess.remove_absolute("res://x")',
+                    "OS.create_process(['ls'])"):
+            with self.assertRaises(gp.EvalRefused):
+                self.build(bad)
+
+    def test_extends_and_init_are_refused(self):
+        with self.assertRaises(gp.EvalRefused):
+            self.build("extends Node\nfunc f():\n\tpass")
+        with self.assertRaises(gp.EvalRefused):
+            self.build("func _init():\n\tpass")
+
+    def test_empty_is_refused(self):
+        with self.assertRaises(gp.EvalRefused):
+            self.build("   ")
+
+    def test_scene_and_frames_are_injected(self):
+        src, _, _ = self.build("return 1", scene="res://scenes/main.tscn", frames=12)
+        self.assertIn('const GB_SCENE := "res://scenes/main.tscn"', src)
+        self.assertIn("const GB_FRAMES := 12", src)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
