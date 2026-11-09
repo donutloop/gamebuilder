@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -488,7 +489,7 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         out = r.stdout
         self.assertNotIn("Traceback", out + r.stderr)
         self.assertIn("gamebuilder factory", out)
-        self.assertRegex(out, r"\[\d{2}:\d{2}:\d{2}\] ▸ feature 1")        # when it started
+        self.assertRegex(out, r"\[\d{2}:\d{2}:\d{2}\] ◆ feature 1")   # one glyph per event kind
         self.assertIn("▶ designer", out)                                # who is up
         self.assertIn("▶ qa", out)                                      # who is up
         self.assertIn("0 feature(s) shipped", out)                      # the stub verifies nothing
@@ -501,7 +502,7 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         out = r.stdout
         self.assertNotIn("Traceback", out + r.stderr)
         self.assertIn("gamebuilder autopilot", out)
-        self.assertRegex(out, r"\[\d{2}:\d{2}:\d{2}\] ▸ feature 1")
+        self.assertRegex(out, r"\[\d{2}:\d{2}:\d{2}\] ◆ feature 1")   # one glyph per event kind
         self.assertIn("▶ session", out)              # the single disposable session, by name
         self.assertEqual(r.returncode, 1)
         self.assertTrue(PAYLOADS, "the loop never reached the model")
@@ -915,6 +916,137 @@ class SnapshotCliTests(unittest.TestCase):
         self.assertEqual(doc["checkpoints"][0]["id"], "cp-000001")
         self.assertEqual(doc["checkpoints"][0]["usable"], True)
         self.assertIn("ts", doc["checkpoints"][0], "a snapshot with no timestamp cannot be audited")
+
+
+class SessionsCommandTests(unittest.TestCase):
+    """`gamebuilder sessions` — the receipts of a run, from the operator's own command line.
+
+    The end of a factory run names a directory of discarded role sessions. Reading one meant
+    opening a JSONL file by hand, and the command the header advertised did not exist at all:
+    `gamebuilder sessions` fell through the zero-config whitelist into `gamebuilder shell sessions`
+    and died on a `FileNotFoundError`. The receipts have to be one command away, and an id nobody
+    recorded must exit non-zero rather than print an empty table and call it success.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.state = Path(self._tmp.name) / "state"
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, **LANE_HEADROOM)
+        env.update({"GB_STATE_DIR": str(self.state), "NO_COLOR": "1", "COLUMNS": "140"})
+        env.pop("GB_WORKSPACE", None)                      # the argument must decide the project
+        env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run([sys.executable, "-m", "gamebuilder", *argv,
+                               "--dir", str(self.root)],
+                              capture_output=True, text=True, timeout=180, env=env,
+                              cwd=str(self.root))
+
+    def _write_a_session(self) -> str:
+        """Journal one session with the real writer, so the reader is tested against real bytes."""
+        from gamebuilder.core.session import Session
+        from gamebuilder.llm.models import Message, ToolCall, Usage
+        sid = "20261109-120000-reviewer-abc1"
+        s = Session(self.state / "sessions" / f"{sid}.jsonl", session_id=sid)
+        s.header("review the diff", "qwen3.8-flash-next", "a neon snake", "godot")
+        s.add_message(Message.user("review feature 1"))
+        s.add_message(Message(role="assistant", content="looking",
+                              tool_calls=[ToolCall("t1", "godot_cli_test", {})],
+                              usage=Usage(100, 20)))
+        s.add_milestone("feature 1 verified", "deadbeef", "godot_cli_test: 12 passed")
+        return sid
+
+    def test_the_table_shows_what_each_session_cost(self):
+        sid = self._write_a_session()
+        r = self._run("sessions")
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("msgs", r.stdout)
+        row = [ln for ln in r.stdout.splitlines() if sid[-4:] in ln]
+        self.assertTrue(row, f"the session is not in the table:\n{r.stdout}")
+        # 2 messages, 1 assistant turn carrying a tool call, 1 milestone — billed, not mentioned
+        self.assertIn("1", row[0].split(sid)[-1], row[0])
+        self.assertRegex(row[0], r"\b2\b.*\b1\b", f"messages/tools not counted: {row[0]}")
+
+    def test_a_transcript_is_readable_and_names_the_raw_file(self):
+        sid = self._write_a_session()
+        r = self._run("sessions", "--show", "abc1", "--tail", "20")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("review the diff", r.stdout)
+        self.assertIn("user", r.stdout)
+        self.assertIn("review feature 1", r.stdout)
+        self.assertIn(".jsonl", r.stdout, "the raw path is the next thing the operator wants")
+
+    def test_the_json_is_the_machine_view_of_the_same_facts(self):
+        sid = self._write_a_session()
+        r = self._run("sessions", "--json")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["dir"], str(self.state / "sessions"))
+        self.assertEqual(data["sessions"][0]["session"], sid)
+        self.assertEqual(data["sessions"][0]["tool_calls"], 1)
+
+    def test_an_id_nobody_recorded_exits_one_and_names_the_next_step(self):
+        self._write_a_session()
+        r = self._run("sessions", "--show", "nosuchid")
+        self.assertEqual(r.returncode, 1, f"a typo must not look like an empty-but-fine run:\n"
+                                          f"{r.stdout}{r.stderr}")
+        self.assertIn("no session", r.stderr + r.stdout)
+        self.assertIn("gamebuilder sessions", r.stderr + r.stdout)
+
+
+class BriefDisplayTests(unittest.TestCase):
+    """A status line may not be the thing that crashes the shell.
+
+    `/brief` printed `docs/GDD.md seeded (N bytes)` by calling `.stat()` on a path the jail had
+    not written — the write had gone to a different tree, and the shell died with a bare traceback
+    in front of a human. Whether the file exists is the fact; the byte count was decoration.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.addCleanup(self._tmp.cleanup)
+        from gamebuilder.harness import Harness
+        self.h = Harness.build(workspace=self.root, mcp_enabled=False)
+        self.addCleanup(self.h.shutdown)
+
+    def _no_model(self, repl) -> list[str]:
+        """`/brief` ends by handing the design pass to the model; this test is about the display."""
+        asked: list[str] = []
+        repl._chat = lambda text, *a, **kw: asked.append(text)
+        return asked
+
+    def test_a_brief_that_failed_to_seed_says_so_instead_of_raising(self):
+        from gamebuilder.ui.repl import REPL
+        repl = REPL(self.h)
+        asked = self._no_model(repl)
+        with mock.patch.object(type(self.h.journal), "ensure_gdd", lambda self, b, t="": None):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                try:
+                    repl._handle_brief("a neon snake with coins")
+                except Exception as exc:                          # noqa: BLE001 - that was the bug
+                    self.fail(f"/brief raised on its own display line: {exc!r}")
+        out = buf.getvalue()
+        self.assertIn("brief set", out)
+        self.assertIn("not written", out, f"the failure was hidden: {out}")
+        self.assertIn(str(self.root), out, "the message must name where to look")
+        self.assertTrue(asked, "the design pass is still queued — the operator asked for a run")
+
+    def test_a_seeded_brief_reports_the_file_it_really_wrote(self):
+        from gamebuilder.ui.repl import REPL
+        repl = REPL(self.h)
+        self._no_model(repl)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            repl._handle_brief("a neon snake with coins")
+        out = buf.getvalue()
+        self.assertIn("brief set", out)
+        self.assertIn("bytes", out)
+        self.assertTrue((self.root / "docs" / "GDD.md").is_file())
 
 
 if __name__ == "__main__":

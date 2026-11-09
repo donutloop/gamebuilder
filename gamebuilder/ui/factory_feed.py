@@ -28,13 +28,26 @@ import threading
 import time
 from typing import Any, Callable
 
-from ..util.term import Theme, display_width, human_dur, is_tty, make_theme, term_width, truncate_to
+from ..util.term import Theme, display_width, human_dur, is_tty, make_theme, pad, term_width, truncate_to
 from . import chips
 
 log = logging.getLogger("gamebuilder.ui.factory")
 
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
 HEAVY_PREFIXES = ("godot_cli_", "unity_cli_", "blender_cli_", "shell_run", "vision_")
+
+# --------------------------------------------------------------------------- the grid
+#
+# One vertical axis, shared by every line the lane writes. A terminal is a column machine: if the
+# stamp, the marker and the subject all start at the same column, the operator can scan fifteen
+# lines in a second and answer "who is on, what did the last one cost". If they do not, they read
+# prose. So these are constants, and the emitters below are not allowed to invent their own
+# indentation the way `reporter(f"      team: …")` used to.
+STAMP_W = 11            # "[12:34:56] "
+CHILD = "  "            # a fact *about* the line above: indent two columns past the marker
+ROLE_W = 10             # role names column-align on the open line, the live line and the close
+RAM_WARN_GIB = 10.0     # the watchdog's critical floor: 10-12 GiB free is this host being healthy,
+                        # so the segment appears where memory becomes a problem, not beside it
 
 
 def _mem_available_gib() -> float:
@@ -62,17 +75,43 @@ def _fenced(fn: Callable) -> Callable:
     return guard
 
 
+def outcome_row(out, t: Theme | None = None) -> str:
+    """One feature's outcome as a row: verdict, seq, sha, cost, title.
+
+    One definition, three readers: the live timeline, the run's summary block, and the
+    reporter-only fallback in `Autopilot._line`. When each of them formatted its own version the
+    two views of the same feature stopped lining up, and a table whose columns drift is a list.
+    Numbers right-aligned (they are compared), title truncated at a fixed column, and a missing
+    sha as `—` rather than eight dashes pretending to be a sha.
+    """
+    t = t or Theme(False)
+    mark = f"{t.green}✓{t.reset}" if out.ok else f"{t.red}✗{t.reset}"
+    return (f"{mark} {getattr(out, 'seq', 0):>2}  {t.muted}{(out.sha or '—'):<9}{t.reset}"
+            f"{out.turns:>3}t{out.tool_calls:>4}c{out.wall_s:>6.0f}s  "
+            f"{truncate_to(out.title, 46)}")
+
+
 class FactoryFeed:
     """Renders the team's progress. Injected into `GameFactory`/`Autopilot` as `progress`."""
 
     FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
+    #: one glyph per kind of event, and never two glyphs for two names of the same thing. `▸`
+    #: (feature) and `▶` (role) used to sit two pixels apart while meaning different things; the
+    #: alphabet now reads at a glance: ◆ feature · ▶ role opens · ✓/✗ verdict · ⚙ tool ·
+    #: ! warning · · note · ■ stopped.
+    renders_results = True      # the loop may hand the outcome row to this feed to render
+
+    MARK_FEATURE, MARK_ROLE = "◆", "▶"
+    MARK_TOOL, MARK_WARN, MARK_NOTE, MARK_STOP = "⚙", "!", "·", "■"
+
     def __init__(self, theme: Theme | None = None, stream=None, *,
                  enabled: bool | None = None,
                  clock: Callable[[], float] = time.time,
-                 heartbeat_s: float = 0.5, quiet_s: float = 25.0, slow_tool_s: float = 8.0,
+                 heartbeat_s: float = 1.0, quiet_s: float = 25.0, slow_tool_s: float = 8.0,
                  tool_lines: bool = True, width: int | None = None,
                  machine: bool = False,
+                 ram_warn_gib: float = RAM_WARN_GIB, wait_ttl_s: float = 5.0,
                  mem_probe: Callable[[], float] = _mem_available_gib):
         self.stream = stream if stream is not None else sys.stdout
         self.enabled = is_tty(self.stream) if enabled is None else bool(enabled)
@@ -82,6 +121,7 @@ class FactoryFeed:
         self.quiet_s = float(quiet_s)
         self.slow_tool_s = float(slow_tool_s)
         self.tool_lines = bool(tool_lines)
+        self.ram_warn_gib = float(ram_warn_gib)
         self.width = int(width) if width else 0        # 0 = measure the terminal we are writing to
         self.mem_probe = mem_probe
         # The agent plane (M-UI-2026): one JSON object per event on stdout, no colour, no CR, so
@@ -102,6 +142,12 @@ class FactoryFeed:
         self._t0 = 0.0
         self._tool = ""
         self._tool_t0 = 0.0
+        self._wait = ""                 # why the model has not answered yet (client retry hook)
+        self._wait_at = 0.0             # ...and when we were told: a retry reason expires
+        self.wait_ttl_s = float(wait_ttl_s)
+        self._said = ""                 # last refusal sentence: the outcome row must not echo it
+        self._painted = ""              # last volatile line, so an idle beat writes nothing
+        self._handler: Any = None       # the logging handler that keeps warnings off the live line
         self._stats: dict[str, Any] = {}
         self._chars = 0
         self._tools: dict[str, list] = {}
@@ -140,9 +186,23 @@ class FactoryFeed:
         fid = getattr(feature, "id", "") or "?"
         self._emit_json({"ev": "feature", "seq": seq, "feature": fid, "title": feature.title,
                          "team": list(roles)})
-        self._commit(f"{t.bold}▸ feature {seq}{t.reset} · {t.cyan}{feature.title}{t.reset} "
-                     f"{t.muted}[{fid}]{t.reset}")
-        self._commit(f"            team: {' → '.join(roles)}", stamp=False)
+        self._commit(f"{self.MARK_FEATURE} {t.bold}feature {seq}{t.reset} {t.muted}·{t.reset} "
+                     f"{truncate_to(feature.title, 56)} {t.muted}[{fid}]{t.reset}")
+        self._commit(f"{CHILD}{t.muted}team: {' → '.join(roles)}{t.reset}")
+
+    @_fenced
+    def waiting(self, reason: str) -> None:
+        """The client is retrying the endpoint: put the *reason* on the live line.
+
+        A role session sitting silent for 20 seconds has two very different explanations — the
+        model is thinking, or the server is refusing and the client is backing off. Only one of
+        them was on screen before; the other existed as a `log.warning` nobody read until the run
+        had already wasted four minutes.
+        """
+        with self._lock:
+            self._wait = " ".join((reason or "").split())[:64]
+            self._wait_at = self.clock()
+        self._paint()
 
     @_fenced
     def role_start(self, role: str, title: str = "", *, turns: int = 0, limit_s: float = 0.0,
@@ -156,14 +216,18 @@ class FactoryFeed:
             self._stats = stats if isinstance(stats, dict) else {}
             self._t0, self._tool, self._tool_t0, self._chars = now, "", 0.0, 0
             self._tools, self._last_beat = {}, now
-        budget = f" ≤{turns} turns" if turns else ""
-        if limit_s:
-            budget += f" / {human_dur(limit_s)}"
         t = self.t
+        # the budget is metadata about the role, so it recedes and gets a separator: without one
+        # a truncated task ran straight into "≤8 turns" and read as part of the task
+        budget = f" {t.muted}·{t.reset} ≤{turns} turns" if turns else ""
+        if limit_s:
+            budget += f" {t.muted}·{t.reset} {human_dur(limit_s)}"
         self._emit_json({"ev": "role_start", "role": role, "title": title, "turns": int(turns),
                         "budget_s": round(float(limit_s), 1)})
-        self._commit(f"{t.blue}▶{t.reset} {t.bold}{role}{t.reset} {t.muted}— "
-                     f"{truncate_to(title, 60)}{t.reset}{budget}")
+        # the role column is fixed on all three of its lines (open / live / close), so following one
+        # role through a feature is a vertical scan, not a search
+        self._commit(f"{self.MARK_ROLE} {t.bold}{pad(role, ROLE_W)}{t.reset}"
+                     f"{t.muted}{truncate_to(title, 46)}{t.reset}{budget}")
         self._start_beat()
 
     @_fenced
@@ -176,14 +240,17 @@ class FactoryFeed:
         self._end_beat()
         t = self.t
         mark = f"{t.green}✓{t.reset}" if ok else f"{t.red}✗{t.reset}"
-        bits = [f"{mark} {t.bold}{role}{t.reset}", f"{turns}t {tool_calls}c {human_dur(elapsed)}"]
+        # the numbers first, in the columns they always occupy; the prose last, where a long
+        # sentence cannot push the measurement off the screen
+        bits = [f"{mark} {pad(f'{t.bold}{role}{t.reset}', ROLE_W)}",
+                f"{t.muted}{turns}t {tool_calls}c {human_dur(elapsed)}{t.reset}"]
         if tally:
-            bits.append(tally)
+            bits.append(f"{t.muted}{tally}{t.reset}")
         if verify:
-            bits.append(f"{t.muted}{truncate_to(' '.join(verify.split()), 70)}{t.reset}")
+            bits.append(f"{t.muted}· {truncate_to(' '.join(verify.split()), 60)}{t.reset}")
         if note:
-            bits.append(f"{t.yellow}{truncate_to(' '.join(note.split()), 90)}{t.reset}")
-        self._commit(" · ".join(bits))
+            bits.append(f"{t.yellow}· {truncate_to(' '.join(note.split()), 80)}{t.reset}")
+        self._commit(" ".join(bits))
         self._emit_json({"ev": "role_end", "role": role, "ok": bool(ok), "turns": int(turns),
                         "tool_calls": int(tool_calls), "wall_s": round(float(elapsed), 2),
                         "verify": verify[:200], "note": note[:200]})
@@ -192,7 +259,9 @@ class FactoryFeed:
 
     @_fenced
     def role_skipped(self, role: str, reason: str) -> None:
-        self._commit(f"{self.t.muted}· {role}: {reason}{self.t.reset}")
+        t = self.t
+        self._commit(f"{t.muted}{self.MARK_NOTE} {pad(role, ROLE_W)}"
+                     f"{truncate_to(reason, 90)}{t.reset}")
 
     @_fenced
     def event(self, ev) -> None:
@@ -207,11 +276,18 @@ class FactoryFeed:
             if self.tool_lines and not self.enabled and ev.tool_name.startswith(HEAVY_PREFIXES):
                 # An engine pass is minutes long: on a pipe it says so the moment it starts, rather
                 # than waiting for the heartbeat to notice. Cheap tools stay silent.
-                self._commit(f"  {self.t.blue}⚙ starting {ev.tool_name}…{self.t.reset}")
+                self._commit(f"{CHILD}{self.MARK_TOOL} {self.t.blue}starting "
+                             f"{ev.tool_name}…{self.t.reset}")
         elif kind == "tool_end":
             dur = float(getattr(ev, "dur", 0.0) or 0.0)
             ok = bool(getattr(ev, "ok", True))
             head = " ".join((getattr(ev, "text", "") or "").split())[:110]
+            # `godot_cli_test: 12 passed` under a line that already says `⚙ godot_cli_test` is the
+            # same word twice on one line; keep the part that is not already on screen
+            if head.lower().startswith(ev.tool_name.lower().replace("_cli_", ":").split(":")[0][:6]):
+                _, _, tail = head.partition(":")
+                if tail.strip():
+                    head = tail.strip()
             self._emit_json({"ev": "tool", "role": self._role, "tool": ev.tool_name, "ok": ok,
                             "kind": getattr(ev, "reason", "") or "", "dur_s": round(dur, 3),
                             "head": head,
@@ -229,16 +305,21 @@ class FactoryFeed:
                 t = self.t
                 mark = f"{t.green}✓{t.reset}" if ok else f"{t.red}✗{t.reset}"
                 why = "" if ok else f" {t.red}[{getattr(ev, 'reason', '') or 'failed'}]{t.reset}"
-                self._commit(f"  {mark} {t.muted}⚙ {ev.tool_name} {dur:.1f}s{t.reset}{why} "
-                             f"{t.muted}{head}{t.reset}")
+                # the duration is right-aligned in a fixed column: six tool lines then read as a
+                # bill, and the eye goes straight to the expensive one
+                self._commit(f"{CHILD}{mark} {t.muted}{self.MARK_TOOL} "
+                             f"{ev.tool_name:<28}{dur:>6.1f}s{t.reset}{why} "
+                             f"{t.muted}{truncate_to(head, 70)}{t.reset}")
             self._paint()
         elif kind in ("delta", "reasoning"):
             with self._lock:
                 self._chars += len(ev.text or "")
         elif kind == "halt":
-            self._commit(f"  {self.t.red}⛔ halted: {ev.text}{self.t.reset}")
+            self._commit(f"{CHILD}{self.t.red}{self.MARK_STOP} halted: "
+                         f"{truncate_to(ev.text, 96)}{self.t.reset}")
         elif kind == "note":
-            self._commit(f"  {self.t.yellow}· {ev.text}{self.t.reset}")
+            self._commit(f"{CHILD}{self.t.yellow}{self.MARK_NOTE} "
+                         f"{truncate_to(ev.text, 100)}{self.t.reset}")
 
     @_fenced
     def quality(self, score) -> None:
@@ -248,27 +329,135 @@ class FactoryFeed:
                         "breaches": list(getattr(score, "breaches", []) or []),
                         "notes": list(getattr(score, "notes", []) or []),
                         "ok": bool(getattr(score, "ok", True))})
-        self._commit(f"  {score.line()}")
+        t = self.t
+        breaches = list(getattr(score, "breaches", []) or [])
+        ok = bool(getattr(score, "ok", True))
+        mark = f"{t.green}✓{t.reset}" if ok else f"{t.red}✗{t.reset}"
+        self._commit(f"{CHILD}{mark} {t.muted}quality {str(getattr(score, 'bar', '')):<6} "
+                     f"{getattr(score, 'score', 0)}/{getattr(score, 'possible', 0)}{t.reset}"
+                     + (f" {t.yellow}{len(breaches)} gate(s) unmet{t.reset}"
+                        f" {t.muted}{'; '.join(str(b)[:38] for b in breaches[:3])}{t.reset}"
+                        if breaches else ""))
+        if getattr(score, "notes", None) and not ok:
+            # the score is the verdict, the breaches are the reason: the reason gets its own line
+            # rather than being squeezed into the tally where it becomes unreadable
+            self._commit(f"{CHILD}{t.muted}  fix: "
+                         f"{truncate_to('; '.join(str(n) for n in list(score.notes)[:3]), 100)}"
+                         f"{t.reset}")
+
+    @_fenced
+    def result(self, out) -> None:
+        """One feature's outcome as a row of a table, with the reason beneath it.
+
+        Used to be one long ragged line: `[  1] FAIL <title> -------- 0t 0c 0s <error> (flags)`,
+        where the sha placeholder was eight dashes, the columns drifted with every title length,
+        and a long error pushed the whole row past the terminal. Numbers belong in columns; a
+        sentence does not.
+        """
+        t = self.t
+        self._emit_json({"ev": "result", "seq": out.seq, "ok": bool(out.ok),
+                        "status": out.status, "sha": out.sha, "title": out.title,
+                        "error": out.error, "wall_s": round(float(out.wall_s), 1)})
+        self._commit(outcome_row(out, t))
+        # "done" is not a reason. The detail line explains a feature that did not ship; on a
+        # released one only the flags (skipped roles, unmet AAA gates) are worth the row.
+        why = " ".join(((out.error if not out.ok else "") or
+                        (out.status if not out.ok else "")).split())
+        # `refused()` has usually already said this sentence out loud one line above; printing it
+        # twice in the same second is not emphasis, it is the second line that makes the operator
+        # wonder whether the two copies mean different things.
+        if why and self._said and (why.lower() in self._said or self._said in why.lower()):
+            why = ""
+        if why or out.flags:
+            detail = (why + ("  " if why else "") + ("; ".join(out.flags) if out.flags else ""))
+            self._commit(f"{CHILD}  {t.muted}↳ {truncate_to(detail, 104)}{t.reset}")
+        if out.pushed:
+            self._commit(f"{CHILD}  {t.muted}↳ pushed {out.pushed}{t.reset}")
 
     @_fenced
     def released(self, sha: str, pushed: str = "") -> None:
         t = self.t
         self._emit_json({"ev": "released", "sha": sha, "pushed": pushed})
-        self._commit(f"  {t.green}✓ released{t.reset} {t.muted}{(sha or '')[:9]}{t.reset}"
-                     + (f" → {pushed}" if pushed else ""))
+        self._commit(f"{t.green}✓{t.reset} {t.bold}released{t.reset} "
+                     f"{t.muted}{(sha or '')[:9]}{t.reset}" + (f" → {pushed}" if pushed else ""))
 
     @_fenced
     def refused(self, status: str, error: str) -> None:
         t = self.t
         self._emit_json({"ev": "refused", "status": status or "unverified",
                         "error": " ".join((error or "").split())[:300]})
-        self._commit(f"  {t.red}✗ {status or 'unverified'}{t.reset} "
-                     f"{t.muted}{truncate_to(' '.join((error or '').split()), 110)}{t.reset}")
+        self._said = " ".join((error or "").split()).lower()
+        self._commit(f"{t.red}✗{t.reset} {t.bold}{status or 'unverified'}{t.reset} "
+                     f"{t.muted}{truncate_to(' '.join((error or '').split()), 96)}{t.reset}")
 
     @_fenced
     def stopped(self, reason: str) -> None:
         self._emit_json({"ev": "stopped", "reason": reason})
-        self._commit(f"{self.t.yellow}■ {reason}{self.t.reset}")
+        self._commit(f"{self.t.yellow}{self.MARK_STOP} {reason}{self.t.reset}")
+
+    @_fenced
+    def warning(self, text: str) -> None:
+        """A host/client warning, on the grid and fenced by the live line.
+
+        These used to escape to `logging`'s last-resort handler, which wrote straight to stderr
+        between repaints — so a retry notice arrived glued to the end of the volatile line, in no
+        column, with no clock, and the two writes fought each other on screen. One writer per
+        line is not a style rule, it is the reason the line is readable.
+        """
+        self._commit(f"{self.MARK_WARN} {self.t.yellow}{truncate_to(text, 100)}{self.t.reset}")
+
+    # ------------------------------------------------- the other writers on this terminal
+    def attach(self, name: str = "gamebuilder", level: int = logging.WARNING) -> None:
+        """Own the screen for the duration of the run: warnings and retry reasons come here.
+
+        Two writers, one line, is the whole bug class this fixes. `log.warning` fell through to
+        logging's last-resort handler and landed between repaints — so a retry notice appeared
+        glued to the tail of the volatile line, in no column and with no clock — and the reason
+        the model had not answered existed only in a line nobody read.
+        """
+        if self._handler is None:
+            self._attach_logging(name, level)
+        from ..llm.client import attach_wait_hook
+        attach_wait_hook(self.waiting)
+
+    def detach(self) -> None:
+        self._detach_logging()
+        try:
+            from ..llm.client import detach_wait_hook
+            detach_wait_hook(self.waiting)
+        except Exception:                                       # noqa: BLE001 - nothing to unwind onto
+            pass
+
+    def _attach_logging(self, name: str = "gamebuilder", level: int = logging.WARNING) -> None:
+        if self._handler is not None:
+            return
+        feed = self
+
+        class _FeedHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:            # noqa: ANN001
+                try:
+                    if record.name.startswith("gamebuilder.ui"):          # never echo ourselves
+                        return
+                    feed.warning(self.format(record))
+                except Exception:                                       # noqa: BLE001
+                    pass
+
+        h = _FeedHandler(level=level)
+        h.setFormatter(logging.Formatter("%(message)s"))
+        lg = logging.getLogger(name)
+        lg.addHandler(h)
+        lg.setLevel(min(lg.level or level, level) if lg.level in (0, logging.NOTSET) else lg.level)
+        self._handler, self._handler_logger = h, lg
+
+    def _detach_logging(self) -> None:
+        try:
+            if self._handler is not None:
+                self._handler_logger.removeHandler(self._handler)
+                self._handler.close()
+        except Exception:                                           # noqa: BLE001
+            log.debug("log handler detach failed", exc_info=True)
+        finally:
+            self._handler = None
 
     def _emit_json(self, record: dict[str, Any]) -> None:
         """The machine-readable twin of a feed line — one JSON object per line, nothing else.
@@ -305,6 +494,7 @@ class FactoryFeed:
         with self._lock:
             if self._live:
                 self._live = False
+                self._painted = ""
                 if self.enabled and not self._broken:
                     self.stream.write("\r\x1b[2K")
                     self.stream.flush()
@@ -373,6 +563,12 @@ class FactoryFeed:
         text = self._live_text_locked(stamp=True, frame=True, width=self._fit_width())
         if not text:
             return
+        if text == self._painted:
+            # the spinner's phase alone is not news: rewriting identical bytes twice a second is
+            # flicker, and a repaint the operator cannot distinguish from the last one is a write
+            # that buys nothing
+            return
+        self._painted = text
         # trailing reset: truncation can drop the closing escape, and a leaked colour outlives
         # this line — the next committed line would inherit it.
         self.stream.write("\r\x1b[2K" + text + self.t.reset)
@@ -384,31 +580,46 @@ class FactoryFeed:
         A line that truncates mid-way is worse than no line at all: the operator reads half a
         sentence, and the one fact that mattered — which tool has the box — is the bit that fell
         off the end. So expendable segments are dropped whole, and only then is anything cut.
+
+        Order is by *news value*: what is happening, then what it has cost. RAM is last and
+        conditional — a healthy number shown every second is wallpaper, and the operator stops
+        reading the whole line because of one segment that never changes.
         """
         t, now = self.t, self.clock()
-        segs: list[tuple[int, str]] = [(0, f"{t.bold}{self._role}{t.reset}")]
+        segs: list[tuple[int, str]] = []
         if self._title:
-            segs.append((60, f"{t.muted}{truncate_to(self._title, 44)}{t.reset}"))
+            # droppable, and therefore last in reading priority but first in the line: on a wide
+            # terminal the task explains the tool, in a narrow one the tool survives and this goes
+            segs.append((60, f"{t.muted}{truncate_to(self._title, 40)}{t.reset}"))
         if self._tool:
             span = f" {now - self._tool_t0:.0f}s" if self._tool_t0 else ""
-            segs.append((0, f"{t.blue}⚙ {self._tool}{t.reset}{t.muted}{span}{t.reset}"))
+            segs.append((0, f"{t.blue}{self.MARK_TOOL} {self._tool}{t.reset}"
+                            f"{t.muted}{span}{t.reset}"))
+        elif self._wait and (now - self._wait_at) <= self.wait_ttl_s:
+            # `retry 4/4 in 7s` painted for the next two minutes is a fact about thirty seconds ago
+            # pretending to be the present: it answers "is it hung?" confidently, and wrongly. Once
+            # the back-off is spent the request is simply in flight again, and the line says that.
+            segs.append((0, f"{t.yellow}↻ {self._wait}{t.reset}"))
         elif self._chars:
-            segs.append((0, f"{t.grey}writing {self._chars} chars{t.reset}"))
+            segs.append((0, f"{t.grey}writing {self._chars:,} chars{t.reset}"))
         else:
             segs.append((0, f"{t.muted}waiting on the model…{t.reset}"))
         stats = self._stats or {}
         turns = int(stats.get("turns", 0) or 0)
         if turns or self._turn_cap:
-            segs.append((30, f"turn {turns}/{self._turn_cap or '?'}"))
+            segs.append((30, f"{t.muted}turn {turns}/{self._turn_cap or '?'}{t.reset}"))
         tok = int(stats.get("prompt_tokens", 0) or 0) + int(stats.get("completion_tokens", 0) or 0)
         if tok:
-            segs.append((40, f"{tok:,} tok"))
+            segs.append((40, f"{t.muted}{tok:,} tok{t.reset}"))
         elapsed = now - self._t0
-        segs.append((0, f"{human_dur(elapsed)}/{human_dur(self._limit_s)}" if self._limit_s
-                     else human_dur(elapsed)))
+        segs.append((0, f"{t.muted}{human_dur(elapsed)}"
+                        f"{('/' + human_dur(self._limit_s)) if self._limit_s else ''}{t.reset}"))
         ram = self.mem_probe()
-        if ram >= 0:
-            segs.append((50, f"RAM {ram:.1f}Gi"))
+        if 0 <= ram < self.ram_warn_gib:
+            # the AGENTS.md host floor is 10-12 GiB: above it the number is the absence of a
+            # problem, and the absence of a problem does not get to occupy the line
+            colour = t.red if ram < max(self.ram_warn_gib - 4.0, 0.0) else t.yellow
+            segs.append((50, f"{colour}ram {ram:.1f}Gi{t.reset}"))
         return segs
 
     def _live_text_locked(self, stamp: bool = False, frame: bool = False,
@@ -416,20 +627,21 @@ class FactoryFeed:
         if not self._role:
             return ""
         t = self.t
-        pre = ""
+        # the volatile line opens in the same stamp column as every committed line, so the screen
+        # is one grid — the repaint must not sit two columns left of the timeline above it
+        pre = f"{t.muted}[{self._stamp(self.clock())}]{t.reset} " if stamp else ""
         if frame:
             pre += f"{t.cyan}{self.FRAMES[self._frame]}{t.reset} "
-        if stamp:
-            pre += f"{t.muted}[{self._stamp(self.clock())}]{t.reset} "
+        pre += f"{t.bold}{pad(self._role, ROLE_W)}{t.reset} "
         keep = self._segments_locked()
-        line = pre + " · ".join(x for _, x in keep)
+        line = pre + "  ".join(x for _, x in keep)
         if width:
             while display_width(line) > width:
                 droppable = [(p, i) for i, (p, _) in enumerate(keep) if p]
                 if not droppable:
                     break
                 keep.pop(max(droppable)[1])
-                line = pre + " · ".join(x for _, x in keep)
+                line = pre + "  ".join(x for _, x in keep)
             if display_width(line) > width:
                 line = truncate_to(line, width)
         return line

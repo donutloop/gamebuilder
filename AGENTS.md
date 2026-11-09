@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (616 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (637 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -88,6 +88,21 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 6. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
    (`godot_log.py` filters by project path). Fingerprint stability is what the circuit breaker
    depends on.
+7. **One project, one answer.** `load_config(workspace=…)` resolves the workspace *before* the
+   config files are merged, and an explicit argument beats `GB_WORKSPACE`/`GB_PROJECT` (naming the
+   override rather than swallowing it). The jail, the journal, the docs, the evidence ledger and the
+   checkpoint file are all rooted at that one answer: env applied last used to leave the jail around
+   the directory the caller named while `cfg.paths.workspace` stayed on the env var's project — reads
+   and writes on two different games, discovered only by a `FileNotFoundError` in a display line.
+   `tests.test_core.WorkspacePrecedenceTests` asserts argument-over-env, jail/journal agreement and
+   the named override.
+8. **A read-only command may not manufacture the thing it reports on.** `gamebuilder status` seeded
+   an "(untitled) / (brief pending)" `docs/GDD.md` into any project it was pointed at (every
+   `Harness.build` prepares an `Agent`) and then printed `GDD ok` about the file it had just
+   invented. `Agent.prepare` seeds only when a real brief exists; diagnostics report `GDD missing`
+   when nothing wrote it. Same principle as the evidence gate: a display line states facts, and it
+   may not raise on its own account either — `/brief` used to take the shell down over a `stat()` of
+   a path that was never written.
 
 ## The unattended loop (`autopilot` / `factory`) — invariants not to break
 
@@ -129,6 +144,16 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    a wedged run may not look the same. The feed is a sink: it never raises into the loop, it starts
    no thread past its role, and off a TTY it emits no escapes at all
    (`tests/test_factory_feed.py`, `tests/test_ui_lane.UnattendedLaneEndToEndTests`).
+   Four more contracts came from watching the real thing rather than the fakes, and each is asserted:
+   **one writer per line** (a `logging.warning` that lands midway through the volatile line is
+   unreadable — the feed clears, commits, repaints); **one voice per fact** (the client logs the
+   retry at WARNING only when no UI is listening, otherwise the same sentence appears twice in two
+   wordings); **a retry reason expires** (`↻ retry 4/4 in 7s` painted for two minutes is a fact
+   about thirty seconds ago answering "is it hung?" confidently and wrongly); **free RAM is news or
+   it is wallpaper** (it appears near the watchdog floor, not always). The timeline row and the
+   summary row come from one renderer (`outcome_row`), and the costs they print are the **team's**,
+   billed in `_feature_pipeline`/`_run_role` rather than on the success path — a feature that burned
+   four role sessions and then failed must not report `0t 0c 0s`.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

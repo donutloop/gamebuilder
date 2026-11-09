@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from gamebuilder.config import load_config
 from gamebuilder.config import SafetyConfig
@@ -563,6 +565,96 @@ class JournalTests(unittest.TestCase):
         recent = self.j.recent_assets(5)
         self.assertEqual(len(recent), 2)
         self.assertEqual(recent[-1]["stats"], "90 tris")
+
+
+class WorkspacePrecedenceTests(unittest.TestCase):
+    """Which project are we working on — one answer, and an argument beats the environment.
+
+    `GB_WORKSPACE` used to be applied *after* an explicit `workspace=` argument, so
+    `Harness.build(workspace=…)` built the jail around the directory it was handed while
+    `cfg.paths.workspace` — and with it the journal, the docs, the evidence ledger and the
+    checkpoint file — stayed on the env var's project. Reads and writes then happened in two
+    different trees, and the only trace was a `FileNotFoundError` from a display line printing a
+    byte count. The jail and the journal must be rooted at the same project, always.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.env_ws = make_fixture(self.tmp / "env")
+        self.arg_ws = make_fixture(self.tmp / "arg")
+
+    def test_an_explicit_workspace_beats_the_environment(self):
+        with mock.patch.dict(os.environ, {"GB_WORKSPACE": str(self.env_ws)}):
+            cfg = load_config(workspace=self.arg_ws)
+        self.assertEqual(cfg.paths.workspace, self.arg_ws.resolve())
+
+    def test_the_environment_still_answers_when_nobody_asked(self):
+        with mock.patch.dict(os.environ, {"GB_WORKSPACE": str(self.env_ws)}):
+            cfg = load_config()
+        self.assertEqual(cfg.paths.workspace, self.env_ws.resolve())
+
+    def test_the_jail_and_the_journal_agree_on_the_project(self):
+        from gamebuilder.harness import Harness
+        with mock.patch.dict(os.environ, {"GB_WORKSPACE": str(self.env_ws)}):
+            h = Harness.build(workspace=self.arg_ws, mcp_enabled=False)
+            try:
+                self.assertEqual(h.jail.root, h.cfg.paths.workspace)
+                self.assertEqual(h.journal.gdd.parent.parent, h.cfg.paths.workspace)
+            finally:
+                h.shutdown()
+
+    def test_the_ignored_environment_is_named_not_swallowed(self):
+        """An operator who exports one project and passes another is entitled to know which won."""
+        with mock.patch.dict(os.environ, {"GB_WORKSPACE": str(self.env_ws)}):
+            with self.assertLogs("gamebuilder.config", "WARNING") as logs:
+                load_config(workspace=self.arg_ws)
+        self.assertTrue(any("ignored" in r.getMessage() for r in logs.records), logs.records)
+
+    def test_the_project_config_is_read_from_the_project_asked_for(self):
+        """The project-local config is found under the resolved workspace, not the env one."""
+        (self.arg_ws / ".gamebuilder").mkdir(parents=True, exist_ok=True)
+        (self.arg_ws / ".gamebuilder" / "config.json").write_text(
+            json.dumps({"quality": {"bar": "aaa"}}))
+        with mock.patch.dict(os.environ, {"GB_WORKSPACE": str(self.env_ws)}):
+            cfg = load_config(workspace=self.arg_ws)
+        self.assertEqual(cfg.quality.bar, "aaa")
+
+
+class GddSeedingTests(unittest.TestCase):
+    """A diagnostic may not manufacture the thing it is asked to report on.
+
+    `Harness.build()` prepares an Agent for every command, and `prepare()` seeded a GDD
+    unconditionally — so `gamebuilder status` on a fresh directory wrote an
+    "(untitled) / (brief pending)" design doc into it and then printed `GDD ok` about the file it
+    had just invented. Seeding belongs to a brief; a byte count on screen belongs to a real file.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_no_brief_leaves_the_project_exactly_as_it_was(self):
+        ws = make_fixture(self.tmp / "quiet")
+        h = Harness.build(workspace=ws, mcp_enabled=False)
+        try:
+            self.assertFalse((ws / "docs" / "GDD.md").exists())
+            self.assertFalse(h.status_snapshot()["gdd"],
+                             "status reported a document the diagnostic had just written")
+        finally:
+            h.shutdown()
+
+    def test_a_real_brief_still_seeds_the_design_doc(self):
+        ws = make_fixture(self.tmp / "loud")
+        h = Harness.build(workspace=ws, brief="a neon snake that eats coins", mcp_enabled=False)
+        try:
+            gdd = ws / "docs" / "GDD.md"
+            self.assertTrue(gdd.is_file())
+            self.assertIn("neon snake", gdd.read_text())
+        finally:
+            h.shutdown()
 
 
 if __name__ == "__main__":

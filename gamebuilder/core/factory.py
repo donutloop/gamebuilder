@@ -201,6 +201,7 @@ class GameFactory:
                  host_probe: Callable[[], tuple[float, float]] | None = None,
                  reporter: Callable[[str], None] | None = None,
                  sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic,
                  workspace: Path | None = None,
                  roles: dict[str, Role] | None = None,
                  review_rounds: int = 1,
@@ -218,6 +219,7 @@ class GameFactory:
         # drives, so a feature line and the role lines underneath it come from one renderer.
         self.progress = progress or TeamProgress(self.reporter)
         self.sleep = sleep
+        self.clock = clock
         self.workspace = Path(workspace or cfg.paths.workspace)
         self.roles = roles or ROLES
         self.review_rounds = max(0, int(review_rounds))
@@ -302,6 +304,7 @@ class GameFactory:
         a machine-captured fact: QA's engine pass exited non-zero. An unverified feature is left
         exactly where it is, because "we could not prove it" is not the same fact as "it is broken".
         """
+        t0 = self.clock()
         try:
             taken = self._checkpoint(f"before {feature.id}: {feature.title}")
             out = self._run_feature_rounds(ap, feature, seed)
@@ -309,6 +312,11 @@ class GameFactory:
             self._maybe_rollback(out, feature)
             return out
         finally:
+            # The row the operator reads says what this feature cost. Billing it only on the
+            # success path meant a feature that burned four role sessions and then failed to
+            # prove itself reported `0t 0c 0s` — a zero that was not true, on the screen whose
+            # entire job is to be true.
+            out.wall_s = round(self.clock() - t0, 1)
             # One lane for the whole feature — checkpoint, commit, rollback — closed exactly here.
             # The release block closes it too; this is the net for the paths that never get there
             # (a declined feature, a refusal), which is where a leaked watchdog thread used to live.
@@ -493,8 +501,8 @@ class GameFactory:
         out.status, out.sha, out.verify_tool = "done", sha, qa.verify_tool
         out.pushed = pushed
         out.commits = 1
-        out.turns = sum(r.turns for r in qa_runs)
-        out.tool_calls = sum(r.tool_calls for r in qa_runs)
+        # turns/tool_calls are accumulated per role as they finish (see _run_role): QA alone is not
+        # what the feature cost.
         out.session = next((r.session for r in reversed(qa_runs) if r.session), "")
         self.progress.released(sha, pushed)
         self.roadmap.mark_done(feature.id, sha, qa.verdict, qa.verify_tool)
@@ -557,6 +565,11 @@ class GameFactory:
             self.progress.role_end(role.name, ok=False, note=run.note)
             return run
         finally:
+            # Billed here, not on the success path: a role that crashed after six turns still spent
+            # six turns, and the feature row that reports `0t 0c` while the timeline above it shows
+            # four working sessions is a screen that contradicts itself.
+            out.turns += run.turns
+            out.tool_calls += run.tool_calls
             if timer is not None:
                 timer.cancel()
             ap._current = None

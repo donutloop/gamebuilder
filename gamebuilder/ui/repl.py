@@ -29,7 +29,7 @@ from ..caps import Caps
 from ..llm.models import StreamEvent
 from ..safety.guard import Tier
 from ..util.term import Theme, display_width, make_theme, term_width, truncate_to
-from .status import Renderer, StatusBar
+from .status import Renderer, StatusBar, level_colour
 
 try:                                    # stdlib, but not always present on minimal installs
     import readline                       # noqa: F401
@@ -341,7 +341,9 @@ class REPL:
                 f"({s['ctx_pct']:.1f}%, {s['ctx_source']})  trigger "
                 f"{h.cfg.ctx.trigger_ratio * 100:.0f}%")
             out(f"  memory      {s['available_gib']:.1f} GiB free of {s['total_gib']:.0f} "
-                f"→ {s['level']}  (low water {s['low_water_gib']:.1f} GiB)")
+                f"→ {level_colour(self.t, s['level'])}{s['level']}{self.t.reset}  "
+                f"{self.t.muted}(warn < {s['warn_gib']:.1f} · refuse < {s['critical_gib']:.1f} · "
+                f"lowest seen {s['low_water_gib']:.1f} GiB){self.t.reset}")
             if s["gpu_util"] >= 0:
                 out(f"  gpu         {s['gpu_util']:.0f}% {s['gpu_note']}")
             out(f"  session     {s['session']}  turns={s['turns']} compactions={s['compactions']}")
@@ -440,9 +442,10 @@ class REPL:
         if cmd == "/watch":
             for _ in range(1 if rest != "live" else 20):
                 s = h.status_snapshot()
-                out(f"  RAM {s['available_gib']:.1f} GiB {s['level']} · "
+                out(f"  RAM {s['available_gib']:.1f} GiB {level_colour(self.t, s['level'])}"
+                    f"{s['level']}{self.t.reset} · "
                     f"gpu {s['gpu_util']:.0f}% · ctx {s['ctx_pct']:.1f}% · "
-                    f"low water {s['low_water_gib']:.1f}")
+                    f"lowest seen {s['low_water_gib']:.1f}")
                 if rest != "live":
                     break
                 time.sleep(1.0)
@@ -484,8 +487,20 @@ class REPL:
             return
         self.h.session.brief = brief
         self.h.journal.ensure_gdd(brief)
-        print(f"  {self.t.green}brief set{self.t.reset} → docs/GDD.md seeded "
-              f"({self.h.journal.gdd.stat().st_size} bytes)")
+        # the byte count is decoration; whether the file exists is the fact, and the next step (the
+        # agent going to read docs/GDD.md) depends on it. A display line may not raise on its own
+        # account — this one used to take the whole shell down over a missing file.
+        gdd = self.h.journal.gdd
+        if gdd.is_file():
+            print(f"  {self.t.green}brief set{self.t.reset} → docs/GDD.md seeded "
+                  f"({gdd.stat().st_size} bytes)")
+        else:
+            # the byte count was the decoration; whether the file exists is the fact, and the next
+            # step (the agent going to read docs/GDD.md) depends on it. A display line may not raise
+            # on its own account — this one took the whole shell down over a missing file.
+            print(f"  {self.t.red}brief set, but docs/GDD.md was not written{self.t.reset}")
+            print(f"  {self.t.muted}next: check {gdd} is writable and inside the jail — the design "
+                  f"pass below will fail on its first read{self.t.reset}")
         self._chat(f"New brief: {brief}\nRead docs/GDD.md, fill the empty sections with a real "
                    f"design (exact counts in Content Scope, a triangle budget in Art Direction, "
                    f"micro-milestones with verification commands, acceptance tests), then start "

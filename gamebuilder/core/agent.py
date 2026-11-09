@@ -125,7 +125,14 @@ class Agent:
         self.system_prompt = build_system_prompt(
             self.cfg, self.caps, self.registry, self.detected, self.engine)
         if self.journal:
-            self.journal.ensure_gdd(brief or self.session.brief or "")
+            # Seed the design doc only when somebody actually stated a brief. `Harness.build()`
+            # prepares an Agent for *every* command — `gamebuilder status` and `tools` included —
+            # and seeding on an empty brief left an "(untitled) / (brief pending)" GDD in a project
+            # the operator had only asked about, and then `status` reported "GDD ok" about the
+            # document the diagnostic had just invented.
+            wanted = " ".join((brief or self.session.brief or "").split())
+            if wanted:
+                self.journal.ensure_gdd(wanted)
         return self.system_prompt
 
     def messages_for_request(self, extra_note: str = "") -> list[Message]:
