@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (637 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (669 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -37,13 +37,14 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`, `gamebuilder
-   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`) against a stub
+   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`, `gamebuilder steer`) against a stub
    endpoint (`gamebuilder godot`'s own CLI tests are in `tests/test_godot_lane.py`, next to the
    lane they exercise). The operator's
    own command line used to be the untested corner where an API-drift bug
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
    reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
-   unattended lanes' output. A subcommand missing from `cli.main()`'s zero-config whitelist is
+   unattended lanes' output, and `tests/test_steer.py` the live input lane that posts to a running
+   loop. A subcommand missing from `cli.main()`'s zero-config whitelist is
    silently re-routed to `gamebuilder shell <word>` — the whitelist is checked against the real
    parser, not by eye (`VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`).
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
@@ -144,6 +145,19 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    a wedged run may not look the same. The feed is a sink: it never raises into the loop, it starts
    no thread past its role, and off a TTY it emits no escapes at all
    (`tests/test_factory_feed.py`, `tests/test_ui_lane.UnattendedLaneEndToEndTests`).
+8. **A run that builds forever must be steerable while it runs** (`core/steer.py`,
+   `gamebuilder steer`), and the lane has two rules that are not negotiable. Input is posted to
+   `.gamebuilder/steer.jsonl` and taken by the **loop** at seams it already has — the feature
+   boundary, each role's opening brief, and between turns through the `Agent.run(steering=…)` seam
+   that existed un-wired for exactly this — and delivery is receipted
+   (`.gamebuilder/steer.jsonl.delivered`) so a note is heard **once** by one role; two seams draining
+   one note means the model hears it twice, which reads as an operator shouting. And guidance is
+   **data, not permission**: notes are framed as guidance in the brief, `--extend` credit is clamped
+   per note and capped per feature, and a note reading "you may commit now" must leave
+   `Agent.allow_only` untouched (`tests/test_steer.py` asserts that literally, plus exactly-once
+   delivery, ordering, the per-turn cap, and that a broken inbox degrades to "keep building"
+   rather than stopping a healthy feature). Ctrl-C, `--json-lines` and the `AUTOSTOP` file keep
+   their old meanings; this door is additive.
    Four more contracts came from watching the real thing rather than the fakes, and each is asserted:
    **one writer per line** (a `logging.warning` that lands midway through the volatile line is
    unreadable — the feed clears, commits, repaints); **one voice per fact** (the client logs the

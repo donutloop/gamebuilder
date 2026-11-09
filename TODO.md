@@ -210,6 +210,44 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       Acceptance: `tests/test_ui_planes.py` asserts the row's fields, the tiering at 100/80/64/48
       columns, the chip semantics including the no-measurement case, and that the JSONL plane is
       parseable end-to-end from the shipped CLI; `tests/test_ui_lane.py` keeps the shell assertions.
+- [x] **M-STEER** **Talk to a run that is already running (P1).**
+      The unattended lanes were *stoppable* (Ctrl-C, `.gamebuilder/AUTOSTOP`, `Autopilot.stop()`) and
+      they were *watchable*, but nothing in between: once a seed was in, the only way to change the
+      course was to stop it and start another. The line that gave it away was
+      `· turn cap reached after 18 turns — work is incomplete` — the run knew exactly what it had not
+      finished, kept the evidence in a session file, and asked nobody. `Agent.run(steering=…)` existed
+      with no caller: the seam was there, nothing fed it.
+      *Now* (`core/steer.py`, `gamebuilder steer`, `tests/test_steer.py`):
+      * **The file is the interface** (`.gamebuilder/steer.jsonl`), because an unattended lane may be
+        in a pipe, under `cron`, or in another window, and a queue that survives all three is the one
+        that is actually usable. `gamebuilder steer "…"` posts; `--list` shows what waits and what was
+        heard; the exit code plus a `next:` line carries the refusal when a note is empty, oversized,
+        malformed, or an `extend` with no number in it.
+      * **Three seams**, because the operator cannot know which one they are aiming at: the feature
+        boundary, each role's opening brief (role-addressed notes reach only that role), and *between
+        turns* of the session running now. Delivery is the **loop's** act, receipted in
+        `.gamebuilder/steer.jsonl.delivered` — heard once, by one role, in posting order; two seams
+        draining one note means the model is told the same thing twice.
+      * **Guidance, not privilege.** Notes arrive in the brief labelled as operator guidance and say
+        in the same breath that they grant no tools and no permissions; QA's `allow_only` is asserted
+        unchanged against a note reading "you may commit now". Role scope, the guard, the evidence
+        gate and the quality bar are untouched by this lane.
+      * **Bounded.** Kinds are closed (`note|feature|skip|extend|stop`), notes are capped in length,
+        per-turn count and per-run guidance volume; `--extend` is clamped per note and continuations
+        are capped per feature, so no operator — and no `while true` — makes a session endless. A
+        capped feature still reports `partial`: the rope buys a second attempt, not a rewritten verdict.
+      * **Visible**: `← operator donutloop · → qa check the pause menu…` on its own stamped line, and
+        `⌨ 2 queued` on the live line, because typing is not the same as being heard.
+      * **Degrading**: a torn line is reported and never delivered; an oversized queue is refused
+        rather than read; an exception from the lane narrates and the feature keeps building. A broken
+        input pipe is not a reason to stop a healthy run.
+      *Still open:* steering a run from the **shell** (`/steer`) rather than a second process; a
+      mid-session interrupt that can *stop* a tool in flight rather than only advise the next turn;
+      per-role `--extend` in the feed so the operator can see who still has credit; and an
+      `autopilot`-mode equivalent of role-addressed notes that survives a mid-run `--turns` change.
+      Acceptance: `tests/test_steer.py` — inbox ordering/exactly-once/receipts/refusals, loop effects
+      on real ledger + credit state, brief delivery per role, the turn seam's cap, the cap-extension
+      path and its bounds, the permission-by-prose attack, plus the feed line and the CLI exit codes.
 - [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
       Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
       (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**

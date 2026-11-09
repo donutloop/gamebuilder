@@ -202,6 +202,18 @@ class AutopilotConfig:
     # bad streak; halt only when the *same* failure keeps returning. Repeating one fingerprint is a
     # broken box, not a hard feature, and spinning on it is how a GPU gets burned all night.
     failure_backoff_base_s: float = 5.0
+    # ---- live input lane (core/steer.py). `gamebuilder steer` appends to a file from another
+    # process; the loop takes it at a seam — between agent turns, or at a role/feature boundary —
+    # and receipts every delivery. Every one of these is a *cap*: an operator watching a long run
+    # must be able to make it longer, never unbounded, which is the same rule the GPU seat and the
+    # memory gate follow because the failure being guarded is a GPU burning all night.
+    steer_file: str = ".gamebuilder/steer.jsonl"
+    steer_notes_per_turn: int = 2         # guidance injected between two turns, per turn
+    steer_note_chars: int = 2000          # one sentence, not a design doc pasted into a queue
+    steer_poll_s: float = 0.5             # how hard the idle sleeps poll for new input
+    steer_extend_turns_max: int = 15      # extra turns one `extend` may grant
+    steer_extensions_max: int = 3         # ...per feature, then the cap stands however they ask
+    steer_guidance_max: int = 6           # notes a role's brief may carry (oldest dropped)
     failure_backoff_cap_s: float = 300.0
     stop_file: str = ".gamebuilder/AUTOSTOP"
     min_available_gib: float = 9.0          # refuse to start another feature below this

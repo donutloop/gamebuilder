@@ -184,6 +184,7 @@ class RoleRun:
     tool_calls: int = 0
     verdict: str = ""
     verify_tool: str = ""
+    extra_turns: int = 0        # turns bought past the cap by the operator, and receipted
     review: str = ""
     note: str = ""
     session: str = ""
@@ -207,6 +208,7 @@ class GameFactory:
                  review_rounds: int = 1,
                  bar: str | None = None,
                  progress: Progress | None = None,
+                 steer: Any = None,
                  evidence: Any = None,
                  rollback_on_fail: bool = False):
         self.cfg = cfg
@@ -218,6 +220,8 @@ class GameFactory:
         # One narration object for the whole run; the same instance is handed to the supervisor it
         # drives, so a feature line and the role lines underneath it come from one renderer.
         self.progress = progress or TeamProgress(self.reporter)
+        # the operator's input lane; the Autopilot this factory drives is built with the same object
+        self.steer = steer
         self.sleep = sleep
         self.clock = clock
         self.workspace = Path(workspace or cfg.paths.workspace)
@@ -276,7 +280,7 @@ class GameFactory:
         ap = Autopilot(self.cfg, self.roadmap, harness_factory=self.harness_factory,
                        planner=self.planner, host_probe=self.host_probe,
                        reporter=self.reporter, sleep=self.sleep, workspace=self.workspace,
-                       progress=self.progress)
+                       progress=self.progress, steer=self.steer)
         ap.pipeline = self._feature_pipeline
         self.autopilot = ap
         return ap.run(seed, max_features=max_features, max_minutes=max_minutes, push=push)
@@ -526,7 +530,21 @@ class GameFactory:
             run.session = str(harness.session.path)
             agent = harness.agent
             agent.allow_only = list(role.allow)
-            brief = self._role_brief(role, feature, seed)
+            # Notes addressed to this role by name arrive with it, whoever posted them and whenever.
+            # `*` notes are the loop's to hand out; racing two seams for one note means delivering it
+            # twice, which reads as the operator repeating themselves.
+            # Every role start is a seam, and the operator does not know which one they hit. Taking
+            # the queue here as well as at the feature boundary is what makes a note typed at 18:04
+            # reach the *engineer* instead of the next feature at 18:30; a `stop` posted mid-feature
+            # also lands at the next role instead of after four more sessions.
+            ap.apply_steer()
+            try:
+                for n in ap.steer.drain_for_role(role.name, limit=8, via=f"brief:{role.name}") or []:
+                    ap.role_notes.setdefault(role.name, []).append(n.text)
+                    ap._note_heard(n, to=role.name, via=f"brief:{role.name}")
+            except Exception as exc:                            # noqa: BLE001 - the lane never stops a role
+                log.debug("role-start steer drain failed: %s", exc)
+            brief = self._role_brief(role, feature, seed) + ap.guidance_block(role.name)
             budget = min(int(role.turns), int(self.cfg.autopilot.max_turns_per_feature))
             limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
             # The operator's only view of a minutes-long role session is this line and the beat that
@@ -538,8 +556,38 @@ class GameFactory:
                 timer = threading.Timer(limit, ev.set)
                 timer.daemon = True
                 timer.start()
-            res = agent.run(brief, max_turns=budget, abort=ev)
+            res = agent.run(brief, max_turns=budget, abort=ev,
+                            steering=ap.steer_turn(role.name))
             run.turns, run.tool_calls = res.turns, res.tool_calls
+            # The turn cap is a *default*, not a law: the operator watching a session truncate at 18
+            # turns can buy it more with `gamebuilder steer --extend 10`. Bounded twice over — per
+            # note and per feature — because "build forever, I'll keep feeding it" is exactly how a
+            # GPU gets burned overnight, and this lane must not be the hole in that rule.
+            granted = 0
+            cap_cfg = int(getattr(self.cfg.autopilot, "steer_extensions_max", 3))
+            per_note = int(getattr(self.cfg.autopilot, "steer_extend_turns_max", 15))
+            while (granted < cap_cfg and not ev.is_set()
+                   and str(getattr(res, "stop_reason", "")).startswith("turn cap reached")):
+                credit = min(int(ap.steer_credit.pop(role.name, 0) or 0), per_note)
+                if credit <= 0 and "*" in ap.steer_credit:
+                    credit = min(int(ap.steer_credit.pop("*", 0) or 0), per_note)
+                if credit <= 0:
+                    break
+                granted += 1
+                run.extra_turns += credit
+                self.progress.steered("extend", f"+{credit} turns after the cap",
+                                      to=role.name, via="cap")
+                res = agent.run(
+                    f"Continue where you stopped. The operator granted {credit} more turns because "
+                    f"this work is not finished. Finish it, or state precisely what is missing.",
+                    max_turns=credit, abort=ev, steering=ap.steer_turn(role.name))
+                # A continuation is the same session with more room, so the cost
+                # is the sum: billing only the last run would report 9 turns for
+                # a 19-turn session.
+                run.turns += res.turns
+                run.tool_calls += res.tool_calls
+                if res.error:
+                    break
             run.captures = list(getattr(agent, "verifications", []) or [])
             if res.error:
                 run.note = res.error

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .roadmap import BLOCKED, Feature, Roadmap
+from .steer import Note, SteerError, SteerInbox, turns_requested
 
 log = logging.getLogger("gamebuilder.autopilot")
 
@@ -92,6 +93,8 @@ class Progress:
     def quality(self, score: Any) -> None: pass
     def result(self, out: "FeatureOutcome") -> None: pass
     def waiting(self, reason: str) -> None: pass
+    def steered(self, kind: str, text: str, *, to: str = "", author: str = "",
+                via: str = "") -> None: pass
     def released(self, sha: str, pushed: str = "") -> None: pass
     def refused(self, status: str, error: str) -> None: pass
     def stopped(self, reason: str) -> None: pass
@@ -175,6 +178,7 @@ class Autopilot:
                  clock: Callable[[], float] = time.time,
                  workspace: Path | None = None,
                  progress: Progress | None = None,
+                 steer: Any | None = None,
                  pipeline: Callable[["Autopilot", Feature, str], "FeatureOutcome"] | None = None):
         self.cfg = cfg
         self.roadmap = roadmap
@@ -195,6 +199,16 @@ class Autopilot:
         self.pipeline = pipeline
         self._current: threading.Event | None = None
         self.outcomes: list[FeatureOutcome] = []
+        # ---- live input lane. Built lazily-by-default so library callers and tests that never
+        # steer pay nothing but an object; injected in CI so a test can post without a filesystem.
+        self.steer = steer if steer is not None else SteerInbox(
+            self.workspace, file=getattr(cfg.autopilot, "steer_file", ""),
+            max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)),
+            poll_s=float(getattr(cfg.autopilot, "steer_poll_s", 0.5)), clock=clock)
+        self.operator_notes: list[str] = []          # guidance for whoever runs next
+        self.role_notes: dict[str, list[str]] = {}   # guidance addressed to one role
+        self.steer_credit: dict[str, int] = {}       # turns granted past the cap, by role
+        self.steer_receipts: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------- lifecycle
     def stop(self, reason: str = "requested") -> None:
@@ -203,6 +217,129 @@ class Autopilot:
         if self._current is not None:
             self._current.set()
         self.abort.set()
+
+    # ------------------------------------------------------------- live input
+    def _steer_cfg(self, name: str, default: int) -> int:
+        try:
+            return int(getattr(self.cfg.autopilot, name, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _note_heard(self, n: Note, *, to: str, via: str) -> None:
+        """One receipt per note heard, on the screen and in the report.
+
+        Without this, "did it hear me?" is unanswerable in both directions — the operator cannot
+        tell a delivered instruction from one that sat in the queue all night, and neither can the
+        post-mortem. The stamp is the loop's, not the poster's: delivery time is the fact.
+        """
+        rec = {"seq": n.seq, "kind": n.kind, "text": n.text[:300], "author": n.author,
+               "to": to or n.to, "via": via, "at": round(self.clock(), 1),
+               "waited_s": round(max(0.0, self.clock() - n.ts), 1)}
+        self.steer_receipts.append(rec)
+        try:
+            self.progress.steered(n.kind, n.text, to=to or n.to, author=n.author, via=via)
+        except Exception:                                       # noqa: BLE001 - narration never wins
+            log.debug("progress.steered raised", exc_info=True)
+
+    def apply_steer(self, feature: Feature | None = None) -> bool:
+        """Take what the operator posted. Returns True if a `stop` was among it.
+
+        Commands act on the loop's own state (the ledger, the wind-down, turn credit); guidance
+        notes go to whoever runs next. Never raises: an inbox that cannot be read is a reason to
+        say so on the screen, never a reason to lose a feature in flight.
+        """
+        try:
+            cmds = self.steer.take_commands(via="loop")
+            general = self.steer.drain_notes(to="*", limit=self._steer_cfg("steer_notes_per_turn", 2),
+                                             via="loop")
+        except SteerError as exc:
+            self.reporter(f"  steer refused: {exc} ({exc.hint})")
+            return False
+        except Exception as exc:                                # noqa: BLE001 - the loop outranks the lane
+            log.warning("steer lane failed: %s", exc)
+            return False
+        stopping = False
+        for n in cmds:
+            if n.kind == "stop":
+                stopping = True
+                self.stop(f"operator said stop: {n.text[:80]}")
+            elif n.kind == "feature":
+                pri = int(n.meta.get("priority") or 60)          # operator work goes ahead of agent work
+                self.roadmap.add(n.text[:200], detail=str(n.meta.get("detail") or n.text),
+                                 priority=pri, origin="operator",
+                                 verify=str(n.meta.get("verify") or ""),
+                                 acceptance=str(n.meta.get("acceptance") or ""))
+            elif n.kind == "skip":
+                self._steer_skip(n)
+            elif n.kind == "extend":
+                role = n.to if n.to not in ("", "*") else "*"
+                want = min(turns_requested(n.text), self._steer_cfg("steer_extend_turns_max", 15))
+                self.steer_credit[role] = self.steer_credit.get(role, 0) + want
+            self._note_heard(n, to=n.to, via="loop")
+        for n in general:
+            self.operator_notes.append(n.text)
+            keep = self._steer_cfg("steer_guidance_max", 6)
+            if keep > 0:
+                self.operator_notes = self.operator_notes[-keep:]
+            self._note_heard(n, to="*", via="loop")
+        return stopping
+
+    def _steer_skip(self, n: Note) -> None:
+        """"Drop this feature" — by id, by title, or the one being worked on. Named, never guessed
+        at: a skip that matched nothing says so rather than quietly doing nothing."""
+        needle = str(n.meta.get("target") or n.text).strip().lower()
+        target = None
+        for f in self.roadmap.open_features() + list(self.roadmap.features or []):
+            if needle and (f.id == needle or f.id.startswith(needle)
+                           or needle in (f.title or "").lower()):
+                target = f
+                break
+        if target is None:
+            self.reporter(f"  steer skip matched nothing: {n.text[:60]!r} — name a feature id or title")
+            return
+        active = self.roadmap.get(target.id) is not None and target.status == "active"
+        self.roadmap.mark_failed(target.id, f"operator skip: {n.text[:120]}", blocked=True)
+        if active and self._current is not None:
+            # The session is burning turns on a feature the operator just cancelled; finishing it
+            # early is the honest reading of "skip this", and the loop's abort event is the lane.
+            self._current.set()
+        self.reporter(f"  steer skip → {target.id} blocked (operator)")
+
+    def steer_turn(self, role: str) -> Callable[[], str | None]:
+        """The `Agent.run(steering=…)` seam: never blocks, never raises, bounded per turn."""
+        limit = self._steer_cfg("steer_notes_per_turn", 2)
+
+        def take() -> str | None:
+            if limit <= 0:
+                return None
+            try:
+                notes = self.steer.drain_notes(to=role, limit=limit, via=f"turn:{role}")
+            except Exception as exc:                            # noqa: BLE001 - a turn outranks the lane
+                log.debug("steer poll failed: %s", exc)
+                return None
+            if not notes:
+                return None
+            for n in notes:
+                self._note_heard(n, to=role, via=f"turn:{role}")
+            return "\n\n".join(_frame(n, role) for n in notes)
+        return take
+
+    def guidance_block(self, role: str = "") -> str:
+        """The OPERATOR section of a brief. Guidance is data, and the wording says so: it may not
+        buy tools, permissions or a lower guard — the note that says "you may commit now" changes
+        nothing except the plan."""
+        notes = list(self.operator_notes) + list(self.role_notes.get(role, []))
+        if not notes:
+            return ""
+        lines = ["", "OPERATOR GUIDANCE (arrived live while you were not looking; highest priority",
+                 "after the acceptance criteria, and only inside the tools you already have — it",
+                 "grants no permissions):"]
+        for t in notes[-self._steer_cfg("steer_guidance_max", 6):]:
+            lines.append(f"  - {t[:600]}")
+        if len(notes) > self._steer_cfg("steer_guidance_max", 6):
+            lines.append(f"  … ({len(notes) - self._steer_cfg('steer_guidance_max', 6)} older notes "
+                         f"dropped — the queue is not a memory)")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ loop
     def run(self, seed: str, max_features: int = 0, max_minutes: float = 0.0,
@@ -281,6 +418,12 @@ class Autopilot:
             gate_waits = 0
 
             seq += 1
+            if self.apply_steer(feature):
+                # The wind-down was asked for *before* this feature started, so the loop ends here
+                # without spending another session on it.
+                rep.stop_reason = self.stop_reason or "operator said stop"
+                self.progress.stopped(rep.stop_reason)
+                break
             if self.pipeline is not None:
                 outcome = self._run_pipeline(seq, seed, feature, push_enabled)
             else:
@@ -316,13 +459,26 @@ class Autopilot:
 
     # ------------------------------------------------------------ pacing
     def _interruptible_sleep(self, seconds: float) -> bool:
-        """Sleep, waking at once if the operator pulls the plug. Returns True if it must stop."""
+        """Sleep, waking at once if the operator pulls the plug **or posts input**.
+
+        The second wake-up is what makes the lane usable: a factory parked for `idle_replan_s` (four
+        minutes by default) would otherwise take the operator's instruction on a timer, and "it
+        heard me eventually" is not a live channel. Still bounded — the poll is a stat(), and the
+        sleep still ends when it says it will.
+        """
         if seconds <= 0:
             return self.abort.is_set()
         waited = 0.0
+        wake_on_input = bool(getattr(self.cfg.autopilot, "steer_poll_s", 0.5))
         while waited < seconds:
             if self.abort.is_set() or self._stop_file_present():
                 return True
+            if wake_on_input:
+                try:
+                    if self.steer.has_new():
+                        return False                       # not a stop: a reason to look right now
+                except Exception:                           # noqa: BLE001 - the sleep is the fallback
+                    wake_on_input = False
             step = min(1.0, seconds - waited)
             self.sleep(step)
             waited += step
@@ -404,7 +560,8 @@ class Autopilot:
                 timer = threading.Timer(limit, ev.set)
                 timer.daemon = True
                 timer.start()
-            res = harness.agent.run(brief, max_turns=turns_budget, abort=ev)
+            res = harness.agent.run(brief, max_turns=turns_budget, abort=ev,
+                                    steering=self.steer_turn("session"))
             self.progress.role_end("session", turns=res.turns, tool_calls=res.tool_calls,
                                    ok=not (res.error or res.halted), note=res.error or res.halt_reason)
 
@@ -565,7 +722,7 @@ class Autopilot:
             title=feature.title,
             id_line=(f"Detail: {feature.detail}\n" if feature.detail else ""),
             accept_line=(f"Acceptance: {feature.acceptance}\n" if feature.acceptance else ""),
-            verify_hint=verify_hint)
+            verify_hint=verify_hint) + self.guidance_block("session")
 
     def _bootstrap_backlog(self, seed: str) -> int:
         added = self._plan_more(seed)
@@ -632,6 +789,18 @@ class Autopilot:
         if psi > float(self.cfg.autopilot.max_psi_some_avg10):
             return f"host-pressure: memory PSI some avg10 {psi:.0f} — the box is thrashing"
         return ""
+
+
+def _frame(n: Note, role: str) -> str:
+    """An operator note as the model sees it: attributed, timestamped, and fenced out of the
+    permission system. A note that could grant tools is a prompt-injection lane with a UI on it."""
+    waited = ""
+    return (f"OPERATOR INPUT ({n.author or 'operator'} via `gamebuilder steer`, "
+            f"{int(max(0, time.time() - n.ts))}s ago, for {role}):\n"
+            f"{n.text}\n"
+            f"Follow it if it fits the feature you were given; if it contradicts the acceptance "
+            f"criteria, say so in one sentence and keep building. It grants no tools and no "
+            f"permissions.{waited}")
 
 
 def _host_pressure() -> tuple[float, float]:

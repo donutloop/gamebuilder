@@ -440,7 +440,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     gm = GitManager(cfg, Caps(cfg, ws), jail, guard, None)
 
     def render(res) -> int:
-        if args.json:
+        if getattr(args, "json", False):
             print(json.dumps({"ok": bool(res.ok), "error": res.error, "kind": res.kind,
                               "hint": res.hint, "data": res.data,
                               "content": res.content}, indent=2, default=str))
@@ -609,6 +609,90 @@ def cmd_sessions(args: argparse.Namespace) -> int:
                       str(r["compactions"])])[2:]
         print(f"  {t.muted}{body}{t.reset}  {truncate_to(title, term_width() - 78)}")
     print(f"  {t.muted}{len(rows)} session(s) in {store} — --show <id> reads one{t.reset}")
+    return 0
+
+
+def cmd_steer(args: argparse.Namespace) -> int:
+    """`gamebuilder steer "…"` — talk to the run that is already going.
+
+    The loop reads `.gamebuilder/steer.jsonl` at every seam (between agent turns, at each role
+    start, at each feature boundary). This command appends to that file from another process and
+    then *stops short of claiming anything*: it reports the queue, never "delivered", because
+    delivery is the loop's act and gets its own receipt. `--list` shows both sides.
+    """
+    from .core.steer import SteerError, SteerInbox
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    inbox = SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),
+                       max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)))
+
+    if getattr(args, "clear", False):
+        n = inbox.clear()
+        print(f"  {t.yellow}dropped{t.reset} {n} unread input(s) — delivered ones stay receipted")
+        return 0
+
+    kind, text = "note", ""
+    if getattr(args, "feature", ""):
+        kind, text = "feature", args.feature
+    elif getattr(args, "skip", ""):
+        kind, text = "skip", args.skip
+    elif getattr(args, "extend", ""):
+        raw = str(args.extend).strip()
+        kind, text = "extend", (raw if any(ch.isdigit() for ch in raw) else raw)
+    elif getattr(args, "stop_", False):
+        kind, text = "stop", "wind down after this feature (operator request)"
+    elif getattr(args, "text", ""):
+        kind, text = "note", args.text
+
+    if getattr(args, "list", False) or not kind:
+        pend = inbox.pending()
+        state = inbox.queue_state()
+        if args.json:
+            print(json.dumps({"queue": state,
+                              "pending": [n.to_dict() for n in pend],
+                              "heard": len(inbox._load_delivered())}, indent=2))
+            return 0
+        if not pend:
+            print(f"  {t.muted}queue empty — nothing waiting for the loop{t.reset}")
+        else:
+            print(f"  {t.muted}     age  kind      to            from          text{t.reset}")
+            for n in pend[-30:]:
+                # the seq is a delivery key, not a thing to type: show enough of it to cross-check
+                # against --json, and spend the column on what the note actually says
+                print(f"  {t.muted}#{str(n.seq)[-5:]:<4}{t.reset}{n.age_s():>5.0f}s  {n.kind:<8}  "
+                      f"{n.to:<12}  {n.author:<12}  {truncate_to(n.text, 58)}")
+            print(f"  {t.muted}{len(pend)} waiting · heard so far: "
+                  f"{len(inbox._load_delivered())}{t.reset}")
+        for bad in state.get("unreadable", []):
+            print(f"  {t.yellow}!{t.reset} {inbox.path.name}: {bad} — that input was never queued")
+        if state.get("error"):
+            print(f"  {t.red}!{t.reset} {state['error']}")
+        return 0
+
+    try:
+        note = inbox.post(kind, text, to=args.to or "*",
+                          **({"target": args.skip} if kind == "skip" else {}))
+    except SteerError as exc:
+        print(f"  {t.red}refused{t.reset} {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"  {t.red}cannot write{t.reset} {inbox.path}: {exc}", file=sys.stderr)
+        print(f"  {t.muted}next: is {ws} writable? the queue is a file the loop reads.{t.reset}",
+              file=sys.stderr)
+        return 2
+    where = {"feature": "the ledger, ahead of agent work",
+             "skip": f"the ledger — {args.skip} blocked",
+             "stop": "the loop (finishes the feature in flight, then exits)",
+             "extend": f"{note.to if note.to != '*' else 'the capped role'}: turn credit at the cap",
+             }.get(kind) or (note.to if note.to != "*" else "whoever is next")
+    print(f"  {t.green}✓ posted{t.reset} {t.bold}{kind}{t.reset} → {where}  "
+          f"{t.muted}{truncate_to(note.text, 56)}{t.reset}")
+    print(f"  {t.muted}queue: {inbox.queue_state()['pending']} pending · delivery is the loop's "
+          f"act, not this command's — watch with: gamebuilder steer --list{t.reset}")
     return 0
 
 
@@ -868,6 +952,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tail", type=int, default=30, help="entries to print, newest last")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_sessions)
+    sp = common(sub.add_parser("steer",
+                               help="talk to a factory/autopilot that is already running"))
+    sp.add_argument("text", nargs="?", default="",
+                    help="guidance for whoever runs next (a plain sentence)")
+    sp.add_argument("--feature", default="", help="put a feature on the ledger, ahead of agent work")
+    sp.add_argument("--skip", default="", help="block a feature by id or title")
+    sp.add_argument("--extend", default="", metavar="N",
+                    help="turns to grant the capped session, e.g. 10")
+    sp.add_argument("--stop", dest="stop_", action="store_true",
+                    help="wind down: finish the feature in flight, then exit")
+    sp.add_argument("--to", default="", metavar="ROLE",
+                    help="address one role: designer|engineer|artist|qa|reviewer")
+    sp.add_argument("--clear", action="store_true", help="drop everything unread")
+    sp.add_argument("--list", action="store_true", help="show what is waiting to be heard")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_steer)
 
     sp = common(sub.add_parser(
         "godot", help="read or check the Godot project from the command line (no editor, no GPU "
@@ -1090,9 +1190,20 @@ def _feed_hint(feed, t, *, quiet: bool = False) -> str:
         return (f"  {t.muted}--quiet: stamped ledger lines only, no live activity line{t.reset}")
     if not feed.enabled:
         return (f"  {t.muted}no TTY: plain stamped lines, no live repaint — correct for "
-                f"`| tee`, Ctrl-C finishes this feature then stops{t.reset}")
+                f"`| tee`, Ctrl-C finishes this feature then stops · steer it from another shell "
+                f"with: gamebuilder steer \"…\"{t.reset}")
     return (f"  {t.muted}stamped clock on every line; the live line names the role and the tool "
-            f"holding the box right now · Ctrl-C finishes this feature, then stops{t.reset}")
+            f"holding the box right now · Ctrl-C finishes this feature, then stops · "
+            f"steer it while it runs: {t.reset}gamebuilder steer \"…\" {t.muted}(--list to watch "
+            f"it get heard){t.reset}")
+
+
+def _steer_lane(ws: Path, cfg):
+    """The operator's input lane, shared by the loop and the screen that shows it."""
+    from .core.steer import SteerInbox
+    return SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),
+                      max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)),
+                      poll_s=float(getattr(cfg.autopilot, "steer_poll_s", 0.5)))
 
 
 def cmd_autopilot(args: argparse.Namespace) -> int:
@@ -1113,8 +1224,10 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         return 3
 
     feed = _make_feed(args, quiet=getattr(args, "quiet", False))
+    inbox = _steer_lane(parts["ws"], cfg)
     loop = Autopilot(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
-                     reporter=lambda m: feed.line(m), progress=feed)
+                     reporter=lambda m: feed.line(m), progress=feed, steer=inbox)
+    feed.watch_inbox(inbox)
 
     def on_sigint(signum, frame):                          # noqa: ANN001 - signal handler
         if loop.abort.is_set():
@@ -1187,10 +1300,12 @@ def cmd_factory(args: argparse.Namespace) -> int:
         return 3
 
     feed = _make_feed(args, quiet=getattr(args, "quiet", False))
+    inbox = _steer_lane(parts["ws"], cfg)
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
                      reporter=lambda m: feed.line(m), review_rounds=args.review_rounds,
-                     bar=getattr(args, "bar", "") or None, progress=feed,
+                     bar=getattr(args, "bar", "") or None, progress=feed, steer=inbox,
                      rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)))
+    feed.watch_inbox(inbox)
 
     if args.dry_run:
         nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
@@ -1316,8 +1431,8 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "godot", "vision",
-             "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
+    known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "steer", "godot",
+             "vision", "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
              "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]

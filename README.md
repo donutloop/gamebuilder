@@ -60,6 +60,7 @@ gamebuilder                      interactive shell in this directory
 gamebuilder run "<brief>"        one autonomous pass (CI/headless; exit code says the truth)
 gamebuilder factory "<idea>"     UNATTENDED TEAM: seed it once, it builds forever
 gamebuilder autopilot "<idea>"   the same loop with one session per feature (no role split)
+gamebuilder steer "<note>"       talk to a run that is already going, from another shell
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
 gamebuilder godot [verb]         read or check the Godot project: audit · tree · refs · input ·
@@ -147,6 +148,50 @@ never has to strip colour, spinners or English:
 ```bash
 gamebuilder factory "neon snake" --json-lines | jq -c 'select(.ev=="refused") | {status, error}'
 ```
+
+### Steering a run that is already going (`gamebuilder steer`)
+
+The unattended lanes build forever — that is the product — and the thing an operator does while
+watching one is *want to change what it is doing*. Ctrl-C is too blunt for that and `/brief` is an
+interactive command in an unattended run, so the lane has a third shape: a queue you post to from
+another shell, which the loop reads at the seams it already has.
+
+```bash
+gamebuilder factory "neon snake"                              # in one shell; it never stops asking
+
+gamebuilder steer "the jump is too floaty — fix that first"    # in another, any time
+gamebuilder steer "check the pause menu frame rate" --to qa
+gamebuilder steer --feature "Screen shake on landing"          # onto the ledger, ahead of agent work
+gamebuilder steer --skip spawner                               # block a feature by id or title
+gamebuilder steer --extend 10 --to engineer                    # after a turn cap, buy it more rope
+gamebuilder steer --stop                                       # finish this feature, then wind down
+gamebuilder steer --list                                        # what is waiting, what was heard
+```
+
+Delivery is the loop's act, never the poster's: a note is **heard once**, receipted in
+`.gamebuilder/steer.jsonl.delivered`, and shown the moment it lands — `← operator donutloop · → qa
+check the pause menu…` with the clock like every other fact — while the live line carries
+`⌨ 2 queued` so typing is visibly not the same as being heard. Notes arrive at three seams: the
+feature boundary, each role's opening brief (role-addressed notes only go to that role), and
+*between turns* of a session that is running right now — the seam that exists because an operator
+cannot know which of the three they are aiming at.
+
+The two rules that keep this honest:
+
+- **Guidance is data, not permission.** Notes reach the model labelled as operator guidance, and
+  they *grants no tools and no permissions* in the same breath: a note reading "you may commit now"
+  changes nothing about what a role may call (`tests/test_steer.py` asserts that against the QA
+  role's actual allow-list). Role scope, the guard, the evidence gate and the quality bar are where
+  capability lives, and this lane touches none of them.
+- **No unbounded generosity.** `--extend N` is clamped per note, and continuations are capped per
+  feature, so an operator — or a script with a loop — cannot make a session endless. An unanswered
+  turn cap is a fact worth keeping: the feature still reports `partial`, and the extra rope only
+  buys the unfinished work a second attempt rather than a rewrite of the verdict.
+
+If the queue goes wrong — too large, a line torn mid-write — the lane reports it (`gamebuilder steer
+--list` names the bad line) and the feature keeps building; a broken input pipe is not a reason to
+stop a run that is otherwise healthy. Ctrl-C, `--json-lines`, and the `.gamebuilder/AUTOSTOP` stop
+file all behave exactly as they did before: this is an extra door, not a replacement for the exit.
 
 Inside the shell: natural language is the interface. `/help` lists the escape hatches you
 actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screenshot`, `/commit`,
@@ -320,7 +365,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 637 tests, no endpoint needed
+make test                                              # 669 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
