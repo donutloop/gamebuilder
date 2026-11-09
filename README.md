@@ -62,6 +62,10 @@ gamebuilder factory "<idea>"     UNATTENDED TEAM: seed it once, it builds foreve
 gamebuilder autopilot "<idea>"   the same loop with one session per feature (no role split)
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
+gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
+gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
+gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
+gamebuilder snapshot [--list | --rollback ID]  whole-project undo, untracked files included
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | mcp
 ```
@@ -78,7 +82,9 @@ captured verdict as `Verified-by:` evidence, never the author's summary — push
 Why a team and not one agent: author ≠ verifier is enforced as *capability*, not prompt manners. QA
 has no write tools, the artist has no `fs_edit`, and no role can commit or push
 (`tests/test_factory.py` asserts all of it). Sessions run strictly one at a time, because this is
-one GB10 shared with the inference server. It never runs out of work — an empty queue triggers a
+one GB10 shared with the inference server — and inside a session, a Blender bake, an engine boot, a
+frame review and a live completion are sequenced onto the device by a single bounded seat
+(`gamebuilder status` will tell you who holds it). It never runs out of work — an empty queue triggers a
 re-plan rather than an exit; stop it with `.gamebuilder/AUTOSTOP`, Ctrl-C, `--features N` or
 `--minutes N`. Quality is a measured bar, not a mood: `--bar aaa` adds fps/frame-time/draw-call and
 "someone actually looked at it" gates, and an unmeasured gate is a breach, not a pass.
@@ -106,11 +112,81 @@ pipe the feed never emits escapes anyway, and an engine pass still announces its
 starts. `tests/test_factory_feed.py` pins all of it — including "what is on screen *while* a role
 is mid-tool", which is the assertion that the old output could not pass.
 
+**Supervise it from another agent** with `--json-lines` (or `GB_OUTPUT=json`) on either unattended
+command: stdout becomes one JSON object per event — `feature`, `role_start`, `tool`, `role_end`,
+`quality`, `released`, `refused`, then a closing `report` whose `exit_code` is asserted to equal the
+process exit code. It *replaces* the human plane rather than sharing stdout with it, so a supervisor
+never has to strip colour, spinners or English:
+
+```bash
+gamebuilder factory "neon snake" --json-lines | jq -c 'select(.ev=="refused") | {status, error}'
+```
+
 Inside the shell: natural language is the interface. `/help` lists the escape hatches you
 actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screenshot`, `/commit`,
 `/milestone`, `/compact`, `/think off`, `/auto on`, `/strategy <plan>`, `/abort`, `/quit`.
-Ctrl-C aborts a running turn; the status bar keeps showing free RAM, context %, GPU and
-milestone count while it works.
+Ctrl-C aborts a running turn; the status bar keeps showing free RAM + watchdog tier, context %,
+the GPU seat holder, the ledger feature being built, turns/tool calls/tokens spent and the wall
+clock while it works — and it is tiered, so an 80-column ssh window loses the asset count before it
+loses the clock (`tests/test_ui_planes.py` asserts that at 100, 80, 64 and 48 columns).
+
+Each finished tool prints a **verdict chip** built only from what the engine actually reported:
+`tests 12/12 ✓`, `validate ✓ 0 errors`, `frame 1152×648 UNREVIEWED`, `committed a1b2c3d`,
+`vision ✗ blocking`. Nothing measured renders as `tests ?/0  (no tally — that is not green)`;
+a tidy 0/0 would be an invention, and an operator who cannot tell "no tests" from "zero tests" has
+no reason to believe the rest of the line.
+
+### Looking at the game (`gamebuilder vision`)
+
+The endpoint is multimodal and the agent now uses it: a frame goes over as OpenAI `image_url`
+parts and comes back as **data**, not prose — `blank`, `readable`, `observed`, `matches_brief`,
+`missing[]`, `severity`, `fix` — judged against `docs/GDD.md`'s own *Art Direction* words rather
+than anyone's taste.
+
+```bash
+gamebuilder vision                                   # newest .gamebuilder/frames/*.png
+gamebuilder vision shot.png --ask "is the HUD readable at this size"
+gamebuilder vision --probe --json                    # lane state: which frames nobody has reviewed
+```
+
+Each review is written beside the frame as `<frame>.review.json` with the frame's sha256, so it is
+evidence and not a terminal flash: re-capture the frame and the old critique stops counting. The
+same lane runs inside the loop as `vision_inspect`, and the quality bar refuses a visual claim
+nobody looked at (`frame-reviewed`, blocking at `aaa`) — while a review that says *blank/black* or
+`severity=blocking` refuses at **any** bar, because that is the case where we looked and the honest
+answer was "nothing is rendering". A 1×1 or 200-byte "screenshot" is rejected before the endpoint is
+ever billed, which is the classic way a visual gate gets faked. Exit codes: 0 nothing blocking,
+1 the frame is blank/blocking, 2 no verdict at all (endpoint down, no frame, not an image).
+
+### Checking the plan's "done" (`gamebuilder acceptance`)
+
+The planner writes acceptance criteria into the ledger ("coins increment score; sound plays on
+pickup"). Printing them into the engineer's brief was where their life ended — nothing ever checked
+them, so "done" meant the tests the engineer chose to write went green. Now QA's own session answers
+each criterion as **data** while its verify capture is hot:
+
+```bash
+gamebuilder acceptance                               # what is active/next, criterion by criterion
+gamebuilder acceptance "coin pickup" --json          # for a supervising process
+```
+
+```
+Coin pickup [coin-pickup] planned
+  ✓ coins increment score
+    ↳ test_coins.gd:test_score
+  ✗ sound plays on pickup
+    ticked with no evidence — not credited
+  ✗ 1 of 2 acceptance criteria are not met (or were ticked without evidence)
+```
+
+Three rules, in the same direction as the evidence ledger: a `met: true` with nothing to point at is
+not credited; no report at all (dead endpoint, prose instead of JSON, `{"criteria": []}`) means
+*nothing was checked*, and the quality bar says so instead of reading silence as consent; and the
+report is bound to the exact criterion words it answered, so rewording a criterion makes the old
+verdict stale rather than convenient. The file is hashed into the evidence record, which means
+rewriting it after capture shows up as drift and stops the commit. Exit codes: 0 every criterion
+answered with evidence (or none were agreed), 1 something is unchecked or a blocking defect was
+reported, 2 there is no ledger here to ask about.
 
 ## What it will and won't pretend to do
 
@@ -132,7 +208,8 @@ Observe → Plan → Act → Verify
                     │              │
                     │              ├─ godot_cli_validate  (script-coverage lint + headless boot)
                     │              ├─ godot_cli_test      (GB_RESULT tally; 0 tests ≠ green)
-                    │              └─ godot_cli_screenshot(xvfb + GL, real PNG)
+                    │              ├─ godot_cli_screenshot(xvfb + GL, real PNG)
+                    │              └─ vision_inspect      (critique of those pixels, sha-bound)
                     └─ batch your edits, then one verify pass
 ```
 
@@ -140,6 +217,46 @@ Observe → Plan → Act → Verify
 circuit breaker stops the loop after the *same* failure twice, writes the diagnostic to
 `docs/ERRORS.md`, and waits for `/strategy` — because an agent repeating a failing command
 against an engine is the single most expensive way to burn an afternoon.
+
+### Undo a feature (`gamebuilder snapshot`)
+
+```
+$ gamebuilder snapshot "before the shader rewrite"
+  checkpoint cp-000002 4f9c1ab23 — 118 files
+  roll back with: gamebuilder snapshot --rollback cp-000002
+$ gamebuilder snapshot --rollback cp-000002 --reason "shader rewrite tanked the frame rate"
+  restored cp-000002 — 118 files restored, 4 newer files left in place
+  the state before this rollback is cp-000003      ← the revert is itself undoable
+```
+
+This is the case `git stash` cannot cover: untracked files — new scripts, downloaded assets — are exactly
+what a bad agent run leaves behind, and exactly what a checkpoint must keep. The checkpoint is built in a
+scratch git index, so your index and HEAD are never touched; rollback uses `git read-tree -u --reset`
+because `reset --hard` and `clean -fd` are guard-blocked and that block must not be walkable around. Only
+a *recorded* id can be restored, files created after the checkpoint are reported rather than deleted, and
+`.gamebuilder/**` (evidence ledger, checkpoint registry, engine logs) is neither snapshot material nor
+deletion material. `gamebuilder factory --rollback-on-fail` wires it into the loop — and reverts only on
+QA's captured non-zero engine exit; a feature that merely failed to prove itself keeps its work, because
+"we could not check" and "it is broken" are different facts.
+
+### The ledger: claims are written down, then checked
+
+What is trusted is a string the model typed, so it is never the only source. At the moment an
+engine pass returns, the Agent hashes the log that pass just wrote and appends a record to
+`.gamebuilder/evidence.jsonl`; the factory may not commit until those artefacts exist, hash, and
+still say what the pass said, and the commit carries `Evidence-Id:` beside `Verified-by:`.
+
+```bash
+gamebuilder evidence                  # the last few claims and their artefacts
+gamebuilder evidence --verify         # re-hash everything: exit 1 if a receipt no longer says it
+gamebuilder evidence --json           # for a supervising agent, not for colour
+gamebuilder acceptance "coin pickup"  # the criteria the plan set, and what answered them
+```
+
+Four ways a milestone used to lie are now refusals that name themselves: nothing on disk behind
+"tests pass"; a log path the pass only claimed to write; a log edited or deleted after capture;
+and a non-zero exit code wearing a green tally as a costume. Records are appended, never edited —
+the sha is bound by a second line — because an audit trail you can rewrite in place is a rumour.
 
 ## Engine status on this host
 
@@ -153,8 +270,8 @@ against an engine is the single most expensive way to burn an afternoon.
 ## Tests
 
 ```bash
-make test                                              # 108 tests, no endpoint needed
-make live                                              # against the real local model
+make test                                              # 518 tests, no endpoint needed
+make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
 ```

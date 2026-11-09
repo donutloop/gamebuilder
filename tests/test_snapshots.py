@@ -1,0 +1,271 @@
+"""M-SNAPSHOT: the whole-project undo button, checked against a real git.
+
+The scenario this exists for is the one that ends a build session: the agent rewrites a hundred
+files, the project is now worse, and there is no way back. `git stash` does not solve it — stash
+ignores untracked files, which is precisely where the new scripts and assets live — and
+`git reset --hard`/`git clean` are blocked by the guard on purpose.
+
+So these run the real binary against a real repo (git is not mocked: a checkpoint lane that only
+works against a fake is not a safety net), and assert the properties that make it safe to hand to an
+unattended loop:
+
+* the checkpoint captures tracked **and** untracked content, and does not move HEAD or stage anything;
+* rollback restores the tree, but only ever to a checkpoint this project *recorded*;
+* the pre-rollback state is itself checkpointed, so a wrong revert has its own undo;
+* the loop's own audit trail (`.gamebuilder/**`) is never rollback material.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gamebuilder.caps import Caps
+from gamebuilder.config import load_config
+from gamebuilder.safety.guard import Guard, Tier
+from gamebuilder.safety.sandbox import SafetyViolation, WorkspaceJail
+from gamebuilder.tools.git_manager import GitManager, specs
+
+HAS_GIT = shutil.which("git") is not None
+
+
+def make_manager(tmp: Path) -> GitManager:
+    cfg = load_config(workspace=tmp)
+    return GitManager(cfg, Caps(cfg, tmp), WorkspaceJail(tmp),
+                      Guard(extra_deny=tuple(cfg.safety.extra_deny),
+                            allow_shell=cfg.safety.allow_shell,
+                            allow_push=cfg.safety.allow_push), None)
+
+
+def git(tmp: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=str(tmp), capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+@unittest.skipUnless(HAS_GIT, "no git binary on this host")
+class CheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-snap-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        git(self.tmp, "init", "-q")
+        git(self.tmp, "config", "user.email", "gb@test")
+        git(self.tmp, "config", "user.name", "gb")
+        (self.tmp / "project.godot").write_text("[application]\n", encoding="utf-8")
+        (self.tmp / "scripts").mkdir()
+        (self.tmp / "scripts" / "player.gd").write_text("func jump(): pass\n", encoding="utf-8")
+        git(self.tmp, "add", "-A")
+        git(self.tmp, "commit", "-qm", "init")
+        # the thing a checkpoint must not forget: work nobody has staged yet
+        (self.tmp / "scripts" / "enemy.gd").write_text("class_name Enemy\n", encoding="utf-8")
+        self.gm = make_manager(self.tmp)
+
+    # ---------------------------------------------------------------- taking one
+    def test_a_checkpoint_freezes_untracked_work_not_only_what_was_staged(self):
+        """`git stash` ignores untracked files; the new script is exactly what must survive."""
+        res = self.gm.checkpoint("before the enemy refactor")
+        self.assertTrue(res.ok, res.error)
+        self.assertIn("cp-000001", res.content)
+        self.assertEqual(res.data["files"], 3,
+                         "project.godot, player.gd and the *untracked* enemy.gd")
+        _, listed, _ = self.gm._git(["ls-tree", "-r", "--name-only", res.data["sha"]], check=False)
+        self.assertIn("scripts/enemy.gd", listed,
+                      "an untracked new script is exactly what `git stash` would have lost")
+        self.assertNotIn(".gamebuilder/", listed,
+                         "the audit trail is not project content and must not be snapshot material")
+
+    def test_taking_a_checkpoint_never_moves_HEAD_and_never_stages_anything(self):
+        head_before = git(self.tmp, "rev-parse", "HEAD")
+        res = self.gm.checkpoint("snapshot")
+        self.assertTrue(res.ok)
+        self.assertEqual(git(self.tmp, "rev-parse", "HEAD"), head_before,
+                         "a checkpoint is not a commit; HEAD must not move")
+        staged = git(self.tmp, "diff", "--cached", "--name-only")
+        self.assertEqual(staged, "", "the operator's index is not ours to fill")
+
+    def test_the_scratch_index_does_not_leak_into_the_artefacts_dir(self):
+        for _ in range(3):
+            self.gm.checkpoint("loop")
+        leftovers = list((self.tmp / ".gamebuilder" / "git").glob("ckpt-index-*"))
+        self.assertEqual(leftovers, [], f"scratch indexes left behind: {leftovers}")
+
+    def test_the_registry_records_who_what_and_how_much(self):
+        self.gm.checkpoint("shader rewrite")
+        rows = self.gm._checkpoint_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "cp-000001")
+        self.assertEqual(rows[0]["label"], "shader rewrite")
+        self.assertTrue(rows[0]["dirty"], "the untracked enemy.gd makes the worktree differ from HEAD")
+        self.assertGreaterEqual(rows[0]["files"], 3)
+
+    def test_a_torn_registry_line_is_skipped_without_erasing_the_history(self):
+        self.gm.checkpoint("one")
+        log = self.gm._checkpoint_log()
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write('{"id": "cp-000002", "sha": "tru\n')       # a crash mid-append
+        self.gm.checkpoint("three")
+        rows = self.gm._checkpoint_rows()
+        self.assertEqual([r["label"] for r in rows], ["one", "three"])
+        listed = self.gm.checkpoints()
+        self.assertTrue(listed.ok)
+        self.assertIn("three", listed.content)
+
+    # ---------------------------------------------------------------- going back
+    def test_rollback_restores_tracked_content_and_keeps_an_undo(self):
+        self.gm.checkpoint("before the bad refactor")
+        (self.tmp / "scripts" / "player.gd").write_text("this is not valid gdscript at all\n",
+                                                        encoding="utf-8")
+        res = self.gm.rollback(reason="the refactor went sideways")
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual((self.tmp / "scripts" / "player.gd").read_text(encoding="utf-8"),
+                         "func jump(): pass\n")
+        self.assertEqual(res.data["undo"], "cp-000002",
+                         "the state before the rollback must itself be restorable")
+        # and the undo really is the pre-rollback state, not a copy of the target
+        _, listed, _ = self.gm._git(["ls-tree", "-r", "--name-only",
+                                     f"cp-does-not-matter"], check=False)
+        rows = self.gm._checkpoint_rows()
+        pre = next(r for r in rows if r["id"] == "cp-000002")
+        _, body, _ = self.gm._git(["show", f"{pre['sha']}:scripts/player.gd"], check=False)
+        self.assertIn("not valid gdscript", body,
+                      "undo must be able to put the broken state back — otherwise it is not an undo")
+
+    def test_rollback_refuses_a_sha_nobody_recorded(self):
+        self.gm.checkpoint("real one")
+        res = self.gm.rollback(to="deadbeefcafe1234")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "unknown-checkpoint")
+        self.assertIn("snapshot --list", res.hint)          # the hint names the sanctioned route
+        self.assertIn("func jump", (self.tmp / "scripts" / "player.gd").read_text(),
+                      "a refused rollback must not have touched anything")
+
+    def test_rollback_with_no_checkpoint_at_all_is_a_refusal_not_a_noop(self):
+        res = self.gm.rollback()
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "no-checkpoint")
+        self.assertIn("git_checkpoint", res.hint)
+
+    def test_a_checkpoint_that_gc_collected_is_reported_as_no_longer_a_way_back(self):
+        self.gm.checkpoint("will be collected")
+        log = self.gm._checkpoint_log()
+        rows = self.gm._checkpoint_rows()
+        row = dict(rows[0], sha="0123456789abcdef0123456789abcdef01234567")
+        log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        res = self.gm.rollback(to="cp-000001")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "checkpoint-gone")
+        self.assertIn("nothing was restored", res.error)
+        listing = self.gm.checkpoints().content
+        self.assertIn("OBJECT GONE", listing)               # the listing tells you before you need it
+
+    def test_rollback_refuses_when_the_current_state_cannot_be_saved_first(self):
+        """The rule that keeps this tool from being data loss: no undo checkpoint, no rollback."""
+        self.gm.checkpoint("good state")
+        (self.tmp / "scripts" / "player.gd").write_text("BROKEN\n", encoding="utf-8")
+        original = self.gm.checkpoint
+
+        def failing(label: str = ""):
+            from gamebuilder.tools.base import ToolResult
+            return ToolResult(False, error="object store is read only", kind="checkpoint-failed")
+
+        self.gm.checkpoint = failing                          # type: ignore[assignment]
+        res = self.gm.rollback(to="")
+        self.gm.checkpoint = original                           # type: ignore[assignment]
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "rollback-blocked")
+        self.assertIn("could not be checkpointed", res.error)
+        self.assertEqual((self.tmp / "scripts" / "player.gd").read_text(encoding="utf-8"), "BROKEN\n",
+                         "a refused rollback must leave the tree exactly as it found it")
+
+    def test_files_created_after_the_checkpoint_survive_unless_told_otherwise(self):
+        self.gm.checkpoint("base")
+        (self.tmp / "scripts" / "idea.gd").write_text("new\n", encoding="utf-8")
+        self.gm.rollback()
+        self.assertTrue((self.tmp / "scripts" / "idea.gd").is_file(),
+                        "silently deleting work an agent did after the checkpoint is unforgivable")
+
+    def test_remove_new_deletes_later_files_but_never_the_audit_trail(self):
+        """The ledger, the checkpoints registry and the engine logs are not rollback material."""
+        self.gm.checkpoint("base")
+        (self.tmp / "scripts" / "idea.gd").write_text("new\n", encoding="utf-8")
+        evid = self.tmp / ".gamebuilder" / "evidence.jsonl"
+        evid.parent.mkdir(parents=True, exist_ok=True)
+        evid.write_text('{"id":"ev-000001"}\n', encoding="utf-8")
+        res = self.gm.rollback(remove_new=True)
+        self.assertTrue(res.ok, res.error)
+        self.assertFalse((self.tmp / "scripts" / "idea.gd").exists(), "asked to remove, removed")
+        self.assertTrue(evid.is_file(), "deleting the receipt after the claim is the tamper case")
+        self.assertTrue(self.gm._checkpoint_log().is_file(),
+                        "the rollback may not delete the very registry that makes it undoable")
+        self.assertIn("kept", res.content)
+
+    def test_the_guard_still_blocks_the_destructive_git_even_through_this_lane(self):
+        """Rollback must not become the workaround for `reset --hard` / `clean -fd`."""
+        with self.assertRaises(SafetyViolation):
+            self.gm._git(["reset", "--hard", "HEAD"])
+        with self.assertRaises(SafetyViolation):
+            self.gm._git(["clean", "-fd"])
+        self.assertIn("reset --hard", " ".join(self.gm.blocked).lower())
+        self.assertIn("clean -fd", " ".join(self.gm.blocked).lower())
+
+    def test_a_repo_with_no_commits_yet_is_still_freezable(self):
+        """A fresh `gamebuilder init` workspace has no HEAD; the net must exist from turn one."""
+        fresh = Path(tempfile.mkdtemp(prefix="gb-snap-fresh-"))
+        self.addCleanup(lambda: shutil.rmtree(fresh, ignore_errors=True))
+        (fresh / "scripts").mkdir()
+        (fresh / "scripts" / "only.gd").write_text("first draft\n", encoding="utf-8")
+        gm = make_manager(fresh)
+        res = gm.checkpoint("first freeze")
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(res.data["files"], 1)
+        _, listed, _ = gm._git(["ls-tree", "-r", "--name-only", res.data["sha"]], check=False)
+        self.assertIn("scripts/only.gd", listed)
+
+
+@unittest.skipUnless(HAS_GIT, "no git binary on this host")
+class SnapshotPermissionTests(unittest.TestCase):
+    """Rollback is RISK: never automatic. An unattended loop reverts only through its own lane."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-snap-perm-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        git(self.tmp, "init", "-q")
+        git(self.tmp, "config", "user.email", "gb@test")
+        git(self.tmp, "config", "user.name", "gb")
+        (self.tmp / "a.txt").write_text("x\n", encoding="utf-8")
+        git(self.tmp, "add", "-A")
+        git(self.tmp, "commit", "-qm", "init")
+        self.gm = make_manager(self.tmp)
+
+    def _spec(self, name: str):
+        cfg = load_config(workspace=self.tmp)
+        gm = GitManager(cfg, Caps(cfg, self.tmp), WorkspaceJail(self.tmp), Guard(), None)
+        return next(s for s in specs(gm) if s.name == name)
+
+    def test_checkpoint_is_auto_and_rollback_is_risk(self):
+        self.assertEqual(self._spec("git_checkpoint").tier, Tier.WRITE)
+        self.assertEqual(self._spec("git_checkpoints").tier, Tier.READ)
+        self.assertEqual(self._spec("git_rollback").tier, Tier.RISK)
+
+    def test_rollback_never_runs_unattended_even_with_full_permission(self):
+        g = Guard()
+        self.assertTrue(g.needs_approval(Tier.RISK, auto_approve=True),
+                        "RISK is never automatic — that is the line the jail and deny-list lean on")
+
+    def test_the_tool_advertises_what_it_actually_does(self):
+        spec = self._spec("git_rollback")
+        blob = spec.description + spec.when_to_use
+        self.assertIn("checkpoints the current state", blob)
+        self.assertIn("overwrites the working tree", blob)
+
+
+if __name__ == "__main__":
+    unittest.main()

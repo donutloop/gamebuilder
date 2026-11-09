@@ -16,7 +16,9 @@ rule is unaffected, so there is no second way out.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -58,14 +60,15 @@ class GitManager:
         self.last_verdict_text: str = ""         # injected by the agent loop
 
     # -------------------------------------------------------------- plumbing
-    def _git(self, args: list[str], timeout: float = 120.0, check: bool = True) -> tuple[int, str, str]:
+    def _git(self, args: list[str], timeout: float = 120.0, check: bool = True,
+             env: dict[str, str] | None = None) -> tuple[int, str, str]:
         argv = ["git", *args]
         d = self.guard.check_git(argv)
         if not d.allowed:
             self.blocked.append(" ".join(args))
             raise SafetyViolation(f"git blocked: {d.reason}")
         res = execute(ExecSpec(argv=argv, cwd=self.repo, timeout_s=timeout, nice=0,
-                               idle_io=False, strip_display=False,
+                               idle_io=False, strip_display=False, env=env,
                                log_dir=self.cfg.paths.artifacts_dir / "git" / "logs",
                                log_stem="git-" + (args[0] if args else "op")))
         if res.exit_code != 0 and check:
@@ -237,6 +240,252 @@ class GitManager:
                                        f"`{r.data.get('sha', '')}` {title} — {notes}\n")
         return r
 
+    # ---------------------------------------------------------------- checkpoints
+    #: append-only registry of whole-project checkpoints (M-SNAPSHOT). Same shape as the evidence
+    #: ledger: a torn line is skipped, never rewritten, and history is never edited in place.
+    CHECKPOINT_LOG = "checkpoints.jsonl"
+
+    @property
+    def _artifacts_rel(self) -> str:
+        """The artefacts dir relative to the repo root, e.g. `.gamebuilder` — never an absolute path.
+
+        One helper for two rules that must agree: a checkpoint must not freeze the audit trail, and a
+        rollback must not delete it. If they ever disagree, the loop can eat its own receipts.
+        """
+        ad = str(self.cfg.paths.artifacts_dir)
+        base = str(self.repo)
+        return ad[len(base):].lstrip("/") if ad.startswith(base) else ".gamebuilder"
+
+    def _checkpoint_log(self) -> Path:
+        return self.cfg.paths.artifacts_dir / self.CHECKPOINT_LOG
+
+    def _checkpoint_rows(self) -> list[dict[str, Any]]:
+        p = self._checkpoint_log()
+        if not p.is_file():
+            return []
+        rows: list[dict[str, Any]] = []
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                log.info("checkpoint registry: skipping unreadable line")
+                continue
+            if isinstance(row, dict) and row.get("sha"):
+                rows.append(row)
+        return rows
+
+    def checkpoint(self, label: str = "") -> ToolResult:
+        """Freeze the *whole project* — tracked, staged, modified and untracked — as one commit.
+
+        An agent that rewrites 200 files has to be able to go back, and `git stash` is not that:
+        it ignores untracked files, which is exactly where the new scripts and assets live. So the
+        snapshot is built in a scratch index (`GIT_INDEX_FILE`) — the operator's index and HEAD are
+        never touched — and registered locally so a rollback can be offered without inventing a sha.
+        """
+        ok, note = self.ensure_repo()
+        if not ok:
+            return ToolResult(False, error="this workspace is not a git repository",
+                              kind="no-repo",
+                              hint="gamebuilder init will `git init` it and write the engine-specific "
+                                   ".gitignore; a checkpoint needs an object store to live in")
+        scratch = (self.cfg.paths.artifacts_dir / "git"
+                   / f"ckpt-index-{os.getpid()}-{int(time.time() * 1000)}.idx")
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        env = {"GIT_INDEX_FILE": str(scratch)}
+        try:
+            rc, head, _ = self._git(["rev-parse", "--verify", "HEAD"], check=False)
+            head = head.strip() if rc == 0 else ""
+            if head:
+                self._git(["read-tree", "-m", "HEAD"], env=env, check=False)
+            else:
+                self._git(["read-tree", "--empty"], env=env, check=False)
+            rc, out, err = self._git(["add", "-A", "--", ".", f":!{self._artifacts_rel}"],
+                                     env=env, check=False, timeout=300.0)
+            if rc != 0:
+                return ToolResult(False, error=(out + err)[:400] or "could not index the worktree",
+                                  kind="checkpoint-failed",
+                                  hint="the scratch index failed; nothing was staged and HEAD is "
+                                       "untouched — retry, or check for a filesystem error")
+            rc, out, err = self._git(["write-tree"], env=env, check=False)
+            tree = (out or "").strip().splitlines()[0] if rc == 0 and out.strip() else ""
+            if not tree:
+                return ToolResult(False, error=(out + err)[:400] or "write-tree produced nothing",
+                                  kind="checkpoint-failed")
+            args = ["commit-tree", tree]
+            if head:
+                args += ["-p", head]
+            args += ["-m", f"gamebuilder checkpoint: {' '.join((label or '').split())[:120] or 'snapshot'}"
+                     f"\n\nTaken by gamebuilder {time.strftime('%Y-%m-%d %H:%M:%S')}. Not a milestone: "
+                     "nothing was verified and HEAD did not move."]
+            # identity supplied on the command line: an agent-run repo may have no user.email, and a
+            # dangling `commit-tree` failure with no ident is a confusing way to lose a checkpoint.
+            rc, out, err = self._git(["-c", "user.name=gamebuilder",
+                                      "-c", "user.email=gamebuilder@localhost", *args], check=False)
+            sha = (out or "").strip().splitlines()[0] if rc == 0 and out.strip() else ""
+            if not sha:
+                return ToolResult(False, error=(out + err)[:400] or "commit-tree failed",
+                                  kind="checkpoint-failed")
+            _, listed, _ = self._git(["ls-tree", "-r", "--name-only", sha], check=False)
+            files = len([l for l in listed.splitlines() if l.strip()])
+            dirty = True
+            if head:
+                rc2, _, _ = self._git(["diff", "--quiet", head, tree, "--"], check=False)
+                dirty = rc2 != 0
+            rows = self._checkpoint_rows()
+            cid = f"cp-{len(rows) + 1:06d}"
+            row = {"id": cid, "sha": sha, "label": " ".join((label or "").split())[:120],
+                   "ts": time.time(), "head": head[:12], "files": files, "dirty": dirty}
+            logp = self._checkpoint_log()
+            logp.parent.mkdir(parents=True, exist_ok=True)
+            new_file = not logp.is_file()
+            with logp.open("a", encoding="utf-8") as fh:
+                if not new_file and logp.stat().st_size and \
+                        logp.read_bytes()[-1:] not in (b"\n", b""):
+                    fh.write("\n")                       # a torn tail must not weld two records
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            return ToolResult(True,
+                              content=f"checkpoint {cid} {sha[:9]} — {files} files "
+                                      f"({'worktree differs from HEAD' if dirty else 'matches HEAD'})"
+                                      + (f" · {row['label']}" if row["label"] else "")
+                                      + "\nroll back with: gamebuilder snapshot --rollback " + cid,
+                              data={"sha": sha, "checkpoint": cid, "files": files,
+                                    "path": str(logp), "dirty": dirty})
+        finally:
+            # The scratch index is a working file, not an artefact; leaving one behind in the
+            # artifacts dir is how a debugging session becomes a disk leak.
+            try:
+                scratch.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def checkpoints(self, last: int = 10) -> ToolResult:
+        """The registry, with each checkpoint's object verified — a sha whose blob is gone is not a way back."""
+        rows = self._checkpoint_rows()[-max(1, int(last or 10)):]
+        if not rows:
+            return ToolResult(True, content="no checkpoints recorded for this project\n"
+                                            "make one with: gamebuilder snapshot <label> (or the "
+                                            "git_checkpoint tool before a risky change)",
+                              data={"count": 0})
+        lines = [f"{len(rows)} checkpoint(s), newest last:"]
+        alive = 0
+        out_rows: list[dict[str, Any]] = []
+        for r in rows:
+            rc, _, _ = self._git(["cat-file", "-e", f"{r['sha']}^{{commit}}"], check=False)
+            good = rc == 0
+            alive += 1 if good else 0
+            out_rows.append(dict(r, usable=good))
+            lines.append(f"  {'✓' if good else '✗'} {r['id']} {str(r['sha'])[:9]} "
+                         f"{r.get('files', '?')} files "
+                         f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(r.get('ts') or 0))} "
+                         f"{r.get('label') or ''}".rstrip()
+                         + ("" if good else "  OBJECT GONE (gc'd) — this is no longer a way back"))
+        return ToolResult(True, content="\n".join(lines),
+                          data={"count": len(rows), "usable": alive, "rows": out_rows})
+
+    def rollback(self, to: str = "", reason: str = "", remove_new: bool = False) -> ToolResult:
+        """Put the project back the way a recorded checkpoint had it. Reversible, never merely destructive.
+
+        Three rules, because this is the one tool that can unmake an afternoon:
+
+        * the current state is checkpointed *first*, always — so a rollback that turned out to be the
+          wrong call has its own undo, and nothing is ever the only copy;
+        * only a recorded checkpoint can be restored. A sha the model invents is refused and pointed
+          at `git_checkpoints`, because restoring an arbitrary object is how `HEAD` becomes a rumour;
+        * `git reset --hard`/`git clean` stay blocked by the guard, so the restore is a
+          `read-tree -u --reset` (index + worktree, HEAD unmoved) and files that appeared *after* the
+          checkpoint are reported rather than deleted — deleting them needs `remove_new=True`, and
+          each path goes through the jail.
+        """
+        ok, note = self.ensure_repo(init=False)
+        if not ok:
+            return ToolResult(False, error="this workspace is not a git repository",
+                              kind="no-repo", hint="gamebuilder init first")
+        rows = self._checkpoint_rows()
+        if not rows:
+            return ToolResult(False, error="no checkpoint to roll back to",
+                              kind="no-checkpoint",
+                              hint="make one before the risky change: `git_checkpoint`, or "
+                                   "`gamebuilder snapshot <label>` — rollback never guesses a sha")
+        want = (to or "").strip()
+        target = rows[-1] if not want else next(
+            (r for r in reversed(rows) if r["id"] == want or str(r["sha"]).startswith(want)), None)
+        if target is None:
+            return ToolResult(False, error=f"no recorded checkpoint {want!r}", kind="unknown-checkpoint",
+                              hint="rollback only restores checkpoints this project recorded — "
+                                   "`gamebuilder snapshot --list` (or the git_checkpoints tool) "
+                                   "shows the ids")
+        rc, _, _ = self._git(["cat-file", "-e", f"{target['sha']}^{{commit}}"], check=False)
+        if rc != 0:
+            return ToolResult(False,
+                              error=f"checkpoint {target['id']} ({target['sha'][:9]}) is gone from the "
+                                    f"object store — nothing was restored",
+                              kind="checkpoint-gone",
+                              hint="gc collected it; roll back to an earlier row from "
+                                   "`gamebuilder snapshot --list` instead")
+
+        # Undo-the-undo first. If the current state cannot be saved, it is not safe to overwrite it.
+        saved = self.checkpoint(label=f"pre-rollback to {target['id']}"
+                                      + (f" ({' '.join(reason.split())[:60]})" if reason else ""))
+        if not saved.ok:
+            return ToolResult(False,
+                              error=f"refusing to roll back: the current state could not be checkpointed "
+                                    f"first ({saved.error})",
+                              kind="rollback-blocked",
+                              hint="nothing was changed; fix the checkpoint failure and try again — "
+                                   "a rollback without a way back is just data loss")
+        rc, out, err = self._git(["read-tree", "-u", "--reset", target["sha"]], check=False, timeout=300.0)
+        if rc != 0:
+            return ToolResult(False, error=(out + err)[:400] or "read-tree failed",
+                              kind="rollback-failed",
+                              hint=f"nothing more was changed; the state before the rollback is "
+                                   f"{saved.data.get('checkpoint')} ({str(saved.data.get('sha'))[:9]})")
+        # Files that exist now and did not then: left in place by default, named so nobody has to
+        # wonder whether the rollback was complete. Deletion is opt-in and jailed, path by path.
+        _, porcelain, _ = self._git(["status", "--porcelain"], check=False)
+        extra = [l[3:].strip() for l in porcelain.splitlines() if l.startswith("?? ")]
+        restored: list[str] = []
+        kept: list[str] = []
+        if remove_new and extra:
+            rel_artifacts = self._artifacts_rel
+            for rel in extra:
+                if rel == rel_artifacts or rel.startswith(rel_artifacts.rstrip("/") + "/"):
+                    # The loop's own audit trail — evidence.jsonl, checkpoints.jsonl, the engine logs
+                    # the evidence ledger hashed — is never rollback material. Deleting a receipt after
+                    # the claim was made is precisely the tamper case the ledger exists to catch.
+                    kept.append(rel)
+                    continue
+                try:
+                    target_path = self.jail.check_write(rel)
+                except SafetyViolation:
+                    continue                                  # never reach outside the jail
+                if not target_path.is_file():
+                    continue
+                try:
+                    target_path.unlink()
+                    restored.append(rel)
+                except OSError:
+                    pass
+        restored_n = len([l for l in porcelain.splitlines() if not l.startswith("?? ")])
+        return ToolResult(True,
+                          content=f"rolled back to {target['id']} {str(target['sha'])[:9]} — "
+                                  f"{target.get('files', '?')} files restored"
+                                  + (f" ({restored_n} entries differed)" if restored_n else "")
+                                  + (f"; {len(extra)} newer untracked file(s) left in place"
+                                     f"{'; removed ' + ', '.join(restored[:5]) if restored else ''}"
+                                     f"{'; kept ' + str(len(kept)) + ' journal/evidence file(s)' if kept else ''}"
+                                     if extra else "")
+                                  + f"\nthe state before this rollback is "
+                                    f"{saved.data.get('checkpoint')} ({str(saved.data.get('sha'))[:9]})"
+                                  + (f" — reason: {' '.join(reason.split())[:120]}" if reason else "")
+                                  + "\nHEAD did not move; re-run your verify pass before committing",
+                          data={"sha": str(target["sha"]), "checkpoint": target["id"],
+                                "restored": restored_n, "left": len(extra),
+                                "removed": len(restored), "kept": len(kept),
+                                "undo": str(saved.data.get("checkpoint") or "")})
+
     def push(self, remote: str = "origin", branch: str = "") -> ToolResult:
         """Publish the branch. Opt-in, audited, plain-push-only (M-GITPOLICY).
 
@@ -404,6 +653,34 @@ def specs(cli: GitManager) -> list[ToolSpec]:
                      "engine": {"type": "string", "enum": ["auto", "unity", "godot"],
                                 "default": "auto"}}, "additionalProperties": False},
                  cli.gitignore, tier=Tier.WRITE, category="git"),
+        ToolSpec("git_checkpoint",
+                 "Freeze the whole project (tracked, staged and untracked files) as a local "
+                 "checkpoint commit. HEAD and the index do not move, nothing is verified, and no "
+                 "milestone is claimed.",
+                 {"type": "object", "properties": {
+                     "label": {"type": "string", "default": ""}}, "additionalProperties": False},
+                 cli.checkpoint, tier=Tier.WRITE, category="git",
+                 when_to_use="Before any change that touches many files (a refactor, a shader "
+                             "rewrite, an asset reimport) so `git_rollback` has somewhere to go."),
+        ToolSpec("git_checkpoints",
+                 "List the recorded checkpoints and whether each object still exists.",
+                 {"type": "object", "properties": {
+                     "last": {"type": "integer", "default": 10}}, "additionalProperties": False},
+                 cli.checkpoints, tier=Tier.READ, category="git"),
+        ToolSpec("git_rollback",
+                 "Restore the project to a recorded checkpoint. It checkpoints the current state "
+                 "first (so the rollback itself can be undone) and refuses any target that is not "
+                 "in the registry.",
+                 {"type": "object", "properties": {
+                     "to": {"type": "string", "default": "",
+                            "description": "checkpoint id or sha prefix; empty = the newest one"},
+                     "reason": {"type": "string", "default": ""},
+                     "remove_new": {"type": "boolean", "default": False,
+                                    "description": "also delete files created after the checkpoint"}},
+                  "additionalProperties": False},
+                 cli.rollback, tier=Tier.RISK, category="git",
+                 when_to_use="Only when the tree is demonstrably worse than the checkpoint — it "
+                             "overwrites the working tree. Re-run your verify pass afterwards."),
     ]
     if cli.cfg.safety.allow_push:
         # Only visible when the operator opened the door. RISK tier means it is never automatic:

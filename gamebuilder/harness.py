@@ -23,6 +23,7 @@ from .caps import Caps
 from .config import AppConfig, load_config
 from .core.agent import Agent
 from .core.circuit import CircuitBreaker, Policy
+from .core.evidence import LEDGER_FILE, EvidenceLedger
 from .core.context import ContextManager
 from .core.journal import Journal
 from .core.session import Session
@@ -33,9 +34,10 @@ from .llm.client import LLMClient
 from .llm.tokens import TokenEstimator
 from .mcp.client import MCPManager, load_server_specs
 from .safety.guard import Guard, Tier
+from .safety.gpu import GATE as GPU_GATE
 from .safety.sandbox import WorkspaceJail
 from .safety.watchdog import MemoryWatchdog
-from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, unity_cli
+from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, unity_cli, vision as vision_tools
 from .tools.base import ToolRegistry
 from .util.term import Theme, make_theme
 
@@ -139,6 +141,11 @@ class Harness:
         bl = blender_cli.BlenderCLI(cfg, caps, jail, wd, guard, journal, mcp=mcp)
         registry.extend(blender_cli.specs(bl))
 
+        # Registered unconditionally, refusing at call time: the tool catalogue the model sees must
+        # not change between turns just because the endpoint flickered.
+        vt = vision_tools.VisionTools(cfg, caps, jail, wd, guard, journal)
+        registry.extend(vision_tools.specs(vt))
+
         session = cls._open_session(cfg, resume, brief, engine)
         ctx = ContextManager(cfg, est, journal=journal, client=client)
         breaker = CircuitBreaker(journal=journal,
@@ -147,6 +154,9 @@ class Harness:
                       breaker, engine=engine, detected=detected, mcp=mcp,
                       approve=approve, on_event=on_event)
         agent.auto_approve = cfg.safety.auto_approve
+        # The agent writes its own receipts: the ledger is appended by the lane that ran the pass,
+        # never by whoever later wants the commit (core/evidence.py).
+        agent.ledger = EvidenceLedger(cfg.paths.artifacts_dir / LEDGER_FILE)
         agent.prepare(brief)
         if not session.entries:
             session.header(brief[:80] or "gamebuilder session", cfg.llm.model, brief, engine)
@@ -218,6 +228,8 @@ class Harness:
                 "level": s.level.label(), "paused": self.wd.paused,
                 "low_water_gib": self.wd.low_water_gib,
                 "gpu_util": gpu, "gpu_note": gpu_note,
+                # "is it stuck, or is it waiting for the device?" has to be answerable from one screen
+                "gpu_holder": GPU_GATE.holder(), "gpu_waits": GPU_GATE.snapshot()["waits"],
                 "ctx_pct": pct, "ctx_tokens": tokens, "ctx_source": src,
                 "context_limit": self.cfg.llm.context_tokens,
                 "tools": len(self.registry.names()),

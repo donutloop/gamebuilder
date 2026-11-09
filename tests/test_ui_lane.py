@@ -17,20 +17,26 @@ Two nets here, deliberately different kinds:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import inspect
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from gamebuilder.caps import Caps
+from gamebuilder.config import load_config
 from gamebuilder.core.agent import Agent
 from gamebuilder.harness import Harness
 from gamebuilder.llm.models import ChatResult, Message, StreamEvent, ToolCall, Usage
@@ -173,9 +179,14 @@ class ChatLaneTests(unittest.TestCase):
                                  {"text": "read it"}])
         self.assertNotIn("fatal:", out)
         self.assertEqual(len(fake.calls), 2)
-        self.assertIn("⚙ fs_read", out)                        # announced before the call
-        self.assertIn("✓ fs_read", out)                        # verdict after it
-        self.assertIn("lines 1-1", out)                        # real tool output, not prose
+        # The verdict now lands on the same row as the announcement (`⚙ fs_read ✓ 0.0s …`), because
+        # narrating live replaced the post-turn replay that used to repeat the name on its own line.
+        # One row per call, name and mark both on it, is what an operator scans.
+        rows = [l for l in out.splitlines() if "fs_read" in l]
+        self.assertEqual(len(rows), 1, out)
+        self.assertIn("⚙ fs_read", rows[0])                    # announced before the call
+        self.assertIn("✓", rows[0])                            # verdict on that same row
+        self.assertIn("lines 1-1", rows[0])                    # real tool output, not prose
 
     def test_status_live_line_advances_while_streaming(self):
         _, out = self._drive("hi", [{"text": "streaming"}], status_enabled=True)
@@ -487,6 +498,416 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         self.assertIn("▶ session", out)              # the single disposable session, by name
         self.assertEqual(r.returncode, 1)
         self.assertTrue(PAYLOADS, "the loop never reached the model")
+
+
+class VisionCliTests(unittest.TestCase):
+    """`gamebuilder vision` as typed, against a stub VLM — plus the routing bug it could hide.
+
+    A command missing from `main`'s zero-config whitelist is silently re-routed to
+    `gamebuilder shell <that-word>`, which is how a whole subcommand can exist, be documented, and
+    never run. The whitelist is checked against the real parser here rather than by eye.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        (self.root / ".gamebuilder" / "frames").mkdir(parents=True)
+        from .test_vision import make_png
+        self.frame = make_png(self.root / ".gamebuilder" / "frames" / "last.png")
+        self.addCleanup(self._tmp.cleanup)
+
+    def _serve(self, reply: str):
+        from .test_vision import serve
+        return serve({"reply": reply})
+
+    def _run(self, *argv: str, base_url: str = "") -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_BASE_URL": base_url or self.url,
+                    "GB_MODEL": "stub-vlm",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "NO_COLOR": "1", "COLUMNS": "140"})
+        forced = os.environ.get("GAMEBUILDER_BIN")
+        if forced:
+            cmd = forced.split()
+        else:
+            cmd = [sys.executable, "-m", "gamebuilder"]
+            env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run([*cmd, *argv], capture_output=True, text=True,
+                              timeout=120, env=env, cwd=str(self.root))
+
+    @property
+    def url(self) -> str:
+        return getattr(self, "_url", "http://127.0.0.1:1/v1")
+
+    def test_every_subcommand_is_reachable_without_becoming_a_shell_brief(self):
+        from gamebuilder.cli import build_parser
+        p = build_parser()
+        action = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+        env = dict(os.environ, NO_COLOR="1")
+        env.setdefault("PYTHONPATH", str(ROOT))
+        for name in action.choices:
+            if name.startswith("-"):
+                continue
+            r = subprocess.run([sys.executable, "-m", "gamebuilder", name, "--help"],
+                               capture_output=True, text=True, timeout=60, env=env)
+            self.assertIn(f"gamebuilder {name}", r.stdout,
+                          f"`gamebuilder {name} --help` did not reach its own parser: "
+                          f"add it to main()'s known-command whitelist\n{r.stdout[:200]}")
+
+    def test_the_command_reviews_a_frame_and_leaves_the_artefact_behind(self):
+        from .test_vision import CRITIQUE
+        srv = self._serve(json.dumps(CRITIQUE))
+        self.addCleanup(srv.shutdown)
+        self._url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        r = self._run("vision", "--dir", str(self.root), "--json")
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["severity"], "minor")
+        self.assertEqual(data["observed"], "a red square on a dark field")
+        review = self.frame.with_name(self.frame.name + ".review.json")
+        self.assertTrue(review.is_file(), "the critique must be evidence on disk, not a terminal flash")
+        self.assertEqual(json.loads(review.read_text())["frame_sha256"], data["sha256"])
+
+    def test_a_black_frame_exits_nonzero_however_green_the_tests_are(self):
+        from .test_vision import CRITIQUE
+        srv = self._serve(json.dumps(dict(CRITIQUE, blank=True, severity="blocking",
+                                          observed="solid black")))
+        self.addCleanup(srv.shutdown)
+        self._url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        r = self._run("vision", str(self.frame.relative_to(self.root)), "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("BLOCKING", r.stdout)
+        self.assertNotIn("\x1b", r.stdout)                     # piped: no escapes
+
+    def test_a_placeholder_png_is_refused_before_the_endpoint_is_billed(self):
+        from .test_vision import make_png, serve
+        tiny = make_png(self.root / ".gamebuilder" / "frames" / "fake.png", 1, 1, noise=False)
+        srv = serve({"reply": "{}"})
+        self.addCleanup(srv.shutdown)
+        r = self._run("vision", str(tiny.relative_to(self.root)), "--dir", str(self.root),
+                      base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("too small", r.stdout)
+        from .test_vision import _Handler
+        self.assertEqual(_Handler.calls, [], "a frame that is not a frame must never be sent")
+
+    def test_a_dead_endpoint_is_a_named_failure_not_a_crash_or_a_pass(self):
+        r = self._run("vision", "--dir", str(self.root),
+                      base_url="http://127.0.0.1:1/v1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertIn("✗", r.stdout)
+
+    def test_probe_admits_that_nobody_has_looked_at_the_frames(self):
+        r = self._run("vision", "--probe", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("NEVER REVIEWED", r.stdout)
+        self.assertIn("unchecked", r.stdout)
+
+
+class EvidenceCliTests(unittest.TestCase):
+    """`gamebuilder evidence` as CI would run it: the claims screen, and the drift gate.
+
+    The command is only worth having if `--verify` can fail a build — a claims screen that always
+    exits 0 is decoration next to a model that is already fluent at saying "tests pass".
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "NO_COLOR": "1", "COLUMNS": "140", "PYTHONPATH": str(ROOT)})
+        return subprocess.run([sys.executable, "-m", "gamebuilder", *argv],
+                              capture_output=True, text=True, timeout=120, env=env,
+                              cwd=str(self.root))
+
+    def _ledger(self):
+        from gamebuilder.core.evidence import LEDGER_FILE
+        cfg = load_config(workspace=self.root)
+        return cfg.paths.artifacts_dir / LEDGER_FILE
+
+    def _record(self, missing: bool = False):
+        from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
+        log = self.root / ".gamebuilder" / "logs" / "validate.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("godot_cli_validate: PASS exit=0\n", encoding="utf-8")
+        ledger = EvidenceLedger(self._ledger())
+        rec = Record(tool="godot_cli_validate", exit_code=0, ts=1.0, role="qa",
+                     feature="Player can jump",
+                     artefacts=[Artefact.capture("verify-log", self.root / "gone.log" if missing
+                                                 else log)])
+        return ledger, ledger.append(rec), log
+
+    def test_an_unverified_project_says_so_instead_of_looking_clean(self):
+        r = self._run("evidence", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no claims recorded", r.stdout)
+
+    def test_a_recorded_claim_renders_its_artefacts(self):
+        ledger, rec, _ = self._record()
+        r = self._run("evidence", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn(rec.id, r.stdout)
+        self.assertIn("verify-log", r.stdout)
+        self.assertIn("every artefact is present", r.stdout)
+        self.assertNotIn("\x1b", r.stdout)
+
+    def test_verify_catches_a_log_that_disappeared_after_the_claim(self):
+        ledger, rec, log = self._record()
+        log.unlink()
+        r = self._run("evidence", "--dir", str(self.root), "--verify")
+        self.assertEqual(r.returncode, 1, "a claim whose receipt is gone must fail the gate")
+        self.assertIn("is gone", r.stdout)
+        self.assertIn("NOT PROVABLE", r.stdout)
+        self.assertIn("not provable", r.stdout)
+
+    def test_an_unsourced_claim_fails_even_without_rehashing(self):
+        self._record(missing=True)
+        r = self._run("evidence", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("never existed", r.stdout)
+
+    def test_json_is_machine_readable_for_a_supervising_agent(self):
+        self._record()
+        r = self._run("evidence", "--dir", str(self.root), "--json")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        rows = json.loads(r.stdout)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["tool"], "godot_cli_validate")
+        self.assertEqual(rows[0]["artefacts"][0]["kind"], "verify-log")
+
+
+class AcceptanceCliTests(unittest.TestCase):
+    """`gamebuilder acceptance` as an operator types it — the exit code is the claim.
+
+    The screen exists so "did anybody check the criteria" is answerable without reading the source
+    or trusting a transcript. So the assertions are about the code it exits with: 0 answered with
+    evidence, 1 something unchecked, 2 there is nothing here to ask about.
+    """
+
+    CRITERIA = "coins increment score; sound plays on pickup"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        (self.root / ".gamebuilder").mkdir(parents=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update({"GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "NO_COLOR": "1", "COLUMNS": "140", "PYTHONPATH": str(ROOT)})
+        return subprocess.run([sys.executable, "-m", "gamebuilder", *argv],
+                              capture_output=True, text=True, timeout=120, env=env,
+                              cwd=str(self.root))
+
+    def _feature(self, acceptance=CRITERIA, title="Coin pickup"):
+        from gamebuilder.core.roadmap import Roadmap
+        led = Roadmap(self.root / ".gamebuilder" / "roadmap.json",
+                      self.root / "docs" / "ROADMAP.md")
+        led.set_seed("neon snake")
+        f = led.add(title, acceptance=acceptance)
+        led.save()
+        return f
+
+    def _report(self, f, met=(True, True), evidence=("test_coins.gd:score",
+                                                     "test_coins.gd:sound"), defects=None):
+        from gamebuilder.core import acceptance as A
+        expected = A.criteria_from(f)
+        rep = A.Report(feature_id=f.id, title=f.title,
+                       criteria=[A.Criterion(t, m, e) for t, m, e in zip(expected, met, evidence)],
+                       defects=defects or [], summary="judged against the verify log",
+                       expected=expected, expected_fp=A.fingerprint(expected),
+                       model="qwen3.8-flash-next", tokens=483, wall_s=4.4, ts=time.time())
+        A.write_report(self.root, rep)
+        return rep
+
+    def test_a_project_with_no_plan_says_there_is_nothing_to_check(self):
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("no roadmap", r.stdout)
+
+    def test_criteria_nobody_answered_exit_nonzero_and_say_so(self):
+        self._feature()
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, "unchecked criteria must not read as done\n" + r.stdout)
+        self.assertIn("coins increment score", r.stdout)
+        self.assertIn("UNREVIEWED", r.stdout)
+        self.assertNotIn("\x1b", r.stdout)                       # piped: no escapes
+
+    def test_a_fully_answered_feature_exits_zero(self):
+        f = self._feature()
+        self._report(f)
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("answered with evidence", r.stdout)
+        self.assertIn("test_coins.gd:score", r.stdout, "the evidence is shown, not just the tick")
+
+    def test_a_tick_with_no_evidence_exits_one_and_names_the_problem(self):
+        f = self._feature()
+        self._report(f, evidence=("test_coins.gd:score", "  "))
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ticked with no evidence", r.stdout)
+
+    def test_a_blocking_defect_is_printed_with_its_severity(self):
+        from gamebuilder.core import acceptance as A
+        f = self._feature()
+        self._report(f, defects=[A.Defect("pickup sound never plays", "blocking",
+                                          "collect a coin with sound on")])
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("defect[blocking]", r.stdout)
+        self.assertIn("pickup sound never plays", r.stdout)
+
+    def test_a_feature_with_no_criteria_is_reported_rather_than_hidden(self):
+        self._feature(acceptance="")
+        r = self._run("acceptance", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("none agreed", r.stdout)
+        self.assertIn("roadmap", r.stdout, "it must name where to fix the plan")
+
+    def test_an_unknown_feature_is_a_named_miss_not_an_empty_screen(self):
+        self._feature()
+        r = self._run("acceptance", "definitely-not-here", "--dir", str(self.root))
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("no such feature", r.stdout)
+
+    def test_json_is_machine_readable_for_a_supervising_agent(self):
+        f = self._feature()
+        self._report(f, met=(True, False))
+        r = self._run("acceptance", "--dir", str(self.root), "--json")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        rows = json.loads(r.stdout)
+        self.assertEqual(rows[0]["feature"], f.id)
+        self.assertEqual(rows[0]["criteria"], ["coins increment score", "sound plays on pickup"])
+        self.assertTrue(rows[0]["breaches"])
+        self.assertEqual(rows[0]["report"]["model"], "qwen3.8-flash-next")
+
+
+class EvidenceStatusRowTests(unittest.TestCase):
+    """The one-screen status row about evidence must not read 'all clear' when nothing was proven."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _row(self):
+        from gamebuilder.cli import _evidence_row
+        return _evidence_row(self.root)[1]
+
+    def _record(self, **kw):
+        from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
+        log = self.root / ".gamebuilder" / "logs" / "v.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("PASS", encoding="utf-8")
+        led = EvidenceLedger(self.root / ".gamebuilder" / "evidence.jsonl")
+        return led.append(Record(tool="godot_cli_test", exit_code=0,
+                                 artefacts=[Artefact.capture("verify-log", log)], **kw))
+
+    def test_an_unproven_project_says_none_recorded(self):
+        self.assertIn("none recorded", self._row())
+
+    def test_a_bound_claim_reads_as_provable_and_names_the_id(self):
+        rec = self._record(sha="a1b2c3d4e5")
+        row = self._row()
+        self.assertIn(rec.id, row)
+        self.assertIn("provable", row)
+        self.assertIn("--verify", row, "the deep check must be one command away, not buried")
+
+    def test_an_unbound_claim_is_visible_as_unbound_not_as_a_sha(self):
+        self._record(sha="")
+        self.assertIn("unbound", self._row())
+
+    def test_a_claim_missing_its_artefact_shows_the_problem_on_the_screen(self):
+        from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
+        led = EvidenceLedger(self.root / ".gamebuilder" / "evidence.jsonl")
+        led.append(Record(tool="godot_cli_validate", exit_code=0,
+                          artefacts=[Artefact.capture("verify-log", self.root / "nope.log")]))
+        row = self._row()
+        self.assertIn("1 problem(s)", row)
+        self.assertIn("never existed", row)
+
+
+@unittest.skipUnless(shutil.which("git"), "no git binary on this host")
+class SnapshotCliTests(unittest.TestCase):
+    """`gamebuilder snapshot` is the operator's way back; its exit codes are the contract.
+
+    Run as a subprocess against a real repo, because the point of the command is that a human types it
+    *after* the agent has already broken something — the last moment at which a mock could have caught
+    a bug. `--json` is parsed rather than eyeballed: scripts read it.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-snap-cli-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self._git("init", "-q")
+        self._git("config", "user.email", "gb@test")
+        self._git("config", "user.name", "gb")
+        (self.tmp / "scripts").mkdir()
+        (self.tmp / "scripts" / "player.gd").write_text("func jump(): pass\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "init")
+
+    def _git(self, *args):
+        return subprocess.run(["git", *args], cwd=str(self.tmp), capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _cli(self, *args):
+        env = {**os.environ, "NO_COLOR": "1", "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        return subprocess.run([sys.executable, "-m", "gamebuilder", "snapshot", *args],
+                              cwd=str(self.tmp), capture_output=True, text=True,
+                              env=env, timeout=180)
+
+    def test_the_default_takes_one_and_the_number_is_reusable(self):
+        proc = self._cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("checkpoint cp-", proc.stdout)
+        self.assertIn("roll back with: gamebuilder snapshot --rollback", proc.stdout)
+        cid = re.search(r"cp-\d{6}", proc.stdout).group(0)
+        listing = self._cli("--list")
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(cid, listing.stdout)
+
+    def test_rolling_back_an_id_nobody_recorded_exits_one_and_names_the_route(self):
+        self._cli()
+        proc = self._cli("--rollback", "deadbeef", "--reason", "curiosity")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("no recorded checkpoint", proc.stdout)
+        self.assertIn("snapshot --list", proc.stdout)
+
+    def test_a_broken_feature_can_be_unmade_and_the_undo_is_printed(self):
+        self._cli()                                        # the loop's pre-feature checkpoint
+        (self.tmp / "scripts" / "player.gd").write_text("garbage\n", encoding="utf-8")
+        proc = self._cli("--rollback", "cp-000001", "--reason", "feature broke the build")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((self.tmp / "scripts" / "player.gd").read_text(encoding="utf-8"),
+                         "func jump(): pass\n")
+        self.assertIn("cp-000002", proc.stdout, "the state before the revert must be restorable")
+        # and the undo genuinely holds the broken state, so a wrong revert is not a dead end
+        back = self._cli("--rollback", "cp-000002", "--reason", "oops, put it back")
+        self.assertEqual(back.returncode, 0, back.stdout + back.stderr)
+        self.assertEqual((self.tmp / "scripts" / "player.gd").read_text(encoding="utf-8"),
+                         "garbage\n")
+
+    def test_json_mode_is_parseable_because_a_script_reads_it(self):
+        self._cli()
+        proc = self._cli("--list", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["count"], 1)
+        self.assertEqual(doc["checkpoints"][0]["id"], "cp-000001")
+        self.assertEqual(doc["checkpoints"][0]["usable"], True)
+        self.assertIn("ts", doc["checkpoints"][0], "a snapshot with no timestamp cannot be audited")
 
 
 if __name__ == "__main__":

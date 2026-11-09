@@ -68,6 +68,9 @@ class Message:
     tool_call_id: str = ""
     name: str = ""
     reasoning: str = ""                    # model's chain of thought (display + audit only)
+    # OpenAI-style multimodal parts for a user turn: ready-to-send URLs (`data:` or http(s):).
+    # The caller encodes and size-checks the image; the wire type stays dumb on purpose.
+    images: list[str] = field(default_factory=list)
     # Bookkeeping, never sent to the wire:
     ts: float = 0.0
     usage: Usage | None = None
@@ -79,8 +82,8 @@ class Message:
         return Message(ROLE_SYSTEM, c)
 
     @staticmethod
-    def user(c: str, **meta: Any) -> "Message":
-        return Message(ROLE_USER, c, meta=meta)
+    def user(c: str, images: list[str] | None = None, **meta: Any) -> "Message":
+        return Message(ROLE_USER, c, images=list(images or []), meta=meta)
 
     @staticmethod
     def assistant(c: str = "", tool_calls: list[ToolCall] | None = None,
@@ -106,6 +109,15 @@ class Message:
         if self.role == ROLE_ASSISTANT and self.tool_calls:
             return {"role": "assistant", "content": self.content or None,
                     "tool_calls": [t.to_wire() for t in self.tool_calls]}
+        if self.role == ROLE_USER and self.images:
+            # A frame the model was never handed is the failure this branch exists for: a text-only
+            # payload still comes back with a confident description of a picture that stayed on the
+            # disk, which is worse than no answer at all. Parts array, or nothing.
+            parts: list[dict[str, Any]] = []
+            if self.content:
+                parts.append({"type": "text", "text": self.content})
+            parts.extend({"type": "image_url", "image_url": {"url": u}} for u in self.images)
+            return {"role": self.role, "content": parts}
         return {"role": self.role, "content": self.content}
 
     def preview(self, n: int = 90) -> str:
@@ -157,5 +169,8 @@ class StreamEvent:
     finish_reason: str = ""
     # tool_end payload (defaults keep every existing emitter untouched)
     ok: bool = True
+    # A whitelisted slice of the tool result's `data` (see ui/chips.CHIP_KEYS): enough for a
+    # measured chip, bounded so the event stream never ships a whole diff to a terminal.
+    data: dict[str, Any] = field(default_factory=dict)
     dur: float = 0.0
     reason: str = ""             # ToolResult.kind when the tool failed

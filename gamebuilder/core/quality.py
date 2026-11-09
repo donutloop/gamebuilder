@@ -45,6 +45,20 @@ class Evidence:
     draw_calls: float | None = None
     frame_path: str = ""
     frame_bytes: int = 0
+    # Was *this* frame looked at? `frame_reviewed` means a critique exists for the exact bytes on
+    # disk (sha + mtime match), so a review of yesterday's screenshot cannot satisfy the gate.
+    frame_reviewed: bool = False
+    frame_blank: bool = False
+    frame_severity: str = ""          # "" | ok | minor | blocking
+    # The planned "done", answered as data (core/acceptance.py). `acceptance_expected == 0` means no
+    # criteria were agreed for this feature — which is not the same claim as criteria that passed.
+    acceptance_expected: int = 0
+    acceptance_met: int = 0
+    acceptance_unmet: int = 0
+    acceptance_unevaluated: int = 0
+    acceptance_blocking: int = 0
+    acceptance_reviewed: bool = False     # a report exists and answers *these* criteria
+    acceptance_path: str = ""
     diff_text: str = ""
     changed_code: int = 0
     assets_added: int = 0
@@ -170,8 +184,34 @@ class QualityBar:
         check("frame", bool(ev.frame_path) and ev.frame_bytes >= self.min_frame_bytes,
               "visual feature with no captured frame",
               aaa=True, applies=bool(feature_visual or self.bar == "aaa"))
+        # The critique, not just the PNG: a 400 KB black screen passes a byte-size gate happily.
+        # Absence of a review is blocking at the aaa bar only (same policy as the frame itself),
+        # but a review that *says* blank/black/blocking is a breach at any bar — that is the case
+        # where we looked and the honest answer was "nothing is rendering".
+        check("frame-reviewed", bool(ev.frame_reviewed),
+              "captured frame has never been reviewed (vision_inspect it before committing)",
+              aaa=True, applies=bool((ev.frame_path and (feature_visual or self.bar == "aaa"))))
+        check("frame-not-blank", not (ev.frame_blank or ev.frame_severity == "blocking"),
+              (lambda: "the reviewer saw a blank/black frame" if ev.frame_blank
+                       else f"the frame review came back severity={ev.frame_severity}"),
+              applies=bool(ev.frame_path and ev.frame_reviewed))
 
         aaa_only = self.bar != "aaa"
+        # Acceptance criteria are the one gate the *plan* wrote, so nobody gets to skip them by
+        # not-looking. Both halves block at every bar when criteria were agreed for the feature:
+        # absence of an answer is a breach (the same policy as the frame *review*, but stricter —
+        # these words came from the roadmap, not from a keyword guesser), and so is an answer that
+        # says the feature half-works. A `met: true` with no evidence string is not counted as met.
+        check("acceptance", ev.acceptance_reviewed and ev.acceptance_unevaluated == 0
+              and ev.acceptance_unmet == 0,
+              (lambda: f"{ev.acceptance_unevaluated} of {ev.acceptance_expected} acceptance criteria "
+                       f"were never answered") if ev.acceptance_unevaluated
+              else (lambda: f"{ev.acceptance_unmet} of {ev.acceptance_expected} acceptance criteria "
+                            "are not met (or were ticked without evidence)"),
+              applies=ev.acceptance_expected > 0)
+        check("acceptance-no-blocking", ev.acceptance_blocking == 0,
+              lambda: f"{ev.acceptance_blocking} blocking defect(s) reported against the criteria",
+              applies=ev.acceptance_expected > 0)
         check("fps", ev.fps is not None and ev.fps >= self.min_fps,
               (lambda: "fps not measured") if ev.fps is None
               else (lambda: f"fps {ev.fps:.1f} < {self.min_fps:.0f}"),

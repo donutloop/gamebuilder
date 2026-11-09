@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
 from ..config import LLMConfig
+from ..safety import gpu                     # GPU admission: inference is device work too
 from .models import ChatResult, Message, StreamEvent, ToolCall, Usage
 from .tokens import TokenEstimator
 
@@ -266,7 +267,13 @@ class LLMClient:
                 return ChatResult(message=Message.assistant(""), aborted=True)
             try:
                 with self._sem:
-                    res = self._stream_once(payload, on_event, abort)
+                    # Inference is GPU work: while this stream is open, heavy device passes queue
+                    # behind it (and vice versa) instead of stacking on the one GB10 — M-GPU.
+                    gpu.note_completion_start()
+                    try:
+                        res = self._stream_once(payload, on_event, abort)
+                    finally:
+                        gpu.note_completion_end()
                 res.attempts = attempt
                 if res.usage and res.usage.prompt_tokens:
                     self.est.calibrate(est, res.usage.prompt_tokens)
@@ -418,11 +425,18 @@ class LLMClient:
     # --------------------------------------------------------------- helpers
     def complete(self, prompt: str, system: str = "", thinking: bool | None = None,
                  max_tokens: int | None = None,
-                 extra: dict[str, Any] | None = None) -> ChatResult:
+                 extra: dict[str, Any] | None = None,
+                 images: list[str] | None = None) -> ChatResult:
         """One-shot completion (no tools). `extra` is the escape hatch structured-output
         callers need — `response_format` for strict json_schema plans — and it must be
         forwarded here as well as in `chat`, or a caller asking for strict JSON silently
-        gets prose and the lane looks green while producing nothing."""
-        msgs = ([Message.system(system)] if system else []) + [Message.user(prompt)]
+        gets prose and the lane looks green while producing nothing.
+
+        `images` are ready-to-send URLs (`data:` or http) attached as multimodal parts on the
+        user turn. A vision call that silently degraded to text would still return a fluent
+        description of a frame nobody sent, so the caller must see the parts on the wire.
+        """
+        msgs = ([Message.system(system)] if system else []) + [Message.user(prompt,
+                                                                            images=images)]
         return self.chat(msgs, tools=None, thinking=thinking, max_tokens=max_tokens,
                          extra=extra)

@@ -2,17 +2,41 @@
 
 Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
 
-- [~] **M0** Scaffolding: package layout, `pyproject`, config layer, CLI parser, `doctor` host probe
+- [x] **M0** Scaffolding: package layout, `pyproject`, config layer, CLI parser, `doctor` host probe
+      → *verified*: `gamebuilder --help` parses every subcommand under subprocess
+      (`tests/test_ui_lane.py::VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`
+      walks the real parser), `tests/test_config_surface.py`, `tests/test_install_audit.py`.
 - [x] **M1** LLM client: stdlib SSE, delta tool_call reassembly, `reasoning` channel, `enable_thinking` toggle, backoff, 4-slot semaphore
       → *verified*: 21 offline tests + 8 live tests against `qwen3.8-flash-next` (`tests/test_llm.py`, `tests/test_live_endpoint.py`)
 - [x] **M4b** MCP lane (Blender addon / Unity AI Assistant bridge): stdlib JSON-RPC stdio + streamable-HTTP
       → *verified*: 21 tests vs `tests/fakes/mock_mcp_server.py`, incl. hang/dead-server/500/SSE paths
-- [ ] **M2** Session + context: JSONL entry tree, `CompactionEntry`, 70% trigger, `docs/STATE.md` writer, cut-point/keep-recent
-- [ ] **M3** Safety: path jail, command guard, headless-only enforcement, memory watchdog (tiers + admission control)
-- [ ] **M4** Tools: fs, shell, git_manager, unity_cli + log parser, blender_cli + `docs/ASSETS.md` provenance, docs
-- [ ] **M5** Agent loop: Observe→Plan→Act→Verify, batched edits, circuit breaker→`docs/ERRORS.md`, milestone commits
-- [ ] **M6** REPL: raw-mode line editor, live status bar (RAM/GPU/ctx%/milestone), slash commands, approvals, `/think`
-- [ ] **M7** Templates (blender/unity), stdlib unit tests, README, end-to-end verification
+- [x] **M2** Session + context: JSONL entry tree, `CompactionEntry`, 70% trigger, `docs/STATE.md` writer, cut-point/keep-recent
+      → *verified*: `core/session.py` (tree with `parent`, `add_compaction(summary, first_kept_id, …)`),
+      `core/context.py` (trigger reads server-reported `prompt_tokens` when the endpoint gives them,
+      estimate otherwise), `Journal.write_state`. `tests/test_core.py::ContextTests` + `::JournalTests`.
+- [x] **M3** Safety: path jail, command guard, headless-only enforcement, memory watchdog (tiers + admission control)
+      → *verified*: `safety/sandbox.py::WorkspaceJail` rejects traversal, absolute paths, symlink and
+      sibling-prefix escapes (`tests/test_core.py::JailTests`); deny-list and permission defaults in
+      `::GuardTests` / `::PermissionDefaultTests`; `safety/watchdog.py` tiers + `admission()`; plus the
+      device seat (`safety/gpu.py`, `tests/test_gpu.py`) and the evidence gate (`core/evidence.py`).
+- [x] **M4** Tools: fs, shell, git_manager, unity_cli + log parser, blender_cli + `docs/ASSETS.md` provenance, docs
+      → *verified*: `tests/test_asset_lane.py`, `tests/test_godot_lane.py` (real 4.7.2 arm64),
+      `tests/test_ui_lane.py`; the Unity lane is a driver only — see M7 for the template gap.
+- [x] **M5** Agent loop: Observe→Plan→Act→Verify, batched edits, circuit breaker→`docs/ERRORS.md`, milestone commits
+      → *verified*: `core/agent.py` + `core/circuit.py` (`tests/test_core.py::AgentLoopTests`), and the
+      unattended variants in `tests/test_autopilot.py` / `tests/test_factory.py`. Verification is the
+      honesty boundary: a commit needs `last_verify_verdict` *and* a captured evidence record.
+- [x] **M6** REPL: raw-mode line editor, live status bar (RAM/GPU/ctx%/milestone), slash commands, approvals, `/think`
+      → *verified*: `ui/repl.py` (readline history + completion), `ui/status.py` (tiered row that keeps
+      the clock at 48 columns), `tests/test_ui_lane.py` spawns the real `gamebuilder shell`, and
+      `tests/test_ui_planes.py` asserts what the row is allowed to claim.
+- [~] **M7** Templates (blender/unity), stdlib unit tests, README, end-to-end verification
+      → *partly*: `templates/godot/` (`gb_lint.gd`, `gb_assert.gd`, `gb_harness.gd`) and
+      `templates/blender/` (`generate_mesh.py`, `generate_batch.py`) exist and are exercised by the real
+      lanes; the unit-test/README/end-to-end parts are green. **Open:** there is no `templates/unity/`
+      — no C# harness ships, so `unity_cli` can compile a project but cannot assert on one. Unity is in
+      `toolchain.UNSUPPORTED` on arm64, so this stays open honestly rather than closing on a lane that
+      cannot be run here.
 - [x] **M-GODOT** **`godot_cli` — the engine that actually works on this box (P0, highest value).**
       → *verified*: 21 tests in `tests/test_godot_lane.py` against real Godot 4.7.2 arm64, incl. import,
       script-coverage lint, boot validate, assertion harness, perf monitors, PNG frame capture, guard.
@@ -33,12 +57,34 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       mixed-type ternaries, `@onready`, CanvasLayer ordering, overlay `mouse_filter = 2`,
       `hint_screen_texture`, `render_mode unshaded`). Acceptance: agent edits a `.gd`, `validate` returns
       file:line diagnostics, loop fixes them, milestone commits only on green.
-- [ ] **M-VISION** **See the game: screenshot → multimodal critique loop (P0).**
-      Verified: the endpoint accepts `image_url` parts and bills `multimodal_tokens.image` (1×1 white PNG →
-      answered "white"). Without this the agent is authoring art blind and "looks good" is unverifiable.
-      Add `vision.inspect(path|url)` + `gamebuilder vision <shot>` and a frame-capture primitive per engine
-      lane. Critique must be against the GDD's Art Direction section, and an art milestone must not be
-      committable without a frame in evidence.
+- [x] **M-VISION** **See the game: screenshot → multimodal critique loop (P0).**
+      A frame now goes to the endpoint as OpenAI `image_url` parts and comes back as
+      **strict json_schema data** — `blank`, `readable`, `observed`, `matches_brief`, `missing[]`,
+      `severity`, `fix` — judged against the GDD's own `## Art Direction` words, never against taste,
+      and written beside the frame as `<frame>.review.json` carrying the frame's sha256.
+      Surfaces: `vision_inspect` / `vision_status` tools (QA + artist carry them; QA's prompt now says
+      screenshot → `vision_inspect`, and a blank frame is FAIL whatever the tests say) and
+      `gamebuilder vision [shot] [--ask …] [--probe] [--json]`, which goes through the *same*
+      `VisionTools` the agent calls — a debug command may not print a greener answer.
+      The refusals are the feature: a 1×1 or 200-byte "screenshot" is rejected **before** the endpoint
+      is billed, a non-image is rejected, an unparseable reply is **no verdict** rather than a default
+      "looks fine", and the quality bar gained `frame-reviewed` (blocking at `aaa`, note at `slice`)
+      plus `frame-not-blank` (blocking at **any** bar — the case where we looked and the answer was
+      "nothing is rendering"). A review counts only for the bytes on disk: re-capture the frame and
+      the old critique stops being evidence.
+      → *verified*: `tests/test_vision.py` (30 tests) — the parts-array payload, `thinking=False`, the
+      strict schema, the GDD text reaching the prompt, all four refusal kinds, the sha256/mtime
+      invalidation, watchdog refusal costing no inference slot, jail refusal of an outside frame, and
+      the quality gate at both bars; `tests/test_ui_lane.VisionCliTests` (6) run the shipped command in
+      a subprocess (incl. the exit-code contract 0/1/2 and the artefact left on disk); and
+      `tests/test_live_endpoint.py::test_i` against the real `qwen3.8-flash-next` — captured verdict on
+      a 160×160 pseudo-random card: "random multicolored static noise … no discernible shapes",
+      `matches_brief=false`, severity `blocking`, 494 tokens in 4.4 s.
+      *Still open:* a capture primitive for the Unity lane (Godot's `screenshot` is the one in use), and
+      reading `blank` back into the artist's own loop rather than only QA's. Not yet captured on this box:
+      one real `godot_cli_screenshot` → `vision_inspect` pass on `cybersnake3d` — the watchdog refused the
+      3 GiB engine pass at ~11.5 GiB MemAvailable (correctly, per the host floor), so the on-project frame
+      review is still an unrun test rather than a claim.
 - [x] **M-AUTOPILOT** **Seed a game idea once; the system runs itself forever (P0 — the product shape).**
       Operator supplies exactly one thing: a seed prompt. From then on, unattended: pick **exactly one
       feature**, implement it, machine-verify it, `git commit` (+ push if opted in), **throw the session
@@ -90,42 +136,86 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       needs the gate that proves it (see M-ASSETPIPE's `GB_EXPORT_LANE_OK` precedent), not just an apt line.
 - [~] **M-UI-2026** **Two output planes: a 2026 interface for humans, JSONL for agents (P1).**
       The CLI may be *fancy* — that is the human plane — as long as the agent plane stays cheap and stable.
-      *Done so far* (`ui/factory_feed.py` + `tests/test_factory_feed.py`): the unattended lanes name the
-      role and the in-flight tool on one volatile line with turns/tokens/budget/MemAvailable, stamp every
-      committed line with the clock, bill each tool call to the role that ran it, and emit no escapes off a
-      TTY. *Still open:* the shell's live row, verdict chips, and the streaming `--json` agent plane (today
-      `--json` is an end-of-run report, not a per-feature stream).
-      *Human plane:* one live status row (engine · model · ctx% from server-reported usage · MemAvailable +
-      watchdog tier · GPU util · current ledger feature · turns/tools/tokens · wall clock); verdict chips
-      (`validate ✓ 0 errors`, `tests 12/12`, `screenshot 1152×648`, `pushed a1b2c3d`) each traceable to the
-      artefact that proved it; unified diffs instead of dumped tool arguments; a spinner naming the running
-      command with elapsed time; per-feature budget visibility, so `factory` never looks like a magic box.
-      *Agent plane:* `--json` / `GB_OUTPUT=json` streaming one record per feature
-      (`{ev, feature, status, sha, verify, bar, score, breaches}`) so another agent can supervise the
-      factory without parsing colour.
-      Today the status line is a `print()` and tool calls are text lines. What an operator expects to see while
-      an agent drives a 20-minute engine pass:
-      * **One live status row**: engine · model · ctx% (server-reported, not estimated) · MemAvailable + watchdog
-        tier · GPU util · current feature from the ledger · turns/tools/tokens this session · wall clock.
-      * **Verdict chips, not paragraphs**: `validate ✓ 0 errors`, `tests 12/12`, `screenshot 1152×648`,
-        `pushed a1b2c3d` — each traceable to the artefact that proved it (path + exit code on demand).
-      * **Streaming that is readable**: reasoning collapsed behind a fold, deltas rendered incrementally, tool
-        arguments diffed (unified, ±counts) rather than dumped, and a spinner that names the *command* that is
-        running with its elapsed time — "is it stuck?" must be answerable at a glance.
-      * **Budget transparency**: per-feature turn/token budget and the cost so far, so `autopilot` never looks
-        like a magic box burning the GPU.
-      * **Machine-readable twin**: every screen available as `--json` for scripts and CI, and the same data in
-        the session log so a screenshot of the UI is never the only evidence.
-      * **Colour truth**: `rich` stays *optional*; the ANSI fallback must be as informative as the rich path, and
-        `NO_COLOR`/`TERM=dumb`/not-a-tty must degrade to plain lines without losing a field.
-      Acceptance: `tests/test_ui_lane.py` asserts the status row renders every field from a stubbed harness, that
-      a HEAVY pass shows its elapsed time and command, and that non-tty output is field-complete plain text.
-- [ ] **M-STRUCTURED** **Strict `response_format` json_schema (P1 — verified working).**
-      Strict json_schema round-tripped correctly (`{"health":3,"name":"Kai"}`). Use it for machine-checkable
-      plans, acceptance criteria, GDD sections and verdict parsing instead of regex-scraping prose.
-- [ ] **M-EVIDENCE** **Evidence ledger / anti-hallucination gate (P0).**
-      No milestone commit, and no claim of "build/tests pass", without a machine-captured artefact: exit code
-      + parsed log path + test-XML hash. The loop must be able to *disbelieve* the model.
+      *Done* (`ui/factory_feed.py`, `ui/chips.py`, `ui/status.py`, `tests/test_factory_feed.py`,
+      `tests/test_ui_planes.py`):
+      * **Unattended lanes** name the role and the in-flight tool on one volatile line with
+        turns/tokens/budget/MemAvailable, stamp every committed line with the clock, bill each tool
+        call to the role that ran it, and emit no escapes off a TTY.
+      * **The shell's live row** now carries engine · model · MemAvailable + watchdog tier · ctx %
+        (server-reported when the endpoint reports) · GPU util · the GPU seat holder · the current
+        ledger feature · turns/tool calls/tokens this session · wall clock + session elapsed. It is
+        *tiered*: an 80-column window loses the asset count and the brand before it loses the clock,
+        which is the field that answers "is it stuck" (`StatusBarRowTests`).
+      * **Verdict chips** (`ui/chips.py`): `tests 12/12 ✓`, `validate ✓ 0 errors`,
+        `frame 1152×648 UNREVIEWED`, `committed a1b2c3d`, `vision ✗ blocking`. A chip is printed only
+        from the tool's own `data` (whitelisted keys) or from the engine's own prose; nothing was
+        measured ⇒ `tests ?/0  (no tally — that is not green)`, never a plausible 0/0.
+      * **The agent plane**: `--json-lines` / `GB_OUTPUT=json` on `autopilot` and `factory` replaces
+        the human screen with one JSON object per event (`feature`, `role_start`, `tool`, `role_end`,
+        `quality`, `released`, `refused`, `stopped`, closing `report`) so a supervisor never parses
+        colour or English. `report.exit_code` is asserted equal to the process exit code.
+      *Reasoning is folded, deltas stream incrementally, and a HEAVY pass announces itself on a pipe
+      the moment it starts.*
+      *Still open:* unified diffs for tool arguments instead of truncated dumps; a spinner that names
+      the *argv* of the running subprocess (the feed names the tool and its elapsed time, not the
+      command line); per-feature budget in the shell row (the factory feed has elapsed-vs-budget, the
+      shell does not); `rich`-path parity checks (the ANSI fallback is currently the only path).
+      *Colour truth:* `rich` stays optional; `NO_COLOR`/`TERM=dumb`/not-a-tty degrade to plain lines
+      without losing a field — asserted, not assumed.
+      Acceptance: `tests/test_ui_planes.py` asserts the row's fields, the tiering at 100/80/64/48
+      columns, the chip semantics including the no-measurement case, and that the JSONL plane is
+      parseable end-to-end from the shipped CLI; `tests/test_ui_lane.py` keeps the shell assertions.
+- [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
+      Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
+      (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**
+      (`acceptance_review`, `core/acceptance.py`). The last one is the one that mattered: the planner
+      already wrote "coins increment score" into the ledger and nothing ever checked it, so a feature
+      shipped because the engineer's own tests went green.
+      Now QA's session answers one row per criterion, with an `evidence` string, and:
+      * `met: true` with an empty `evidence` is **not credited** — an unevidenced tick is the model
+        agreeing with itself;
+      * no report (dead endpoint, prose instead of JSON, `{"criteria": []}`) is **no verdict**, and
+        the quality bar reports every criterion as unchecked rather than reading silence as consent;
+      * the report records the sha256 of the criterion list it answered, so a reworded criterion makes
+        yesterday's verdict stale, and the file is hashed into the evidence record — rewriting it after
+        capture shows up as drift and stops the commit;
+      * `major`/`blocking` defects refuse at every bar; a feature with **no** agreed criteria is not
+        blocked by this gate (nothing was agreed is not the same claim as everything passed).
+      → *verified*: 28 tests in `tests/test_acceptance.py` (schema strictness, the five ways a tick is
+      not a check, the stale-report case), 11 in `tests/test_factory.py::AcceptanceGateTests` (the whole
+      route: ledger → QA → disk → quality bar → gate, including a verdict rewritten after capture),
+      8 CLI tests in `tests/test_ui_lane.py::AcceptanceCliTests` (`gamebuilder acceptance`, exit codes
+      0/1/2), and one live test (`test_j_the_served_model_answers_acceptance_criteria_as_schema_data`).
+      **Captured on this box** (483 tok, 4.4 s): given a verify log with one PASS and one FAIL, the
+      served model returned `met: true` with `test_jump.gd:test_space_jumps PASS`, `met: false` for the
+      midair-double-jump criterion, and a `major` defect ("Double jump prevention logic is failing the
+      acceptance test", repro included) — i.e. it read the failing test and refused, unprompted.
+- [x] **M-EVIDENCE** **Evidence ledger / anti-hallucination gate (P0).**
+      `.gamebuilder/evidence.jsonl`, written by **the lane that ran the engine pass** (the Agent
+      captures at verify time, hashes the log the pass just wrote) and read back by
+      `gamebuilder evidence [--last N] [--verify] [--json]`. A claim may not become a commit unless
+      its artefacts exist, hash, and still say what the pass said — so the four ways a milestone
+      used to lie are now refusals that name themselves:
+      * nothing on disk behind "tests pass" → *no artefact was captured: the claim has no source*;
+      * a log path the pass only claimed to write → *… never existed*;
+      * a log edited or deleted after capture → *… changed after capture / is gone* (this is what
+        `--verify` re-hashes, and what `qa`'s captured record is checked against before the factory
+        may commit);
+      * a non-zero exit wearing a green tally → *godot_cli_test exited 3*, never green.
+      The factory appends the claim **before** committing and binds the sha afterwards — appended,
+      never edited, because an audit trail you can rewrite in place is a rumour — and the commit
+      trailer carries `Evidence-Id: ev-000042` beside `Verified-by:`. `gamebuilder status` grew an
+      `evidence` row that reads "none recorded" on an unproven project instead of looking clean.
+      → *verified*: `tests/test_evidence.py` (15) — capture-at-verify-time hashing, the four refusals,
+      append-only ids surviving a torn line, bind-not-edit, audit drift, and the Agent's
+      `note_commit` binding; five new gate tests in `tests/test_factory.py::EvidenceGateTests` — an
+      unsourced QA verdict never reaches `git`, a captured log that **vanishes between capture and
+      commit** stops the release (the tamper case), exit 3 is not green, the shipped claim is bound
+      to its sha; `tests/test_ui_lane.py` (9) drives the shipped `gamebuilder evidence` in a
+      subprocess — including `--verify` exiting 1 — and the status row's four states.
+      *Still open:* test-XML/artefact hashing beyond the single verify log (Unity's compile log and
+      the Blender export-lane token are captured as logs, not yet as parsed artefacts), and a
+      `git_note` so the ledger id survives a rewrite of history.
 - [ ] **M-PLAYTEST** **Deterministic bot playtests as the acceptance gate (P1).**
       Fixed seed + tick-stepped input injection + scripted playthrough + invariant assertions (score, deaths,
       collision, wave-gating), crash/ANR capture, and perf budgets expressed as tests (min fps, max frame
@@ -157,16 +247,63 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       `gamebuilder init --only godot-templates` + `godot_cli.export <preset>` → Linux/Windows/Web artefacts.
 - [ ] **M-NATIVE** **Native C++/Rust + web lanes (P2):** raylib/SDL3 (needs clang/ninja/ccache/cargo) and
       a Three.js/Babylon + Vitest/Playwright lane (node/npm present) — the most fully-headless-testable stack.
-- [ ] **M-SNAPSHOT** **Whole-project checkpoint/rollback (P1):** an agent must be able to attempt a risky
+- [x] **M-SNAPSHOT** **Whole-project checkpoint/rollback (P1):** an agent must be able to attempt a risky
       change across hundreds of asset/script files and revert it atomically.
+      **Done and verified: `GitManager.checkpoint/checkpoints/rollback` + the `git_checkpoint`,
+      `git_checkpoints`, `git_rollback` tools + `gamebuilder snapshot`; 17 tests in
+      `tests/test_snapshots.py` and 4 in `tests/test_ui_lane.py::SnapshotCliTests`, all against a real
+      git binary (a checkpoint lane only tested against a fake is not a safety net).**
+      - Scratch `GIT_INDEX_FILE` (`read-tree -m HEAD` → `add -A -- . :!.gamebuilder` → `write-tree` →
+        `commit-tree`, index unlinked in `finally`) so untracked work is captured — the `git stash` gap —
+        while HEAD provably does not move and the operator's index stays empty.
+      - Registry `.gamebuilder/checkpoints.jsonl` (`cp-000001`, label, ts, file count, dirty flag); a torn
+        trailing line is skipped without erasing history; every object is `cat-file -e` verified and a
+        collected one is flagged `OBJECT GONE (gc'd) — this is no longer a way back` before you need it.
+      - Refusals: unrecorded id → `unknown-checkpoint` (hint names `snapshot --list`); current state not
+        saveable → `rollback-blocked` with the tree untouched; gc'd target → `checkpoint-gone` with nothing
+        restored. Restores via `git read-tree -u --reset`; the pre-revert state is checkpointed first, so a
+        wrong revert is undoable (tested by reverting twice and reading the file back).
+      - Files created after the checkpoint survive unless `remove_new=True`; `.gamebuilder/**` is excluded
+        from both snapshot material and deletion material — ledger and registry survive a `--remove-new`
+        rollback (asserted).
+      - `git_rollback` is `Tier.RISK` (never automatic even with full permission — asserted), and the guard
+        still blocks `reset --hard` / `clean -fd` when called through this same lane (asserted).
+      - Chipped on both planes: `checkpoint cp-000007 118 files`, `restored cp-000001 (3 files,
+        undo cp-000002)`, `checkpoints 2/3 ⚠gc'd`, `rollback ✗ checkpoint-gone`.
+      - **Wired into the loop**: `factory` takes a checkpoint before each feature (one git lane per
+        feature, closed in a `finally` so no watchdog thread leaks) and `--rollback-on-fail` reverts only on
+        QA's captured non-zero engine exit — an unproven feature keeps its work and prints the id for a
+        manual restore. Peak session concurrency is still asserted at 1.
 - [ ] **M-GITPOLICY** **Reconcile the operator's push mandate with the guard (P1).**
       The existing AGENTS.md says *"Always push the commit: `git push origin HEAD`"* and my guard blocks
       `push` outright. Decide: opt-in `safety.allow_push` (default off, per-project, audited) vs. push stays
       human. Also needed: `pull --rebase` handling for a diverged remote.
 - [ ] **M-MULTI** **Multi-agent roles (P2):** designer/gameplay/art/QA/engineer roles over the shared
       journal, git-worktree isolation per worker, scheduled within the 4-slot ceiling.
-- [ ] **M-GPU** **GPU admission control (P1):** RAM admission exists; GPU work (Blender Cycles bake +
-      VLM critique + a running game) must serialise with inference instead of stacking on the GB10.
+- [x] **M-GPU** **GPU admission control (P1):** RAM admission existed; GPU work (Blender Cycles bake
+      + VLM frame critique + a running game) now **serialises** with inference instead of stacking on
+      the GB10. `safety/gpu.py` tracks exactly two facts — completions in flight (the client reports
+      its own, around every stream) and one **seat** for a heavy device pass — and the lanes that use
+      the device take it: `godot_cli._run`, `blender_cli._run`, `unity_cli._run`, and the vision pass.
+      Three properties are the feature, not the API:
+      * **Every wait is bounded** (default 45 s, `GB_HOST_GPU_WAIT_S`) and ends in a *named* refusal —
+        `godot:screenshot refused; GPU pass 'blender:generate' has held the seat for 12.4s` — because a
+        gate that blocks forever turns one wedged sibling into a hung factory. The godot lane returns
+        it as a verdict note naming the knob; blender/unity raise `ToolError(kind=gpu-busy)`; vision
+        returns `kind="gpu-busy"` and never calls the endpoint.
+      * **The seat survives blindness.** No `nvidia-smi`, or a probe that explodes, costs visibility
+        and never the serialisation — the seat is the point and needs no probe.
+      * **Re-entry is counted, not refused**, so a lane that screenshots inside its own engine pass
+        does not deadlock against itself; and release is guaranteed on the exception path, or a dead
+        pass would hold the device past its funeral.
+      `gamebuilder status` now answers "is it stuck, or is it waiting for the device?" with
+      `seat held by blender:generate (2 wait(s))`.
+      → *verified*: `tests/test_gpu.py` (14) — six real threads through the gate with **max observed
+      concurrency == 1** (measured, not asserted in a comment), refusal under an in-flight completion,
+      prompt bounded refusal, the seat releasing itself when inference drains, re-entry then release,
+      crash-in-pass, a exploding completion probe degrading to 0 rather than hanging, lane-level
+      refusals in the godot and blender lanes, and the client test that asserts the server saw a
+      request the gate knew about (`inflight` observed on the wire) — without which the gate is theatre.
 - [ ] **M-CI** **Headless CI job (P2):** `gamebuilder ci --milestone N`, nightly full suite, HTML report,
       artefact store.
 - [ ] **M-ZERO** **Zero-config, out-of-the-box, no learning curve (P0 — this is the product).**

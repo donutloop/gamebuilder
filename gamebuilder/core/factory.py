@@ -30,7 +30,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .acceptance import Report as AcceptanceReport
+from .acceptance import (
+    ask as ask_acceptance, criteria_from, fingerprint as criteria_fingerprint, is_current,
+    load_report, path_for, summarise as summarise_acceptance, write_report)
 from .autopilot import Autopilot, FeatureOutcome, Progress
+from .evidence import Artefact, EvidenceLedger
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
 from .roadmap import BLOCKED, Feature, Roadmap
 
@@ -85,7 +90,7 @@ ROLES: dict[str, Role] = {
         OBSERVE + ("fs_write", "fs_mkdir",
                    "blender_cli_generate", "blender_cli_generate_many", "blender_cli_inspect",
                    "blender_cli_scene_info", "blender_cli_status", "godot_cli_import",
-                   "docs_append", "roadmap_add", "roadmap_skip"),
+                   "vision_inspect", "docs_append", "roadmap_add", "roadmap_skip"),
         "You are the **technical artist**. Produce the geometry/materials {title!r} needs with "
         "`blender_cli_generate_many` (one Blender process for the whole batch) inside the triangle "
         "budget in the GDD, then `godot_cli_import`. Provenance is recorded for you in docs/ASSETS.md; "
@@ -96,11 +101,13 @@ ROLES: dict[str, Role] = {
         "qa", "runs the engine's own checks and reports the verdict",
         tuple(t for t in OBSERVE if t != "fs_write") + (
             "godot_cli_validate", "godot_cli_lint", "godot_cli_test", "godot_cli_smoke",
-            "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
+            "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status", "vision_inspect",
             "unity_cli_test", "blender_cli_status", "roadmap_skip"),
         "You are **QA**. Decide whether {title!r} works: `godot_cli_validate`, then the test lane "
-        "(`godot_cli_test`), then a `godot_cli_smoke` boot (and `godot_cli_screenshot` if the "
-        "feature is visual). Read the code, do NOT edit it — you have no write tools and faking a "
+        "(`godot_cli_test`), then a `godot_cli_smoke` boot, and for anything the player can see a "
+        "`godot_cli_screenshot` followed by `vision_inspect` on that frame — a visual claim with no "
+        "critique behind it is not a pass, and a blank or black frame is a FAIL whatever the tests "
+        "say. Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
         "FAIL and the command that decided it.",
@@ -170,6 +177,8 @@ class RoleRun:
     note: str = ""
     session: str = ""
     refused: list[str] = field(default_factory=list)
+    captures: list = field(default_factory=list)        # core/evidence.py Records the engine produced
+    acceptance: str = ""                                # the acceptance review's one-line tally
 
 
 class GameFactory:
@@ -185,7 +194,9 @@ class GameFactory:
                  roles: dict[str, Role] | None = None,
                  review_rounds: int = 1,
                  bar: str | None = None,
-                 progress: Progress | None = None):
+                 progress: Progress | None = None,
+                 evidence: Any = None,
+                 rollback_on_fail: bool = False):
         self.cfg = cfg
         self.roadmap = roadmap
         self.harness_factory = harness_factory
@@ -200,7 +211,11 @@ class GameFactory:
         self.roles = roles or ROLES
         self.review_rounds = max(0, int(review_rounds))
         self.bar = bar                                  # None -> cfg.quality.bar
+        # M-SNAPSHOT: revert a feature that provably broke the build. Off by default — a feature that
+        # merely *failed to prove itself* keeps its work, because those are different facts.
+        self.rollback_on_fail = bool(rollback_on_fail)
         self._release_error: str = ""
+        self._release_harness: Any = None      # one git lane per feature (checkpoint + commit + revert)
         self.autopilot: Autopilot | None = None
         # Sequential by construction, and *measured*: one GB10 serving inference cannot afford two
         # engine passes at once, and the whole point of role sessions is that they queue. The
@@ -208,6 +223,25 @@ class GameFactory:
         self.live_sessions = 0
         self.max_concurrent_sessions = 0
         self.session_events: list[dict[str, Any]] = []
+        self._ledger = evidence                              # core/evidence.py ledger, lazily built
+
+    # ---------------------------------------------------------------- evidence
+    @property
+    def evidence(self):
+        """The append-only claim ledger (`.gamebuilder/evidence.jsonl`).
+
+        Built lazily and never required at construction time, because the factory is also driven
+        with stub configs in tests — and a missing artefacts path must not make the whole loop
+        unconstructable.
+        """
+        if self._ledger is None:
+            from .evidence import LEDGER_FILE, EvidenceLedger
+            try:
+                root = Path(self.cfg.paths.artifacts_dir)
+            except Exception:                               # noqa: BLE001 - stub cfgs are fair game
+                root = self.workspace / ".gamebuilder"
+            self._ledger = EvidenceLedger(root / LEDGER_FILE)
+        return self._ledger
 
     # ------------------------------------------------- session bookkeeping
     def _session_opened(self, label: str) -> None:
@@ -249,6 +283,85 @@ class GameFactory:
 
     # -------------------------------------------------------------- pipeline
     def _feature_pipeline(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
+        """One feature, with a way back.
+
+        The team is about to edit an unknown number of files, so the first thing the feature does is
+        take a whole-project checkpoint (tracked, staged and untracked — `git stash` ignores exactly
+        the new files that matter). With `rollback_on_fail` the loop also *uses* that net, but only on
+        a machine-captured fact: QA's engine pass exited non-zero. An unverified feature is left
+        exactly where it is, because "we could not prove it" is not the same fact as "it is broken".
+        """
+        try:
+            taken = self._checkpoint(f"before {feature.id}: {feature.title}")
+            out = self._run_feature_rounds(ap, feature, seed)
+            out.checkpoint = taken            # the net the roles never saw being hung
+            self._maybe_rollback(out, feature)
+            return out
+        finally:
+            # One lane for the whole feature — checkpoint, commit, rollback — closed exactly here.
+            # The release block closes it too; this is the net for the paths that never get there
+            # (a declined feature, a refusal), which is where a leaked watchdog thread used to live.
+            self._close_release_lane()
+
+    def _checkpoint(self, label: str) -> str:
+        """Freeze the project; return the checkpoint id, or "" when there is no lane to do it with."""
+        git = self._git_lane()
+        try:
+            if git is None or not hasattr(git, "checkpoint"):
+                return ""
+            res = git.checkpoint(label)
+            if not getattr(res, "ok", False):
+                self.progress.line(f"  checkpoint refused: {getattr(res, 'error', '')[:140]}")
+                return ""
+            line = (getattr(res, "content", "") or "").splitlines()
+            self.progress.line("  " + (line[0] if line else "checkpoint taken"))
+            return str(getattr(res, "data", {}).get("checkpoint") or "")
+        except Exception as exc:                                # noqa: BLE001 - a net that cannot be
+            log.debug("checkpoint failed", exc_info=True)       # rigged must not stop the build
+            self.progress.line(f"  checkpoint unavailable: {type(exc).__name__}")
+            return ""
+        finally:
+            # Closed here, deliberately: the invariant is that one session holds the box at a time
+            # (`max_concurrent_sessions == 1`), and a lane left open across the role sessions would
+            # quietly double it. A checkpoint is three git calls, not a long-lived resource.
+            self._close_release_lane()
+
+    def _maybe_rollback(self, out: FeatureOutcome, feature: Feature) -> None:
+        if out.status == "done" or not self.rollback_on_fail or not out.checkpoint:
+            return
+        if out.verify_exit in (None, 0):
+            # Nothing proved the tree is worse, so nothing gets thrown away. The operator still has
+            # the id, which is the difference between a net and a hair trigger.
+            out.flags.append(f"left as-is (nothing proved a regression); rollback available: "
+                             f"gamebuilder snapshot --rollback {out.checkpoint}")
+            return
+        git = self._git_lane()
+        try:
+            if git is None or not hasattr(git, "rollback"):
+                out.flags.append(f"no rollback lane; restore with: gamebuilder snapshot --rollback "
+                                 f"{out.checkpoint}")
+                return
+            res = git.rollback(to=out.checkpoint,
+                               reason=f"feature {feature.id} left the verify pass failing "
+                                      f"(exit {out.verify_exit})")
+            if getattr(res, "ok", False):
+                data = getattr(res, "data", {}) or {}
+                out.status = "reverted"
+                out.error = (f"reverted to {out.checkpoint}: verify exited {out.verify_exit}; "
+                             f"the state before the revert is {data.get('undo') or '?'}")
+                out.flags.append(out.error[:200])
+                self.progress.line(f"  ⚠ reverted to {out.checkpoint} "
+                                   f"(verify exited {out.verify_exit}; undo {data.get('undo')})")
+            else:
+                out.flags.append(f"rollback refused: {getattr(res, 'error', '')[:160]}")
+        except Exception as exc:                                # noqa: BLE001
+            log.debug("rollback failed", exc_info=True)
+            out.flags.append(f"rollback failed: {type(exc).__name__}")
+        finally:
+            # Same reason as the checkpoint lane: never hold a session while another one runs.
+            self._close_release_lane()
+
+    def _run_feature_rounds(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
         out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
         t_start = time.time()
         self.roadmap.mark_active(feature.id, session="factory")
@@ -261,6 +374,7 @@ class GameFactory:
             order = list(roles)
             if round_no:                       # a rework pass: only the fixer, then QA again
                 order = ["engineer", "qa", "reviewer"]
+            accepted = False
             for name in order:
                 role = self.roles.get(name)
                 if role is None:
@@ -278,9 +392,19 @@ class GameFactory:
                 if self._is_declined(feature):
                     declined_by.append(role.name)
                     break
-                if run.role == "reviewer" and run.review == "changes" and round_no < self.review_rounds:
-                    out.flags.append("reviewer requested changes → one rework pass")
+                if run.role == "reviewer":
+                    if run.review == "changes" and round_no < self.review_rounds:
+                        out.flags.append("reviewer requested changes → one rework pass")
+                        break
+                    # An approving review ends the review, full stop. Falling out of the inner loop
+                    # here used to start another round: every feature the reviewer *accepted* then
+                    # ran the whole team again — a second engineer session, a second engine pass,
+                    # a second inference stream, on a box where each of those is the expensive one.
+                    # `review_rounds: 1` silently meant "do the feature twice".
+                    accepted = True
                     break
+            if accepted or declined_by:
+                break
                 if run.role == "qa" and not run.verify_tool:
                     out.flags.append("qa captured no machine verdict")
             if declined_by:
@@ -289,6 +413,12 @@ class GameFactory:
         # ---- the commit is the factory's act, on evidence the roles produced ----
         qa = next((r for r in reversed(qa_runs) if r.role == "qa" and r.verify_tool), None)
         review = next((r for r in reversed(qa_runs) if r.role == "reviewer"), None)
+        if qa is not None:
+            # The machine fact the rollback decision is allowed to rest on: the exit code of the pass
+            # QA's own session ran, not the sentence QA ended with.
+            recs = [c for c in (qa.captures or []) if getattr(c, "tool", "") == qa.verify_tool]
+            if recs:
+                out.verify_exit = getattr(recs[-1], "exit_code", None)
         if declined_by:
             out.status = "skipped"
             out.flags.append("declined by " + ", ".join(declined_by[:1]))
@@ -313,7 +443,7 @@ class GameFactory:
                 self.progress.refused(out.status, out.error)
                 return out
             diff_text = self._working_diff(git)
-            ev = self._evidence(qa, diff_text, t_start)
+            ev = self._evidence(qa, diff_text, t_start, feature)
             sc = QualityBar.from_cfg(self.cfg, self.bar).assess(ev, feature_visual=self._needs_art(feature))
             out.quality = {"bar": sc.bar, "score": sc.score, "possible": sc.possible,
                            "passed": sc.passed, "breaches": sc.breaches, "notes": sc.notes}
@@ -325,7 +455,23 @@ class GameFactory:
                 return out
             if sc.notes:
                 out.flags.append("below AAA bar: " + "; ".join(sc.notes[:2]))
-            sha, pushed = self._commit_release(git, feature, out, qa.verdict)
+            # The evidence gate: the claim may not become permanent unless the artefacts behind it
+            # are on disk, hashable, and still say what the pass said (core/evidence.py).
+            rec = self._record_evidence(qa, feature)
+            problems = EvidenceLedger.check(rec) if rec is not None else [
+                "no captured verification: QA ran no engine pass we can still read"]
+            if problems:
+                out.status = "unverified"
+                out.error = "evidence ledger: " + "; ".join(problems[:3])
+                out.flags.append(out.error[:200])
+                self.progress.refused(out.status, out.error)
+                return out
+            sha, pushed = self._commit_release(git, feature, out, qa.verdict, evidence_id=rec.id)
+            if sha:
+                try:
+                    self.evidence.bind(rec, sha)
+                except Exception:                               # noqa: BLE001 - auditing never blocks a release
+                    log.exception("could not bind evidence %s to %s", rec.id, sha)
         finally:
             self._close_release_lane()
         if not sha:
@@ -375,6 +521,7 @@ class GameFactory:
                 timer.start()
             res = agent.run(brief, max_turns=budget, abort=ev)
             run.turns, run.tool_calls = res.turns, res.tool_calls
+            run.captures = list(getattr(agent, "verifications", []) or [])
             if res.error:
                 run.note = res.error
             run.verdict = str(getattr(agent, "last_verify_verdict", "") or "")
@@ -382,6 +529,11 @@ class GameFactory:
             run.refused = list(getattr(agent, "scope_refusals", []))
             if role.name == "reviewer":
                 run.review, run.note = self._review(harness, feature, out)
+            if role.name == "qa":
+                # QA judged the feature with the engine in front of it; asking *now* is the only
+                # moment the criteria can be answered against that capture. Asking later would be
+                # asking a stranger to confirm a story.
+                run.acceptance = self._acceptance_review(harness, feature, run, out)
             self.progress.role_end(role.name, turns=run.turns, tool_calls=run.tool_calls,
                                    ok=not (run.note or run.review == "changes"),
                                    note=self._role_note(run),
@@ -411,6 +563,8 @@ class GameFactory:
         bits = []
         if run.review == "changes":
             bits.append("reviewer requested changes")
+        if run.acceptance:
+            bits.append(run.acceptance)
         if run.refused:
             bits.append("asked for tools outside its scope: " + ", ".join(run.refused[:3]))
         if run.note:
@@ -442,7 +596,14 @@ class GameFactory:
 
     # ------------------------------------------------------------- structured
     def _review(self, harness, feature: Feature, out: FeatureOutcome) -> tuple[str, str]:
-        """Ask for a strict-JSON verdict. If that is unavailable, fail open to approve-with-note."""
+        """Ask for a strict-JSON verdict. **No verdict is not consent** — it is a refusal.
+
+        This used to fail *open*: a dead endpoint, an exception, or a model that answered in prose
+        all produced `approve`, so the one role whose entire job is to stop a bad commit became the
+        easiest thing in the loop to satisfy. The reviewer's absence of an answer now blocks, in
+        the same direction as the evidence gate and the vision lane: refusing costs a feature, while
+        approving on nothing ships a lie with a sha on it.
+        """
         client = getattr(harness, "client", None)
         diff = ""
         git = getattr(harness, "git", None)
@@ -453,8 +614,8 @@ class GameFactory:
             except Exception:                                   # noqa: BLE001
                 diff = ""
         if client is None or not hasattr(client, "complete"):
-            out.flags.append("review skipped: no client")
-            return "approve", "no reviewer client"
+            out.flags.append("no reviewer client → the commit is refused, not waved through")
+            return "changes", "reviewer had no client: nobody read this diff"
         try:
             res = client.complete(
                 f"Feature: {feature.title}\nAcceptance: {feature.acceptance or 'see GDD'}\n\n"
@@ -470,14 +631,85 @@ class GameFactory:
             data = _json.loads(blob[start:end + 1]) if 0 <= start < end else {}
             verdict = str(data.get("verdict") or "").lower()
             if verdict not in ("approve", "changes"):
-                out.flags.append("review verdict unparseable → treated as approve")
-                return "approve", "unparseable review verdict"
+                out.flags.append("review verdict unparseable → refused")
+                return "changes", f"reviewer gave no parseable verdict: {blob[:160]!r}"
             return verdict, str(data.get("reason") or "")[:400]
         except Exception as exc:                                # noqa: BLE001
-            out.flags.append(f"review failed open: {type(exc).__name__}")
-            return "approve", f"reviewer unavailable: {exc}"
+            out.flags.append(f"reviewer unavailable → refused ({type(exc).__name__})")
+            return "changes", f"reviewer could not answer: {type(exc).__name__}: {exc}"
+
+    def _acceptance_review(self, harness, feature: Feature, run: RoleRun,
+                           out: FeatureOutcome) -> str:
+        """Have QA's own session answer each planned criterion, as data, while its evidence is hot.
+
+        Returns a one-line tally for the feed. The *gate* lives in the quality bar, which reads the
+        written report back off disk — so this method may fail, return nothing, or be skipped, and
+        the feature still cannot ship on the strength of it. No report means the gate reports every
+        criterion as unchecked.
+        """
+        expected = criteria_from(feature)
+        if not expected:
+            return ""
+        client = getattr(harness, "client", None)
+        diff = ""
+        git = getattr(harness, "git", None)
+        if git is not None:
+            try:
+                d = git.diff(max_lines=400)
+                diff = d.content if getattr(d, "ok", False) else ""
+            except Exception:                                   # noqa: BLE001
+                diff = ""
+        frame, _size = self._latest_frame(0.0)
+        state = self._frame_review_state(frame)
+        frame_note = (f"{frame} reviewed, severity={state.get('frame_severity') or 'ok'}"
+                      if state.get("frame_reviewed") else "")
+        model = getattr(getattr(harness, "cfg", None), "llm", None)
+        rep = ask_acceptance(client, feature=feature, expected=expected, verdict=run.verdict,
+                             diff=diff, frame_note=frame_note,
+                             model=getattr(model, "model", "") or "")
+        if rep is None:
+            out.flags.append(f"acceptance: {len(expected)} criteria went unanswered"
+                             + ("" if client is not None and hasattr(client, "complete")
+                                else " (no client on QA's session)"))
+            return summarise_acceptance(None, expected)
+        try:
+            write_report(self.workspace, rep)
+        except OSError as exc:                                  # noqa: BLE001 - no file, no verdict
+            out.flags.append(f"acceptance report could not be written: {exc}")
+            return summarise_acceptance(None, expected)
+        if rep.blocking:
+            out.flags.append("acceptance defects: " + "; ".join(d.summary for d in rep.blocking[:2])[:180])
+        return summarise_acceptance(rep, expected)
 
     # ------------------------------------------------------- quality evidence
+    def _record_evidence(self, qa: RoleRun, feature: Feature):
+        """Write down the claim before making it permanent, so it can be checked, not believed.
+
+        The record is QA's own capture — the bytes QA's engine pass left behind — never a
+        reconstruction from QA's final prose. No capture means no commit: the caller refuses with
+        "no captured verification", which is the whole point of the gate.
+        """
+        try:
+            captures = list(qa.captures or [])
+            recs = [c for c in captures if getattr(c, "tool", "") == qa.verify_tool] or captures
+            if not recs:
+                return None
+            rec = recs[-1]
+            rec.feature = (feature.title or feature.id)[:120]
+            if not rec.role:
+                rec.role = "qa"
+            # The acceptance verdict is part of what the claim rests on, so it is hashed with the
+            # engine log rather than quoted from the transcript: rewriting the file between capture
+            # and commit then shows up as drift, which is the whole point of capturing it.
+            if criteria_from(feature):
+                path = path_for(self.workspace, str(getattr(feature, "id", "") or ""))
+                if path.is_file() and not any(a.kind == "acceptance" for a in rec.artefacts):
+                    rec.artefacts.append(Artefact.capture("acceptance", path))
+            return self.evidence.append(rec)
+        except Exception:                                   # noqa: BLE001 - refused, never faked
+            log.exception("evidence record could not be written")
+            return None
+
     def _working_diff(self, git) -> str:
         try:
             d = git.diff(max_lines=600)
@@ -485,7 +717,8 @@ class GameFactory:
         except Exception:                                       # noqa: BLE001
             return ""
 
-    def _evidence(self, qa: RoleRun, diff_text: str, t_start: float) -> Evidence:
+    def _evidence(self, qa: RoleRun, diff_text: str, t_start: float,
+                  feature: Feature | None = None) -> Evidence:
         passed, failed = parse_verdict(qa.verdict)
         metrics = parse_metrics(qa.verdict)
         frame, size = self._latest_frame(t_start)
@@ -499,7 +732,51 @@ class GameFactory:
                         draw_calls=metrics.get("draw_calls"),
                         frame_path=frame, frame_bytes=size, diff_text=diff_text,
                         changed_code=len(code), assets_added=len(assets),
-                        assets_with_provenance=(min(len(assets), prov) if prov is not None else 0))
+                        assets_with_provenance=(min(len(assets), prov) if prov is not None else 0),
+                        **self._frame_review_state(frame),
+                        **self._acceptance_state(feature))
+
+    def _acceptance_state(self, feature: Feature | None) -> dict[str, Any]:
+        """Read the acceptance verdict back off disk — the gate is answered by artefacts, not memory.
+
+        The numbers come from the file QA's session wrote, and it only counts if its recorded
+        criterion fingerprint matches what the ledger asks for now. An edited or stale report is
+        reported as unchecked rather than believed.
+        """
+        expected = criteria_from(feature) if feature is not None else []
+        if not expected:
+            return {}
+        fid = str(getattr(feature, "id", "") or "")
+        try:
+            rep = load_report(self.workspace, fid) if fid else None
+        except Exception:                                       # noqa: BLE001 - evidence gathering
+            rep = None
+        if rep is None or rep.expected_fp != criteria_fingerprint(expected):
+            return {"acceptance_expected": len(expected), "acceptance_reviewed": False,
+                    "acceptance_unevaluated": len(expected), "acceptance_unmet": len(expected),
+                    "acceptance_path": str(path_for(self.workspace, fid)) if fid else ""}
+        return {"acceptance_expected": len(expected),
+                "acceptance_met": rep.met, "acceptance_unmet": rep.unmet,
+                "acceptance_unevaluated": rep.unevaluated,
+                "acceptance_blocking": len(rep.blocking),
+                "acceptance_reviewed": is_current(self.workspace, fid, expected),
+                "acceptance_path": str(path_for(self.workspace, fid))}
+
+    @staticmethod
+    def _frame_review_state(frame: str) -> dict[str, Any]:
+        """Did anyone with eyes look at *this* frame? Absence is reported, never assumed."""
+        if not frame:
+            return {}
+        try:
+            from .vision import load_review, review_is_current
+            if not review_is_current(frame):
+                return {"frame_reviewed": False}
+            rv = load_review(frame) or {}
+            return {"frame_reviewed": True,
+                    "frame_blank": bool(rv.get("blank")),
+                    "frame_severity": str(rv.get("severity") or "").lower()}
+        except Exception:                                       # noqa: BLE001 - evidence gathering
+            return {"frame_reviewed": False}
 
     def _latest_frame(self, t_start: float) -> tuple[str, int]:
         """A frame captured *during this feature* — an old screenshot proves nothing about new code."""
@@ -537,11 +814,14 @@ class GameFactory:
 
     # ---------------------------------------------------------------- commit
     def _commit_release(self, git, feature: Feature, out: FeatureOutcome,
-                        verdict: str) -> tuple[str, str]:
+                        verdict: str, evidence_id: str = "") -> tuple[str, str]:
         """Commit carrying the machine-captured verdict as evidence; push only if opted in."""
         msg = f"feat: {feature.title[:70]}"
+        trail = (verdict or "")[:900] or "factory pipeline verified"
+        if evidence_id:
+            trail = f"Evidence-Id: {evidence_id}\n{trail}"
         try:
-            r = git.commit(msg, evidence=(verdict or "")[:900] or "factory pipeline verified")
+            r = git.commit(msg, evidence=trail)
         except Exception as exc:                                # noqa: BLE001
             out.error = f"commit raised {type(exc).__name__}: {exc}"
             return "", ""
@@ -560,7 +840,13 @@ class GameFactory:
         return sha, ""
 
     def _git_lane(self):
-        """Commit through the same harness the roles used, so the jail/watchdog still apply."""
+        """Commit through the same harness the roles used, so the jail/watchdog still apply.
+
+        One lane per feature, not per call: a harness carries a watchdog thread and an HTTP client, so
+        the checkpoint at the start and the commit at the end share it, and the pipeline closes it.
+        """
+        if self._release_harness is not None:
+            return getattr(self._release_harness, "git", None)
         try:
             h = self.harness_factory(workspace=self.workspace, brief="factory: release",
                                      engine="auto", resume=None, yes=True, mcp_enabled=False,

@@ -17,20 +17,31 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 - Local model: `http://127.0.0.1:8888/v1`, model `qwen3.8-flash-next`, 262 144-token window,
   `MAX_NUM_SEQS=4` → never exceed 4 concurrent completions (the semaphore in `llm/client.py` is
   load-bearing, not cosmetic).
+- **One GPU, three claimants.** Heavy device passes (godot boot/screenshot, blender bake, unity
+  editor, VLM frame review) take the seat in `safety/gpu.py` and never overlap each other or a live
+  completion; the client reports its own in-flight completions, so the gate is not guessing. Any new
+  device-spawning lane must take the seat, and the wait must stay **bounded** with a named refusal —
+  an unbounded gate turns a wedged sibling into a hung factory. `tests/test_gpu.py` measures max
+  observed concurrency == 1 with real threads; keep it that way.
 - Runtime is **stdlib-only**. `psutil`/`rich` are optional enhancements and must stay optional.
 
 ## Non-negotiable engineering rules
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (330 tests, no endpoint required; +2 with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
+   must be green (518 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`). Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
-   shell`, `gamebuilder factory`, `gamebuilder autopilot`) against a stub endpoint: the operator's
+   shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`, `gamebuilder
+   evidence`, `gamebuilder acceptance`) against a stub
+   endpoint: the operator's
    own command line used to be the untested corner where an API-drift bug
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
    reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
-   unattended lanes' output.
+   unattended lanes' output. A subcommand missing from `cli.main()`'s zero-config whitelist is
+   silently re-routed to `gamebuilder shell <word>` — the whitelist is checked against the real
+   parser, not by eye (`VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`).
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
    symlink escapes and sibling-prefix escapes (see `tests/test_core.JailTests`). Guard decisions
    return `Decision`; raise with `guard.require(...)`. The permission model is asserted in
@@ -46,10 +57,31 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
      setting — those are refusals, not prompts.
 3. **A tool call must never crash the loop.** Raise `ToolError(kind=…, hint=…)`; the registry turns
    it into a `ToolResult` the model can act on. Hints must name the fix — the model reads them.
-4. **Verify tools are the honesty boundary.** Do not add a commit path that bypasses
+4. **Whole-project rollback is reversible, never merely destructive** (`git_checkpoint` /
+   `git_checkpoints` / `git_rollback`, `gamebuilder snapshot`). A checkpoint builds a commit object in a
+   **scratch `GIT_INDEX_FILE`** (never the operator's index, never HEAD — both asserted against a real
+   git), which is what lets it capture *untracked* files: the `git stash` gap that loses exactly the new
+   scripts and downloaded assets a bad run leaves behind. Rollback restores with
+   `git read-tree -u --reset <sha>` (HEAD unmoved; `reset --hard` / `clean -fd` stay guard-blocked and
+   this lane must not be a way around them), only ever to an id **recorded in
+   `.gamebuilder/checkpoints.jsonl`**, and it checkpoints the current state *first* so the revert has its
+   own undo. Files created after the checkpoint are reported, not deleted, unless `remove_new`; and
+   `.gamebuilder/**` is neither snapshot material nor deletion material — the loop may never eat its own
+   receipts. `git_rollback` is `Tier.RISK`: never auto-approved, so an unattended loop reverts only
+   through its own audited lane. `tests/test_snapshots.py` + `SnapshotCliTests` hold all of this.
+5. **Verify tools are the honesty boundary.** Do not add a commit path that bypasses
    `last_verify_verdict`. Zero tests passing is *not* green; a `--headless --quit` exit code alone
    is *not* proof (it misses unreferenced scripts — hence the lint pass in `godot_cli.validate`).
-5. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
+   A visual claim is not proof either: a screenshot only counts once `vision_inspect` has critiqued
+   **those bytes** (sha256 + mtime must match the review artefact), and a review that says
+   `blank`/`severity=blocking` refuses at *every* quality bar. Never let a frame's existence stand
+   in for having looked at it — a 400 KiB black screen passes a byte-size gate happily.
+   Evidence is captured **by the lane that ran the pass**, never transcribed afterwards
+   (`core/evidence.py`): the Agent hashes the engine log at verify time, the factory appends the
+   claim before it commits and binds the sha after, and a record whose artefact is missing, never
+   existed, or drifted is a refusal (`evidence ledger: …`), not a warning. If you are tempted to
+   build a commit path that takes an `evidence` string from the model, you are rebuilding the hole.
+6. **Parse engine output, don't grep it.** Engine-internal C++ diagnostics are not project errors
    (`godot_log.py` filters by project path). Fingerprint stability is what the circuit breaker
    depends on.
 
@@ -65,10 +97,22 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    (`kind=role-scope`), not just in the prompt: QA cannot edit what it judges, the artist has no
    `fs_edit`, and **no role may commit or push** — asserted in `tests/test_factory.py`.
 3. **The commit is the factory's act.** Evidence is QA's machine-captured verdict, never the
-   author's summary; the reviewer's `changes` (strict json_schema) stops a commit.
+   author's summary; the reviewer's `changes` (strict json_schema) stops a commit — and so does the
+   reviewer's *silence*. A dead endpoint, an exception or prose instead of JSON must never read as
+   `approve` (`ReviewerConsentTests`): refusing costs a feature, approving on nothing ships a lie
+   with a sha on it. There is no fail-open path out of a review that was asked for.
 4. **A feature is done only with a sha + a captured verdict.** Same-error repeats halt the loop
    (a broken box); different failures back off and try the next feature. Do not turn that into
-   "retry forever" or "halt on any streak" — both were wrong in earlier drafts.
+   "retry forever" or "halt on any streak" — both were wrong in earlier drafts. The plan's own
+   acceptance criteria are part of that verdict (`core/acceptance.py`, strict json_schema): asked
+   while QA's capture is hot, written to `.gamebuilder/acceptance/<feature>.json`, hashed into the
+   evidence record, and read back by the quality bar. A `met: true` with an empty `evidence` is not
+   credited, and a report whose criterion fingerprint no longer matches the ledger is stale — not
+   convenient. A feature with *no* agreed criteria is not blocked by this gate; "nothing was agreed"
+   and "everything passed" are different claims.
+   An approving review ends the review: the round loop must not fall through into another full
+   round, or `review_rounds: 1` silently means "run the whole team twice" (asserted in
+   `test_an_approving_reviewer_does_not_run_the_team_twice`).
 5. **Push stays opt-in and plain-only.** `safety.allow_push` (CLI `--push`) opens one audited door;
    force/tag/mirror/`-u` push is refused unconditionally and the shell lane's `git push` deny rule
    stays armed either way (`Guard._push_policy`).

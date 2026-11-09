@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -294,6 +295,184 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _evidence_row(ws: Path) -> tuple[str, str]:
+    """One status row: what the loop last proved, and whether the receipt still says that.
+
+    Deliberately cheap — no re-hashing here, that is `evidence --verify`'s job — because this runs
+    on the same screen an operator glances at while an engine pass is mid-boot.
+    """
+    from .core.evidence import LEDGER_FILE, EvidenceLedger
+
+    ledger = EvidenceLedger(Path(ws) / ".gamebuilder" / LEDGER_FILE)
+    rec = ledger.latest()
+    if rec is None:
+        return "evidence", "none recorded (nothing has been verified and committed)"
+    problems = rec.reasons()
+    state = (f"{len(problems)} problem(s): {problems[0][:60]}" if problems else "provable"
+             if rec.green else "not provable")
+    return "evidence", (f"{rec.id} {rec.tool}".ljust(34)
+                        + f"{rec.sha[:8] or 'unbound':<10} {state}"
+                        + "  (gamebuilder evidence --verify to re-hash)")
+
+
+def cmd_acceptance(args: argparse.Namespace) -> int:
+    """`gamebuilder acceptance` — the plan's "done", answered or not, per feature.
+
+    Reads the ledger's criteria and the verdict the QA session wrote, and prints one row per
+    criterion: was it answered, was it ticked, and what was it ticked *with*. Exit codes follow the
+    vision lane's contract, because the two questions are the same shape: 0 = nothing outstanding
+    (or no criteria were agreed), 1 = criteria unmet / unanswered / a blocking defect, 2 = there is
+    no ledger or no such feature to ask about — i.e. no verdict exists to read.
+    """
+    from .core import acceptance as AC
+    from .core.roadmap import Roadmap
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    ledger = Roadmap(cfg.paths.artifacts_dir / "roadmap.json", cfg.paths.docs_dir / "ROADMAP.md")
+    if not ledger.load():
+        print(f"{t.red}no roadmap here:{t.reset} {cfg.paths.artifacts_dir / 'roadmap.json'}\n"
+              f"  {t.muted}nothing has been planned, so nothing has acceptance criteria to check"
+              f"{t.reset}")
+        return 2
+
+    want = (args.feature or "").strip()
+    feats = list(getattr(ledger, "features", []) or [])
+    if want:
+        feats = [f for f in feats
+                 if f.id == want or want.lower() in (f.title or "").lower()
+                 or want.lower() in (f.id or "").lower()]
+        if not feats:
+            print(f"{t.red}no such feature:{t.reset} {want}  {t.muted}"
+                  f"`gamebuilder roadmap` lists what is queued{t.reset}")
+            return 2
+    else:
+        # The useful default: what is being built now, then what is next. Not the whole history.
+        live = [f for f in feats if getattr(f, "status", "") == "active"]
+        feats = (live or [f for f in feats if getattr(f, "status", "") != "done"] or feats)[-5:]
+
+    rows, worst = [], 0
+    for f in feats:
+        expected = AC.criteria_from(f)
+        rep = AC.load_report(ws, f.id) if expected else None
+        breaches = AC.breaches(rep, expected)
+        worst = max(worst, 1 if breaches else 0)
+        rows.append({"feature": f.id, "title": f.title, "status": getattr(f, "status", ""),
+                     "criteria": expected, "report": rep.to_dict() if rep else None,
+                     "tally": AC.summarise(rep, expected), "breaches": breaches})
+
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+        return worst
+
+    if not rows:
+        print(f"{t.muted}no features on the ledger{t.reset}")
+        return 0
+    for row in rows:
+        head = (f"{t.bold}{row['title']}{t.reset} {t.muted}[{row['feature']}] "
+                f"{row['status']}{t.reset}")
+        print(head)
+        if not row["criteria"]:
+            print(f"  {t.muted}acceptance · none agreed for this feature — the planner gave no "
+                  f"criteria, so there is nothing to gate on{t.reset}")
+            print(f"  {t.yellow}fix it in the plan: gamebuilder roadmap --replan, or edit "
+                  f".gamebuilder/roadmap.json{t.reset}")
+            continue
+        if row["report"] is None:
+            print(f"  {t.yellow}{row['tally']}{t.reset}  {t.muted}the factory asks QA this while its "
+                  f"verify capture is hot; it has not been asked for this feature{t.reset}")
+            # Say *which* ones went unchecked. "2 criteria unreviewed" is a statistic; the words
+            # are the thing the operator (or the next session) can act on.
+            for c in row["criteria"]:
+                print(f"  {t.muted}? {c}{t.reset}")
+        else:
+            r = row["report"]
+            for c in r["criteria"]:
+                ok = bool(c.get("met")) and " ".join(str(c.get("evidence") or "").split())
+                mark = f"{t.green}✓{t.reset}" if ok else f"{t.red}✗{t.reset}"
+                ev = " ".join(str(c.get("evidence") or "").split())
+                print(f"  {mark} {c['text']}")
+                if c.get("met") and not ev:
+                    print(f"    {t.yellow}ticked with no evidence — not credited{t.reset}")
+                elif ev:
+                    print(f"    {t.muted}↳ {ev[:120]}{t.reset}")
+            for d in (r.get("defects") or []):
+                if str(d.get("severity") or "").lower() in ("minor", "major", "blocking"):
+                    print(f"  {t.red}defect[{d['severity']}]{t.reset} {d['summary']}")
+            if r.get("summary"):
+                print(f"  {t.muted}{r['summary'][:200]}{t.reset}")
+            print(f"  {t.muted}model={r.get('model') or '?'} · {r.get('tokens', 0)} tok · "
+                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(r.get('ts') or 0))}{t.reset}")
+        for b in row["breaches"]:
+            print(f"  {t.red}✗ {b}{t.reset}")
+        print()
+
+    if worst:
+        print(f"{t.red}at least one feature has criteria it cannot show{t.reset}  "
+              f"{t.muted}the report is .gamebuilder/acceptance/<feature>.json; deleting it makes the "
+              f"factory ask again{t.reset}")
+    else:
+        print(f"{t.muted}every criterion in this window was answered with evidence{t.reset}")
+    return worst
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """`gamebuilder snapshot` — the whole-project undo button, with its receipt.
+
+    Three modes, one command: take a checkpoint (default), list them (`--list`), or go back to one
+    (`--rollback`). Listing verifies each object still exists, because a checkpoint that gc collected
+    is not a way back and saying so is the difference between a safety net and a feeling of one.
+    """
+    from .caps import Caps
+    from .safety.guard import Guard
+    from .safety.sandbox import WorkspaceJail
+    from .tools.git_manager import GitManager
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    jail = WorkspaceJail(ws, cfg.safety.deny_write_globs)
+    guard = Guard(extra_deny=tuple(cfg.safety.extra_deny),
+                  allow_shell=cfg.safety.allow_shell,
+                  allow_push=cfg.safety.allow_push,
+                  require_approval_for_heavy=cfg.safety.require_approval_for_heavy)
+    gm = GitManager(cfg, Caps(cfg, ws), jail, guard, None)
+
+    def render(res) -> int:
+        if args.json:
+            print(json.dumps({"ok": bool(res.ok), "error": res.error, "kind": res.kind,
+                              "hint": res.hint, "data": res.data,
+                              "content": res.content}, indent=2, default=str))
+            return 0 if res.ok else 1
+        if not res.ok:
+            print(f"  {t.red}✗ {res.error}{t.reset}")
+            if res.hint:
+                print(f"  {t.muted}{res.hint}{t.reset}")
+            return 1
+        for line in (res.content or "").splitlines():
+            print(f"  {line}")
+        return 0
+
+    if args.list:
+        res = gm.checkpoints(last=args.last)
+        if args.json:
+            # Scripts read this, so the shape is the registry's own rows plus whether each object is
+            # still in the store. usable=false is the answer to 'can I still go back to this?'.
+            rows = res.data.get("rows") or []
+            print(json.dumps({"ok": bool(res.ok), "count": len(rows), "checkpoints": rows}, indent=2))
+            return 0 if res.ok else 1
+        return render(res)
+    if args.rollback is not None:
+        rc = render(gm.rollback(to=args.rollback, reason=args.reason or "",
+                                remove_new=bool(args.remove_new)))
+        if rc == 0 and not args.json:
+            print(f"  {t.muted}HEAD did not move and the previous state was checkpointed first — "
+                  f"`gamebuilder snapshot --list` shows both{t.reset}")
+        return rc
+    return render(gm.checkpoint(label=args.label or ""))
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     t = _theme(args)
     h = Harness.build(workspace=args.dir or os.getcwd(), mcp_enabled=False)
@@ -305,12 +484,15 @@ def cmd_status(args: argparse.Namespace) -> int:
             ("context", f"{s['ctx_tokens']:,}/{s['context_limit']:,} ({s['ctx_pct']:.1f}% {s['ctx_source']})"),
             ("memory", f"{s['available_gib']:.1f} GiB free → {s['level']} "
                        f"(low water {s['low_water_gib']:.1f})"),
-            ("gpu", f"{s['gpu_util']:.0f}% {s['gpu_note']}"),
+            ("gpu", f"{s['gpu_util']:.0f}% {s['gpu_note']}"
+                   + (f" · seat held by {s['gpu_holder']} ({s['gpu_waits']} wait(s))"
+                      if s.get("gpu_holder") else "")),
             ("session", f"{s['session']} ({s['turns']} turns, {s['compactions']} compactions)"),
             ("progress", f"{s['milestones']} milestones · {s['assets']} assets · "
                          f"GDD {'ok' if s['gdd'] else 'missing'}"),
             ("tools", f"{s['tools']} registered"),
         ]
+        rows.append(_evidence_row(Path(args.dir or os.getcwd()).expanduser().resolve()))
         w = max(len(k) for k, _ in rows)
         for k, v in rows:
             print(f"  {t.muted}{k:<{w}}{t.reset}  {v}")
@@ -331,6 +513,107 @@ def cmd_tools(args: argparse.Namespace) -> int:
                   f"{truncate_to(row['description'], term_width() - 52)}")
     finally:
         h.shutdown()
+    return 0
+
+
+def cmd_vision(args: argparse.Namespace) -> int:
+    """`gamebuilder vision [frame]` — the same lane the agent calls, from the command line.
+
+    Deliberately routed through `tools.vision.VisionTools` rather than a CLI-only code path: the
+    jail, the capability probe and the fail-closed parse are the honesty boundary, and a debug
+    command that bypassed them would print a greener answer than the agent would ever get.
+
+    Exit codes: 0 reviewed and nothing blocking, 1 reviewed and the frame is blank/blocking,
+    2 no verdict at all (endpoint down, no frame, not an image, unreadable reply).
+    """
+    from .core.journal import Journal
+    from .llm.client import LLMClient
+    from .llm.tokens import TokenEstimator
+    from .safety.sandbox import WorkspaceJail
+    from .safety.watchdog import MemoryWatchdog
+    from .tools.vision import VisionTools
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    cfg.ensure_dirs()
+    caps = Caps(cfg, ws)
+    jail = WorkspaceJail(ws, cfg.safety.deny_write_globs)
+    wd = MemoryWatchdog.from_cfg(cfg.host)
+    client = LLMClient(cfg.llm, TokenEstimator(cfg.ctx.chars_per_token))
+    vt = VisionTools(cfg, caps, jail, wd, None, Journal(cfg, jail), client=client)
+    try:
+        if args.probe:
+            res = vt.status()
+            if args.json:
+                print(json.dumps({"ok": res.ok, "content": res.content,
+                                  **(res.data or {})}, indent=2, default=str))
+            else:
+                print(res.content)
+            return 0 if res.ok else 1
+        res = vt.inspect(path=args.frame or "", question=args.ask or "", brief=args.brief or "",
+                        against_gdd=bool(args.against_gdd))
+        if args.json:
+            print(json.dumps({"ok": res.ok, "kind": res.kind, "error": res.error,
+                            "hint": res.hint, **(res.data or {})}, indent=2, default=str))
+        elif res.ok:
+            print(f"{t.cyan}frame{t.reset} {args.frame or '(newest)'}  {t.muted}{cfg.llm.model}"
+                  f"{t.reset}")
+            print(res.content)
+        else:
+            print(f"{t.red}✗ {res.error or res.kind or 'no verdict'}{t.reset}")
+            if res.content:
+                print(res.content)          # a blocking review still has the observation to show
+            if res.hint:
+                print(f"  {t.muted}→ {res.hint}{t.reset}")
+        if res.kind == "vision-blocking":
+            return 1
+        return 0 if res.ok else 2
+    finally:
+        try:
+            wd.stop()
+        except Exception:                                       # noqa: BLE001 - teardown never fails a run
+            pass
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    """`gamebuilder evidence` — read the loop's claims back, and check them while reading.
+
+    The ledger is written by the lane that ran the engine pass; this command only reads it, and it
+    re-hashes every artefact as it goes. A claim whose log has moved is reported as unprovable and
+    exits non-zero, so it can be used as a CI gate and not just as a screen.
+    """
+    from .core.evidence import LEDGER_FILE, EvidenceLedger
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    ledger = EvidenceLedger(cfg.paths.artifacts_dir / LEDGER_FILE)
+    records = ledger.records(limit=max(1, int(args.last or 5)))
+
+    def problems_for(r):
+        # `--verify` re-reads and re-hashes every artefact; without it the recorded state is enough.
+        return ledger.check(r) if args.verify else r.reasons()
+
+    if args.json:
+        print(json.dumps([r.to_dict() for r in records], indent=2, default=str))
+        return 0 if all(problems_for(r) == [] for r in records) else 1
+    if not records:
+        print(f"{t.muted}no claims recorded — nothing has been verified and committed from "
+              f"{ws} yet{t.reset}")
+        return 0
+    bad = 0
+    for r in records:
+        problems = problems_for(r)
+        bad += 1 if problems else 0
+        mark = f"{t.green}✓{t.reset}" if not problems else f"{t.red}✗{t.reset}"
+        print(f"{mark} {ledger.render(r, problems)}")
+        print()
+    if bad:
+        print(f"{t.red}{bad} claim(s) in this window are not provable{t.reset}"
+              f"  {t.muted}the artefacts above are the receipt; without them it is opinion{t.reset}")
+        return 1
+    print(f"{t.muted}{len(records)} claim(s), every artefact still says what the pass said{t.reset}")
     return 0
 
 
@@ -406,6 +689,51 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_tools)
 
     sp = common(sub.add_parser(
+        "snapshot", help="checkpoint the whole project, list checkpoints, or roll back to one"))
+    sp.add_argument("label", nargs="?", default="",
+                    help="what this checkpoint is for (default: snapshot)")
+    sp.add_argument("--list", action="store_true", help="list recorded checkpoints and verify them")
+    sp.add_argument("--last", type=int, default=10, help="how many to list (default 10)")
+    sp.add_argument("--rollback", metavar="ID", default=None,
+                    help="restore this checkpoint (id or sha prefix; empty string = newest)")
+    sp.add_argument("--reason", default="", help="why, recorded in the pre-rollback checkpoint")
+    sp.add_argument("--remove-new", action="store_true",
+                    help="with --rollback, also delete files created after the checkpoint "
+                         "(never the .gamebuilder audit trail)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_snapshot)
+
+    sp = common(sub.add_parser(
+        "acceptance", help="show each feature's planned 'done' and whether anything checked it"))
+    sp.add_argument("feature", nargs="?", default="",
+                    help="feature id or a word from its title (default: what is active/next)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_acceptance)
+
+    sp = common(sub.add_parser(
+        "evidence", help="read the claims the loop has made, and re-check their artefacts"))
+    sp.add_argument("--last", type=int, default=5, help="how many records to show (default 5)")
+    sp.add_argument("--verify", action="store_true",
+                    help="re-hash every artefact and exit 1 if a claim is no longer provable")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_evidence)
+
+    sp = common(sub.add_parser(
+        "vision", help="ask the multimodal model what a captured frame actually shows"))
+    sp.add_argument("frame", nargs="?", default="",
+                    help="PNG/JPEG under the project (default: newest .gamebuilder/frames/*.png)")
+    sp.add_argument("--ask", "--question", dest="ask", default="",
+                    help="what to answer specifically about the frame")
+    sp.add_argument("--brief", default="", help="what the feature is supposed to show")
+    sp.add_argument("--no-gdd", dest="against_gdd", action="store_false",
+                    help="do not judge the frame against docs/GDD.md Art Direction")
+    sp.add_argument("--probe", action="store_true",
+                    help="report the vision lane instead of reviewing: endpoint, frames, "
+                         "which ones have never been looked at")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_vision)
+
+    sp = common(sub.add_parser(
         "autopilot", help="unattended build loop: one seed in, one verified feature per disposable "
                           "session, forever"))
     sp.add_argument("seed", nargs="*", help="the game idea, in one or two sentences")
@@ -426,6 +754,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="start a new ledger from this seed (existing ledger is kept as .bak)")
     sp.add_argument("--quiet", action="store_true",
                     help="no live line and no per-tool chatter; keep the stamped ledger lines only")
+    sp.add_argument("--json-lines", action="store_true",
+                    help="agent plane: stdout becomes one JSON object per event (also "
+                         "GB_OUTPUT=json); replaces the human narration, does not join it")
     sp.add_argument("--json", action="store_true", help="machine-readable run report")
     sp.set_defaults(func=cmd_autopilot)
 
@@ -447,6 +778,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reset", action="store_true")
     sp.add_argument("--quiet", action="store_true",
                     help="no live line and no per-tool chatter; keep the stamped ledger lines only")
+    sp.add_argument("--json-lines", action="store_true",
+                    help="agent plane: one JSON object per event on stdout, no human narration "
+                         "(also GB_OUTPUT=json)")
+    sp.add_argument("--rollback-on-fail", action="store_true",
+                    help="revert a feature whose own verify pass exited non-zero, back to the "
+                         "checkpoint taken before it started (the pre-revert state is itself "
+                         "checkpointed, so this is undoable)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_factory)
 
@@ -501,23 +839,37 @@ def _autopilot_setup(args: argparse.Namespace, t, *, colour_env: bool = True):
             "caps": caps, "planner": planner, "endpoint_ok": ok, "endpoint_msg": msg}
 
 
+def _machine_plane(args: argparse.Namespace) -> bool:
+    """`--json-lines` or `GB_OUTPUT=json`: stdout becomes one JSON object per event, nothing else.
+
+    The point is that another agent can supervise the factory without parsing colour, spinners or
+    prose — and without the human plane quietly changing shape under it.
+    """
+    return bool(getattr(args, "json_lines", False)) or os.environ.get("GB_OUTPUT", "").lower() \
+        in ("json", "jsonl")
+
+
 def _make_feed(args: argparse.Namespace, *, quiet: bool = False):
     """The narration object the unattended lanes render through.
 
     `--quiet` keeps every committed line (stamped, so a `tee` log is still a timeline) and drops
     only the volatile ones: the repaint, the heartbeat and the per-tool lines. That is the
     difference between "I can read what it did" and "I can tell it is alive", so it is a flag and
-    not a rewrite.
+    not a rewrite. `--json-lines`/`GB_OUTPUT=json` replaces the human plane with the machine one.
     """
     from .ui.factory_feed import FactoryFeed
 
+    machine = _machine_plane(args)
     if quiet:
-        return FactoryFeed(theme=_theme(args), enabled=False, quiet_s=0.0, tool_lines=False)
-    return FactoryFeed(theme=_theme(args))
+        return FactoryFeed(theme=_theme(args), enabled=False, quiet_s=0.0, tool_lines=False,
+                           machine=machine)
+    return FactoryFeed(theme=_theme(args), machine=machine)
 
 
 def _feed_hint(feed, t, *, quiet: bool = False) -> str:
     """One line telling the operator what they are about to see — and what they turned off."""
+    if getattr(feed, "machine", False):
+        return ""
     if quiet:
         return (f"  {t.muted}--quiet: stamped ledger lines only, no live activity line{t.reset}")
     if not feed.enabled:
@@ -573,18 +925,26 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         print(loop.brief(seed or ledger.seed or "(no seed supplied)", nxt))
         return 0
 
-    print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
-          f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
+    if not feed.machine:
+        print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
+              f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
     try:
         rep = loop.run(seed, max_features=args.features, max_minutes=args.minutes,
                        push=True if args.push else None)
     finally:
         feed.stop_role()
-    print()
-    for line in summary_lines(rep, ledger, theme=t):
-        print(line)
-    if args.json:
+    if feed.machine:
+        # one closing record, same plane as every line above it
+        feed._emit_json({"ev": "report", "seed": rep.seed, "stop_reason": rep.stop_reason,
+                        "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
+                        "exit_code": rep.exit_code(),
+                        "outcomes": [o.__dict__ for o in rep.outcomes]})
+    else:
+        print()
+        for line in summary_lines(rep, ledger, theme=t):
+            print(line)
+    if args.json and not feed.machine:
         print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
                           "wall_s": round(rep.wall_s, 1), "done": rep.done,
                           "failed": rep.failed,
@@ -611,7 +971,8 @@ def cmd_factory(args: argparse.Namespace) -> int:
     feed = _make_feed(args, quiet=getattr(args, "quiet", False))
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
                      reporter=lambda m: feed.line(m), review_rounds=args.review_rounds,
-                     bar=getattr(args, "bar", "") or None, progress=feed)
+                     bar=getattr(args, "bar", "") or None, progress=feed,
+                     rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)))
 
     if args.dry_run:
         nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
@@ -639,18 +1000,25 @@ def cmd_factory(args: argparse.Namespace) -> int:
         except (ValueError, OSError):                       # pragma: no cover
             pass
 
-    print(f"{t.bold}gamebuilder factory{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
-          f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
+    if not feed.machine:
+        print(f"{t.bold}gamebuilder factory{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
+              f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
     try:
         rep = gf.run(seed, max_features=args.features, max_minutes=args.minutes,
                      push=True if args.push else None)
     finally:
         feed.stop_role()
-    print()
-    for line in summary_lines(rep, ledger, theme=t):
-        print(line)
-    if args.json:
+    if feed.machine:
+        feed._emit_json({"ev": "report", "seed": rep.seed, "stop_reason": rep.stop_reason,
+                        "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
+                        "exit_code": rep.exit_code(),
+                        "outcomes": [o.__dict__ for o in rep.outcomes]})
+    else:
+        print()
+        for line in summary_lines(rep, ledger, theme=t):
+            print(line)
+    if args.json and not feed.machine:
         print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
                           "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
                           "outcomes": [o.__dict__ for o in rep.outcomes]}, indent=2))
@@ -732,8 +1100,9 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "autopilot", "factory",
-             "roadmap", "--version", "--help", "-h"}
+    known = {"shell", "run", "doctor", "init", "status", "tools", "vision", "evidence",
+             "acceptance", "snapshot", "autopilot", "factory", "roadmap", "--version", "--help",
+             "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()
