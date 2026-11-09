@@ -59,7 +59,8 @@ class StubClient:
         return ChatResult(message=Message.assistant(text))
 
 
-def make_agent(tmp: Path, scripts: list[dict], tools: list[tuple[str, callable, str]]):
+def make_agent(tmp: Path, scripts: list[dict], tools: list[tuple[str, callable, str]],
+               journal=None):
     """A real Agent with real tools and a scripted client: the event path must be the shipped one."""
     reg = ToolRegistry()
     for name, fn, desc in tools:
@@ -70,7 +71,7 @@ def make_agent(tmp: Path, scripts: list[dict], tools: list[tuple[str, callable, 
                  caps=type("Caps", (), {"have": lambda self, n: False,
                                           "all": lambda self: []})(),
                  jail=None, guard=Guard(),
-                 watchdog=None, journal=None, session=Session(tmp / "s.jsonl"), estimator=None,
+                 watchdog=None, journal=journal, session=Session(tmp / "s.jsonl"), estimator=None,
                  ctx=type("Ctx", (), {"record_tool_result": lambda *a, **k: None,
                                           "should_compact": lambda *a, **k: False,
                                           "compact": lambda *a, **k: None})(),
@@ -78,6 +79,41 @@ def make_agent(tmp: Path, scripts: list[dict], tools: list[tuple[str, callable, 
 
 
 THEME = Theme(enabled=False)
+
+
+class SceneLaneBookkeepingTests(unittest.TestCase):
+    """The engine wrote the file, so the Agent has to notice that project state changed.
+
+    `godot_cli_scene` / `godot_cli_project_setting` mutate the project without any `fs_write`,
+    and the circuit breaker decides "is this loop making progress" from noted writes. An
+    unattended run that only ever authors scenes through the engine looked like a run doing
+    nothing, which is the failure mode the breaker exists to catch.
+    """
+
+    def _run(self, name: str, args: dict) -> dict:
+        tmp = Path(tempfile.mkdtemp(prefix="gb-agent-"))
+        out = []
+        def handler(**kw):
+            out.append(kw)
+            return ToolResult(True, content="ok", data={"op": kw.get("op", "")})
+        # a journal is what makes the Agent note writes at all (the shipped Agent always has one)
+        from gamebuilder.core.journal import Journal
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        cfg = load_config(workspace=tmp)
+        agent = make_agent(tmp, [{"want": "tool", "tool": name, "args": args},
+                                 {"text": "done"}], [(name, handler, "lane")],
+                           journal=Journal(cfg, WorkspaceJail(tmp)))
+        agent.run("go")
+        return dict(agent.breaker._files)
+
+    def test_scene_authoring_counts_as_a_file_write(self):
+        files = self._run("godot_cli_scene", {"op": "add", "path": "res://scenes/hud.tscn"})
+        self.assertEqual(files.get("res://scenes/hud.tscn"), 1)
+
+    def test_a_settings_edit_counts_against_the_file_it_actually_edits(self):
+        files = self._run("godot_cli_project_setting",
+                          {"key": "application/run/main_scene", "value": "res://scenes/m.tscn"})
+        self.assertIn("application/run/main_scene", files)
 
 
 # ---------------------------------------------------------------------- the honesty rule

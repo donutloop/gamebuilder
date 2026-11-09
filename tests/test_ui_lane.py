@@ -349,6 +349,13 @@ class TermPrimitiveTests(unittest.TestCase):
 # end to end: the real `gamebuilder shell`, a piped stdin, a stub endpoint
 # --------------------------------------------------------------------------- #
 ROOT = Path(__file__).resolve().parents[1]
+
+# This box idles just above the watchdog's 10 GiB floor while the inference server holds its
+# weights in unified memory, so a stub completion or a frame review could be refused for a reason
+# that has nothing to do with the lane under test. The guard's own refusal is asserted in
+# tests/test_llm.py (`host-memory`); these tests are about the command line, so they pin
+# the floor.
+LANE_HEADROOM = {"GB_CRITICAL_GIB": "1"}
 PAYLOADS: list[dict] = []
 
 
@@ -403,7 +410,7 @@ class ShellEndToEndTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _shell(self, *lines: str) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
+        env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
                     "GB_MODEL": "qwen3.8-flash-next",
                     "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
@@ -458,7 +465,7 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _run(self, *argv: str) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
+        env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
                     "GB_MODEL": "qwen3.8-flash-next",
                     "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
@@ -521,7 +528,7 @@ class VisionCliTests(unittest.TestCase):
         return serve({"reply": reply})
 
     def _run(self, *argv: str, base_url: str = "") -> subprocess.CompletedProcess:
-        env = dict(os.environ)
+        env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_BASE_URL": base_url or self.url,
                     "GB_MODEL": "stub-vlm",
                     "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
@@ -543,7 +550,7 @@ class VisionCliTests(unittest.TestCase):
         from gamebuilder.cli import build_parser
         p = build_parser()
         action = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
-        env = dict(os.environ, NO_COLOR="1")
+        env = dict(os.environ, NO_COLOR="1", **LANE_HEADROOM)
         env.setdefault("PYTHONPATH", str(ROOT))
         for name in action.choices:
             if name.startswith("-"):
@@ -621,7 +628,7 @@ class EvidenceCliTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _run(self, *argv: str) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
+        env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
                     "NO_COLOR": "1", "COLUMNS": "140", "PYTHONPATH": str(ROOT)})
         return subprocess.run([sys.executable, "-m", "gamebuilder", *argv],
@@ -701,7 +708,7 @@ class AcceptanceCliTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _run(self, *argv: str) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
+        env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
                     "NO_COLOR": "1", "COLUMNS": "140", "PYTHONPATH": str(ROOT)})
         return subprocess.run([sys.executable, "-m", "gamebuilder", *argv],
@@ -863,7 +870,7 @@ class SnapshotCliTests(unittest.TestCase):
                               text=True, check=True).stdout.strip()
 
     def _cli(self, *args):
-        env = {**os.environ, "NO_COLOR": "1", "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        env = {**os.environ, "NO_COLOR": "1", **LANE_HEADROOM, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
         return subprocess.run([sys.executable, "-m", "gamebuilder", "snapshot", *args],
                               cwd=str(self.tmp), capture_output=True, text=True,
                               env=env, timeout=180)

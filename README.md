@@ -62,6 +62,8 @@ gamebuilder factory "<idea>"     UNATTENDED TEAM: seed it once, it builds foreve
 gamebuilder autopilot "<idea>"   the same loop with one session per feature (no role split)
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
+gamebuilder godot [verb]         read or check the Godot project: audit · tree · refs · input ·
+                                 validate · test · eval · scene (no editor, no GPU seat to read)
 gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
 gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
@@ -135,6 +137,30 @@ Each finished tool prints a **verdict chip** built only from what the engine act
 `vision ✗ blocking`. Nothing measured renders as `tests ?/0  (no tally — that is not green)`;
 a tidy 0/0 would be an invention, and an operator who cannot tell "no tests" from "zero tests" has
 no reason to believe the rest of the line.
+
+### Reading the project (`gamebuilder godot`)
+
+The engine already knows what is in a project; most of these calls exist so that neither the agent
+nor you has to infer it from raw `.tscn` text. The read verbs spawn **no engine process at all** —
+no GPU seat, no tokens — which is what makes them worth typing:
+
+```
+gamebuilder godot                      the project: settings, main scene, counts, import state
+gamebuilder godot tree scenes/hud.tscn  the node tree with real classes and attached scripts
+gamebuilder godot refs scripts/score.gd  who still references this file (ask before a rename)
+gamebuilder godot input                 the input map — and it says so when there isn't one
+gamebuilder godot audit                structural check: missing resources, bad parents, dangling
+                                      connections; exit 1 means a CI gate should go red
+gamebuilder godot validate [--force]   the verify gate; a replayed verdict is labelled [cached]
+gamebuilder godot test --only test_score   one test, reported as narrowed and not as a suite
+gamebuilder godot eval 'return InputMap.has_action("jump")'   ask the running project
+gamebuilder godot scene res://scenes/hud.tscn --op add --parent . --name Score --type Label
+```
+
+It runs through the same registry the agent calls, so the guard, the jail, the capability probe and
+the one GPU seat all apply — a debug command that skipped them would print a greener answer than
+the agent ever gets. Exit codes: `0` the lane said yes, `1` it said no, `2` it could not be asked
+(no binary, unknown verb).
 
 ### Looking at the game (`gamebuilder vision`)
 
@@ -270,7 +296,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 518 tests, no endpoint needed
+make test                                              # 616 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

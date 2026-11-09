@@ -206,6 +206,12 @@ class Agent:
                          "supplies its verdict as evidence automatically")
         if name in ("godot_cli_new_project", "fs_write", "fs_edit") and self.journal:
             self.breaker.note_file_write(str(args.get("path", "")))
+        elif name in ("godot_cli_scene", "godot_cli_project_setting") and self.journal:
+            # The engine wrote the file, but the circuit breaker still has to see that this turn
+            # changed project state — otherwise a run that only ever authors scenes through
+            # `godot_cli_scene` looks identical to one that is doing nothing.
+            self.breaker.note_file_write(str(args.get("path") or args.get("key") or
+                                             args.get("autoload") or "project.godot"))
 
         res = self.registry.call(name, args, caps=self.caps)
 

@@ -576,6 +576,84 @@ def cmd_vision(args: argparse.Namespace) -> int:
             pass
 
 
+GODOT_VIEWS = {"project": "project", "scenes": "scenes", "tree": "scene", "scripts": "scripts",
+               "settings": "settings", "input": "input", "refs": "refs"}
+GODOT_PASSES = ("audit", "validate", "test", "eval", "scene", "import", "status")
+GODOT_WORDS = tuple(GODOT_VIEWS) + GODOT_PASSES
+
+
+def cmd_godot(args: argparse.Namespace) -> int:
+    """`gamebuilder godot …` — the engine lane read from a human keyboard.
+
+    Goes through `Harness`'s registry rather than constructing a `GodotCLI` here: the guard, the
+    capability probe, the jail, the memory admission and the one GPU seat are the honesty boundary,
+    and a debug command that skipped them would print a greener answer than the agent ever gets.
+    The read views (`inspect`, `audit`) spawn no engine at all, which is what makes them worth
+    asking from a terminal instead of opening an editor.
+
+    Exit codes: 0 the lane said yes, 1 it said no (a problem was found), 2 it could not be asked at
+    all (no Godot binary, lane not registered).
+    """
+    t = _theme(args)
+    h = Harness.build(workspace=args.dir or os.getcwd(), mcp_enabled=False, engine="godot")
+    try:
+        if not h.caps.have("godot"):
+            print(f"{t.red}no Godot binary found{t.reset}  {t.muted}`gamebuilder doctor` says what "
+                  f"is missing; `gamebuilder init --only godot` installs it{t.reset}")
+            return 2
+
+        verb = args.verb or "project"
+        if verb in GODOT_VIEWS:
+            name, call = "godot_cli_inspect", {"target": GODOT_VIEWS[verb],
+                                   "path": args.target or ""}
+        elif verb == "audit":
+            name, call = "godot_cli_audit", {}
+        elif verb == "import":
+            name, call = "godot_cli_import", {}
+        elif verb == "status":
+            name, call = "godot_cli_status", {}
+        elif verb == "validate":
+            name, call = "godot_cli_validate", {"verbose": not args.quiet, "force": bool(args.force)}
+        elif verb == "test":
+            name, call = "godot_cli_test", {"only": args.only or ""}
+        elif verb == "eval":
+            name, call = "godot_cli_eval", {"code": args.target or args.code or "",
+                                            "scene": args.scene or "",
+                                            "frames": int(args.frames or 0)}
+        elif verb == "scene":
+            name, call = "godot_cli_scene", {
+                "op": args.op or "list", "scene": args.target or "", "type": args.type or "",
+                "name": args.name or "", "parent": args.parent or ".", "node": args.node or "",
+                "props": args.props or "", "script": args.script or "",
+                "signal": args.signal or "", "to": args.to or "", "method": args.method or ""}
+        else:
+            print(f"{t.red}unknown godot verb {verb!r}{t.reset}  {t.muted}one of: "
+                  f"{', '.join(GODOT_WORDS)}{t.reset}")
+            return 2
+
+        if h.registry.get(name) is None:                       # engine present, lane not wired
+            print(f"{t.red}{name} is not registered{t.reset}  {t.muted}`gamebuilder tools` lists "
+                  f"what is{t.reset}")
+            return 2
+        res = h.registry.call(name, call)
+        if args.json:
+            print(json.dumps({"ok": res.ok, "kind": res.kind, "error": res.error,
+                              "hint": res.hint, **(res.data or {})}, indent=2, default=str))
+        elif res.ok:
+            print(res.content)
+        else:
+            print(f"{t.red}✗ {res.error or res.kind or name}{t.reset}")
+            if res.content:
+                print(res.content)
+            if res.hint:
+                print(f"  {t.muted}→ {res.hint}{t.reset}")
+        if not res.ok and res.kind in ("not-found", "no-binary", "unknown", "tool-error"):
+            return 2
+        return 0 if res.ok else 1
+    finally:
+        h.shutdown()
+
+
 def cmd_evidence(args: argparse.Namespace) -> int:
     """`gamebuilder evidence` — read the loop's claims back, and check them while reading.
 
@@ -687,6 +765,41 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+
+    sp = common(sub.add_parser(
+        "godot", help="read or check the Godot project from the command line (no editor, no GPU "
+                      "seat for the read views)"))
+    sp.add_argument("verb", nargs="?", default="project", choices=list(GODOT_WORDS),
+                    help="read: project · scenes · tree · scripts · settings · input · refs · audit "
+                         "(all offline); run: validate · test · eval · scene · import · status")
+    sp.add_argument("target", nargs="?", default="",
+                    help="the scene/script/res-path the verb is about, or the GDScript for `eval`")
+    sp.add_argument("--only", default="", help="with `test`: one test name (a narrowed run is "
+                                               "reported as narrowed, never as a suite)")
+    sp.add_argument("--force", action="store_true",
+                    help="with `validate`: re-run the engine passes instead of replaying a cached "
+                         "green verdict")
+    sp.add_argument("--code", default="", help="with `eval`: snippet (or just pass it as the target)")
+    sp.add_argument("--scene", default="", help="with `eval`: boot this scene before the snippet")
+    sp.add_argument("--frames", type=int, default=0,
+                    help="with `eval`: pump N process frames first (physics/@onready settle)")
+    sp.add_argument("--op", default="list",
+                    choices=("list", "create", "add", "set", "attach", "connect", "remove"),
+                    help="with `scene`: what to do to the scene")
+    for flag, helptext in (("--type", "node class for create/add (e.g. Label, Sprite2D)"),
+                           ("--name", "node name for create/add"),
+                           ("--parent", "parent path for add (default: the root, '.')"),
+                           ("--node", "target node for set/attach/remove/connect"),
+                           ("--props", "prop:value pairs, comma-separated (position:10,20)"),
+                           ("--script", "res:// script for attach"),
+                           ("--signal", "signal name for connect (e.g. pressed)"),
+                           ("--to", "target node path for connect"),
+                           ("--method", "handler method name for connect")):
+        sp.add_argument(flag, help=helptext)
+    sp.add_argument("--quiet", action="store_true",
+                    help="with `validate`: the short verdict instead of every pass's log tail")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_godot)
 
     sp = common(sub.add_parser(
         "snapshot", help="checkpoint the whole project, list checkpoints, or roll back to one"))
@@ -1100,7 +1213,7 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "vision", "evidence",
+    known = {"shell", "run", "doctor", "init", "status", "tools", "godot", "vision", "evidence",
              "acceptance", "snapshot", "autopilot", "factory", "roadmap", "--version", "--help",
              "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):

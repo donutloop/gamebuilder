@@ -76,14 +76,19 @@ ROLES: dict[str, Role] = {
         "engineer", "implements the feature",
         OBSERVE + ("fs_write", "fs_edit", "fs_mkdir",
                    "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
+                   "godot_cli_audit", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
+                   "godot_cli_project_setting",
                    "godot_cli_validate", "godot_cli_import", "godot_cli_smoke", "godot_cli_status",
                    "unity_cli_compile", "unity_cli_status",
                    "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
-        "You are the **gameplay engineer**. Implement {title!r} exactly as designed: batch all your "
-        "edits (`fs_write`/`fs_edit`), then ONE `godot_cli_validate` (plus `godot_cli_import` first "
-        "if you added assets or a class_name). Fix the first reported error at the reported line. "
-        "Do NOT commit — QA and the reviewer go next, and the loop commits. If the design is not "
-        "implementable as written, `roadmap_skip` with the reason instead of improvising scope.",
+        "You are the **gameplay engineer**. Implement {title!r} exactly as designed: read the "
+        "files you are about to change with `godot_cli_inspect` first, then batch all your edits "
+        "(`fs_write`/`fs_edit`) and run ONE `godot_cli_validate` (plus `godot_cli_import` first if "
+        "you added assets or a `class_name`). Use `godot_cli_eval` instead of guessing what a "
+        "function returns at runtime, and `godot_cli_scene` instead of writing `.tscn` text. Fix "
+        "the first reported error at the reported line. Do NOT commit — QA and the reviewer go "
+        "next, and the loop commits. If the design is not implementable as written, `roadmap_skip` "
+        "with the reason instead of improvising scope.",
         turns=18),
     "artist": Role(
         "artist", "produces the meshes/materials the feature needs",
@@ -100,12 +105,16 @@ ROLES: dict[str, Role] = {
     "qa": Role(
         "qa", "runs the engine's own checks and reports the verdict",
         tuple(t for t in OBSERVE if t != "fs_write") + (
-            "godot_cli_validate", "godot_cli_lint", "godot_cli_test", "godot_cli_smoke",
+            "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_inspect",
+            "godot_cli_eval", "godot_cli_test", "godot_cli_smoke",
             "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status", "vision_inspect",
             "unity_cli_test", "blender_cli_status", "roadmap_skip"),
-        "You are **QA**. Decide whether {title!r} works: `godot_cli_validate`, then the test lane "
-        "(`godot_cli_test`), then a `godot_cli_smoke` boot, and for anything the player can see a "
-        "`godot_cli_screenshot` followed by `vision_inspect` on that frame — a visual claim with no "
+        "You are **QA**. Decide whether {title!r} works: `godot_cli_audit` (free), then "
+        "`godot_cli_validate`, then the test lane `godot_cli_test` **unfiltered** — a narrowed "
+        "`only=` run is an inner loop, never a green suite — then a `godot_cli_smoke` boot, and "
+        "for anything the player can see a `godot_cli_screenshot` followed by `vision_inspect` "
+        "on that frame. `godot_cli_eval` settles a disputed runtime question in one call instead "
+        "of you reasoning about it — a visual claim with no "
         "critique behind it is not a pass, and a blank or black frame is a FAIL whatever the tests "
         "say. Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
@@ -119,7 +128,9 @@ ROLES: dict[str, Role] = {
         "`git_diff` and the surrounding files. Judge scope (does it match the design?), correctness, "
         "Godot-4 pitfalls (untyped `:=` ternaries, missing `@onready`, shaders returning in "
         "`fragment()`, overlays without `mouse_filter`), and whether the acceptance test is real. "
-        "Do not edit anything. Say APPROVE or CHANGES with the single most important fix.",
+        "Do not edit anything. `godot_cli_inspect(target=\"scene\")` shows whether a scene claim "
+        "is real; `godot_cli_inspect(target=\"refs\")` shows whether a deleted file was still "
+        "needed. Say APPROVE or CHANGES with the single most important fix.",
         turns=6),
 }
 

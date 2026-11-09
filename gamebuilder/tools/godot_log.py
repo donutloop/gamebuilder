@@ -21,21 +21,26 @@ from dataclasses import dataclass, field
 
 # SCRIPT ERROR: Parse Error: <msg>
 #   at: GDScript::reload (res://scripts/snake3d.gd:42)
+#: NOTE the file group: `[^):]+` looks harmless and silently matches nothing, because every
+#: Godot path is `res://…` and the class excludes the very colon it must cross. Measured on
+#: 4.7.2 arm64: a `SCRIPT ERROR … at: _ready (res://scripts/main.gd:5)` pair produced zero
+#: parsed errors with the old pattern, i.e. the gate was leaning on the exit code alone.
+#: `.+?` plus an anchored `:(\d+)` is what actually resolves file:line.
 SCRIPT_ERR_RE = re.compile(
     r"^(?:(?:SCRIPT ERROR|ERROR|WARNING):\s*)?(?P<parse>Parse Error:\s*)?(?P<msg>.+?)\s*\n"
-    r"\s*at:\s*(?P<ctx>[^\n(]*)\((?P<file>[^):]+):?(?P<line>\d*)\)", re.M)
+    r"\s*at:\s*(?P<ctx>[^\n(]*)\((?P<file>.+?):(?P<line>\d+)(?::(?P<col>\d+))?\)", re.M)
 
 # Godot 4.4+ rich parser output:
 #   Parse Error: Cannot assign a value of type "String" to variable "x" with type "int".
 #     --> res://scripts/hud.gd:12:5
 RICH_ERR_RE = re.compile(
     r"^(?P<sev>SCRIPT ERROR|ERROR|WARNING|Parse Error):\s*(?P<msg>.+?)\s*\n"
-    r"\s*-->\s*(?P<file>[^\s:]+):(?P<line>\d+)(?::(?P<col>\d+))?", re.M)
+    r"\s*-->\s*(?P<file>\S+?):(?P<line>\d+)(?::(?P<col>\d+))?", re.M)
 
 # res:// paths inside free-text messages, as a fallback locator
 RES_PATH_RE = re.compile(r"\b(?:res|user)://[^\s'\"(),]+")
 
-STACK_RE = re.compile(r"^\s+at:\s+(?P<fn>[^\n(]+)\((?P<file>[^):]+):(?P<line>\d+)\)", re.M)
+STACK_RE = re.compile(r"^\s+at:\s+(?P<fn>[^\n(]+)\((?P<file>.+?):(?P<line>\d+)\)", re.M)
 
 _CRASH_SIGNS = ("handle_crash:", "Fatal error:", "Segmentation fault", "SIGSEGV",
                 "SIGABRT", "Leaked instance", "Orphan", "ERROR: Failed to create")
@@ -157,7 +162,15 @@ class GodotVerdict:
     warnings: list[GodotError] = field(default_factory=list)
     tests: GodotTestTally | None = None
     monitors: dict[str, float] = field(default_factory=dict)
+    frame_ms: dict[str, float] = field(default_factory=dict)
+    eval_value: str = ""
+    eval_type: str = ""
+    scene: dict[str, Any] = field(default_factory=dict)
+    lint: dict[str, Any] = field(default_factory=dict)
     crashes: list[str] = field(default_factory=list)
+    #: the harness's own words (GB_* lines and the engine's ERROR/SCRIPT ERROR lines), kept so a
+    #: failed lane can show *why* — an exit code alone is not a diagnosis the model can act on
+    diagnostics: list[str] = field(default_factory=list)
     render_problem: bool = False
     hints: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -187,6 +200,20 @@ class GodotVerdict:
         if self.monitors:
             lines.append("monitors: " + ", ".join(f"{k}={v:.2f}" for k, v in
                                                    list(self.monitors.items())[:8]))
+        if self.frame_ms:
+            lines.append("frame ms: " + " ".join(f"{k}={val:.2f}" for k, val in self.frame_ms.items()))
+        if self.eval_value:
+            lines.append(f"eval: {self.eval_value}" + (f"   ({self.eval_type})" if self.eval_type else ""))
+        if self.scene:
+            nodes = self.scene.get("nodes") or []
+            lines.append(f"scene {self.scene.get('path','?')}: {len(nodes)} node(s)" +
+                         (" (written)" if self.scene.get("saved") else ""))
+        if self.lint:
+            lines.append("lint coverage: {scripts} scripts, {resources} scenes/resources"
+                         .format(scripts=self.lint.get("checked", 0),
+                                 resources=self.lint.get("resources", 0)))
+        for d in getattr(self, "diagnostics", [])[:6]:
+            lines.append(f"  | {d}")
         for c in self.crashes[:3]:
             lines.append(f"crash: {c[:180]}")
         if self.render_problem:
@@ -248,6 +275,13 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
                        message=re.sub(r"^Parse Error:\s*", "", msg),
                        context=(m.group("ctx") or "").strip()))
 
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith(("GB_SCENE:", "GB_HARNESS:", "GB_EVAL:", "GB_ASSERT:", "GB_LINT:")) or \
+                (s.startswith(("ERROR:", "SCRIPT ERROR:", "WARNING:")) and len(v.diagnostics) < 24):
+            if s not in v.diagnostics:
+                v.diagnostics.append(s[:300])
+
     low = text.lower()
     for sign in _CRASH_SIGNS:
         if sign.lower() in low:
@@ -269,6 +303,26 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
         if isinstance(raw.get("monitors"), dict):
             v.monitors.update({str(k): float(x) for k, x in raw["monitors"].items()
                                if isinstance(x, (int, float))})
+        if isinstance(raw.get("frame_ms"), dict):
+            v.frame_ms.update({str(k): float(x) for k, x in raw["frame_ms"].items()
+                               if isinstance(x, (int, float))})
+        # The lint pass reports the file it was loading, which is the only way a broken scene
+        # nothing references becomes a file:line the agent can act on instead of an exit code.
+        if isinstance(raw.get("lint"), dict):
+            v.lint = {k: raw["lint"].get(k) for k in ("checked", "resources", "bad", "missing")
+                      if k in raw["lint"]}
+            for rep in (raw["lint"].get("reports") or []):
+                if not isinstance(rep, dict):
+                    continue
+                f = str(rep.get("file", ""))
+                add(GodotError(file=f if f.startswith(("res://", "user://")) else "res://" + f,
+                               line=int(rep.get("line") or 0),
+                               message=str(rep.get("message", "resource failed to load"))))
+        if isinstance(raw.get("eval"), dict):
+            v.eval_value = str(raw["eval"].get("value", ""))[:2000]
+            v.eval_type = str(raw["eval"].get("type", ""))
+        if isinstance(raw.get("scene"), dict):
+            v.scene = dict(raw["scene"])
         if raw.get("note"):
             v.notes.append(str(raw["note"])[:300])
 

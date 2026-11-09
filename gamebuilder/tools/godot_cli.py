@@ -12,9 +12,12 @@ appears on this box is through `xvfb-run`, which is what the screenshot lane use
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import shutil
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +27,7 @@ from ..safety import gpu
 from ..safety.sandbox import WorkspaceJail
 from ..safety.watchdog import MemoryWatchdog
 from ..util.procs import ExecSpec, execute
+from . import godot_project as gp
 from .base import ToolResult, ToolSpec, Unavailable
 from .godot_log import GodotVerdict, parse
 
@@ -33,8 +37,32 @@ GODOT_MEM_GIB = 1.5            # observed footprint for an editor-less headless 
 GODOT_CAP_GIB = 8.0
 HARNESS_NAME = "gb_harness.gd"
 LINT_NAME = "gb_lint.gd"
+SCENE_NAME = "gb_scene.gd"
+EVAL_TEMPLATE = "gb_eval.gd"
+EVAL_GEN = "gb_eval_gen.gd"
 SHOT_NAME = "gb_screenshot.gd"
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates" / "godot"
+
+
+@dataclass
+class _PassCache:
+    """A green verify pass, replayable while the project's bytes are unchanged.
+
+    The engine passes are cheap (0.2 s each here) but not free: each one takes the single GPU seat
+    away from inference for its duration. An agent that calls `validate` twice with no edit in
+    between — which the loop does when it is nervous — should not pay twice, and a cached verdict
+    is honest precisely because the *bytes* the engine read are the ones being claimed: same input,
+    same output. The log it points at is the real one, still hashed by the evidence ledger.
+    """
+
+    fingerprint: str
+    ok: bool
+    ts: float
+    content: str
+    data: dict[str, Any]
+    verdict: GodotVerdict
+    lint_verdict: GodotVerdict | None
+    log_path: str
 
 
 class GodotCLI:
@@ -51,6 +79,10 @@ class GodotCLI:
         self.last_verdict: GodotVerdict | None = None
         self.last_ok: bool | None = None
         self.last_ts = 0.0
+        # "did my last edit actually change anything?" is the question an agent asks every turn, and
+        # the answer must come from the engine's own words, not from the model's hope.
+        self._last_errors: dict[str, set[tuple]] = {}
+        self._cache: _PassCache | None = None
 
     # --------------------------------------------------------------- layout
     def project(self) -> Path:
@@ -130,12 +162,34 @@ class GodotCLI:
                           data={"project": str(proj), "created": created})
 
     def _ensure_imported(self) -> None:
-        """A project that has never been imported has no global class cache, so every
-        `class_name` (e.g. GB) is an unknown identifier and every script 'fails to parse'.
-        Import first, or the whole test lane reports a wall of phantom errors."""
+        """Make the engine able to see this project's `class_name`s before any pass that needs them.
+
+        No import cache means every `class_name` (e.g. GB, or the project's own Score) is an
+        unknown identifier and every script "fails to parse" — a wall of phantom errors in files
+        that are not the problem. The subtler case is the one that used to cost a debugging cycle
+        per occurrence: a cache that exists but predates a *newly added* class_name. Checking the
+        cache's contents against the declared names is an offline read, so it is cheap to always
+        do and it makes `godot_cli_eval "Score.new()"` work the first time.
+        """
         proj = self.project()
-        if (proj / "project.godot").is_file() and not (proj / ".godot").is_dir():
+        if not (proj / "project.godot").is_file():
+            return
+        if not (proj / ".godot").is_dir():
             self.import_assets()
+            return
+        cache = proj / ".godot" / "global_script_class_cache.cfg"
+        known = cache.read_text(encoding="utf-8", errors="replace") if cache.is_file() else ""
+        for f in proj.rglob("*.gd"):
+            if any(part in gp.SKIP_DIRS for part in f.relative_to(proj).parts):
+                continue
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in gp.CLASS_NAME_RE.finditer(text):
+                if m.group(1) not in known:
+                    self.import_assets()
+                    return
 
     def _ensure_script(self, filename: str) -> str:
         """Drop one of our in-engine scripts into the project unless it is already there."""
@@ -160,6 +214,31 @@ class GodotCLI:
         if target.is_file():
             return str(target.relative_to(proj))
         return self._ensure_script(HARNESS_NAME)
+
+    # ------------------------------------------------------------- diagnostics
+    def _delta(self, kind: str, v: GodotVerdict) -> list[str]:
+        """Compare this pass's errors with the last one of the same kind.
+
+        The single most useful sentence for an agent mid-fix is "the edit fixed 3 of the 4 errors
+        and added 1" — it is what tells a good-faith iterate from a thrash, and it is what the
+        circuit breaker's fingerprint alone cannot say. Derived from the parsed verdict, so it
+        cannot drift from what the engine actually printed.
+        """
+        keys = {(e.file, e.line, e.message[:80]) for e in v.errors}
+        prev = self._last_errors.get(kind, set())
+        out: list[str] = []
+        if prev:
+            fixed = len(prev - keys)
+            new = len(keys - prev)
+            same = len(prev & keys)
+            if fixed or new or same:
+                out.append(f"vs last {kind} pass: {fixed} fixed, {new} new, {same} unchanged")
+        self._last_errors[kind] = keys
+        return out
+
+    def scan(self) -> gp.ProjectScan:
+        """The offline structural read — no engine, no GPU seat, no tokens."""
+        return gp.scan_project(self.project())
 
     # ------------------------------------------------------------- plumbing
     def _run(self, argv: list[str], timeout: float, kind: str, stem: str,
@@ -213,13 +292,14 @@ class GodotCLI:
 
     # ----------------------------------------------------------------- api
     def lint_scripts(self) -> ToolResult:
-        """Force-load every .gd in the project.
+        """Force-load every .gd **and every .tscn/.tres** in the project.
 
         `--headless --quit` only compiles scripts a loaded scene actually references, so a
         brand-new or unreferenced file can be syntactically broken and the boot pass still
         exits 0. Measured on this host: a deliberately broken scripts/bad.gd produced exit 0
-        and no output from --quit, while this pass reported res://scripts/bad.gd:2. That is
-        why validate() runs both.
+        and no output from --quit, while this pass reported res://scripts/bad.gd:2. The scene
+        half is the same blind spot one level up — an unreferenced scene with a missing
+        `[ext_resource]` is invisible to `--quit` too, and only fails when something loads it.
         """
         proj = self.project()
         if not (proj / "project.godot").is_file():
@@ -229,16 +309,24 @@ class GodotCLI:
         self._ensure_imported()
         argv = [self.binary(), "--headless", "--path", str(proj), "--script", rel]
         v = self._run(argv, self.cfg.godot.validate_timeout_s, "lint", "lint")
-        return ToolResult(v.ok, content=v.brief(), data={"kind": "lint"},
+        notes = self._delta("lint", v)
+        content = v.brief()
+        if notes:
+            content += "\n" + "\n".join(notes)
+        return ToolResult(v.ok, content=content, data={"kind": "lint", "lint": v.lint},
                           kind="godot-lint" if not v.ok else "ok", meta={"verdict": v})
 
-    def validate(self, verbose: bool = True) -> ToolResult:
-        """The full gate: force-load every script, then boot the project headlessly.
+    def validate(self, verbose: bool = True, force: bool = False) -> ToolResult:
+        """The full gate: offline scan, force-load every script *and scene*, then boot headless.
 
-        Both halves are required. The lint pass catches parse errors in scripts nothing
-        references yet; the boot pass catches runtime/scene errors that only appear once
-        the game actually starts. Reporting either one alone has been observed to hide
-        real failures.
+        Three passes, each catching what the others cannot. The scan is free (no engine, no GPU
+        seat) and names a missing `[ext_resource]` target with file:line. The lint pass asks the
+        engine to load everything, including files nothing references. The boot pass catches the
+        runtime errors that only appear once the game starts. Reporting any one alone has been
+        observed to hide real failures — including a genuinely broken project going green.
+
+        `force=False` lets an unchanged project replay its last verdict instead of taking the GPU
+        seat again; the replay says so on its own first line and is never counted as a pass.
         """
         proj = self.project()
         if not (proj / "project.godot").is_file():
@@ -246,6 +334,23 @@ class GodotCLI:
                               kind="no-project",
                               hint="Call godot_cli_new_project first, or point GB_GODOT_PROJECT at an "
                                    "existing project directory.")
+        scan = self.scan()
+        fp = self._fingerprint(proj)
+        if not force and self._cache is not None and self._cache.fingerprint == fp \
+                and self._cache.log_path and Path(self._cache.log_path).is_file():
+            age = time.time() - self._cache.ts
+            data = dict(self._cache.data)
+            data["cached"] = True
+            data["cached_age_s"] = round(age, 1)
+            return ToolResult(self._cache.ok,
+                              content=f"[cached] no engine pass ran: nothing the engine reads has "
+                                      f"changed since the {'green' if self._cache.ok else 'red'} "
+                                      f"validate {age:.0f}s ago (project {fp}). "
+                                      f"Pass force=True to re-run.\n" + self._cache.content,
+                              data=data, kind="ok" if self._cache.ok else "godot-validate",
+                              meta={"verdict": self._cache.verdict,
+                                    "lint_verdict": self._cache.lint_verdict, "scan": scan})
+
         if not (proj / ".godot").is_dir():
             self.import_assets()
 
@@ -257,22 +362,208 @@ class GodotCLI:
             argv.append("--verbose")
         boot = self._run(argv, self.cfg.godot.validate_timeout_s, "validate", "validate")
 
-        ok = lint.ok and boot.ok
-        parts = []
+        ok = lint.ok and boot.ok and scan.ok
+        parts: list[str] = []
+        if scan.problems:
+            parts.append("[project scan]  (offline — no engine pass was needed to find these)")
+            for q in (scan.errors() + scan.warnings())[:15]:
+                parts.append("  " + q.short())
+                if q.hint:
+                    parts.append(f"    fix: {q.hint}")
+        else:
+            parts.append("[project scan]  no structural problems ("
+                         + " · ".join(f"{k}={v}" for k, v in scan.counts.items()) + ")")
         if lint_v is not None:
-            parts.append("[script coverage]  " + lint_v.brief(max_errors=15))
+            parts.append("[script+scene coverage]  " + lint_v.brief(max_errors=15))
         parts.append("[boot pass]  " + boot.brief(max_errors=15))
+        parts.extend(self._delta("validate", boot))
         if ok:
-            parts.append("Both passes green: every .gd in the tree parses and the project boots.")
+            parts.append("All three passes green: every .gd/.tscn/.tres loads and the project boots.")
         else:
             parts.append("Fix the FIRST error, then re-validate — later errors are usually cascades.")
-        return ToolResult(ok, content="\n".join(parts),
-                          data={"kind": "validate", "lint_ok": lint.ok, "boot_ok": boot.ok,
-                                "errors": len(boot.errors) + (len(lint_v.errors) if lint_v else 0),
-                                "log": boot.log_path},
-                          kind="godot-validate" if not ok else "ok",
-                          hint="" if ok else "Batch every remaining edit, then validate once.",
-                          meta={"verdict": boot, "lint_verdict": lint_v})
+        content = "\n".join(parts)
+        res = ToolResult(ok, content=content,
+                         data={"kind": "validate", "lint_ok": lint.ok, "boot_ok": boot.ok,
+                               "scan_ok": scan.ok, "cached": False,
+                               "errors": len(boot.errors) + (len(lint_v.errors) if lint_v else 0)
+                                         + len(scan.errors()),
+                               "problems": [p.as_dict() for p in scan.errors()[:12]],
+                               "log": boot.log_path},
+                         kind="godot-validate" if not ok else "ok",
+                         hint="" if ok else "Batch every remaining edit, then validate once.",
+                         meta={"verdict": boot, "lint_verdict": lint_v, "scan": scan})
+        # recomputed *after* the passes: validate() may itself change what the fingerprint covers
+        # (it runs an import when .godot is absent), and storing the pre-pass value would mean the
+        # next call sees a different project than the one that was actually verified.
+        self._cache = _PassCache(fingerprint=self._fingerprint(proj), ok=ok, ts=time.time(),
+                                 content=content,
+                                 data=dict(res.data), verdict=boot, lint_verdict=lint_v,
+                                 log_path=boot.log_path)
+        return res
+
+    def _fingerprint(self, proj: Path) -> str:
+        h = hashlib.sha256(gp.project_fingerprint(proj).encode())
+        h.update(b"imported" if (proj / ".godot").is_dir() else b"never-imported")
+        h.update((self.caps.get("godot").version or "?").encode())
+        return h.hexdigest()[:12]
+
+    # ------------------------------------------------------------ introspection
+    def inspect(self, target: str = "project", path: str = "", limit: int = 60) -> ToolResult:
+        """Answer "what is in this project?" with no engine, no GPU seat and no tokens.
+
+        Before this lane an agent asked that question by `fs_read`-ing raw `.tscn` text and
+        rebuilding a node tree in its head — slow, token-hungry, and the usual source of "the node
+        I just edited is not the node I thought I was editing". `target` picks the view:
+        project | scene | scenes | script | scripts | settings | input | refs.
+        """
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error=f"no project.godot under {self.jail.rel(proj)}",
+                              kind="no-project",
+                              hint="godot_cli_new_project creates one, or point GB_GODOT_PROJECT "
+                                   "at the directory that has it")
+        scan = self.scan()
+        t = (target or "project").lower()
+        if t == "scene":
+            sc = scan.scene_for(path)
+            if sc is None:
+                known = ", ".join(sorted(scan.scenes)[:12]) or "(none yet)"
+                return ToolResult(False, error=f"no scene found for {path!r}", kind="not-found",
+                                  hint=f"scenes in this project: {known}")
+            lines = [f"scene {sc.rel}  ({len(sc.nodes)} nodes, {len(sc.ext)} external resource(s), "
+                     f"{len(sc.connections)} signal connection(s))"]
+            lines += sc.tree_lines(limit)
+            return ToolResult(True, content="\n".join(lines),
+                              data={"target": "scene", "path": sc.rel, "nodes": len(sc.nodes),
+                                    "scene": sc.as_dict()})
+        if t == "scenes":
+            if not scan.scenes:
+                return ToolResult(True, content="no .tscn files yet — the game has no scenes; "
+                                                "godot_cli_scene(op=create) makes the first one",
+                                  data={"target": "scenes", "scenes": []})
+            rows = [f"{sc.rel}: {len(sc.nodes)} nodes, {len(sc.ext)} resources"
+                    + (", main scene" if sc.res == scan.main_scene else "")
+                    + (", unreachable" if sc.rel in scan.unreachable else "")
+                    for sc in scan.scenes.values()]
+            return ToolResult(True, content="\n".join(rows[:200]),
+                              data={"target": "scenes", "scenes": sorted(scan.scenes)})
+        if t == "script":
+            want = (path or "").strip().lstrip("/")
+            info = scan.scripts.get("res://" + want) or scan.scripts.get(want)
+            if info is None:
+                for s in scan.scripts.values():
+                    if s.rel == want or s.rel.endswith("/" + want) or s.class_name == want:
+                        info = s
+                        break
+            if info is None:
+                return ToolResult(False, error=f"no script found for {path!r}", kind="not-found",
+                                  hint="godot_cli_inspect(target='scripts') lists them")
+            return ToolResult(True, content=f"{info.rel}  ({info.lines} lines)\n"
+                                            f"  extends {info.extends or '?'}"
+                                            + (f"  class_name {info.class_name}"
+                                               if info.class_name else "") + "\n"
+                                            f"  signals: {', '.join(info.signals) or '-'}\n"
+                                            f"  funcs: {', '.join(info.funcs[:40]) or '-'}\n"
+                                            f"  loads: {', '.join(info.refs) or '-'}",
+                              data={"target": "script", "path": info.rel,
+                                    "script": info.as_dict()})
+        if t == "scripts":
+            rows = [f"{s.rel}: extends {s.extends or '?'}"
+                    + (f" class_name {s.class_name}" if s.class_name else "")
+                    + (f" ({len(s.funcs)} funcs)" if s.funcs else "")
+                    + (", orphan — nothing references it" if s.rel in scan.orphans else "")
+                    for s in scan.scripts.values()]
+            return ToolResult(True, content="\n".join(rows[:300]) or "(no .gd files)",
+                              data={"target": "scripts", "scripts": sorted(scan.scripts)})
+        if t in ("settings", "project"):
+            body = [f"project: {self.jail.rel(proj)}",
+                    f"engine features: {scan.engine_version or '(unspecified)'}",
+                    f"main scene: {scan.main_scene or '(NOT SET — a boot pass would run nothing)'}"]
+            for k in sorted(scan.settings):
+                if k.endswith("config/name") or k.startswith(("display/", "rendering/",
+                                                               "physics/", "audio/")):
+                    body.append(f"  {k} = {scan.settings[k]}")
+            if t == "project":
+                body.append(scan.brief())
+            return ToolResult(True, content="\n".join(body),
+                              data={"target": t, "counts": scan.counts,
+                                    "main_scene": scan.main_scene})
+        if t == "input":
+            if not scan.input_actions:
+                return ToolResult(True, content="no input actions defined — nothing is playable "
+                                                "until one exists (godot_cli_project_setting "
+                                                "op=input_bind)",
+                                  data={"target": "input", "actions": {}})
+            return ToolResult(True, content="input actions:\n  " + "\n  ".join(
+                f"{k}: {', '.join(v) or 'NO EVENTS BOUND'}" for k, v in
+                sorted(scan.input_actions.items())),
+                              data={"target": "input", "actions": scan.input_actions})
+        if t == "refs":
+            who = self._referencers(scan, path)
+            if not who:
+                return ToolResult(True, content=f"nothing in the project references {path}\n"
+                                                "  safe to delete or rename: nothing reads it",
+                                  data={"target": "refs", "path": path, "referenced_by": []})
+            return ToolResult(True, content=f"{len(who)} file(s) reference {path}:\n  "
+                                            + "\n  ".join(who[:60]),
+                              data={"target": "refs", "path": path, "referenced_by": who[:60]})
+        return ToolResult(True, content=scan.brief(),
+                          data={"target": "project", "counts": scan.counts,
+                                "scenes": sorted(scan.scenes), "main_scene": scan.main_scene,
+                                "autoloads": scan.autoloads, "errors": len(scan.errors())})
+
+    def _referencers(self, scan: gp.ProjectScan, path: str) -> list[str]:
+        """Who reads this file — the question to ask *before* a rename, not after."""
+        target = (path or "").strip()
+        if not target:
+            return []
+        if not target.startswith("res://"):
+            target = "res://" + target.lstrip("/")
+        out: list[str] = []
+        for sc in scan.scenes.values():
+            for e in sc.ext:
+                if e.path == target:
+                    out.append(f"{sc.rel} (ext_resource {e.id!r}, line {e.line})")
+        for s in scan.scripts.values():
+            if target in s.refs:
+                out.append(s.rel)
+        for name, p in scan.autoloads.items():
+            if p.lstrip("*") == target:
+                out.append(f"project.godot [autoload {name}]")
+        if scan.main_scene == target:
+            out.append("project.godot [run/main_scene]")
+        return out
+
+    def audit(self) -> ToolResult:
+        """The offline integrity gate: structural problems a boot pass physically cannot see.
+
+        Costs nothing and needs no engine, so it belongs *before* an expensive pass. The case it
+        exists for, measured here: `scenes/levels.tscn` referencing a script and a texture that do
+        not exist — `$GODOT --headless --quit` exits 0 and prints nothing, because nothing loaded
+        that scene. The engine only complains when something finally `load()`s it.
+        """
+        scan = self.scan()
+        if not scan.has_project:
+            return ToolResult(False,
+                              error=scan.problems[0].message if scan.problems else "no project.godot",
+                              kind="no-project", hint="godot_cli_new_project, or GB_GODOT_PROJECT")
+        errs, warns = scan.errors(), scan.warnings()
+        lines = [f"GODOT AUDIT: {'PASS' if not errs else 'FAIL'}  " +
+                 " · ".join(f"{k}={v}" for k, v in sorted(scan.counts.items()))]
+        for p in errs[:25]:
+            lines.append("  " + p.short())
+            if p.hint:
+                lines.append(f"    fix: {p.hint}")
+        for p in warns[:10]:
+            lines.append("  " + p.short())
+        if not errs and not warns:
+            lines.append("  no structural problems found")
+        return ToolResult(not errs, content="\n".join(lines),
+                          data={"errors": len(errs), "warnings": len(warns),
+                                "problems": [p.as_dict() for p in (errs + warns)[:30]],
+                                "counts": scan.counts},
+                          kind="godot-audit" if errs else "ok", meta={"scan": scan})
+
 
     def import_assets(self, rescan: bool = True) -> ToolResult:
         proj = self.project()
@@ -308,21 +599,39 @@ class GodotCLI:
         return ToolResult(v.ok, content=v.brief(), data={"file": rel},
                           kind="godot-check" if not v.ok else "ok", meta={"verdict": v})
 
-    def run_tests(self, suite: str = "", timeout: float | None = None) -> ToolResult:
-        """Run `tests/test_*.gd` through the bundled harness; the GB_RESULT tally is the verdict."""
+    def run_tests(self, suite: str = "", only: str = "", timeout: float | None = None) -> ToolResult:
+        """Run `tests/test_*.gd` through the bundled harness; the GB_RESULT tally is the verdict.
+
+        `only` narrows the run to one file or one test name — the difference between a 3-second
+        inner loop and a 40-second one while iterating on a single failing assertion. A narrowed
+        run is reported as narrowed (in the content and in `data`), because a filtered green is not
+        a suite green and the quality bar must be able to tell them apart.
+        """
         proj = self.project()
         if not (proj / "project.godot").is_file():
             return ToolResult(False, error=f"no project.godot under {self.jail.rel(proj)}",
                               kind="no-project")
         rel = self._ensure_harness(proj)
         self._ensure_imported()
-        argv = [self.binary(), "--headless", "--path", str(proj), "--script", rel]
+        budget = float(timeout or self.cfg.godot.test_timeout_s)
+        argv = [self.binary(), "--headless", "--path", str(proj), "--script", rel, "--",
+                # the in-engine deadline beats the wall-clock kill: a test that loops forever
+                # would otherwise sit on the GPU seat for the whole timeout
+                f"--deadline={max(5.0, budget - 15.0):.0f}"]
         if suite:
-            argv += ["--", f"--suite={suite}"]
-        v = self._run(argv, timeout or self.cfg.godot.test_timeout_s, "test", "tests")
+            argv.append(f"--suite={suite}")
+        if only:
+            argv.append(f"--only={only}")
+        v = self._run(argv, budget, "test", "tests")
         t = v.tests
-        return ToolResult(v.ok, content=v.brief(),
-                          data={"kind": "test",
+        narrowed = bool(suite or only)
+        parts = [v.brief()]
+        if narrowed:
+            parts.append(f"NOTE: narrowed run (suite={suite or '-'} only={only or '-'}) — this is "
+                         f"not the whole suite; run godot_cli_test with no filter before committing")
+        parts.extend(self._delta("test", v))
+        return ToolResult(v.ok, content="\n".join(parts),
+                          data={"kind": "test", "narrowed": narrowed,
                                 "tests": None if t is None else {"total": t.total,
                                                                  "passed": t.passed,
                                                                  "failed": t.failed,
@@ -343,32 +652,63 @@ class GodotCLI:
         return ToolResult(v.ok, content=v.brief(), data={"frames": frames, "scene": scene},
                           kind="godot-smoke" if not v.ok else "ok", meta={"verdict": v})
 
-    def profile(self, scene: str = "", seconds: float = 3.0) -> ToolResult:
-        """Collect `Performance` monitors (fps, draw calls, verts, mem) for a perf budget test."""
+    def profile(self, scene: str = "", seconds: float = 3.0, gl: bool = False) -> ToolResult:
+        """Sample `Performance` monitors + per-frame times, and assert them against the budget.
+
+        `gl=True` runs the game under Xvfb with a real GL context instead of headless. That is the
+        difference between a number and a measurement: a headless main loop has no vsync and no
+        renderer, so its "fps" is the speed of an empty while-loop and its draw-call counters read
+        0. Perf budgets claimed from a headless pass are decoration.
+        """
         proj = self.project()
         if not (proj / "project.godot").is_file():
             return ToolResult(False, error="no project.godot", kind="no-project")
+        if gl and not self.caps.have("xvfb"):
+            return ToolResult(False, error="gl=True needs a display server but Xvfb is absent",
+                              kind="unavailable", hint=self.caps.install_hint("xvfb") +
+                                   ", or run the headless pass and treat its numbers as unmeasured")
         rel = self._ensure_harness(proj)
         self._ensure_imported()
-        argv = [self.binary(), "--headless", "--path", str(proj), "--script", rel,
-                "--", "--profile", f"--seconds={seconds}"]
+        argv = [self.binary(), "--path" if gl else "--headless", "--path", str(proj),
+                "--script", rel, "--", "--profile", f"--seconds={seconds}",
+                f"--deadline={max(10.0, seconds + self.cfg.godot.smoke_timeout_s - 15.0):.0f}"]
         if scene:
             argv.append(f"--scene={scene}")
-        v = self._run(argv, seconds + self.cfg.godot.smoke_timeout_s, "profile", "profile")
+        v = self._run(argv, seconds + self.cfg.godot.smoke_timeout_s, "profile", "profile",
+                      use_xvfb=gl)
         budget = dict(self.cfg.godot.perf_budget_max)
         breaches: list[str] = []
         fps = v.monitors.get("Fps")
         if fps is not None and fps < self.cfg.godot.min_fps:
-            breaches.append(f"Fps={fps:.1f} < minimum {self.cfg.godot.min_fps:.0f}")
+            breaches.append(f"Fps={fps:.1f} < minimum {self.cfg.godot.min_fps:.0f} "
+                            f"({'real GL run' if gl else 'headless: not a frame-rate measurement'})")
         for k, cap in budget.items():
             val = v.monitors.get(k)
+            if val is None and k in ("DrawCalls", "DrawCallsPrimitives"):
+                continue                     # absent by design on a headless renderer
             if val is not None and val > cap:
                 breaches.append(f"{k}={val:.0f} > budget {cap:.0f}")
+        # p95/max are the numbers a player feels; the average is the number a benchmark reports
+        p95_cap = budget.get("FrameTimeP95")
+        if p95_cap is not None and v.frame_ms.get("p95") is not None \
+                and v.frame_ms["p95"] > p95_cap:
+            breaches.append(f"frame p95={v.frame_ms['p95']:.1f}ms > budget {p95_cap:.0f}ms "
+                            f"(the average hides the hitch that isn't the average)")
+        max_cap = budget.get("FrameTimeMax")
+        if max_cap is not None and v.frame_ms.get("max") is not None \
+                and v.frame_ms["max"] > max_cap:
+            breaches.append(f"frame max={v.frame_ms['max']:.1f}ms > budget {max_cap:.0f}ms")
         content = v.brief()
+        if not gl:
+            content += "\n(headless sampling: no vsync, no renderer — fps/draw-calls here are not " \
+                       "a frame-rate measurement; pass gl=true for the real frame loop)"
         if breaches:
-            content += "\nPERF BUDGET BREACHED:\n  " + "\n  ".join(breaches)
+            content += "\nPERF BUDGET BREACHED:\n  " + "\n".join(breaches)
         return ToolResult(v.ok and not breaches, content=content,
-                          data={"monitors": v.monitors, "breaches": breaches},
+                          data={"monitors": v.monitors, "frame_ms": v.frame_ms,
+                                "breaches": breaches, "gl": gl,
+                                "fps": v.monitors.get("Fps"),
+                                "frame_ms_p95": v.frame_ms.get("p95")},
                           kind="godot-perf" if breaches else ("godot-profile" if not v.ok else "ok"),
                           meta={"verdict": v})
 
@@ -437,6 +777,277 @@ class GodotCLI:
                           data={"preset": preset, "out": str(target)},
                           kind="godot-export" if not ok else "ok", meta={"verdict": v})
 
+    # ------------------------------------------------------------ scratch lanes
+    def eval_code(self, code: str, scene: str = "", frames: int = 0,
+                  timeout_s: float = 30.0) -> ToolResult:
+        """Run a GDScript snippet inside the project and print the value it produced.
+
+        The one-line version of "write a test file, run the suite, read the tally" — which is why
+        agents used to guess at runtime behaviour instead of asking it. The snippet is written to
+        `tools/gb_eval_gen.gd` (not eval'd from a string) so a runtime error names a real file and
+        line; the line is then mapped back to the agent's own snippet line, so what comes back says
+        `snippet line 3`, not a line number in a file nobody wrote.
+
+        Returns `ok=False` when the snippet errored: a value of `null` is never presented as a
+        success on its own, because "the expression evaluated to null" and "it blew up before
+        returning" look identical in the log and mean completely different things.
+        """
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error="no project.godot", kind="no-project",
+                              hint="godot_cli_new_project, or GB_GODOT_PROJECT")
+        try:
+            template = (TEMPLATES / EVAL_TEMPLATE).read_text(encoding="utf-8")
+            source, offset, top_level = gp.build_eval_source(
+                template, code, scene=scene, frames=int(frames), timeout_s=timeout_s)
+        except gp.EvalRefused as e:
+            return ToolResult(False, error=str(e), kind="eval-refused",
+                              hint="rewrite the snippet without the refused construct, or write a "
+                                   "real test with godot_cli_test")
+        gen = proj / "tools" / EVAL_GEN
+        gen.parent.mkdir(parents=True, exist_ok=True)
+        gen.write_text(source, encoding="utf-8")
+        self._ensure_imported()
+        argv = [self.binary(), "--headless", "--path", str(proj), "--script",
+                f"tools/{EVAL_GEN}"]
+        v = self._run(argv, timeout_s + 20.0, "eval", "eval")
+        # map engine-reported lines in the generated file back to the snippet the agent wrote
+        for e in list(v.errors) + list(v.warnings):
+            if EVAL_GEN in (e.file or ""):
+                user_line = max(0, e.line - offset)
+                e.message = f"{e.message}  (snippet line {user_line})" if user_line else e.message
+                e.file = f"tools/{EVAL_GEN}"
+        head = f"GB_EVAL: {'PASS' if v.ok else 'FAIL'}"
+        body = [f"  ran: {code.strip()[:400]}"]
+        if v.eval_value:
+            body.append(f"  value: {v.eval_value}")
+            if v.eval_type:
+                body.append(f"  type:  {v.eval_type}")
+        body.append(v.brief(max_errors=12))
+        got = v.eval_value not in ("", "<null>", "null", "[]", "{}")
+        if v.ok and not got:
+            v.ok = False
+            body.append("no value came back — a snippet that returns nothing proves nothing; "
+                        "make the last line `return <thing you want to know>` (a null result is "
+                        "reported as a failure, because it looks identical to a crash)")
+        return ToolResult(v.ok, content="\n".join(body),
+                          data={"value": v.eval_value if got else "", "type": v.eval_type,
+                                "top_level": top_level, "scene": scene, "frames": frames,
+                                "errors": len(v.errors)},
+                          kind="godot-eval" if not v.ok else "ok",
+                          hint="" if v.ok else "Fix the snippet or the code it exercises, then "
+                                               "re-run; a guessed value is worse than no value.",
+                          meta={"verdict": v, "offset": offset})
+
+    def scene_op(self, op: str, scene: str, parent: str = ".", name: str = "", type: str = "",
+                 inst: str = "", node: str = "", props: str = "", script: str = "",
+                 signal: str = "", to: str = ".", method: str = "",
+                 save_as: str = "") -> ToolResult:
+        """Author a scene through the engine, so the `.tscn` on disk cannot be malformed.
+
+        Hand-writing `.tscn` is where agents reliably hurt themselves: `load_steps` wrong, an
+        `[ext_resource]` id nothing references, a child whose `parent=` is declared later in the
+        file. And the boot pass will not catch it, because nothing loads an unreferenced scene.
+        This lane does what the editor does — instantiate, mutate, `PackedScene.pack()`,
+        `ResourceSaver.save()` — and then re-reads the file with the offline scanner, so the write
+        is checked rather than assumed.
+        """
+        ops = ("list", "create", "add", "set", "attach", "connect", "remove")
+        op = (op or "").lower()
+        if op not in ops:
+            return ToolResult(False, error=f"unknown scene op {op!r}", kind="bad-arguments",
+                              hint=f"op must be one of: {', '.join(ops)}")
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error="no project.godot", kind="no-project",
+                              hint="godot_cli_new_project first")
+        if not scene.startswith("res://") and not scene.startswith("/"):
+            scene = "res://" + scene.lstrip("/")
+        target = save_as or scene
+        if target.startswith("res://") and not gp.res_to_path(proj, target).is_relative_to(proj):
+            return ToolResult(False, error=f"{target} resolves outside the project",
+                              kind="sandbox")
+        rel = self._ensure_script(SCENE_NAME)
+        self._ensure_imported()
+        if script and not gp.res_to_path(proj, script).is_file():
+            return ToolResult(False, error=f"script {script} does not exist", kind="not-found",
+                              hint="write it first (fs_write) and lint it — attaching a script that "
+                                   "cannot load is how a scene ends up with a null script")
+        if inst and not gp.res_to_path(proj, inst).is_file():
+            return ToolResult(False, error=f"scene to instantiate, {inst}, does not exist",
+                              kind="not-found")
+        argv = [self.binary(), "--headless", "--path", str(proj), "--script", rel, "--",
+                f"--op={op}", f"--scene={scene}"]
+        for flag, val in (("--parent", parent), ("--name", name), ("--type", type),
+                          ("--inst", inst), ("--node", node), ("--props", props),
+                          ("--script", script), ("--signal", signal), ("--to", to),
+                          ("--method", method), ("--save-as", save_as)):
+            if val:
+                argv.append(f"{flag}={val}")
+        v = self._run(argv, self.cfg.godot.validate_timeout_s, f"scene-{op}", f"scene-{op}")
+        nodes = (v.scene or {}).get("nodes") or []
+        after = gp.scan_project(proj)
+        problems = [q for q in after.errors() if target.endswith(q.file.split("/")[-1])]
+        lines = [f"GB_SCENE {op}: {'PASS' if v.ok else 'FAIL'}  {target}"]
+        if v.scene:
+            lines.append(f"  {len(nodes)} node(s) in the written file")
+            lines.extend("    " + f"{n.get('path')}  «{n.get('type')}»"
+                         + (f" ({n.get('script')})" if n.get("script") else "")
+                         for n in nodes[:40])
+            if len(nodes) > 40:
+                lines.append(f"    … {len(nodes) - 40} more")
+        lines.append(v.brief(max_errors=10))
+        for q in problems[:8]:
+            lines.append(f"  after the write: {q.short()}")
+            if q.hint:
+                lines.append(f"    fix: {q.hint}")
+        ok = v.ok and not problems
+        if op == "list":
+            ok = v.ok
+        return ToolResult(ok, content="\n".join(lines),
+                          data={"op": op, "scene": target, "nodes": len(nodes),
+                                "node_list": nodes[:80],
+                                "problems": [q.as_dict() for q in problems[:10]]},
+                          kind="godot-scene" if not ok else "ok",
+                          hint="" if ok else "The scene was not written or is broken; fix the "
+                                             "reported cause and re-run the same op.",
+                          meta={"verdict": v})
+
+    # ------------------------------------------------------- project settings
+    def project_setting(self, op: str = "get", key: str = "", value: str = "",
+                        action: str = "", key_name: str = "", ctrl: bool = False,
+                        shift: bool = False, alt: bool = False, meta: bool = False,
+                        autoload: str = "", path: str = "", deadzone: float = 0.5) -> ToolResult:
+        """Edit `project.godot` as data, not as a text file an agent hopes it formatted correctly.
+
+        The settings an agent gets wrong by hand-editing are autoloads (a missing `*` silently
+        disables the autoload), input actions (the `Object(InputEventKey,…)` serialisation is not
+        guessable) and the main scene path. Each write is line-oriented, so the human's comments and
+        section order survive; and an input binding is read back through `InputMap` in a real engine
+        pass, because a binding the engine cannot parse is otherwise indistinguishable from one that
+        works.
+        """
+        proj = self.project()
+        pf = proj / "project.godot"
+        if not pf.is_file():
+            return ToolResult(False, error=f"no project.godot under {self.jail.rel(proj)}",
+                              kind="no-project", hint="godot_cli_new_project first")
+        op = (op or "get").lower()
+        settings = gp.settings_from_file(pf)
+
+        if op == "get":
+            if key:
+                k = key if "/" in key else f"application/{key}"
+                if k not in settings:
+                    near = [s for s in sorted(settings) if key in s][:12]
+                    return ToolResult(False, error=f"no setting {k!r}", kind="not-found",
+                                      hint=("close matches: " + ", ".join(near)) if near else
+                                      "list them with godot_cli_inspect(target='settings')")
+                return ToolResult(True, content=f"{k} = {settings[k]}",
+                                  data={"key": k, "value": settings[k]})
+            return ToolResult(True, content="\n".join(f"{k} = {v}" for k, v in sorted(settings.items())),
+                              data={"count": len(settings)})
+
+        text = pf.read_text(encoding="utf-8")
+        try:
+            if op == "set":
+                if not key or value == "":
+                    return ToolResult(False, error="op=set needs key and value",
+                                      kind="bad-arguments",
+                                      hint="e.g. key='display/window/size/viewport_width', value='1280'")
+                if "/" not in key:
+                    return ToolResult(False, error=f"key {key!r} must be 'section/name'",
+                                      kind="bad-arguments",
+                                      hint="Godot settings are addressed as section/name, e.g. "
+                                           "rendering/renderer/rendering_method")
+                rendered = value
+                if key.endswith("rendering_method") and value not in gp.RENDERERS:
+                    return ToolResult(False, error=f"unknown renderer {value!r}", kind="bad-arguments",
+                                      hint=f"use one of: {', '.join(gp.RENDERERS)}")
+                if value.startswith(("res://", "user://")) and not value.startswith('"'):
+                    rendered = f'"{value}"'
+                    if not gp.res_to_path(proj, value).is_file() and "icon" not in key:
+                        return ToolResult(False, error=f"{value} does not exist — refusing to write "
+                                                       f"a setting that points at nothing",
+                                          kind="not-found",
+                                          hint="create the file first, or fix the path")
+                text, msg = gp.set_setting_text(text, key, rendered)
+            elif op == "unset":
+                if not key:
+                    return ToolResult(False, error="op=unset needs key", kind="bad-arguments")
+                text, msg = gp.set_setting_text(text, key, "", unset=True)
+            elif op == "autoload":
+                if not gp.autoload_name_ok(autoload):
+                    return ToolResult(False, error=f"invalid autoload name {autoload!r}",
+                                      kind="bad-arguments",
+                                      hint="an autoload is an identifier: letters, digits, underscore")
+                if not path.startswith("res://") or not gp.res_to_path(proj, path).is_file():
+                    return ToolResult(False, error=f"autoload script {path or '(none)'} does not exist",
+                                      kind="not-found",
+                                      hint="write the script first; an autoload of a missing script "
+                                           "makes every scene that references it fail at boot")
+                text, msg = gp.set_setting_text(text, f"autoload/{autoload}",
+                                                f'"*{path}"' if path.startswith("res://") else f'"*res://{path}"')
+            elif op == "unautoload":
+                if not autoload:
+                    return ToolResult(False, error="op=unautoload needs autoload", kind="bad-arguments")
+                text, msg = gp.set_setting_text(text, f"autoload/{autoload}", "", unset=True)
+            elif op == "input_bind":
+                if not action:
+                    return ToolResult(False, error="op=input_bind needs action", kind="bad-arguments",
+                                      hint="e.g. action='jump', key='space' (or 'k', 'up', 'enter')")
+                code = gp.key_constant(key_name)
+                if code is None:
+                    return ToolResult(False, error=f"unknown key {key_name!r}", kind="bad-arguments",
+                                      hint="pass a single character ('k'), a name ('space', 'up', "
+                                           "'enter', 'escape', 'f1') or the numeric Key enum value")
+                events = [gp.input_event_key_text(code, ctrl=ctrl, shift=shift, alt=alt, meta=meta)]
+                text, msg = gp.bind_input_text(text, action, events, deadzone)
+            else:
+                return ToolResult(False, error=f"unknown op {op!r}", kind="bad-arguments",
+                                  hint="op is get | set | unset | autoload | unautoload | input_bind")
+        except ValueError as e:
+            return ToolResult(False, error=str(e), kind="bad-arguments")
+
+        try:
+            pf.write_text(text, encoding="utf-8")
+        except OSError as e:
+            return ToolResult(False, error=f"could not write {self.jail.rel(pf)}: {e}",
+                              kind="io")
+        if self.journal:
+            self.journal.note_file_op("write", f"{self.jail.rel(pf)}")
+        data: dict[str, Any] = {"op": op, "key": key or autoload or action, "message": msg}
+
+        # an input binding is only real once the engine has parsed it back
+        if op == "input_bind" and self.caps.have("godot"):
+            probe = "\n".join([
+                f'var evs := InputMap.action_get_events("{action}")',
+                "var out := []",
+                "for x in evs:",
+                "    out.append(x.get_class() + \":\" + str(x.physical_keycode))",
+                'return ", ".join(out) if InputMap.has_action("%s") else "NO ACTION"' % action,
+            ])
+            check = self.eval_code(probe, timeout_s=25.0)
+            seen = check.data.get("value", "") if check.ok else ""
+            data["engine_readback"] = str(seen)
+            if not check.ok:
+                return ToolResult(False,
+                                  content=f"{msg}, but the engine could not read it back:\n"
+                                          + check.content,
+                                  data=data, kind="godot-input",
+                                  hint="the binding was written to project.godot but InputMap "
+                                       "refused it — check the file is still valid INI")
+            data["bound"] = str(seen).strip() != "" and "NO ACTION" not in str(seen)
+            if not data["bound"]:
+                return ToolResult(False, content=f"{msg}, but InputMap reports no events for "
+                                                 f"{action!r} (readback: {seen!r})",
+                                  data=data, kind="godot-input",
+                                  hint="look for a malformed action block in the [input] section")
+            return ToolResult(True, content=f"{msg}; InputMap confirms: {seen}", data=data)
+        return ToolResult(True, content=msg + "\n(re-read project.godot with "
+                                              "godot_cli_project_setting(op='get', key=…) to see it)",
+                          data=data)
+
     def status(self) -> ToolResult:
         info = self.caps.get("godot")
         tmpl = self.caps.get("godot-templates")
@@ -457,26 +1068,130 @@ class GodotCLI:
                                 "project": str(proj)},
                           kind="" if info.present else "unavailable")
 
-
 def specs(cli: GodotCLI) -> list[ToolSpec]:
     req = ("godot",)
     return [
         ToolSpec("godot_cli_validate",
-                 "THE verify gate: force-loads every .gd in the project (parse errors, including "
-                 "unreferenced files that --quit alone would miss) and then boots it headlessly. "
-                 "Returns file:line diagnostics. Call ONCE after a batch of edits.",
-                 {"type": "object", "properties": {"verbose": {"type": "boolean", "default": True}},
+                 "THE verify gate. Three passes: an offline structural scan, an engine pass that "
+                 "force-loads every .gd/.tscn/.tres (including files nothing references, which "
+                 "`--headless --quit` silently skips), and a headless boot. Returns file:line "
+                 "diagnostics and, after the first call, how many errors your last edit fixed. "
+                 "Calling it again with nothing changed replays the last verdict instead of "
+                 "spending the GPU seat again.",
+                 {"type": "object", "properties": {"verbose": {"type": "boolean", "default": True},
+                                                   "force": {"type": "boolean", "default": False}},
                   "additionalProperties": False},
                  cli.validate, tier=Tier.HEAVY, category="godot", requires=req,
-                 when_to_use="Before EVERY commit. The loop may not commit while this fails."),
+                 when_to_use="Before EVERY commit, exactly once per batch of edits. The loop may "
+                             "not commit while this fails."),
+        ToolSpec("godot_cli_audit",
+                 "Offline integrity gate — no engine, no GPU seat, no tokens. Finds the failures a "
+                 "boot pass cannot see: [ext_resource] paths that do not exist (an unreferenced "
+                 "scene with a missing script boots green), bad parent= references, duplicate node "
+                 "names, autoloads pointing at nothing, a main scene that is not there, scripts "
+                 "with duplicate class_name, and a stale global class cache.",
+                 {"type": "object", "properties": {}, "additionalProperties": False},
+                 cli.audit, tier=Tier.READ, category="godot", requires=req,
+                 when_to_use="Cheap enough to run before every expensive pass, and right after "
+                             "writing or editing any .tscn/.tres by hand."),
+        ToolSpec("godot_cli_inspect",
+                 "Read the project as data instead of reading raw .tscn text: node trees with the "
+                 "real class and attached script of each node, signal connections, scripts with "
+                 "their extends/class_name/funcs/signals, project settings, the input map, and who "
+                 "references a given file.",
+                 {"type": "object", "properties": {
+                     "target": {"type": "string", "enum": ["project", "scene", "scenes", "script",
+                                                            "scripts", "settings", "input", "refs"],
+                                "default": "project"},
+                     "path": {"type": "string", "default": "",
+                              "description": "scene/script path for target=scene|script|refs"},
+                     "limit": {"type": "integer", "default": 60}},
+                  "additionalProperties": False},
+                 cli.inspect, tier=Tier.READ, category="godot", requires=req,
+                 when_to_use="Before editing a scene you have not seen this session, and before "
+                             "deleting or renaming any file (target='refs')."),
+        ToolSpec("godot_cli_scene",
+                 "Author scenes through the engine (instantiate → mutate → PackedScene.pack → "
+                 "ResourceSaver.save), so the .tscn cannot be malformed. op=list reads a tree; "
+                 "create/add/set/attach/connect/remove change one. Signal connections are saved "
+                 "with CONNECT_PERSIST, and owners are set after add_child — both are things a "
+                 "hand-written scene reliably gets wrong.",
+                 {"type": "object", "properties": {
+                     "op": {"type": "string", "enum": ["list", "create", "add", "set", "attach",
+                                                        "connect", "remove"]},
+                     "scene": {"type": "string", "description": "res://scenes/main.tscn"},
+                     "parent": {"type": "string", "default": ".",
+                                "description": "node path to add under ('.' = root)"},
+                     "name": {"type": "string", "default": "", "description": "node name for op=add"},
+                     "type": {"type": "string", "default": "", "description": "node class, e.g. Label"},
+                     "inst": {"type": "string", "default": "",
+                              "description": "res:// scene to instantiate as the child"},
+                     "node": {"type": "string", "default": "", "description": "target node path"},
+                     "props": {"type": "string", "default": "",
+                               "description": "name:value pairs separated by ';' — vectors are "
+                                              "comma components: position:10,20"},
+                     "script": {"type": "string", "default": ""},
+                     "signal": {"type": "string", "default": ""},
+                     "to": {"type": "string", "default": "."},
+                     "method": {"type": "string", "default": ""},
+                     "save_as": {"type": "string", "default": ""}},
+                  "required": ["op", "scene"], "additionalProperties": False},
+                 cli.scene_op, tier=Tier.WRITE, category="godot", requires=req,
+                 when_to_use="Prefer this over writing .tscn text with fs_write. Use op=list first "
+                             "to see what is actually in the scene."),
+        ToolSpec("godot_cli_eval",
+                 "Run a GDScript snippet inside the running project and get the value back — the "
+                 "fast way to answer 'what does this function actually return', 'is the input action "
+                 "registered', 'how many children did the scene get after 30 frames'. Errors name "
+                 "your own snippet line. Refused: spawning processes or writing outside the project.",
+                 {"type": "object", "properties": {
+                     "code": {"type": "string",
+                              "description": "statements, last line `return <value>`; or top-level "
+                                             "funcs plus `func _gb_user()`"},
+                     "scene": {"type": "string", "default": "",
+                               "description": "instantiate this scene into the tree first"},
+                     "frames": {"type": "integer", "default": 0,
+                                "description": "process N frames before running the snippet"},
+                     "timeout_s": {"type": "number", "default": 30.0}},
+                  "required": ["code"], "additionalProperties": False},
+                 cli.eval_code, tier=Tier.HEAVY, category="godot", requires=req,
+                 when_to_use="Whenever you are about to guess at runtime behaviour. A checked fact "
+                             "beats a plausible one."),
+        ToolSpec("godot_cli_project_setting",
+                 "Read and write project.godot as data: get/set/unset any setting, add or remove an "
+                 "autoload, bind a key to an input action. Comments and ordering survive the write, "
+                 "and an input binding is confirmed by reading it back through InputMap in a real "
+                 "engine pass.",
+                 {"type": "object", "properties": {
+                     "op": {"type": "string", "enum": ["get", "set", "unset", "autoload",
+                                                        "unautoload", "input_bind"],
+                            "default": "get"},
+                     "key": {"type": "string", "default": "",
+                             "description": "section/name, e.g. display/window/size/viewport_width"},
+                     "value": {"type": "string", "default": ""},
+                     "action": {"type": "string", "default": "", "description": "input action name"},
+                     "key_name": {"type": "string", "default": "",
+                                  "description": "key to bind: 'space', 'up', 'enter', 'k', 'f1' or a number"},
+                     "ctrl": {"type": "boolean", "default": False},
+                     "shift": {"type": "boolean", "default": False},
+                     "alt": {"type": "boolean", "default": False},
+                     "meta": {"type": "boolean", "default": False},
+                     "autoload": {"type": "string", "default": "", "description": "autoload name"},
+                     "path": {"type": "string", "default": "", "description": "res:// script for autoload"},
+                     "deadzone": {"type": "number", "default": 0.5}},
+                  "additionalProperties": False},
+                 cli.project_setting, tier=Tier.WRITE, category="godot", requires=req,
+                 when_to_use="For input maps, autoloads and main-scene wiring — not by editing "
+                             "project.godot with fs_edit."),
         ToolSpec("godot_cli_lint",
-                 "Fast script-coverage pass only: load() every .gd in the tree and report parse "
-                 "errors with file:line.",
+                 "Fast coverage pass only: load() every .gd, .tscn and .tres in the tree and report "
+                 "parse/load errors with file:line — including the ones nothing references yet.",
                  {"type": "object", "properties": {}, "additionalProperties": False},
                  cli.lint_scripts, tier=Tier.HEAVY, category="godot", requires=req),
         ToolSpec("godot_cli_import",
                  "Run a headless asset re-import (--import). Needed after adding .obj/.fbx/.png/.tres "
-                 "or after adding a class_name.",
+                 "or after adding a class_name — until then the engine does not know the name and "
+                 "reports 'identifier not found' in files that are not the problem.",
                  {"type": "object", "properties": {"rescan": {"type": "boolean", "default": True}},
                   "additionalProperties": False},
                  cli.import_assets, tier=Tier.HEAVY, category="godot", requires=req),
@@ -486,13 +1201,17 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                   "required": ["path"], "additionalProperties": False},
                  cli.check_script, tier=Tier.HEAVY, category="godot", requires=req),
         ToolSpec("godot_cli_test",
-                 "Run tests/test_*.gd through the bundled harness; returns the GB_RESULT tally "
-                 "and failing assertion messages.",
+                 "Run tests/test_*.gd through the bundled harness; returns the GB_RESULT tally and "
+                 "the failing assertions. A run with no tally, or zero tests, is a failure.",
                  {"type": "object", "properties": {
-                     "suite": {"type": "string", "default": ""},
+                     "suite": {"type": "string", "default": "",
+                               "description": "substring filter on the test file path"},
+                     "only": {"type": "string", "default": "",
+                              "description": "run only tests whose file or method name contains this"
+                                             " — narrowed runs are reported as narrowed"},
                      "timeout": {"type": "number"}}, "additionalProperties": False},
                  cli.run_tests, tier=Tier.HEAVY, category="godot", requires=req,
-                 when_to_use="Acceptance gate for a milestone: green tests then commit."),
+                 when_to_use="Acceptance gate for a milestone: green tests, unfiltered, then commit."),
         ToolSpec("godot_cli_smoke",
                  "Boot the game headless for N frames to catch runtime crashes and leaked instances.",
                  {"type": "object", "properties": {
@@ -500,11 +1219,15 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                      "frames": {"type": "integer", "default": 120}}, "additionalProperties": False},
                  cli.smoke, tier=Tier.HEAVY, category="godot", requires=req),
         ToolSpec("godot_cli_profile",
-                 "Collect Performance monitors (fps, draw calls, primitives, memory) and compare "
-                 "against the configured perf budget.",
+                 "Sample Performance monitors plus per-frame times (avg/p50/p95/p99/max) and assert "
+                 "them against the configured budget. gl=true runs under Xvfb with a real renderer — "
+                 "headless has no vsync, so its fps is not a frame-rate measurement and says so.",
                  {"type": "object", "properties": {
                      "scene": {"type": "string", "default": ""},
-                     "seconds": {"type": "number", "default": 3.0}}, "additionalProperties": False},
+                     "seconds": {"type": "number", "default": 3.0},
+                     "gl": {"type": "boolean", "default": False,
+                            "description": "run the real frame loop under xvfb instead of headless"}},
+                  "additionalProperties": False},
                  cli.profile, tier=Tier.HEAVY, category="godot", requires=req),
         ToolSpec("godot_cli_screenshot",
                  "Capture a real frame under Xvfb into the project, so a multimodal pass can review "
@@ -516,7 +1239,8 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                      "width": {"type": "integer", "default": 0},
                      "height": {"type": "integer", "default": 0}}, "additionalProperties": False},
                  cli.screenshot, tier=Tier.HEAVY, category="godot", requires=req,
-                 when_to_use="Whenever an art/visual claim is about to be made or committed."),
+                 when_to_use="Whenever an art/visual claim is about to be made or committed — and "
+                             "then vision_inspect the frame you just captured."),
         ToolSpec("godot_cli_export",
                  "Export a release build headlessly using an existing export preset.",
                  {"type": "object", "properties": {

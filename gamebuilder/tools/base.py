@@ -35,7 +35,11 @@ CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_p
                        "breaches", "monitors", "blank", "severity", "pushed", "noop", "path",
                        # checkpoints (M-SNAPSHOT): ids and counts, never paths beyond `path`
                        "checkpoint", "files", "dirty", "count", "usable", "restored",
-                       "left", "removed", "kept", "undo"})
+                       "left", "removed", "kept", "undo",
+                       # the godot lane's measured facts (validate cache state, audit, scene authoring)
+                       "cached", "lint", "problems", "nodes", "value", "type", "errors",
+                       "warnings", "narrowed", "frame_ms", "gl", "op", "target", "bound",
+                       "referenced_by", "actions"})
 
 
 class ToolError(Exception):
