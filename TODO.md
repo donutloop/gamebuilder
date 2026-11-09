@@ -241,13 +241,19 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       * **Degrading**: a torn line is reported and never delivered; an oversized queue is refused
         rather than read; an exception from the lane narrates and the feature keeps building. A broken
         input pipe is not a reason to stop a healthy run.
-      *Still open:* steering a run from the **shell** (`/steer`) rather than a second process; a
-      mid-session interrupt that can *stop* a tool in flight rather than only advise the next turn;
-      per-role `--extend` in the feed so the operator can see who still has credit; and an
-      `autopilot`-mode equivalent of role-addressed notes that survives a mid-run `--turns` change.
+      * **The shell is steerable too, by just typing.** During a turn the REPL reads stdin as well,
+        receipts the line (`↳ heard: …`) and feeds it to the same `steering=` seam on the agent's next
+        turn; a note the turn never asked for surfaces as the next instruction rather than colliding
+        with the prompt as raw keystrokes (`test_ui_lane.LiveTypingTests`). On a pipe no reader starts,
+        because a thread eating stdin next to `gamebuilder run "…" | tee` is a bug, not a feature.
+      *Still open:* a mid-session interrupt that can *stop* a tool in flight rather than only advise
+      the next turn; per-role `--extend` credit in the feed so the operator can see who still has
+      rope; and an `autopilot`-mode equivalent of role-addressed notes that survives a mid-run
+      `--turns` change.
       Acceptance: `tests/test_steer.py` — inbox ordering/exactly-once/receipts/refusals, loop effects
       on real ledger + credit state, brief delivery per role, the turn seam's cap, the cap-extension
-      path and its bounds, the permission-by-prose attack, plus the feed line and the CLI exit codes.
+      path and its bounds, the permission-by-prose attack, plus the feed line and the CLI exit codes;
+      `tests/test_ui_lane.py` for the shell's half.
 - [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
       Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
       (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**

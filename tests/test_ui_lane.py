@@ -1049,5 +1049,118 @@ class BriefDisplayTests(unittest.TestCase):
         self.assertTrue((self.root / "docs" / "GDD.md").is_file())
 
 
+class LiveTypingTests(unittest.TestCase):
+    """Type while it works: the keystrokes are an instruction, not a pending accident.
+
+    During a turn the shell used to read nothing, so a correction typed mid-run sat in the
+    terminal's line buffer and collided with the next prompt — the operator watched the agent
+    decide something they had already answered. `Agent.run(steering=…)` is the seam, and these
+    tests are the difference between "the seam exists" and "the shell hands someone a callable".
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.addCleanup(self._tmp.cleanup)
+        from gamebuilder.harness import Harness
+        self.h = Harness.build(workspace=self.root, mcp_enabled=False)
+        self.addCleanup(self.h.shutdown)
+
+    def _repl(self):
+        from gamebuilder.ui.repl import REPL
+        r = REPL(self.h)
+        r.listen_stdin = False                       # the test's stdin belongs to unittest
+        return r
+
+    def _run_with(self, repl, **kw):
+        """Replace the agent's turn with a recorder, then run one `_chat` past it."""
+        from gamebuilder.core.agent import TurnResult
+        seen: dict = {}
+
+        def fake_run(text, max_turns=0, abort=None, steering=None, **kwargs):
+            seen["text"], seen["steering"] = text, steering
+            return TurnResult(text="ok", turns=1, **kw)
+
+        self.h.agent.run = fake_run
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            repl._chat("build the coin pickup")
+        return seen, buf.getvalue()
+
+    def test_the_shell_hands_the_agent_a_live_note_seam(self):
+        repl = self._repl()
+        seen, _ = self._run_with(repl)
+        self.assertTrue(callable(seen["steering"]),
+                        "no steering seam: anything typed during a turn is lost again")
+        self.assertIsNone(seen["steering"](), "nothing was typed, so nothing may be injected")
+
+    def test_a_note_typed_mid_turn_reaches_the_next_model_call(self):
+        repl = self._repl()
+        typed = "the coin should bounce, not stick"
+
+        got: dict = {}
+
+        def fake_run(text, max_turns=0, abort=None, steering=None, **kwargs):
+            from gamebuilder.core.agent import TurnResult
+            repl._pending.append(typed)                 # what the reader thread would have done
+            got["note"] = steering()
+            return TurnResult(text="ok", turns=1)
+
+        self.h.agent.run = fake_run
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            repl._chat("build the coin pickup")
+        self.assertIn(typed, got["note"])
+        self.assertIn("no tools", got["note"].lower(),
+                      "guidance that does not name its own limits is an escalation attempt")
+        self.assertEqual(list(repl._pending), [], "an injected note must be consumed, not parked")
+
+    def test_a_note_the_turn_never_asked_for_surfaces_as_the_next_instruction(self):
+        repl = self._repl()
+        repl._pending.append("use the crisp jump variant")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            got = repl._next_input()
+        self.assertEqual(got, "use the crisp jump variant")
+        self.assertIn("while it was working", buf.getvalue(),
+                      "the operator must see where this came from, not think they typed it twice")
+
+    def test_the_reader_thread_reports_the_note_and_exits_at_eof(self):
+        """The real reader, a real pipe: reads what arrives, says it heard it, then gets out."""
+        import os
+        repl = self._repl()
+        rfd, wfd = os.pipe()
+        real_stdin = sys.stdin
+        try:
+            with os.fdopen(rfd, "r") as rh, os.fdopen(wfd, "w") as wh:
+                wh.write("lower the volume of the jump sound\n")
+                wh.close()
+                sys.stdin = rh
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    repl._note_reader()                       # returns at EOF; must not hang
+        finally:
+            sys.stdin = real_stdin
+        self.assertEqual(list(repl._pending), ["lower the volume of the jump sound"])
+        self.assertIn("heard", buf.getvalue())
+
+    def test_a_piped_run_starts_no_reader_at_all(self):
+        """`gamebuilder run "…" | tee` must not have a thread eating stdin next to the pipeline."""
+        repl = self._repl()
+        names: list[list[str]] = []
+
+        def fake_run(text, max_turns=0, abort=None, steering=None, **kwargs):
+            from gamebuilder.core.agent import TurnResult
+            names.append([th.name for th in threading.enumerate()])
+            return TurnResult(text="ok", turns=1)
+
+        self.h.agent.run = fake_run
+        with redirect_stdout(io.StringIO()):
+            repl._chat("go")
+        self.assertTrue(names)
+        self.assertFalse([n for n in names[0] if n == "gb-stdin"],
+                         f"a stdin reader ran on a non-tty: {names[0]}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

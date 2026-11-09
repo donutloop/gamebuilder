@@ -201,6 +201,13 @@ the GPU seat holder, the ledger feature being built, turns/tool calls/tokens spe
 clock while it works — and it is tiered, so an 80-column ssh window loses the asset count before it
 loses the clock (`tests/test_ui_planes.py` asserts that at 100, 80, 64 and 48 columns).
 
+**You can type while it works.** During a turn the shell reads stdin too: anything you type is
+receipted as `↳ heard: …`, injected into the agent's next turn through the same `steering=` seam
+`gamebuilder steer` uses, and — if the turn ends before the model asks again — surfaces as the
+instruction it was always meant to be instead of colliding with the next prompt. It is guidance, not
+a privilege: the note says in the same breath that it grants no tools and no permissions. On a pipe
+(`gamebuilder run "…" | tee`) no reader thread starts at all.
+
 Each finished tool prints a **verdict chip** built only from what the engine actually reported:
 `tests 12/12 ✓`, `validate ✓ 0 errors`, `frame 1152×648 UNREVIEWED`, `committed a1b2c3d`,
 `vision ✗ blocking`. Nothing measured renders as `tests ?/0  (no tally — that is not green)`;
@@ -365,7 +372,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 669 tests, no endpoint needed
+make test                                              # 674 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
