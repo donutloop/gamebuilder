@@ -226,7 +226,11 @@ class Harness:
                 "model": self.cfg.llm.model, "endpoint": self.cfg.llm.base_url,
                 "available_gib": s.available_gib, "total_gib": s.total_gib,
                 "level": s.level.label(), "paused": self.wd.paused,
+                # the two thresholds that *produced* that level, and separately the low-water mark
+                # observed this session — one word for two numbers read as "WARN at 10.6" when the
+                # policy says 10.0
                 "low_water_gib": self.wd.low_water_gib,
+                "warn_gib": self.wd.warn_gib, "critical_gib": self.wd.critical_gib,
                 "gpu_util": gpu, "gpu_note": gpu_note,
                 # "is it stuck, or is it waiting for the device?" has to be answerable from one screen
                 "gpu_holder": GPU_GATE.holder(), "gpu_waits": GPU_GATE.snapshot()["waits"],

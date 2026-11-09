@@ -18,6 +18,16 @@ from ..util.term import Theme, display_width, term_width, truncate_to
 from . import chips
 
 
+#: one place decides what an alarm looks like. The bar, `gamebuilder status` and the shell's
+#: `/status` used to keep three copies of this map, and a level that is alarming in one screen had
+#: to stay alarming in the others — colour is how an operator triages a wall of output.
+LEVEL_COLOUR = {"OK": "green", "WARN": "yellow", "CRITICAL": "red", "EMERGENCY": "red"}
+
+
+def level_colour(t: Theme, level: str) -> str:
+    return getattr(t, LEVEL_COLOUR.get(str(level), "grey"), t.grey)
+
+
 class StatusBar:
     """One line of host truth, always visible, never self-important."""
 
@@ -74,8 +84,7 @@ class StatusBar:
         except Exception as exc:                       # noqa: BLE001 - the bar must never kill the shell
             return f"status unavailable: {type(exc).__name__}: {exc}"
         t = self.theme
-        ram_col = {"OK": t.green, "WARN": t.yellow, "CRITICAL": t.red, "EMERGENCY": t.red}.get(
-            s["level"], t.grey)
+        ram_col = level_colour(t, s["level"])
         ctx = s["ctx_pct"]
         ctx_col = t.green if ctx < 55 else (t.yellow if ctx < 70 else t.red)
         gpu = s["gpu_util"]

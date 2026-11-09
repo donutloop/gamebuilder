@@ -23,11 +23,33 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+#: The heavy passes below ask `MemoryWatchdog.admission` for permission. This box idles near its
+#: 10 GiB floor while the inference endpoint is resident, so an honest watchdog turned these tests
+#: into a report on the weather: `vision pass refused: would drop to 9.9 GiB, below the 10.0 GiB
+#: floor`. The tests run with headroom; the refusal itself is asserted below by stubbing
+#: `admission` — which is where a *product* floor belongs, not in a fixture's environment.
+HEADROOM = {"GB_CRITICAL_GIB": "1", "GB_WARN_GIB": "0"}
+
+
+class LaneHeadroom(unittest.TestCase):
+    """Base for tests that let a real watchdog judge a real heavy pass.
+
+    Subclasses call `self._headroom()` at the top of their own `setUp` — deliberately not `setUp`
+    itself, because these fixtures each define one and an overridden hook that never runs is exactly
+    how this file went on silently depending on the box's free RAM.
+    """
+
+    def _headroom(self) -> None:
+        patcher = mock.patch.dict(os.environ, HEADROOM)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 sys.path.insert(0, str(ROOT))
 
 from gamebuilder.caps import Caps                                             # noqa: E402
@@ -221,8 +243,9 @@ class FrameValidationTests(unittest.TestCase):
 
 
 # -------------------------------------------------------------- the reviewer
-class ReviewerTests(unittest.TestCase):
+class ReviewerTests(LaneHeadroom):
     def setUp(self):
+        self._headroom()
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-vision-"))
         self.frame = make_png(self.tmp / "frames" / "last.png")
 
@@ -341,8 +364,9 @@ class ReviewerTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- the tool --
-class ToolLaneTests(unittest.TestCase):
+class ToolLaneTests(LaneHeadroom):
     def setUp(self):
+        self._headroom()
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-vision-tool-"))
         self.frames = self.tmp / ".gamebuilder" / "frames"
         self.frame = make_png(self.frames / "last.png")

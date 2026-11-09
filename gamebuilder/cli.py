@@ -31,7 +31,7 @@ from .caps import Caps
 from .config import load_config
 from .detect import detect
 from .harness import Harness
-from .util.term import make_theme, term_width, truncate_to
+from .util.term import make_theme, pad, term_width, truncate_to
 
 # --------------------------------------------------------------------------- #
 # dependency manifest
@@ -478,12 +478,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     h = Harness.build(workspace=args.dir or os.getcwd(), mcp_enabled=False)
     try:
         s = h.status_snapshot()
+        from .ui.status import level_colour
+        low = s.get("low_water_gib")
+        # the thresholds that produced the verdict, named as thresholds; the observed minimum is a
+        # different fact and gets a different word ("low water 10.6" next to "WARN" read as a
+        # policy of 10.6 when the box is configured for 10.0)
+        memory = (f"{s['available_gib']:.1f} GiB free of {s['total_gib']:.0f} → "
+                  f"{level_colour(t, s['level'])}{s['level']}{t.reset}"
+                  f"{t.muted} (warn < {s['warn_gib']:.1f} · refuse < {s['critical_gib']:.1f}"
+                  + (f" · lowest seen {low:.1f})" if low is not None else ")") + f"{t.reset}")
         rows = [
             ("workspace", s["workspace"]), ("engine", s["engine"]),
             ("model", f"{s['model']} @ {s['endpoint']}"),
             ("context", f"{s['ctx_tokens']:,}/{s['context_limit']:,} ({s['ctx_pct']:.1f}% {s['ctx_source']})"),
-            ("memory", f"{s['available_gib']:.1f} GiB free → {s['level']} "
-                       f"(low water {s['low_water_gib']:.1f})"),
+            ("memory", memory),
             ("gpu", f"{s['gpu_util']:.0f}% {s['gpu_note']}"
                    + (f" · seat held by {s['gpu_holder']} ({s['gpu_waits']} wait(s))"
                       if s.get("gpu_holder") else "")),
@@ -513,6 +521,94 @@ def cmd_tools(args: argparse.Namespace) -> int:
                   f"{truncate_to(row['description'], term_width() - 52)}")
     finally:
         h.shutdown()
+    return 0
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    """`gamebuilder sessions [id]` — the receipts a run left behind, without `cat`-ing JSONL.
+
+    An unattended run ends by naming the directory of discarded role sessions. Until now the only
+    way to read one was to open a JSONL file by hand, which is not "the run is watchable": the
+    operator asks *what did the reviewer actually do*, and that answer has to be one command away.
+    A table of what each session cost, then one transcript. An id nobody recorded exits 1 rather
+    than printing an empty table and calling it success.
+    """
+    from .core.session import Session, list_sessions
+    t = _theme(args)
+    cfg = load_config(workspace=args.dir or os.getcwd())
+    store = Path(cfg.paths.sessions_dir)
+
+    if args.show:
+        needle = args.show.strip()
+        hits = [p for p in sorted(store.glob("*.jsonl"))
+                if p.stem == needle or p.stem.endswith(f"-{needle}") or needle in p.stem]
+        if not hits:
+            print(f"  {t.red}no session{t.reset} matching {needle!r}", file=sys.stderr)
+            print(f"  {t.muted}next: gamebuilder sessions — lists the ids this box has"
+                  f"{t.reset}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(Session(hits[0]).stats(), indent=2, default=str))
+            return 0
+        s = Session(hits[0])
+        path = s.active_path()
+        shown = path[-args.tail:] if args.tail > 0 else path
+        title = " ".join((s.title or "(untitled)").split())
+        print(f"  {t.bold}{hits[0].name}{t.reset}  {t.muted}{len(path)} entries · "
+              f"{title} · {s.model or 'no model'} · {s.engine or 'no engine'}{t.reset}")
+        if len(path) > len(shown):
+            print(f"  {t.muted}… {len(path) - len(shown)} earlier entries "
+                  f"(--tail {len(path)} for all of them){t.reset}")
+        for e in shown:
+            when = time.strftime("%H:%M:%S", time.localtime(e.ts))
+            role = e.payload.get("role") or e.type
+            text = " ".join(str(e.payload.get("preview") or e.payload.get("content")
+                                 or e.payload.get("detail") or "").split())
+            if not text and e.type == "milestone":
+                text = f"milestone {e.payload.get('title', '')}"
+            if not text and e.type == "system":
+                # the header entry is the session's own answer to "what was this run for"
+                text = " · ".join(x for x in (str(e.payload.get("title") or "").strip(),
+                                               f"brief: {e.payload.get('brief') or '(none)'}") if x)
+            if not text and e.payload.get("tool_calls"):
+                text = "call: " + ", ".join(str(c.get("name"))
+                                            for c in e.payload["tool_calls"])
+            colour = {"user": t.green, "assistant": t.reset, "tool": t.muted
+                      }.get(str(role), t.muted)
+            print(f"  {t.muted}{when}{t.reset}  {colour}{pad(str(role), 10)}{t.reset}"
+                  f"{colour}{truncate_to(text, term_width() - 26)}{t.reset}")
+        print(f"  {t.muted}raw: {hits[0]}{t.reset}")
+        return 0
+
+    rows = list_sessions(store, limit=max(1, args.limit))
+    if args.json:
+        print(json.dumps({"dir": str(store), "sessions": rows}, indent=2, default=str))
+        return 0
+    if not rows:
+        print(f"  {t.muted}no sessions recorded — nothing has run from {store.parent}{t.reset}")
+        return 0
+    # One column spec for the header *and* the rows: two places deciding widths is how a table
+    # ends up with its numbers sitting a space off from their own labels.
+    cols = [("when", 16, "<"), ("id", 30, "<"), ("msgs", 5, ">"), ("tools", 6, ">"),
+            ("mile", 5, ">"), ("halt", 5, ">"), ("cmp", 4, ">")]
+
+    def cells(values: list[str]) -> str:
+        return "  " + "  ".join(f"{v:{align}{w}}" for v, (_, w, align) in zip(values, cols))
+
+    def shorten(text: str, w: int) -> str:
+        # keep both ends: the timestamp orders the rows, the suffix is the id you paste into --show
+        return text if len(text) <= w else text[:w - 6] + "…" + text[-5:]
+
+    print(f"  {t.muted}{cells([h for h, _, _ in cols])[2:]}{t.reset}  {t.muted}title{t.reset}")
+    for r in rows:
+        path = Path(r["path"])
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime))
+        title = " ".join((r.get("title") or "(untitled)").split())
+        body = cells([when, shorten(path.stem, 30), str(r["messages"]),
+                      str(r.get("tool_calls", 0)), str(r["milestones"]), str(r["halts"]),
+                      str(r["compactions"])])[2:]
+        print(f"  {t.muted}{body}{t.reset}  {truncate_to(title, term_width() - 78)}")
+    print(f"  {t.muted}{len(rows)} session(s) in {store} — --show <id> reads one{t.reset}")
     return 0
 
 
@@ -765,6 +861,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+    sp = common(sub.add_parser("sessions",
+                               help="the transcripts a run left behind (costs, then a transcript)"))
+    sp.add_argument("--limit", type=int, default=20, help="how many sessions to list")
+    sp.add_argument("--show", metavar="ID", default="", help="print one session's transcript")
+    sp.add_argument("--tail", type=int, default=30, help="entries to print, newest last")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_sessions)
 
     sp = common(sub.add_parser(
         "godot", help="read or check the Godot project from the command line (no editor, no GPU "
@@ -1042,10 +1145,12 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         print(f"{t.bold}gamebuilder autopilot{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
               f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
+    feed.attach()
     try:
         rep = loop.run(seed, max_features=args.features, max_minutes=args.minutes,
                        push=True if args.push else None)
     finally:
+        feed.detach()
         feed.stop_role()
     if feed.machine:
         # one closing record, same plane as every line above it
@@ -1117,10 +1222,12 @@ def cmd_factory(args: argparse.Namespace) -> int:
         print(f"{t.bold}gamebuilder factory{t.reset} {t.muted}{parts['ws']} · {cfg.llm.model} · "
               f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
+    feed.attach()
     try:
         rep = gf.run(seed, max_features=args.features, max_minutes=args.minutes,
                      push=True if args.push else None)
     finally:
+        feed.detach()
         feed.stop_role()
     if feed.machine:
         feed._emit_json({"ev": "report", "seed": rep.seed, "stop_reason": rep.stop_reason,
@@ -1139,7 +1246,7 @@ def cmd_factory(args: argparse.Namespace) -> int:
 
 
 def summary_lines(rep, ledger, theme=None) -> list[str]:
-    from .util.term import human_dur, make_theme
+    from .util.term import human_dur, make_theme, truncate_to
     # The old `make_theme(True)` colourised the summary even into a pipe or a `tee` log: escapes
     # in a file are not decoration, they are corruption. Same rule as the feed — colour only when
     # a terminal is reading.
@@ -1149,21 +1256,17 @@ def summary_lines(rep, ledger, theme=None) -> list[str]:
     out = [f"  {t.green}{rep.done} feature(s) shipped{t.reset}, {rep.failed} without a verified "
            f"commit in {human_dur(rep.wall_s)}"
            + (f" · {turns} turns · {calls} tool calls" if turns else "")]
+    from .ui.factory_feed import outcome_row
+    # The same renderer the live timeline used, so the block at the end lines up with the rows the
+    # operator watched scroll past — and the labels below share one column for the same reason.
     for o in rep.outcomes:
-        if o.ok:
-            out.append(f"  {t.green}✓{t.reset} {o.title[:60]:<60} {t.muted}{o.sha} "
-                       f"{o.verify_tool or 'unverified'}{t.reset}"
-                       f"{(' → ' + o.pushed) if o.pushed else ''}")
-        else:
-            out.append(f"  {t.red}✗{t.reset} {o.title[:60]:<60} {t.muted}{o.status}: "
-                       f"{o.error[:70]}{t.reset}")
+        out.append("  " + outcome_row(o, t))
     nxt = ledger.next()
-    out.append(f"  backlog: {ledger.stats()['open']} open · next: "
-               f"{nxt.label() if nxt else '(replan: gamebuilder roadmap --replan)'}")
+    out.append(f"  {t.muted}backlog {t.reset}{ledger.stats()['open']} open · next "
+               f"{truncate_to(nxt.title, 60) if nxt else '(replan: gamebuilder roadmap --replan)'}")
     if rep.stop_reason:
-        out.append(f"  {t.yellow}stopped:{t.reset} {rep.stop_reason}")
-    out.append(f"  transcripts of the discarded sessions: "
-               f"{load_config().paths.sessions_dir}")
+        out.append(f"  {t.muted}stopped {t.reset}{t.yellow}{rep.stop_reason}{t.reset}")
+    out.append(f"  {t.muted}sessions{t.reset} {load_config().paths.sessions_dir}")
     return out
 
 
@@ -1213,9 +1316,9 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "godot", "vision", "evidence",
-             "acceptance", "snapshot", "autopilot", "factory", "roadmap", "--version", "--help",
-             "-h"}
+    known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "godot", "vision",
+             "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
+             "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

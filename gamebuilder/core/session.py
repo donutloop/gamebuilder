@@ -208,6 +208,10 @@ class Session:
         path = self.active_path()
         return {"session": self.id, "path": str(self.path), "entries": len(self.entries),
                 "active": len(path), "messages": sum(1 for e in path if e.type == "message"),
+                # what the session *cost*: an operator deciding whether to read a transcript wants
+                # to know how much work is in it, and "42 messages" does not say that
+                "tool_calls": sum(1 for e in path
+                                  if e.type == "message" and e.payload.get("tool_calls")),
                 "milestones": len(self.milestones()), "compactions": len(self.compactions()),
                 "halts": len(self.halts()), "title": self.title, "engine": self.engine}
 

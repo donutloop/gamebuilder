@@ -171,8 +171,21 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       *Done* (`ui/factory_feed.py`, `ui/chips.py`, `ui/status.py`, `tests/test_factory_feed.py`,
       `tests/test_ui_planes.py`):
       * **Unattended lanes** name the role and the in-flight tool on one volatile line with
-        turns/tokens/budget/MemAvailable, stamp every committed line with the clock, bill each tool
-        call to the role that ran it, and emit no escapes off a TTY.
+        turns/tokens/budget, stamp every committed line with the clock, bill each tool call to the
+        role that ran it, and emit no escapes off a TTY. Free RAM appears only near the watchdog
+        floor (10 GiB, the host's real threshold) — a healthy number redrawn every second is
+        wallpaper. When the endpoint refuses, `↻ empty · retry 3/4 in 2s` takes the state slot and
+        **expires** after 5 s rather than claiming the present from thirty seconds ago.
+      * **One writer per line, one voice per fact**: a `logging.warning` routed through the feed
+        clears the volatile line, commits itself, and repaints (`ScreenOwnershipTests`); the LLM
+        client logs its own back-off at WARNING only when nobody is watching the live line.
+      * **One row renderer** (`factory_feed.outcome_row`) feeds both the timeline and the summary
+        block, and the costs it prints are the **team's** — accumulated in `_run_role`'s `finally`
+        and billed in `_feature_pipeline`, so a failed feature reports what it consumed instead of
+        `0t 0c 0s` (`TeamCostTests`).
+      * **`gamebuilder sessions`** reads the receipts the summary points at: what each session cost
+        (messages, tool calls, milestones, halts) and `--show <id>` for a transcript; an id nobody
+        recorded exits 1 and names the next command.
       * **The shell's live row** now carries engine · model · MemAvailable + watchdog tier · ctx %
         (server-reported when the endpoint reports) · GPU util · the GPU seat holder · the current
         ledger feature · turns/tool calls/tokens this session · wall clock + session elapsed. It is

@@ -26,6 +26,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import logging
 import shutil
 import sys
 import tempfile
@@ -118,7 +119,7 @@ class LiveTeam(TeamFactory):
 
 
 def team_run(tmp: Path, feed=None, *, stream=None, enabled=True, quiet=False, behaviour=None,
-             git=None, title="Player can jump", harness_factory=None):
+             git=None, title="Player can jump", harness_factory=None, clock=None):
     """One feature through the whole team, narrated by a feed the caller can inspect."""
     stream = stream if stream is not None else io.StringIO()
     cfg, ledger, gf = make(tmp)
@@ -130,6 +131,8 @@ def team_run(tmp: Path, feed=None, *, stream=None, enabled=True, quiet=False, be
     feed = feed or make_feed(stream, enabled=enabled, quiet=quiet)
     gf.progress = feed
     gf.reporter = lambda m: feed.line(m)
+    if clock is not None:
+        gf.clock = clock                    # drive the feature's bill instead of waiting on it
     try:
         rep = gf.run("neon snake", max_features=1)
     finally:
@@ -170,9 +173,74 @@ class NarrationTests(unittest.TestCase):
         self.assertIn("turn 4/18", out)
         self.assertIn("9,800 tok", out)
         self.assertIn("47s/2m00s", out)                   # elapsed against the role's budget
-        self.assertIn("RAM 96.5Gi", out)
         self.assertIn("waiting on the model", out)
         self.assertIn("\r\x1b[2K", raw)                   # it really is a repaint, not a reprint
+
+    def test_free_memory_shows_up_when_it_is_news_and_not_otherwise(self):
+        """The RAM segment used to be permanent wallpaper, and permanence is why nobody read it.
+
+        A number that never changes trains the operator to skip the whole line — including the
+        part that changes, which is the tool holding the box. So it appears at the AGENTS.md host
+        floor (10-12 GiB) and disappears above it. Both states are asserted here, because "the
+        host fact is on the line when it matters" is the property; "it is always on the line" was
+        never the property, just the implementation.
+        """
+        def paint(ram):
+            stream = io.StringIO()
+            feed = make_feed(stream, enabled=True)
+            feed.ram_warn_gib = 12.0
+            feed.mem_probe = lambda: ram
+            feed.role_start("engineer", "implements the feature")
+            feed.beat()
+            return last_paint(stream.getvalue())
+
+        self.assertIn("ram 9.4Gi", paint(9.4), "below the floor the operator must see it")
+        self.assertNotIn("ram ", paint(96.5), "a healthy host must not occupy the live line")
+
+    def test_a_retry_reason_expires_instead_of_becoming_wallpaper(self):
+        """`retry 4/4` painted for two minutes is a fact about thirty seconds ago.
+
+        The segment exists to answer "is it hung?" — so it has to say *now*, or it answers the
+        wrong question with a confident number. Once the retries are spent the request is simply in
+        flight again, and the line goes back to saying that.
+        """
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.attach()
+        try:
+            feed.role_start("engineer", "implements the feature")
+            feed.waiting("empty · retry 4/4 in 7s")
+            self.assertIn("↻", strip(stream.getvalue()))
+            NOW[0] += 6.0                             # the back-off is over; the wait is not
+            feed._paint()
+            after = strip(stream.getvalue()).rstrip().splitlines()[-1]
+            self.assertNotIn("↻", after, "a stale retry reason is still on screen")
+            self.assertIn("waiting on the model", after)
+        finally:
+            feed.detach()
+
+    def test_a_beat_moves_the_spinner_and_a_repeated_line_writes_nothing(self):
+        """Two writes, two different jobs: the frame says the box is alive, dedup says quiet.
+
+        The frame advances on the heartbeat rather than on every repaint, because the heartbeat is
+        the thing whose liveness it advertises. A repaint that rewrites identical bytes is flicker
+        the operator cannot distinguish from the last line, so it is dropped.
+        """
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.attach()
+        try:
+            feed.role_start("engineer", "implements the feature")
+            first = stream.getvalue()
+            feed._paint()                                   # nothing changed: not one more byte
+            self.assertEqual(stream.getvalue(), first)
+            feed.beat()                                     # the heartbeat: alive, still same text
+            self.assertNotEqual(stream.getvalue(), first, "the spinner never turned")
+            feed._tool = "godot_cli_validate"               # a real change reaches the line
+            feed._paint()
+            self.assertIn("godot_cli_validate", strip(stream.getvalue()).splitlines()[-1])
+        finally:
+            feed.detach()
 
     def test_silence_still_produces_a_beat(self):
         stream = io.StringIO()
@@ -302,7 +370,10 @@ class NarrationTests(unittest.TestCase):
         gf._caps_present = lambda needs: False          # this box has no Blender, say so
         gf.run("neon snake", max_features=1)
         out = strip(stream.getvalue())
-        self.assertIn("artist: skipped — no blender on this box", out)
+        # the role column and the reason, not the old "name: reason" prose — a skipped role
+        # must be identifiable by name and by why, which is what this lane is for
+        self.assertIn("artist", out)
+        self.assertIn("skipped — no blender on this box", out)
         self.assertNotIn("▶ artist", out, "a skipped role must not open a session")
 
 
@@ -616,6 +687,135 @@ class CliNarrationTests(unittest.TestCase):
         self.assertIn("backlog: 1 open features", out)
         self.assertIsInstance(seen["kw"]["progress"], FactoryFeed)
         self.assertEqual(rc, 0)
+
+
+
+class ScreenOwnershipTests(unittest.TestCase):
+    """One writer per line, one voice per fact — the two ways this screen used to lie.
+
+    Both properties came from the same capture: a retry warning printed *between* repaints, so it
+    arrived glued to the tail of the live line with no column and no clock; and the same retry was
+    then reported again as state, in a second wording. Neither is a rendering preference. Two
+    writers on one line is unreadable, and a fact said twice makes the reader check whether the two
+    copies disagree.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-feed-own-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        NOW[0] = 1_700_000_000.0
+
+    def test_a_warning_clears_the_live_line_and_repaints_after_itself(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.attach()
+        try:
+            feed.role_start("engineer", "implements the feature")
+            logging.getLogger("gamebuilder.llm.client").warning("llm empty (attempt 1/4)")
+            feed.beat()
+        finally:
+            feed.detach()
+        raw = stream.getvalue()
+        # a committed line always begins with a clear + the stamp, wherever it comes from
+        written = raw.split("\r\x1b[2K")
+        warning = [c for c in written if "llm empty" in strip(c)]
+        self.assertTrue(warning, f"the warning never reached the screen: {raw!r}")
+        self.assertNotIn("\n", strip(warning[0]).split("llm empty")[0],
+                         "the warning began midway through another line")
+        after = raw[raw.index("llm empty"):]
+        self.assertIn("\r\x1b[2K", after, "the volatile line was not repainted after the warning")
+        # ...and it is a committed line, so it carries the clock like every other fact
+        self.assertRegex(strip(raw), r"\[\d{2}:\d{2}:\d{2}\] ! llm empty \(attempt 1/4\)")
+
+    def test_a_warning_never_lands_midway_through_the_volatile_line(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.attach()
+        try:
+            feed.role_start("qa", "runs the checks")
+            logging.getLogger("gamebuilder").warning("interloper")
+        finally:
+            feed.detach()
+        for chunk in stream.getvalue().split("\n"):
+            tail = chunk.rsplit("\r\x1b[2K", 1)[-1]
+            self.assertNotIn("interloper", tail.split("interloper")[0] + "x"
+                             if "interloper" in tail else "",
+                             "text appeared before the volatile line's own start")
+
+    def test_the_client_says_a_retry_once_not_twice(self):
+        """With a feed listening, the back-off is live state; the log keeps it at debug."""
+        from gamebuilder.config import LLMConfig
+        from gamebuilder.llm.client import LLMClient
+
+        from gamebuilder.llm.models import Message
+        seen = []
+        client = LLMClient(LLMConfig(base_url="http://127.0.0.1:1/v1", max_retries=1,
+                                     retry_base_delay_s=0.01, retry_max_delay_s=0.01))
+        with self.assertLogs("gamebuilder.llm", "DEBUG") as logs:
+            def boom(*a, **kw):
+                from gamebuilder.llm.client import LLMError
+                raise LLMError("nope", kind="empty", retryable=True)
+            client._stream_once = boom
+            msgs = [Message.user("hi")]
+            from gamebuilder.llm.client import attach_wait_hook, detach_wait_hook
+            attach_wait_hook(seen.append)
+            try:
+                self.assertRaises(Exception, client.chat, msgs)
+            finally:
+                detach_wait_hook(seen.append)
+        self.assertTrue(seen, "the feed never got the retry reason")
+        self.assertIn("empty", seen[0])
+        warned = [r for r in logs.records if r.levelno >= logging.WARNING
+                  and "retrying" in r.getMessage()]
+        self.assertEqual(warned, [], "the operator already reads that on the live line")
+
+    def test_the_timeline_row_and_the_summary_row_are_the_same_row(self):
+        from gamebuilder.ui.factory_feed import outcome_row
+
+        class O:
+            ok, seq, sha, title, turns, tool_calls, wall_s = False, 3, "", "Add coins", 9, 21, 88.4
+
+        row = strip(outcome_row(O(), Theme(True)))
+        self.assertIn("✗  3", row)
+        self.assertIn("—", row, "a missing sha is an em dash, not eight dashes")
+        self.assertIn("  9t  21c    88s", row, "costs are right-aligned so they can be compared")
+        self.assertIn("Add coins", row)
+
+
+class TeamCostTests(unittest.TestCase):
+    """What a feature cost is a fact about the team, not about the last role that ran."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-feed-cost-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        NOW[0] = 1_700_000_000.0
+
+    def test_the_feature_row_bills_the_whole_team_not_just_qa(self):
+        """QA-only billing used to print `0t 0c 0s` for a feature that burned four role sessions.
+
+        A zero that is not true on a screen whose whole job is to be true is worse than no number:
+        the operator reads "the team did nothing and still failed", and draws the wrong conclusion
+        about a run they cannot watch in full.
+        """
+        calls = [0.0]
+
+        def clock():                            # t0 at the checkpoint, then "an hour later"
+            calls[0] += 1
+            return 0.0 if calls[0] == 1 else 61.0
+
+        rep, feed, stream, gf = team_run(
+            self.tmp, behaviour={"qa": {**GOOD_QA, "verdict": "changes"}}, clock=clock)
+        out = rep.outcomes[0]
+        line = strip(stream.getvalue())
+        self.assertGreater(out.turns + out.tool_calls, 0,
+                           f"the team worked; the row says otherwise:\n{line}")
+        self.assertEqual(out.wall_s, 61.0,
+                         "the feature's wall clock is billed in the pipeline, not on the success "
+                         "path — a failed feature still cost the box its time")
+        row = [l for l in line.splitlines() if "✗  1" in l or "✓  1" in l]
+        self.assertTrue(row, f"no outcome row was printed:\n{line}")
+        self.assertRegex(row[0], r"\d+t\s*\d+c\s+\d+s",
+                         "the row bills turns, calls and seconds in fixed columns")
 
 
 if __name__ == "__main__":

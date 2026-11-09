@@ -39,6 +39,39 @@ from .tokens import TokenEstimator
 log = logging.getLogger("gamebuilder.llm")
 
 
+#: observers of "why is this request still not answered" (the unattended feed attaches). The
+#: client must not import the UI, and the UI must not have to thread a callback through every
+#: harness that ever builds a client — so this is a module sink, the same shape as the GPU seat.
+_WAIT_HOOKS: list[Callable[[str], None]] = []
+
+
+def attach_wait_hook(hook: Callable[[str], None]) -> None:
+    if hook not in _WAIT_HOOKS:
+        _WAIT_HOOKS.append(hook)
+
+
+def detach_wait_hook(hook: Callable[[str], None]) -> None:
+    if hook in _WAIT_HOOKS:
+        _WAIT_HOOKS.remove(hook)
+
+
+def note_wait(reason: str) -> bool:
+    """Why are we still waiting? `""` means the question is answered. Never raises into the loop.
+
+    Returns whether a UI was listening. The retry is logged at WARNING only when nobody was: the
+    operator watching a live run already reads it on the role's line, and the same sentence twice
+    — once as state, once as a log line — is two lines to say one fact.
+    """
+    told = False
+    for hook in list(_WAIT_HOOKS):
+        try:
+            hook(reason)
+            told = True
+        except Exception:                                       # noqa: BLE001 - the request outranks the screen
+            log.debug("wait hook failed", exc_info=True)
+    return told
+
+
 class LLMError(Exception):
     """Typed transport/model failure. `kind` is what the loop branches on."""
 
@@ -274,6 +307,7 @@ class LLMClient:
                         res = self._stream_once(payload, on_event, abort)
                     finally:
                         gpu.note_completion_end()
+                note_wait("")
                 res.attempts = attempt
                 if res.usage and res.usage.prompt_tokens:
                     self.est.calibrate(est, res.usage.prompt_tokens)
@@ -293,8 +327,14 @@ class LLMClient:
                 delay = min(self.cfg.retry_max_delay_s,
                             self.cfg.retry_base_delay_s * (2 ** (attempt - 1)))
                 delay *= 0.6 + 0.8 * random.random()
-                log.warning("llm %s (attempt %d/%d) — retrying in %.1fs",
-                            exc.kind, attempt, self.cfg.max_retries, delay)
+                shown = note_wait(f"{exc.kind} · retry {attempt}/{self.cfg.max_retries} "
+                                  f"in {delay:.0f}s")
+                if shown:
+                    log.debug("llm %s (attempt %d/%d) — retrying in %.1fs",
+                              exc.kind, attempt, self.cfg.max_retries, delay)
+                else:
+                    log.warning("llm %s (attempt %d/%d) — retrying in %.1fs",
+                                exc.kind, attempt, self.cfg.max_retries, delay)
                 if abort is not None:
                     if abort.wait(delay):
                         return ChatResult(message=Message.assistant(""), aborted=True)

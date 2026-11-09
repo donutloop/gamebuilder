@@ -90,6 +90,8 @@ class Progress:
     def role_skipped(self, role: str, reason: str) -> None: pass
     def event(self, ev: Any) -> None: pass
     def quality(self, score: Any) -> None: pass
+    def result(self, out: "FeatureOutcome") -> None: pass
+    def waiting(self, reason: str) -> None: pass
     def released(self, sha: str, pushed: str = "") -> None: pass
     def refused(self, status: str, error: str) -> None: pass
     def stopped(self, reason: str) -> None: pass
@@ -531,13 +533,28 @@ class Autopilot:
             log.debug("state handover failed", exc_info=True)
 
     def _line(self, out: FeatureOutcome) -> None:
-        mark = "done " if out.ok else "FAIL "
-        bits = [f"[{out.seq:>3}] {mark}{out.title[:52]:<52}",
-                f"{out.sha or '--------'}", f"{out.turns:>3}t", f"{out.tool_calls:>3}c",
-                f"{out.wall_s:>5.0f}s"]
-        self.reporter(" ".join(bits) + (f"  {out.pushed}" if out.pushed else "")
-                      + (f"  {out.error}" if out.error else "")
-                      + (f"  ({'; '.join(out.flags)})" if out.flags else ""))
+        """One feature's outcome.
+
+        The screen-facing renderer is the feed's (`FactoryFeed.result`), because a table needs to
+        know about the terminal; this fallback is the same columns without colour, for a reporter
+        that only takes strings (CI, `--quiet`, a unit test). Numbers in columns, sentence below —
+        the old single line had an eight-dash sha placeholder and a title that shifted every column
+        to the right of it by however long the title happened to be.
+        """
+        sink = getattr(self.progress, "result", None)
+        if callable(sink) and getattr(self.progress, "renders_results", False):
+            try:
+                sink(out)
+                return
+            except Exception:                                       # noqa: BLE001 - UI never eats a row
+                log.debug("feed result() failed; falling back to the plain row", exc_info=True)
+        mark = "✓" if out.ok else "✗"
+        self.reporter(f"{mark} {out.seq:>2}  {(out.sha or '—'):<9}"
+                      f"{out.turns:>3}t{out.tool_calls:>4}c{out.wall_s:>6.0f}s  "
+                      f"{out.title[:46]}")
+        why = " ".join((out.error or out.status or "").split())
+        if why or out.flags:
+            self.reporter(f"   ↳ {why}{'  (' + '; '.join(out.flags) + ')' if out.flags else ''}")
 
     # ----------------------------------------------------------- policy bits
     def brief(self, seed: str, feature: Feature) -> str:

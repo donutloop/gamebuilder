@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 import sys
 from dataclasses import dataclass, field
@@ -246,6 +247,9 @@ class SafetyConfig:
     ])
 
 
+log = logging.getLogger("gamebuilder.config")
+
+
 @dataclass
 class PathsConfig:
     workspace: Path = field(default_factory=lambda: Path.cwd())
@@ -469,9 +473,21 @@ def _apply_env(cfg: AppConfig) -> None:
 
 def load_config(workspace: Path | str | None = None,
                 config_file: Path | str | None = None) -> AppConfig:
+    """Resolve the one answer everything else is built on: which project are we working on.
+
+    An explicit `workspace=` argument outranks `GB_WORKSPACE`/`GB_PROJECT`, and the answer is fixed
+    *before* the config files are merged — the project-local `.gamebuilder/config.json` is found
+    under the workspace, so deciding it late meant an operator with the env var exported got the
+    jail rooted at one tree while the journal (docs, evidence, checkpoints) wrote into another:
+    reads and writes on two different projects, with the display path pointing at neither.
+    """
+    explicit = Path(workspace).expanduser().resolve() if workspace else None
+    if explicit is None:
+        seeded = Path(_env("PROJECT") or _env("WORKSPACE") or Path.cwd())
+        explicit = seeded.expanduser().resolve()
+
     cfg = AppConfig()
-    if workspace:
-        cfg.paths.workspace = Path(workspace).expanduser().resolve()
+    cfg.paths.workspace = explicit
 
     cfg_file = Path(config_file).expanduser() if config_file else None
     _merge_file(cfg, Path.home() / ".config" / "gamebuilder" / "config.json")
@@ -480,6 +496,13 @@ def load_config(workspace: Path | str | None = None,
         _merge_file(cfg, cfg_file)
 
     _apply_env(cfg)
+
+    if cfg.paths.workspace != explicit:
+        # named, not swallowed: the operator who exports GB_WORKSPACE and also passes --dir is
+        # entitled to know which one the box is about to edit
+        log.warning("workspace %s (from the environment) ignored — the explicit argument %s wins",
+                    cfg.paths.workspace, explicit)
+        cfg.paths.workspace = explicit
 
     cfg.llm.base_url = cfg.llm.base_url.rstrip("/")
     if not cfg.llm.api_key:
