@@ -149,7 +149,7 @@ class Harness:
         session = cls._open_session(cfg, resume, brief, engine)
         ctx = ContextManager(cfg, est, journal=journal, client=client)
         breaker = CircuitBreaker(journal=journal,
-                                 policy=Policy(max_turns=int(os.environ.get("GB_MAX_TURNS", 60))))
+                                 policy=Policy(max_turns=int(os.environ.get("GB_MAX_TURNS", "0") or 0)))
         agent = Agent(cfg, client, registry, caps, jail, guard, wd, journal, session, est, ctx,
                       breaker, engine=engine, detected=detected, mcp=mcp,
                       approve=approve, on_event=on_event)

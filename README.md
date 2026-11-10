@@ -103,14 +103,14 @@ wedged run looked identical.
 ```
 [09:14:02] ◆ feature 3 · Pickup spawner with a cooldown [pickup-spawner]
 [09:14:02]   team: designer → engineer → qa → reviewer
-[09:14:03] ▶ designer  designs the feature and writes its acceptance… · ≤8 turns · 2m00s
-[09:14:05] ⠋ designer  designs the feature and writ…  ↻ empty · retry 3/4 in 2s  turn 3/8  9,520 tok  41s/2m00s
+[09:14:03] ▶ designer  designs the feature and writes its acceptance… · 2m00s
+[09:14:05] ⠋ designer  designs the feature and writ…  ↻ empty · retry 3/4 in 2s  turn 3  9,520 tok  41s/2m00s
 [09:14:41]   ✓ ⚙ godot_cli_test                12.5s 12 passed, 0 failed
 [09:14:44] ✓ designer   6t 3c 39s docs_write_gdd ✓ 0s
-[09:14:45] ▶ engineer  implements the feature · ≤18 turns · 2m00s
+[09:14:45] ▶ engineer  implements the feature · 2m00s
 [09:16:03]   ✗ ⚙ godot_cli_validate 8.4s [godot-error] scripts/pickup.gd:12: expected "="
 [09:17:20] ✓ engineer  14t 11c 1m39s · godot_cli_validate ✓ 6s
-[09:17:21] ▶ qa        runs the engine's own checks and reports the … · ≤8 turns · 2m00s
+[09:17:21] ▶ qa        runs the engine's own checks and reports the … · 2m00s
 [09:18:11] ✓ qa         5t 6c 51s · godot_cli_test: 12 passed, 0 failed
 [09:18:12]   ✓ quality slice  6/6
 [09:18:12] ✓ released  1a2b3c4d5
@@ -123,6 +123,15 @@ wedged run looked identical.
   stopped feature budget reached (1)
   sessions ~/.local/state/gamebuilder/sessions
 ```
+
+**There is no turn cap.** A turn is one request to the model, not a unit of work: a session that
+finishes in four turns may have shipped a feature, and one that takes two hundred may be re-writing
+the same shader — so counting turns and stopping on the count stops the wrong thing, and did. The
+loop iterates until the model stops calling tools, and the governors that remain all measure
+something real: the feature's wall clock (`--minutes`, `minutes_per_feature`), the tool-call ceiling,
+same-error repeats, and the same file rewritten twelve times. Ask for a ceiling when you want one
+(`--turns N`, `--max-turns N`, `GB_MAX_TURNS`), and then a truncation is *announced*
+(`· turn cap reached after N turns — work is incomplete`) rather than silently ending the run.
 
 The timeline row and the summary row are the same renderer (`ui.factory_feed.outcome_row`), and the
 costs are the **team's**, billed in the pipeline rather than on the success path: a feature that
@@ -163,7 +172,7 @@ gamebuilder steer "the jump is too floaty — fix that first"    # in another, a
 gamebuilder steer "check the pause menu frame rate" --to qa
 gamebuilder steer --feature "Screen shake on landing"          # onto the ledger, ahead of agent work
 gamebuilder steer --skip spawner                               # block a feature by id or title
-gamebuilder steer --extend 10 --to engineer                    # after a turn cap, buy it more rope
+gamebuilder steer --extend 10 --to engineer                    # more rope, only if you asked for a cap
 gamebuilder steer --stop                                       # finish this feature, then wind down
 gamebuilder steer --list                                        # what is waiting, what was heard
 ```
@@ -372,7 +381,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 674 tests, no endpoint needed
+make test                                              # 681 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

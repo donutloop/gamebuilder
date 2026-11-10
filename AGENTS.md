@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (674 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (681 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -158,6 +158,15 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    delivery, ordering, the per-turn cap, and that a broken inbox degrades to "keep building"
    rather than stopping a healthy feature). Ctrl-C, `--json-lines` and the `AUTOSTOP` file keep
    their old meanings; this door is additive.
+9. **The budget is time, not turns.** `Agent.run(max_turns=0)`, `Policy.max_turns=0` and
+   `Role.turns=0` are the shipped defaults: a session iterates until the model stops calling tools.
+   A turn is a request, not a unit of work, and stopping on a count stops the wrong thing — the
+   honest governors are the feature's wall clock, the tool-call ceiling, same-error repeats and the
+   same file rewritten twelve times (`core/circuit.py`). A cap is opt-in (`--turns`, `--max-turns`,
+   `GB_MAX_TURNS`, `max_turns_per_feature`) and when one truncates a run it must say so
+   (`turn cap reached after N turns — work is incomplete`) — silent truncation is what made an
+   unfinished feature look finished. `steer --extend` therefore only means anything on a run that
+   asked for a cap; do not reintroduce a default ceiling to make it look useful.
    Four more contracts came from watching the real thing rather than the fakes, and each is asserted:
    **one writer per line** (a `logging.warning` that lands midway through the volatile line is
    unreadable — the feed clears, commits, repaints); **one voice per fact** (the client logs the

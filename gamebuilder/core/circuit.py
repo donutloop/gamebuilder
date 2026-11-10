@@ -38,7 +38,10 @@ class Halt:
 @dataclass
 class Policy:
     max_consecutive_identical: int = 2       # AGENTS.md: "fails twice consecutively"
-    max_turns: int = 60                      # per run, not per session
+    #: 0 (the default) = no turn cap. A turn is a request, not a unit of work: the governors
+    #: below all measure something real, and `--turns`/this field remain for anyone who wants
+    #: a hard ceiling on one run.
+    max_turns: int = 0
     max_wall_seconds: float = 45 * 60.0
     max_tool_calls: int = 400
     max_repeated_writes: int = 12            # same file rewritten N times = thrash
@@ -119,7 +122,7 @@ class CircuitBreaker:
 
     def budget_check(self, turns: int) -> Halt | None:
         """Non-error halts: a loop that is 'working' but going nowhere also has to stop."""
-        if turns >= self.policy.max_turns:
+        if self.policy.max_turns and turns >= self.policy.max_turns:
             return Halt(halted=True, tool="loop", reason=f"turn budget exhausted ({turns} turns)",
                         suggestion="Raise --max-turns, or break the milestone into smaller pieces.")
         if self.tool_calls >= self.policy.max_tool_calls:

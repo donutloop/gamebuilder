@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gamebuilder.config import load_config                                    # noqa: E402
+from gamebuilder.core.autopilot import Autopilot
 from gamebuilder.core import factory as F                                     # noqa: E402
 from gamebuilder.core.agent import Agent, TurnResult                          # noqa: E402
 from gamebuilder.core.quality import Evidence, QualityBar, parse_metrics, parse_verdict  # noqa: E402
@@ -253,6 +254,35 @@ def make(tmp: Path, **kw):
 
 
 GOOD_QA = {"verify": "godot_cli_test: 12 passed, 0 failed", "verify_tool": "godot_cli_test"}
+
+
+class TurnCapTests(unittest.TestCase):
+    """The budget is time, not a turn count — and a cap exists only if somebody asked for one."""
+
+    def _ap(self, **over):
+        tmp = Path(tempfile.mkdtemp(prefix="gb-fac-cap-"))
+        cfg = load_config(workspace=tmp)
+        for k, v in over.items():
+            setattr(cfg.autopilot, k, v)
+        ledger = Roadmap(tmp / ".gamebuilder" / "roadmap.json", tmp / "docs" / "ROADMAP.md")
+        ledger.set_seed("neon snake")
+        return Autopilot(cfg, ledger, workspace=tmp, sleep=lambda s: None)
+
+    def test_nobody_asked_so_there_is_no_ceiling(self):
+        self.assertEqual(self._ap().turn_cap(0), 0)
+
+    def test_a_role_may_still_ask_for_one(self):
+        self.assertEqual(self._ap().turn_cap(12), 12)
+
+    def test_the_loop_budget_applies_when_it_is_set(self):
+        ap = self._ap(max_turns_per_feature=30)
+        self.assertEqual(ap.turn_cap(0), 30)
+        self.assertEqual(ap.turn_cap(12), 12, "the tighter of the two is the one that binds")
+
+    def test_the_shipped_roles_carry_no_cap(self):
+        self.assertEqual({r.name: r.turns for r in F.ROLES.values()},
+                         {r.name: 0 for r in F.ROLES.values()},
+                         "a role with a turn number in its definition is a hidden stop sign")
 
 
 class RoleScopeTests(unittest.TestCase):

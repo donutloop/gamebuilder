@@ -273,7 +273,7 @@ class REPL:
             reader = threading.Thread(target=self._note_reader, daemon=True, name="gb-stdin")
             reader.start()
         try:
-            res = self.h.agent.run(text, max_turns=int(os.environ.get("GB_MAX_TURNS", 60)),
+            res = self.h.agent.run(text, max_turns=int(os.environ.get("GB_MAX_TURNS", "0") or 0),
                                    abort=self.abort, steering=self._next_note)
         except KeyboardInterrupt:
             self.abort.set()

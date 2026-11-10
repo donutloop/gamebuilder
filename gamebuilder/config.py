@@ -187,7 +187,9 @@ class AutopilotConfig:
     failures and a stop file; the default is unbounded features but never unbounded failures.
     """
 
-    max_turns_per_feature: int = 45         # agent turns handed to one disposable session
+    #: 0 (the default) = no turn cap: a session iterates until the model stops calling tools
+    #: or the wall clock below stops it. A turn is a request, not a unit of work.
+    max_turns_per_feature: int = 0
     minutes_per_feature: float = 35.0       # wall-clock ceiling per feature (engine passes are slow here)
     max_feature_attempts: int = 3           # then the feature is retired as `failed`
     halt_after_failures: int = 3            # consecutive features with no verified commit -> stop

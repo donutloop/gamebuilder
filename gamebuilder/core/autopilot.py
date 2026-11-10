@@ -219,6 +219,18 @@ class Autopilot:
         self.abort.set()
 
     # ------------------------------------------------------------- live input
+    def turn_cap(self, role_turns: int = 0) -> int:
+        """The turn ceiling for one session, or **0 = none**.
+
+        A cap exists only if someone asked for one — the role says so in its definition, the
+        operator passed `--turns`, or config sets `max_turns_per_feature`. Otherwise the session
+        iterates until the model stops calling tools, and what stops a runaway is the wall clock, the
+        tool-call ceiling and the circuit breaker: all of which measure something a turn count does
+        not. Counting turns and stopping on the count stops the wrong thing.
+        """
+        caps = [int(v) for v in (role_turns, self.cfg.autopilot.max_turns_per_feature) if int(v) > 0]
+        return min(caps) if caps else 0
+
     def _steer_cfg(self, name: str, default: int) -> int:
         try:
             return int(getattr(self.cfg.autopilot, name, default))
@@ -551,10 +563,14 @@ class Autopilot:
             brief = self.brief(seed, feature)
 
             limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0
-            turns_budget = int(self.cfg.autopilot.max_turns_per_feature)
+            turns_budget = self.turn_cap(0)
             self.progress.feature(seq, feature, ["session"])
             self.progress.role_start("session", feature.title, turns=turns_budget,
-                                     limit_s=limit, stats=getattr(harness.agent, "stats", None))
+                                     limit_s=limit,
+                                     # read at paint time, not frozen at role start: a snapshot here is
+                                     # how a running session kept reading `turn 0/18`
+                                     stats=lambda a=harness.agent: dict(getattr(a, "stats", {})
+                                                                         or {}))
             harness.agent.on_event = self.progress.sink(getattr(harness.agent, "on_event", None))
             if limit > 0:
                 timer = threading.Timer(limit, ev.set)

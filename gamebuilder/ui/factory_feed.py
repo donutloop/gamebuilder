@@ -150,6 +150,7 @@ class FactoryFeed:
         self._painted = ""              # last volatile line, so an idle beat writes nothing
         self._handler: Any = None       # the logging handler that keeps warnings off the live line
         self._stats: dict[str, Any] = {}
+        self._stats_src: Any = None       # callable -> the agent's live stats, pulled per repaint
         self._chars = 0
         self._tools: dict[str, list] = {}
         self._last_beat = 0.0
@@ -233,6 +234,10 @@ class FactoryFeed:
         with self._lock:
             self._role, self._title = role, title
             self._turn_cap, self._limit_s = int(turns), float(limit_s)
+            # A dict taken at role start is a fact about the moment *before* the role started, drawn
+            # as the present — which is how a role that had run eleven turns kept reading `turn 0/18`.
+            # Lanes hand over a callable and the number is read when the line is painted.
+            self._stats_src = stats if callable(stats) else None
             self._stats = stats if isinstance(stats, dict) else {}
             self._t0, self._tool, self._tool_t0, self._chars = now, "", 0.0, 0
             self._tools, self._last_beat = {}, now
@@ -276,6 +281,7 @@ class FactoryFeed:
                         "verify": verify[:200], "note": note[:200]})
         with self._lock:
             self._role, self._tool, self._stats = "", "", {}
+            self._stats_src = None
 
     @_fenced
     def role_skipped(self, role: str, reason: str) -> None:
@@ -613,6 +619,17 @@ class FactoryFeed:
         self.stream.write("\r\x1b[2K" + text + self.t.reset)
         self.stream.flush()
 
+    def _stats_now_locked(self) -> dict[str, Any]:
+        """The running session's stats, read at paint time (a snapshot is not the present tense)."""
+        src = self._stats_src
+        if src is None:
+            return self._stats or {}
+        try:
+            got = src()
+        except Exception:                       # noqa: BLE001 - the feed is a sink, never a fault line
+            return self._stats or {}
+        return got if isinstance(got, dict) else {}
+
     def _segments_locked(self) -> list[tuple[int, str]]:
         """The volatile line as (droppability, text) segments — 0 is never dropped.
 
@@ -648,10 +665,13 @@ class FactoryFeed:
             # ahead of the cost segments: "heard, and waiting" is the news; the
             # elapsed clock underneath it is not
             segs.append((20, f"{t.cyan}⌨ {queued} queued{t.reset}"))
-        stats = self._stats or {}
+        stats = self._stats_now_locked()
         turns = int(stats.get("turns", 0) or 0)
+        # `turn 7` with no ceiling is the truth: the loop has no turn cap unless someone asked for
+        # one, and a `/18` on the end would be a budget that does not exist
         if turns or self._turn_cap:
-            segs.append((30, f"{t.muted}turn {turns}/{self._turn_cap or '?'}{t.reset}"))
+            segs.append((30, f"{t.muted}turn {turns}"
+                            f"{('/' + str(self._turn_cap)) if self._turn_cap else ''}{t.reset}"))
         tok = int(stats.get("prompt_tokens", 0) or 0) + int(stats.get("completion_tokens", 0) or 0)
         if tok:
             segs.append((40, f"{t.muted}{tok:,} tok{t.reset}"))

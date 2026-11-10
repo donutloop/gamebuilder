@@ -300,9 +300,19 @@ class Agent:
                 log.exception("ui event handler failed")
 
     # ----------------------------------------------------------------- loop
-    def run(self, user_text: str = "", max_turns: int = 60, abort: threading.Event | None = None,
+    def run(self, user_text: str = "", max_turns: int = 0, abort: threading.Event | None = None,
             steering: Callable[[], str | None] | None = None) -> TurnResult:
-        """Run until the model stops calling tools, or a guard halts the run."""
+        """Run until the model stops calling tools, or a guard halts the run.
+
+        `max_turns=0` (the default) means **no turn cap**: the loop iterates until the model has
+        nothing left to call, an abort is set, or a guard that measures something real stops it —
+        wall clock, tool-call ceiling, same-error repeats, the same file rewritten twelve times. A
+        turn count is not a measure of work: a session that finishes in four turns may have shipped
+        a feature, and one that takes two hundred may be re-writing the same shader. Counting turns
+        and stopping on the count stops the wrong thing, so the count is kept as *information* and
+        the budget is time. A caller may still ask for a cap (`max_turns=N`), and then the truncation
+        is announced, never hidden.
+        """
         self.abort = abort or threading.Event()
         out = TurnResult()
         if user_text:
@@ -312,7 +322,11 @@ class Agent:
         t0 = time.time()
         compacted_once = False
 
-        for turn in range(1, max_turns + 1):
+        turn = 0
+        while True:
+            turn += 1
+            if max_turns and turn > max_turns:
+                break                    # a cap the caller asked for; said out loud below
             if self.abort.is_set():
                 out.aborted = True
                 break
@@ -436,7 +450,7 @@ class Agent:
                 injected = steering()
                 if injected:
                     self.session.add_message(Message.user(injected, meta={"steering": True}))
-        if not (out.halted or out.aborted) and out.turns >= max_turns:
+        if max_turns and not (out.halted or out.aborted) and out.turns >= max_turns:
             # Silent truncation is the worst failure mode in an autonomous loop: the operator
             # sees an answer and assumes the milestone shipped. Say it stopped short.
             out.stop_reason = f"turn cap reached after {out.turns} turns — work is incomplete"

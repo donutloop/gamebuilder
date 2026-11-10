@@ -918,7 +918,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = common(sub.add_parser("run", help="one autonomous pass, non-interactive"))
     sp.add_argument("brief", nargs="*", help="the game brief")
     sp.add_argument("--resume", default="")
-    sp.add_argument("--max-turns", type=int, default=int(os.environ.get("GB_MAX_TURNS", 60)))
+    sp.add_argument("--max-turns", type=int, default=int(os.environ.get("GB_MAX_TURNS", "0") or 0),
+                    help="hard ceiling on agent turns for one pass (0 = no cap: the wall clock and "
+                         "the circuit breaker are the budget)")
     sp.set_defaults(func=cmd_run)
 
     sp_doc = sub.add_parser("doctor", help="capability report")
@@ -1082,7 +1084,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("seed", nargs="*", help="the game idea, in one or two sentences")
     sp.add_argument("--features", type=int, default=0)
     sp.add_argument("--minutes", type=float, default=0.0)
-    sp.add_argument("--turns", type=int, default=0)
+    sp.add_argument("--turns", type=int, default=0,
+                    help="hard ceiling on agent turns per feature (0 = no cap, the default: a "
+                         "session iterates until the model stops calling tools or the minutes run "
+                         "out)")
     sp.add_argument("--review-rounds", type=int, default=1,
                     help="how many times the reviewer may send the feature back for rework")
     sp.add_argument("--bar", default="", choices=["", "slice", "aaa"],

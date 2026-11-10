@@ -59,7 +59,7 @@ class Role:
     allow: tuple[str, ...]
     brief: str
     needs: tuple[str, ...] = ()          # capabilities; the role is skipped (honestly) without them
-    turns: int = 10
+    turns: int = 0        # 0 = no cap: iterate until the model is done (time is the budget)
     optional: bool = False
 
 
@@ -71,7 +71,7 @@ ROLES: dict[str, Role] = {
         "the player-visible outcome, the exact scope (counts, not vibes) and the acceptance test in "
         "docs/GDD.md via `docs_write_gdd`/`docs_append`. Do not write code, do not touch scenes — "
         "an engineer session picks this up next and they cannot see your screen.",
-        turns=8),
+        ),
     "engineer": Role(
         "engineer", "implements the feature",
         OBSERVE + ("fs_write", "fs_edit", "fs_mkdir",
@@ -89,7 +89,7 @@ ROLES: dict[str, Role] = {
         "the first reported error at the reported line. Do NOT commit — QA and the reviewer go "
         "next, and the loop commits. If the design is not implementable as written, `roadmap_skip` "
         "with the reason instead of improvising scope.",
-        turns=18),
+        ),
     "artist": Role(
         "artist", "produces the meshes/materials the feature needs",
         OBSERVE + ("fs_write", "fs_mkdir",
@@ -101,7 +101,7 @@ ROLES: dict[str, Role] = {
         "budget in the GDD, then `godot_cli_import`. Provenance is recorded for you in docs/ASSETS.md; "
         "never claim an asset you did not generate. You may write asset files; you may NOT edit "
         "gameplay code — `fs_edit` is deliberately not in your toolkit.",
-        needs=("blender",), turns=10, optional=True),
+        needs=("blender",), optional=True),
     "qa": Role(
         "qa", "runs the engine's own checks and reports the verdict",
         tuple(t for t in OBSERVE if t != "fs_write") + (
@@ -119,8 +119,7 @@ ROLES: dict[str, Role] = {
         "say. Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
-        "FAIL and the command that decided it.",
-        turns=8),
+        "FAIL and the command that decided it."),
     "reviewer": Role(
         "reviewer", "reviews the diff as someone who did not write it",
         OBSERVE,
@@ -131,7 +130,7 @@ ROLES: dict[str, Role] = {
         "Do not edit anything. `godot_cli_inspect(target=\"scene\")` shows whether a scene claim "
         "is real; `godot_cli_inspect(target=\"refs\")` shows whether a deleted file was still "
         "needed. Say APPROVE or CHANGES with the single most important fix.",
-        turns=6),
+        ),
 }
 
 REVIEW_SYSTEM = (
@@ -545,12 +544,14 @@ class GameFactory:
             except Exception as exc:                            # noqa: BLE001 - the lane never stops a role
                 log.debug("role-start steer drain failed: %s", exc)
             brief = self._role_brief(role, feature, seed) + ap.guidance_block(role.name)
-            budget = min(int(role.turns), int(self.cfg.autopilot.max_turns_per_feature))
+            budget = ap.turn_cap(role.turns)
             limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
             # The operator's only view of a minutes-long role session is this line and the beat that
             # keeps it moving: without it "running Blender" and "wedged" are the same terminal.
             self.progress.role_start(role.name, role.title, turns=budget, limit_s=limit,
-                                      stats=getattr(agent, "stats", None))
+                                      # pulled, not snapshotted: a dict taken here is a fact about
+                                      # the moment before the role started, drawn as the present
+                                      stats=lambda a=agent: dict(getattr(a, "stats", {}) or {}))
             agent.on_event = self.progress.sink(getattr(agent, "on_event", None))
             if limit > 0:
                 timer = threading.Timer(limit, ev.set)
