@@ -13,10 +13,12 @@ extends SceneTree
 #   * `Engine.time_scale` / `SceneTree.is_paused()` per frame, which is how a hit-stop freeze is seen;
 #   * the active camera's per-frame position/roll delta, which is how screenshake is seen;
 #   * which actions the game had available (`InputMap`), and the frames each injected press landed on.
-# What the game must report, because headless Godot has no audio driver and therefore cannot hear:
-#   * sound. `AudioStreamPlayer.playing` never turns true here — measured, not assumed — so an SFX
-#     claim has to come through `GBFeel.sfx("jump")`. Where nothing reported, the verdict is
-#     `unevidenced`, never `passed`: the alternative is a gate that rewards not looking.
+# What the game must report, because headless Godot hears only shallowly:
+#   * sound. The headless run uses the **Dummy** audio driver (`AudioServer.get_driver_name()`), and
+#     `AudioStreamPlayer.playing` does flip true for a stream's length — which proves `play()` was
+#     called and nothing more, since no mixing happens and a silent clip would look identical. So the
+#     SFX count comes from the game's own `GBFeel.sfx("jump")`: only it says which action made which
+#     sound. Where nothing reported, the verdict is `unevidenced`, never `passed`.
 #
 # Prints one `GB_RESULT {json}` line. Exit 0 only when the steps ran and the sampled facts do not
 # contradict the contract.

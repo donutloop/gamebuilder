@@ -2,10 +2,11 @@ extends Node
 # GBFeel — the feel contract's instrumented side (autoload name: `GBFeel`).
 #
 # The art bible promises `hit_stop_ms`, a screenshake budget and one SFX per player action. Camera
-# shake and time-freezes are observable from outside a headless run; **sound is not** — headless Godot
-# has no audio driver, so `AudioStreamPlayer.playing` never turns true (measured on 4.7.2 arm64). The
-# one honest way to check "the impact has a sound" is therefore to count the calls the game itself
-# makes, which is what this recorder is for.
+# shake and time-freezes are observable from outside a headless run; **sound is only half observable**
+# — the headless run uses the Dummy audio driver, so `AudioStreamPlayer.playing` flips true for a
+# stream's length without a single sample being mixed (measured on 4.7.2 arm64: 9 of 30 frames true for
+# a 50 ms clip). A play edge therefore cannot say which action made which sound, or whether the clip
+# had anything in it. Counting the game's own calls is what makes "the impact has a sound" checkable.
 #
 # `godot_cli_playtest` creates this node before the scene instantiates, so calling it is safe even in
 # a project that never adopted it. Keep the method names and `pending` if you ship it as an autoload —

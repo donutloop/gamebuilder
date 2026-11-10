@@ -299,7 +299,8 @@ class QualityBar:
               (not self.require_playtest) or not ev.playtest_unevidenced,
               lambda: ("feel promises nobody could evidence: "
                        + ", ".join(ev.playtest_unevidenced[:4])
-                       + "  — a headless engine cannot hear, so wire GBFeel.sfx() at the action site "
+                       + "  — the Dummy audio driver reports play() without mixing anything, so only "
+                         "the game's own GBFeel.sfx() says which action made which sound; wire it "
                          "rather than hoping the bar looks the other way"),
               aaa=aaa_only, applies=applies_play and ev.playtest_ran)
         check("asset-hygiene",

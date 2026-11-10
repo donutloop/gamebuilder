@@ -261,10 +261,12 @@ GODOT PLAYTEST: FAIL  res://scenes/main.tscn  (from art bible (Neon Arcade))
            and an impact without one is the classic tell of a prototype rather than a game
 ```
 
-A headless engine has no audio driver — `AudioStreamPlayer.playing` never turns true (measured, not
-assumed) — so sound cannot be *heard*, only counted where the game reports it through `GBFeel.sfx()`.
-That is why the verdict vocabulary has three members and not two: **`unevidenced` is not `pass`**. A
-project gets no green tick for a claim nobody was able to check, and the `aaa` bar refuses on it.
+A headless run uses the **Dummy** audio driver: `AudioStreamPlayer.playing` does flip true for a
+stream's length (measured: 9 of 30 frames for a 50 ms clip) while nothing at all is mixed — so a play
+edge proves `play()` happened, not that the action *sounded right*, or that the clip had anything in it.
+Evidence of which action made which sound has to come from the game's own `GBFeel.sfx()`.
+That is why the verdict vocabulary has three members and not two: **`unevidenced` is not `pass`** — the
+`aaa` bar refuses on it, because a gate that accepts silence ships a silent game.
 Instruments to wire: `GBFeel.sfx("jump")` beside the sound call, `hit_stop(ms)` where the freeze is
 applied, `shake(amplitude, ms)` where it is requested.
 
@@ -483,7 +485,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 827 tests, no endpoint needed
+make test                                              # 828 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

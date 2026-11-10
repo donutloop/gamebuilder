@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (827 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (828 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -223,9 +223,11 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     actions through `Input`, pumps frames, and samples `Engine.get_process_frames()/get_physics_frames()`,
     `Engine.time_scale`, `SceneTree.is_paused()` and the camera's per-frame delta — so the art bible's
     `feel` numbers (hit_stop_ms, sfx_per_player_action, shake_amplitude_max) are checked instead of
-    admired. Three invariants: (a) **headless Godot has no audio driver** — `AudioStreamPlayer.playing`
-    never turns true (measured on 4.7.2 arm64), so a sound claim is only evidence when the game calls
-    `GBFeel.sfx(...)`, and its absence must be reported `unevidenced`, never passed; (b) artefacts
+    admired. Three invariants: (a) **sound is only half observable headless** — the run uses the **Dummy**
+    audio driver (`AudioServer.get_driver_name()`), where `AudioStreamPlayer.playing` *does* flip true
+    for a stream's length while nothing is mixed (measured on 4.7.2 arm64: 9 of 30 frames for a 50 ms
+    clip). A play edge proves `play()` was called, not that an action had the right sound, so the
+    evidence is the game's own `GBFeel.sfx(...)` and its absence is `unevidenced`, never passed; (b) artefacts
     (`.gamebuilder/playtest/<scene>.json`) carry the same currency rule as frame reviews and lighting
     read-backs — a playtest from an earlier feature is *not* evidence about this one; (c) a check that
     passes on a game that implements nothing is not a check: `tests/test_playtest_lane.py` keeps a
@@ -235,9 +237,10 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
   harness force-loads every script (`templates/godot/gb_lint.gd`).
-- A **headless run cannot hear**: `AudioStreamPlayer.playing` stays false without an audio driver, so
-  anything about sound has to be counted from the game's own `GBFeel.sfx()` call — and reported as
-  `unevidenced` when that call is missing. Do not let a future "audio check" read `playing` and call it green.
+- A **headless run hears only shallowly**: the audio driver is `Dummy`, and `AudioStreamPlayer.playing`
+  *does* turn true for a stream's length while nothing is mixed. `playing` may therefore corroborate
+  that `play()` ran and nothing more — which action made which sound comes from the game's `GBFeel.sfx()`
+  call, and a future "audio check" must not read `playing` and declare the action covered.
 - A hit-stop that freezes `Engine.time_scale = 0` must restore on an **unscaled** timer
   (`create_timer(sec, true, false, true)`); a normal timer is frozen too, and the freeze never ends.
 - A `SceneTree` script (`extends SceneTree`) has **no `get_tree()`** — it *is* the tree: call

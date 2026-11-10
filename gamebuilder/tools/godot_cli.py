@@ -1052,9 +1052,10 @@ class GodotCLI:
         input actions through `Input`, pumps frames, and samples the tree — a time-freeze, a camera
         kick and the game's own `GBFeel.sfx(...)` calls are numbers by the end of it.
 
-        The rule that makes it worth running: a claim the harness cannot observe headless (sound: no
-        audio driver, `playing` never turns true — measured, not assumed) comes back **unevidenced**,
-        never passed. Silence is not a green tick.
+        The rule that makes it worth running: sound is only *half* observable headless — the run uses
+        the Dummy audio driver, so `playing` flips true without a single sample being mixed. A play
+        edge is corroboration, not evidence of which action made which sound, so an SFX claim with no
+        `GBFeel.sfx()` behind it comes back **unevidenced**, never passed. Silence is not a green tick.
         """
         from ..core.feel import FeelContract, evaluate as judge_feel
         proj = self.project()
@@ -1164,7 +1165,8 @@ class GodotCLI:
                     lines.append(f"      why: {c['why']}")
         if verdict["unevidenced"]:
             lines.append("  unevidenced (not passed): " + ", ".join(verdict["unevidenced"])
-                         + " — a headless engine cannot hear; wire GBFeel.sfx() at the action site")
+                         + " — the Dummy driver proves play(), not sound: wire GBFeel.sfx() where the "
+                         "action makes its noise")
         return ToolResult(ok, content="\n".join(lines),
                           data={"scene": scene, "frames": facts.get("frames", 0),
                                 "measured": verdict.get("measured", {}),

@@ -10,10 +10,14 @@ The honesty rule is the same one the evidence ledger runs on. Each check comes b
 
 * things a headless engine can observe itself — time actually advancing, a hit-stop freeze, the camera
   kicking — are measured, so their absence is a `fail`;
-* things it structurally cannot observe — **sound**: headless Godot has no audio driver, so
-  `AudioStreamPlayer.playing` never turns true (measured on 4.7.2 arm64) — are only checkable through
-  the game's own `GBFeel.sfx(...)` call. A game that never wired the recorder gets `unevidenced` with
-  the fix named, never a green tick for nobody having looked.
+* things it can only see *shallowly* — **sound**. Headless Godot runs the **Dummy** audio driver
+  (`AudioServer.get_driver_name() == "Dummy"`, measured on 4.7.2 arm64): `AudioStreamPlayer.playing`
+  *does* flip true for the length of a stream, which proves a `play()` call was accepted and nothing
+  else — nothing is mixed, so nothing can show the clip was audible, non-silent, or the right sound for
+  the action. So the recorder is the evidence and the play edge is corroboration: the game's own
+  `GBFeel.sfx("jump")` says *which action made which sound*. A project that never wired the recorder
+  gets `unevidenced` with the fix named — never a green tick because something somewhere started
+  playing.
 """
 
 from __future__ import annotations
@@ -145,9 +149,10 @@ def evaluate(facts: dict[str, Any], contract: FeelContract) -> dict[str, Any]:
         actions = max(1, len(injected))
         if not instrumented:
             checks.append(Check("sfx-per-action", UNEVIDENCED, len(sfx), actions,
-                                "no GBFeel recorder was present, and a headless engine cannot hear: "
-                                "route the impact sound through `GBFeel.sfx(\"jump\")` next to the "
-                                "AudioStreamPlayer call, then re-run the playtest"))
+                                "no GBFeel recorder was present. The Dummy audio driver will happily "
+                                "report playing=true without mixing a single sample, so a play edge "
+                                "cannot say which action made which sound: call "
+                                "`GBFeel.sfx(\"jump\")` beside the AudioStreamPlayer and re-run"))
         else:
             per = len(sfx) / float(actions)
             checks.append(Check("sfx-per-action", PASS if per + 1e-9 >= wanted else FAIL,
@@ -156,10 +161,12 @@ def evaluate(facts: dict[str, Any], contract: FeelContract) -> dict[str, Any]:
                                 "" if per + 1e-9 >= wanted else
                                 f"{len(sfx)} sound(s) across {actions} player action(s): an action with "
                                 "no sound is an unfinished action, and no frame review will catch it"))
-        # the engine can at least say whether it *could* have heard anything
+        # Corroboration only, and labelled as such: under the Dummy driver a play edge proves the
+        # call, not the sound. It must never satisfy `sfx-per-action` above.
         if int(measured.get("audio_peaks", 0) or 0) > 0:
             checks.append(Check("audio-driver", PASS, measured.get("audio_peaks"), None,
-                                "an audio driver answered, so a playing=true edge was seen"))
+                                "a playing=true edge was seen under the Dummy driver: proof that "
+                                "play() was called, not that anything audible was mixed"))
 
     failed = [c for c in checks if c.verdict == FAIL]
     unev = [c.name for c in checks if c.verdict == UNEVIDENCED]

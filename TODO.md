@@ -320,11 +320,12 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         the contract, one that implements none) so the lane cannot go soft, and mutation-checked nine
         ways: making a silent sound claim "pass", hardcoding the hit-stop verdict, or un-sampling the
         camera/time_scale each turned the owning test red.
-        *What it deliberately cannot do, said out loud:* headless Godot has **no audio driver**
-        (`AudioStreamPlayer.playing` never turns true — measured, not assumed), so sound is counted from
-        the game's own `GBFeel.sfx("jump")` call. Where a project never wired the recorder, the verdict
-        is `unevidenced` and the `aaa` bar refuses on it; a gate that rewarded silence would ship a
-        silent game. Coyote time and input buffering are the same story — measurable only if the game
+        *What it deliberately cannot do, said out loud:* a headless run hears only shallowly. The audio
+        driver is **Dummy** — `AudioStreamPlayer.playing` flips true for a stream's length (measured:
+        9 of 30 frames for a 50 ms clip) while nothing is mixed, so it proves `play()` and not that the
+        action had the right sound. Which action made which sound comes from the game's own
+        `GBFeel.sfx("jump")`; where that call is missing the verdict is `unevidenced` and the `aaa` bar
+        refuses on it. A gate that rewarded silence would ship a silent game. Coyote time and input buffering are the same story — measurable only if the game
         reports the forgiveness window (`GBFeel.event("coyote_granted")`), otherwise unevidenced.
       * **Audio is still the open half (M-AUDIO).** No SFX generation, no mix bus, no loudness target.
         The playtest can now *count* sounds and refuse a silent action; it cannot yet tell a good one

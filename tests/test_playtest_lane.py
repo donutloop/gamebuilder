@@ -2,9 +2,13 @@
 
 `--bar aaa` used to accept a model's description of how a game *felt*. This lane presses the
 project's own mapped actions through `Input`, pumps real frames, samples the tree, and turns that into
-`pass` / `fail` / **`unevidenced`** — and the last of those is the point: a headless Godot has no audio
-driver (`AudioStreamPlayer.playing` never turns true — measured on 4.7.2 arm64), so a sound claim with
-no recorder behind it is reported as unverified rather than passed.
+`pass` / `fail` / **`unevidenced`** — and the last of those is the point.
+
+The sound rule is the one to read carefully. A headless run uses the **Dummy** audio driver:
+`AudioStreamPlayer.playing` does flip true for a stream's length (measured on 4.7.2 arm64: 9 of 30
+frames for a 50 ms clip) while nothing is mixed — so a play edge proves `play()` ran, not that an action
+had the right sound. The recorder (`GBFeel.sfx`) is therefore the evidence, `playing` is corroboration,
+and no recorder means **`unevidenced`, never `pass`**.
 
 Offline half: the judgement rules, the factory's currency rule, the gates. Engine half: two fixtures —
 one that implements hit-stop/shake/sound, one that implements none — because a check that passes both
@@ -68,7 +72,7 @@ stream = ExtResource("2")
 """
 
 # The game that *implements* the contract: freeze, kick the camera, play a sound — each also reported,
-# because the harness cannot hear and the gate must be able to tell "silent" from "unheard".
+# because the Dummy driver proves play(), not sound, and the gate must tell "silent" from "unheard".
 MAIN_FEEL = """extends Node3D
 var gb_jumped := false
 var _cam: Camera3D
@@ -181,6 +185,20 @@ class FeelJudgementTests(unittest.TestCase):
         self.assertNotIn("sfx-per-action", r["failed"], "unevidenced is not a failure…")
         self.assertFalse(any(c["verdict"] == "pass" for c in r["checks"]
                              if c["name"] == "sfx-per-action"), "…and it is certainly not a pass")
+
+    def test_a_playing_edge_does_not_stand_in_for_the_recorder(self):
+        """The Dummy audio driver reports `playing=true` for a clip's length while mixing nothing, so
+        an engine-side play edge can never be what marks an action's sound as covered. If this test ever
+        goes red, someone let `audio_peaks` satisfy the sound promise — which passes every silent game."""
+        facts = self._facts(
+            events=[{"name": "hit_stop", "stop_ms": 60}],   # no recorder sfx call at all
+            measured={"frames_pumped": 60, "process_frames": 60, "max_stall_ms": 62.0,
+                      "shake_peak": 0.3, "shake_peak_roll": 0.0, "audio_peaks": 9})
+        r = F.evaluate(facts, F.FeelContract.from_dict(CONTRACT))
+        self.assertIn("sfx-per-action", r["unevidenced"], r["summary"])
+        driver = [c for c in r["checks"] if c["name"] == "audio-driver"][0]
+        self.assertEqual("pass", driver["verdict"], "the edge is worth reporting…")
+        self.assertIn("not that anything audible was mixed", driver["why"], "…as corroboration only")
 
     def test_a_freeze_that_never_ends_is_a_hang_not_a_beat(self):
         facts = self._facts(instrumented=True,
