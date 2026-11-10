@@ -954,7 +954,7 @@ def cmd_vision(args: argparse.Namespace) -> int:
 
 GODOT_VIEWS = {"project": "project", "scenes": "scenes", "tree": "scene", "scripts": "scripts",
                "settings": "settings", "input": "input", "refs": "refs"}
-GODOT_PASSES = ("audit", "validate", "test", "eval", "scene", "import", "status")
+GODOT_PASSES = ("audit", "validate", "test", "eval", "scene", "light", "import", "status")
 GODOT_WORDS = tuple(GODOT_VIEWS) + GODOT_PASSES
 
 
@@ -984,6 +984,10 @@ def cmd_godot(args: argparse.Namespace) -> int:
                                    "path": args.target or ""}
         elif verb == "audit":
             name, call = "godot_cli_audit", {}
+        elif verb == "light":
+            name, call = "godot_cli_environment", {
+                "apply": bool(args.apply), "scene": args.target or args.scene or "",
+                "spec": args.spec or "", "from_bible": not bool(args.spec)}
         elif verb == "import":
             name, call = "godot_cli_import", {}
         elif verb == "status":
@@ -1194,7 +1198,7 @@ def build_parser() -> argparse.ArgumentParser:
                       "seat for the read views)"))
     sp.add_argument("verb", nargs="?", default="project", choices=list(GODOT_WORDS),
                     help="read: project · scenes · tree · scripts · settings · input · refs · audit "
-                         "(all offline); run: validate · test · eval · scene · import · status")
+                         "(all offline); run: validate · test · eval · scene · light · import · status")
     sp.add_argument("target", nargs="?", default="",
                     help="the scene/script/res-path the verb is about, or the GDScript for `eval`")
     sp.add_argument("--only", default="", help="with `test`: one test name (a narrowed run is "
@@ -1209,6 +1213,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--op", default="list",
                     choices=("list", "create", "add", "set", "attach", "connect", "remove"),
                     help="with `scene`: what to do to the scene")
+    sp.add_argument("--apply", action="store_true",
+                    help="with `light`: write the art bible's lighting/post into the scene, then "
+                         "read it back from the engine (no flag = report only)")
+    sp.add_argument("--spec", default="",
+                    help="with `light`: JSON spec file inside the project to light from instead of "
+                         "the art bible")
     for flag, helptext in (("--type", "node class for create/add (e.g. Label, Sprite2D)"),
                            ("--name", "node name for create/add"),
                            ("--parent", "parent path for add (default: the root, '.')"),

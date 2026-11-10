@@ -38,6 +38,7 @@ GODOT_CAP_GIB = 8.0
 HARNESS_NAME = "gb_harness.gd"
 LINT_NAME = "gb_lint.gd"
 SCENE_NAME = "gb_scene.gd"
+ENV_NAME = "gb_env.gd"
 EVAL_TEMPLATE = "gb_eval.gd"
 EVAL_GEN = "gb_eval_gen.gd"
 SHOT_NAME = "gb_screenshot.gd"
@@ -913,6 +914,132 @@ class GodotCLI:
                                              "reported cause and re-run the same op.",
                           meta={"verdict": v})
 
+    # ---------------------------------------------------------------- lighting
+    def environment(self, apply: bool = False, scene: str = "", spec: str = "",
+                    from_bible: bool = True) -> ToolResult:
+        """Read or author the scene's lighting/post, and prove it by reading it back.
+
+        The art bible can say "ACES, glow, SSAO, key:fill 4:1" and change nothing on disk. This lane
+        writes a `WorldEnvironment` + a three-point rig through the engine and then **re-reads the
+        saved file in a second engine pass**, reporting any property the engine refused to hold as a
+        mismatch. That read-back is the whole design: an asset someone *asked* for is intent, an
+        asset the engine reports back is evidence — the same rule the input-map lane follows.
+
+        Enum values are resolved by name against the engine's own enum metadata, so `ACES` means
+        whatever index this Godot build calls ACES (4.7: 3) instead of a constant I guessed.
+        """
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error="no project.godot", kind="no-project",
+                              hint="godot_cli_new_project first")
+        if not scene:
+            import re
+            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
+            scene = f"res://{m.group(1)}" if m else ""
+        if not scene:
+            return ToolResult(False, error="no scene to look at", kind="no-project",
+                              hint="pass scene='res://main.tscn', or set a main scene")
+        if not scene.startswith("res://"):
+            scene = "res://" + scene.lstrip("/")
+        # `Path.is_relative_to` compares unnormalised parts, so `res://../../etc/passwd` *looks*
+        # like it starts with the project. The jail resolves before it answers, which is the
+        # difference between a jail and a string comparison.
+        scene_abs = gp.res_to_path(proj, scene)
+        if not self.jail.contains(scene_abs):
+            return ToolResult(False, error=f"{scene} resolves outside the workspace", kind="sandbox",
+                              hint="pass a res:// path inside the project")
+        if not scene_abs.is_file():
+            return ToolResult(False, error=f"scene {scene} does not exist", kind="not-found",
+                              hint="godot_cli_scene can create it")
+
+        # What to ask for: an explicit spec file, or the art bible's own lighting numbers.
+        spec_path = ""
+        if apply:
+            payload: dict[str, Any] = {}
+            if spec:
+                f = gp.res_to_path(proj, spec) if spec.startswith("res://") else (proj / spec)
+                if not self.jail.contains(f):
+                    return ToolResult(False, error=f"spec {spec} resolves outside the workspace",
+                                      kind="sandbox")
+                if not f.is_file():
+                    return ToolResult(False, error=f"spec file {spec} does not exist",
+                                      kind="not-found",
+                                      hint="write it with fs_write, or pass from_bible=true")
+                try:
+                    payload = json.loads(f.read_text(encoding="utf-8"))
+                except Exception as e:
+                    return ToolResult(False, error=f"spec {spec} is not valid JSON: {e}",
+                                      kind="bad-arguments",
+                                      hint="an object like {\"tonemap\":\"ACES\",\"key_to_fill\":4.0}")
+                if not isinstance(payload, dict):
+                    return ToolResult(False, error="spec must be a JSON object",
+                                      kind="bad-arguments")
+            elif from_bible:
+                from ..core.art_direction import BibleStore
+                ws = Path(getattr(self.cfg.paths, "workspace", ".")).expanduser()
+                bible = BibleStore(ws).load()
+                payload = bible.lighting_plan() if bible else {}
+                if not payload:
+                    return ToolResult(False,
+                                      error="no art bible to light from",
+                                      kind="no-target",
+                                      hint="art_bible op='set' first — lighting must come from the "
+                                           "look target, not from a tool's own opinion")
+                spec_path = f"art bible ({bible.title or 'untitled'})"
+            if payload:
+                out = proj / ".gamebuilder" / "env-spec.json"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+                spec_arg = ".gamebuilder/env-spec.json"
+            else:
+                spec_arg = spec
+        else:
+            spec_arg = ""
+
+        rel = self._ensure_script(ENV_NAME)
+        argv = [self.binary(), "--headless", "--path", str(proj), "--script", rel, "--",
+                f"--{'apply' if apply else 'report'}", f"--scene={scene}"]
+        if apply and spec_arg:
+            argv.append(f"--spec={spec_arg}")
+        v = self._run(argv, self.cfg.godot.validate_timeout_s, "environment", "environment")
+        facts = dict(v.env or {})
+        ok = v.ok and bool(facts.get("ok", True))
+
+        # The artefact the quality bar checks: a report is only worth anything if we can say *when*
+        # it was taken and against what, same as a frame review binds sha256+mtime.
+        if facts:
+            ev = proj / ".gamebuilder" / "env"
+            ev.mkdir(parents=True, exist_ok=True)
+            art = ev / (scene.split("/")[-1].replace(".tscn", "") + ".json")
+            art.write_text(json.dumps(facts, indent=2, sort_keys=True), encoding="utf-8")
+
+        lines = [f"GODOT ENVIRONMENT ({'apply' if apply else 'report'}): "
+                 f"{'PASS' if ok else 'FAIL'}  {scene}"]
+        lines.append(v.brief(max_errors=8))
+        if facts.get("asked"):
+            lines.append(f"  lit from: {spec_path or 'given spec'}")
+        if facts.get("changes"):
+            lines.append("  changes: " + "; ".join(facts["changes"][:12]) +
+                         (f" (+{len(facts['changes']) - 12})" if len(facts["changes"]) > 12 else ""))
+        for m in (facts.get("mismatches") or [])[:8]:
+            lines.append(f"  asked, not in the scene: {m}")
+        return ToolResult(ok, content="\n".join(lines),
+                          data={"scene": scene, "apply": apply,
+                                "environment": facts.get("environment", {}),
+                                "lights": facts.get("lights", []),
+                                "counts": facts.get("counts", {}),
+                                "monitors": facts.get("monitors", {}),
+                                "mismatches": facts.get("mismatches", []),
+                                "changes": facts.get("changes", [])[:40]},
+                          kind="godot-environment" if not ok else "ok",
+                          hint="" if ok else (
+                              "the scene does not hold what was asked: re-run apply, and if a value "
+                              "is rejected the art bible names something this build does not have"
+                              if facts.get("mismatches") or facts.get("errors") else
+                              "the engine could not load the scene — run godot_cli_validate first"),
+                          meta={"verdict": v, "env": facts})
+
     # ------------------------------------------------------- project settings
     def project_setting(self, op: str = "get", key: str = "", value: str = "",
                         action: str = "", key_name: str = "", ctrl: bool = False,
@@ -1139,6 +1266,27 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                  cli.scene_op, tier=Tier.WRITE, category="godot", requires=req,
                  when_to_use="Prefer this over writing .tscn text with fs_write. Use op=list first "
                              "to see what is actually in the scene."),
+        ToolSpec("godot_cli_environment",
+                 "Read or author the scene's lighting and post — the thing that separates a lit game "
+                 "from a flat one. apply=true writes a WorldEnvironment (tonemapper, glow, SSAO, SSR, "
+                 "fog, sky, ambient, colour grade) plus a key/fill/rim directional rig, then re-reads "
+                 "the saved file in the engine and reports any property it could not hold. Default "
+                 "numbers come from the art bible, so the look target is what ends up in the scene.",
+                 {"type": "object", "properties": {
+                     "apply": {"type": "boolean", "default": False,
+                               "description": "write the lighting, then verify it by reading it back"},
+                     "scene": {"type": "string", "default": "",
+                               "description": "res://main.tscn (defaults to the project main scene)"},
+                     "spec": {"type": "string", "default": "",
+                              "description": "optional JSON spec file in the project; empty = use the "
+                                             "art bible"},
+                     "from_bible": {"type": "boolean", "default": True,
+                                   "description": "derive the spec from .gamebuilder/art_bible.json"}},
+                  "additionalProperties": False},
+                 cli.environment, tier=Tier.WRITE, category="godot", requires=req,
+                 when_to_use="apply=true once per scene after authoring it, then check the report. A "
+                             "frame with no WorldEnvironment is unlit no matter how good the assets "
+                             "are, and the AAA quality bar fails on it."),
         ToolSpec("godot_cli_eval",
                  "Run a GDScript snippet inside the running project and get the value back — the "
                  "fast way to answer 'what does this function actually return', 'is the input action "

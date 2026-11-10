@@ -58,6 +58,24 @@ def _mesh(ws: Path, name: str, tris: int, *, mat: dict | None = PBR_MAT) -> Path
     return p
 
 
+def _env_report(root: Path, scene: str = "arena", **over) -> Path:
+    """Drop a `godot_cli_environment` read-back where the bar looks for it."""
+    import json as _json
+    facts = {"ok": True, "mode": "apply", "saved": True, "mismatches": [], "errors": [],
+             "environment": {"tonemap_mode": 3,
+                             "tonemap_mode_names": ["Linear", "Reinhard", "Filmic", "ACES", "AgX"],
+                             "glow_enabled": True, "ssao_enabled": True, "has_sky": True},
+             "lights": [{"name": "gb_key_light", "energy": 1.6, "shadow": True},
+                        {"name": "gb_fill_light", "energy": 0.4, "shadow": False},
+                        {"name": "gb_rim_light", "energy": 0.9, "shadow": False}]}
+    facts.update(over)
+    d = root / ".gamebuilder" / "env"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{scene}.json"
+    f.write_text(_json.dumps(facts), encoding="utf-8")
+    return f
+
+
 def _frame_with_review(ws: Path, target_text: str, *, verdict: dict | None = None) -> Path:
     """A frame on disk plus the review artefact that belongs to *those bytes and that target*."""
     f = ws / ".gamebuilder" / "frames" / "last.png"
@@ -210,6 +228,10 @@ class FactoryEvidenceTests(unittest.TestCase):
         ledger.add("Coins sparkle 2")
         frame = _frame_with_review(self.tmp, b.critique_brief())
         gf._latest_frame = lambda t_start: (str(frame), frame.stat().st_size)
+        # The lighting read-back is written as a *file*, not as Evidence kwargs: what the bar reads
+        # has to be the artefact `godot_cli_environment` leaves behind, or the test would prove the
+        # gate can be satisfied by anything that merely looks like a measurement.
+        _env_report(self.tmp)
         ev = gf._evidence(F.RoleRun(role="qa", verdict="godot_cli_test: 12 passed, 0 failed",
                                     verify_tool="godot_cli_test", ok=True), "", 0.0,
                          ledger.features[0])
@@ -218,8 +240,29 @@ class FactoryEvidenceTests(unittest.TestCase):
         sc = gf._quality_bar().assess(ev, feature_visual=True)
         self.assertTrue(sc.ok, sc.breaches)
         for gate in ("asset-budget", "asset-hygiene", "look-target-palette",
-                     "look-target-lighting", "look-target-polish"):
+                     "look-target-lighting", "look-target-polish", "lighting-in-scene"):
             self.assertIn(gate, sc.passed)
+        self.assertIn("tonemap=ACES", ev.env_summary)
+
+    def test_the_same_feature_fails_the_aaa_bar_with_nobody_having_lit_the_scene(self):
+        """The point of the gate: identical tests, identical frame, identical budget — and it ships
+        unlit unless something asked the engine."""
+        b = self._bible()
+        _mesh(self.tmp, "hero.glb", 800)
+        team = TeamFactory(behaviour={"qa": GOOD_QA})
+        cfg, ledger, gf = make(self.tmp, harness_factory=team, bar="aaa")
+        ledger.add("Coins sparkle 3")
+        frame = _frame_with_review(self.tmp, b.critique_brief())
+        gf._latest_frame = lambda t_start: (str(frame), frame.stat().st_size)
+        ev = gf._evidence(F.RoleRun(role="qa", verdict="godot_cli_test: 12 passed, 0 failed",
+                                    verify_tool="godot_cli_test", ok=True), "", 0.0,
+                         ledger.features[0])
+        ev = replace(ev, fps=60.0, frame_ms=16.0, draw_calls=1200.0, changed_code=1,
+                     tests_passed=12, tests_failed=0)
+        sc = gf._quality_bar().assess(ev, feature_visual=True)
+        self.assertFalse(sc.ok)
+        self.assertTrue(any("never read back from the engine" in b2 for b2 in sc.breaches),
+                        sc.breaches)
 
     def test_a_review_of_the_old_look_target_is_not_evidence_about_this_one(self):
         """Same discipline as the frame sha: the verdict must belong to what it gates."""

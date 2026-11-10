@@ -952,6 +952,11 @@ class QualityBarTests(unittest.TestCase):
                      asset_audit_ran=True, asset_audit_ok=True, materials=3, pbr_materials=3,
                      tris_total=42_000, tris_max=9_000, texture_mp_total=3.0,
                      diff_text="+++ b/scripts/player.gd\n+var score := 0")
+    # The lighting half of the AAA baseline: a `godot_cli_environment` read-back that ran during this
+    # feature and found the scene holds what the look target asked for. A scene with no
+    # WorldEnvironment is unlit whatever the screenshot looks like, so this is not optional at aaa.
+    LIT = dict(env_report_ran=True, env_ok=True, env_report_path=".gamebuilder/env/main.json",
+               env_summary="tonemap=ACES, glow=on, ssao=on, 3 light(s), key:fill 4.0:1")
 
     def test_zero_tests_passing_is_not_green_at_any_bar(self):
         empty = replace(self.GREEN, tests_passed=0, tests_failed=0,
@@ -978,7 +983,7 @@ class QualityBarTests(unittest.TestCase):
         self.assertTrue(any("fps not measured" in b for b in sc.breaches), sc.breaches)
 
     def test_measured_perf_inside_budget_clears_the_aaa_bar(self):
-        ev = replace(self.GREEN, fps=60.0, frame_ms=16.0, draw_calls=1200.0)
+        ev = replace(self.GREEN, fps=60.0, frame_ms=16.0, draw_calls=1200.0, **self.LIT)
         sc = QualityBar("aaa", min_fps=55.0, max_frame_ms=20.0).assess(ev)
         self.assertTrue(sc.ok, sc.breaches)
         self.assertEqual(sc.score, sc.possible)
@@ -1012,8 +1017,36 @@ class QualityBarTests(unittest.TestCase):
         no_frame = replace(self.GREEN, frame_path="", frame_bytes=0)
         sc = QualityBar("aaa").assess(no_frame, feature_visual=True)
         self.assertIn("visual feature with no captured frame", sc.breaches)
-        ok = replace(self.GREEN, frame_bytes=9000, fps=60.0, frame_ms=16.0, draw_calls=1000.0)
+        ok = replace(self.GREEN, frame_bytes=9000, fps=60.0, frame_ms=16.0, draw_calls=1000.0,
+                     **self.LIT)
         self.assertTrue(QualityBar("aaa").assess(ok, feature_visual=True).ok)
+
+    def test_an_unlit_scene_fails_the_aaa_bar_even_with_every_measurement_green(self):
+        """The gate this lane exists for: fps, frame time, draw calls, tests and a reviewed frame can
+        all be perfect while the scene has no lighting at all — which is what most generated games
+        actually look like. Absence of the read-back is the breach; a green exit code is not proof."""
+        sc = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
+                                             draw_calls=1000.0, **self.LIT))
+        self.assertTrue(sc.ok, sc.breaches)
+        never = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
+                                                draw_calls=1000.0, env_report_ran=False))
+        self.assertFalse(never.ok)
+        self.assertTrue(any("never read back from the engine" in b for b in never.breaches),
+                        never.breaches)
+        asked = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
+                                                draw_calls=1000.0,
+                                                **dict(self.LIT, env_ok=False,
+                                                       env_mismatches=["no fill light — the image "
+                                                                       "is single-source and will "
+                                                                       "read flat"])))
+        self.assertFalse(asked.ok)
+        self.assertTrue(any("does not hold the lighting" in b for b in asked.breaches),
+                        asked.breaches)
+        # …and at `slice` it is a named note, not a veto: the AAA promise is what buys you the gate
+        soft = QualityBar("slice").assess(replace(self.GREEN, env_report_ran=False),
+                                         feature_visual=True)
+        self.assertTrue(soft.ok, soft.breaches)
+        self.assertTrue(any("never read back" in n for n in soft.notes), soft.notes)
 
     def test_assets_without_provenance_are_a_breach(self):
         ev = replace(self.GREEN, assets_added=3, assets_with_provenance=1)

@@ -167,6 +167,9 @@ class GodotVerdict:
     eval_type: str = ""
     scene: dict[str, Any] = field(default_factory=dict)
     lint: dict[str, Any] = field(default_factory=dict)
+    #: the lighting/post lane's read-back (`templates/godot/gb_env.gd`): what the scene's
+    #: Environment and lights actually hold, not what someone asked for
+    env: dict[str, Any] = field(default_factory=dict)
     crashes: list[str] = field(default_factory=list)
     #: the harness's own words (GB_* lines and the engine's ERROR/SCRIPT ERROR lines), kept so a
     #: failed lane can show *why* — an exit code alone is not a diagnosis the model can act on
@@ -204,6 +207,22 @@ class GodotVerdict:
             lines.append("frame ms: " + " ".join(f"{k}={val:.2f}" for k, val in self.frame_ms.items()))
         if self.eval_value:
             lines.append(f"eval: {self.eval_value}" + (f"   ({self.eval_type})" if self.eval_type else ""))
+        if self.env:
+            env = self.env.get("environment") or {}
+            lights = self.env.get("lights") or []
+            names = env.get("tonemap_mode_names") or []
+            tone = ""
+            if names:
+                idx = int(env.get("tonemap_mode", -1) or -1)
+                tone = names[idx] if 0 <= idx < len(names) else f"?{idx}"
+            lines.append(
+                f"lighting: {'WorldEnvironment' if self.env.get('has_world_environment') else 'no WorldEnvironment'}, "
+                f"tonemap={tone or 'none'}, glow={'on' if env.get('glow_enabled') else 'off'}, "
+                f"ssao={'on' if env.get('ssao_enabled') else 'off'}, "
+                f"sky={'on' if env.get('has_sky') else 'off'}, {len(lights)} light(s)"
+                + (" (written)" if self.env.get("saved") else ""))
+            for m in (self.env.get("mismatches") or [])[:6]:
+                lines.append(f"  asked but not in the scene: {m}")
         if self.scene:
             nodes = self.scene.get("nodes") or []
             lines.append(f"scene {self.scene.get('path','?')}: {len(nodes)} node(s)" +
@@ -294,6 +313,18 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
         try:
             raw = json.loads(m.group(1))
         except Exception:
+            continue
+        if "has_world_environment" in raw:
+            v.env = raw
+            v.ok = v.ok and bool(raw.get("ok"))
+            for e in raw.get("errors") or []:
+                v.errors.append(GodotError(file=raw.get("scene", "scene"),
+                                           message=f"lighting: {e}"))
+            for m in raw.get("mismatches") or []:
+                v.errors.append(GodotError(file=raw.get("scene", "scene"),
+                                           message=f"lighting: asked and measured differ — {m}; "
+                                                   "re-run with apply, or fix the art bible to say "
+                                                   "what you want"))
             continue
         if "tests" in raw:
             t = raw["tests"]

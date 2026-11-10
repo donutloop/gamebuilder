@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (740 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (770 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -192,11 +192,26 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     from the bible's `perf` when it has them, so nobody ships to a budget nobody chose. What remains
     out of reach on one GB10 (mocap, scanned/4K PBR assets, baked GI farms) stays in `TODO.md` as
     unreachable, not as pending.
+11. **Lighting is authored through the engine and then believed only after a read-back**
+    (`templates/godot/gb_env.gd`, `godot_cli_environment`, `gamebuilder godot light [--apply]`,
+    `ArtBible.lighting_plan()`). The bible's prose becomes engine properties — tonemapper, glow/SSAO/
+    SSR, sky, ambient tint from the palette's darkest entry, colour grade, and a key/fill/rim rig whose
+    fill energy *is* the key:fill ratio — then the saved file is re-read in a second engine pass and
+    anything the engine would not hold is reported as a `mismatch`, which fails the `aaa` gate
+    (`lighting-in-scene`) even with every test green. Never reduce this to "the tool ran": the report
+    must come from the file on disk, and `.gamebuilder/env/<scene>.json` only counts if it was captured
+    during the feature being gated (same currency rule as frame reviews and acceptance reports).
+    Enum properties are resolved by name against the build's own `hint_string`, so `ACES` is index 3
+    *because 4.7 says so* — a hardcoded 3 and a silent `set()` no-op are both ways a scene ships unlit
+    while every call reported success (`tests/test_lighting_lane.py` pins both).
 
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
   harness force-loads every script (`templates/godot/gb_lint.gd`).
+- GDScript's `%` has **no `%r`** — a template that uses it dies with "unsupported format character"
+  *at the moment it is trying to name the failure*, so the operator gets a crash instead of a
+  diagnosis. `%s` and explicit quotes only.
 - **…and the same hole for scenes**: an unreferenced `.tscn` with a missing `[ext_resource]`
   target also exits 0 and prints nothing, because nothing loads that scene. `--quit` is not a
   project check. `godot_project.scan_project` (offline) plus the lint's force-`load()` of

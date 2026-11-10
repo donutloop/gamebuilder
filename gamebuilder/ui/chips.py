@@ -175,6 +175,24 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             return f"scene {op} ✗"
         return f"scene {op} ✓" + (f" {n} nodes" if isinstance(n, int) else "")
 
+    if name == "godot_cli_environment":
+        lights = d.get("lights")
+        n = len(lights) if isinstance(lights, list) else None
+        mis = d.get("mismatches") or []
+        env = d.get("environment") or {}
+        if not ok:
+            if mis and not env:
+                return f"light ✗ {len(mis)} mismatch" + ("" if len(mis) == 1 else "es")
+            return "light ✗ unlit" if not env else "light ✗"
+        names = env.get("tonemap_mode_names") or []
+        idx = env.get("tonemap_mode")
+        tone = names[idx] if isinstance(idx, int) and 0 <= idx < len(names) else ""
+        bits = [b for b in [str(tone).lower() if tone else "",
+                            "glow" if env.get("glow_enabled") else "",
+                            "ssao" if env.get("ssao_enabled") else "",
+                            f"{n} lights" if n else ""] if b]
+        return "light ✓ " + ", ".join(bits) if bits else "light ✓"
+
     if name == "godot_cli_eval":
         if not ok:
             return f"eval ✗ {kind or 'failed'}"

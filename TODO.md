@@ -286,9 +286,24 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         *factors* but bakes no maps. Next: procedural albedo/roughness/normal bakes into
         `res/textures/` with the bible's palette as input, plus `--uv` actually unwrapping rather than
         defaulting.
-      * **Post stack is prose today.** The bible names ACES/glow/SSAO; nothing writes a
-        `WorldEnvironment` into a scene. Needs a `godot_cli_environment` lane (env + tonemap + glow +
-        fog + light nodes) with an engine read-back, the way input bindings already prove themselves.
+      * **[done] The post stack used to be prose.** `godot_cli_environment`
+        (`templates/godot/gb_env.gd`, `gamebuilder godot light [--apply]`) now writes the bible's
+        tonemapper/glow/SSAO/SSR/sky/ambient/grade and a key/fill/rim rig into the scene through the
+        engine, saves it, and **re-reads the saved file in a second pass** — so `asked` and `measured`
+        are compared rather than trusted, and a property the engine would not hold is a mismatch that
+        fails `--bar aaa` (`lighting-in-scene`). Enum values come from the build's own `hint_string`
+        (`ACES` = 3 because 4.7 says so, not because a Python file said so); an unknown name is a
+        refusal that lists the ones this build offers. `.gamebuilder/env/<scene>.json` is the artefact,
+        and a read-back from an earlier feature does not gate this one. Verified against real 4.7.2:
+        `tests/test_lighting_lane.py` (28) asserts the saved `.tscn` re-reads with the bible's numbers,
+        that an unlit scene is *reported* unlit, that a bad enum name is a named refusal, and that a
+        read-only scene cannot report a green lighting pass.
+      * **Lighting is verified, feel is not.** The feel contract (`hit_stop_ms`, screenshake budget,
+        coyote time, one SFX per action) is specified and QA is told to fail on it, but the check is
+        still a human-shaped judgement: no measurement yet proves "the jump did not eat input".
+        `gb_harness.gd` already pumps frames and reads monitors — an input-driven playtest that asserts
+        impact produced hit-stop/shake/SFX events is the missing half, and it is the last AAA claim in
+        this file that still rests on the model's word.
       * **Feel is specified, not verified.** The contract exists (`feel`), QA is told to fail on it, and
         no measurement backs that yet — a headless input-driven playtest (`gb_harness.gd` already pumps
         frames and reads monitors) that asserts "the jump did not eat input" and "impact produced

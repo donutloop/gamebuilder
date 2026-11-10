@@ -62,6 +62,15 @@ class Evidence:
     lighting_ok: bool | None = None
     readability_ok: bool | None = None
     polish: int | None = None
+    # Lighting is measured in the engine, not in the frame: `env_report_ran` means a
+    # `godot_cli_environment` read-back happened for this feature, `env_ok` that the saved scene
+    # holds what the target asked for. A frame can look lit and the scene still have no
+    # WorldEnvironment — and vice versa — so this is checked beside the visual verdict, not inside it.
+    env_report_ran: bool = False
+    env_report_path: str = ""
+    env_ok: bool = False
+    env_mismatches: list[str] = field(default_factory=list)
+    env_summary: str = ""
     asset_audit_ran: bool = False
     asset_audit_ok: bool = True
     asset_breaches: list[str] = field(default_factory=list)
@@ -160,7 +169,8 @@ class QualityBar:
     def __init__(self, bar: str = "slice", *, min_fps: float = 55.0, max_frame_ms: float = 20.0,
                  max_draw_calls: float = 400_000.0, require_frame_for_visual: bool = True,
                  min_frame_bytes: int = 4096, blocking: str = "slice",
-                 min_polish: int = 3, require_asset_budget: bool = True):
+                 min_polish: int = 3, require_asset_budget: bool = True,
+                 require_lighting: bool = True):
         self.bar = (bar or "slice").lower()
         self.min_fps = min_fps
         self.max_frame_ms = max_frame_ms
@@ -170,6 +180,7 @@ class QualityBar:
         self.blocking = (blocking or "slice").lower()      # which gates can stop a commit
         self.min_polish = int(min_polish)
         self.require_asset_budget = require_asset_budget
+        self.require_lighting = require_lighting
 
     # ---------------------------------------------------------------- assess
     def assess(self, ev: Evidence, feature_visual: bool = False) -> Scorecard:
@@ -250,6 +261,19 @@ class QualityBar:
                        if not ev.asset_audit_ran
                        else "asset budget: " + "; ".join(ev.asset_breaches[:3])),
               aaa=aaa_only, applies=bool(feature_visual or self.bar == "aaa"))
+        check("lighting-in-scene",
+              (not self.require_lighting) or (ev.env_report_ran and ev.env_ok),
+              (lambda: "the scene's lighting was never read back from the engine — run "
+                       "godot_cli_environment(apply=true); an unlit scene is the single most common "
+                       "reason a generated game looks generated"
+                       if not ev.env_report_ran else
+                       "the saved scene does not hold the lighting the target asked for: " +
+                       (ev.env_summary or "; ".join(ev.env_mismatches[:3]) or
+                        "the engine reported a mismatch between asked and measured")),
+              # `applies`, not merely a true condition: a gate switched off for a 2D project must
+              # not appear in `passed`, or disabling it would *add* a green claim nobody earned
+              aaa=aaa_only,
+              applies=bool(feature_visual or self.bar == "aaa") and self.require_lighting)
         check("asset-hygiene",
               ev.pbr_materials >= ev.materials or not ev.materials,
               (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "

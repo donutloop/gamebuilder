@@ -64,7 +64,7 @@ gamebuilder steer "<note>"       talk to a run that is already going, from anoth
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
 gamebuilder godot [verb]         read or check the Godot project: audit · tree · refs · input ·
-                                 validate · test · eval · scene (no editor, no GPU seat to read)
+                                 validate · test · eval · scene · light (read needs no GPU seat)
 gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
 gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
@@ -242,7 +242,18 @@ gamebuilder godot validate [--force]   the verify gate; a replayed verdict is la
 gamebuilder godot test --only test_score   one test, reported as narrowed and not as a suite
 gamebuilder godot eval 'return InputMap.has_action("jump")'   ask the running project
 gamebuilder godot scene res://scenes/hud.tscn --op add --parent . --name Score --type Label
+gamebuilder godot light                     what the scene's lighting/post actually measures
+gamebuilder godot light --apply             write the art bible's look into it, then read it back
 ```
+
+`light --apply` is the one write verb here worth knowing about: it puts a `WorldEnvironment` (the
+bible's tonemapper, glow, SSAO, sky, ambient tint, colour grade) and a key/fill/rim directional rig
+into the scene, saves it, and then **reads the saved file back in a second engine pass** — naming any
+property the engine would not hold. Enum values are resolved by name against the build's own enum
+metadata, so `ACES` means whatever index *this* Godot calls ACES (4.7: 3) rather than a constant
+someone hardcoded, and a name the build does not have is a refusal listing the ones it does. The
+report is written to `.gamebuilder/env/<scene>.json`, and the AAA bar only accepts one captured during
+the feature it is gating — a lit scene from last week is not evidence about this build.
 
 It runs through the same registry the agent calls, so the guard, the jail, the capability probe and
 the one GPU seat all apply — a debug command that skipped them would print a greener answer than
@@ -274,7 +285,7 @@ refused: key:fill is 1.0:1 — anything under 2:1 is flat-lit and reads as a gre
 next: name a palette in hex, a key_to_fill of at least 2, and a frame target
 ```
 
-Two honesty rules carry over from the evidence gates:
+Three honesty rules carry over from the evidence gates:
 
 - **A verdict belongs to the target it answered.** Every `vision_inspect` record is stamped with the
   frame's sha256 *and* the look target's fingerprint; change the palette and every previous visual
@@ -287,6 +298,12 @@ Two honesty rules carry over from the evidence gates:
   parsed are all breaches — the last one because an audit that reads a corrupt file as "0 triangles"
   is how a budget passes on a lie. `blender`'s own report agrees with the parser on the same file
   (14 tris either way), which is the oracle these numbers have.
+- **Lighting is measured in the engine, not in the frame.** A screenshot can look fine on an unlit
+  scene and a scene can be fully lit while the frame is mid-transition — so `--bar aaa` asks the
+  engine instead: `godot_cli_environment` writes the bible's look and reads the saved file back, and
+  the gate needs a read-back from *this* feature whose measured values agree with the target. No
+  `WorldEnvironment`, no fill light, or a key:fill that drifted from the bible is a breach — which is
+  the honest description of what most generated games ship with.
 
 What one GB10 will not pretend to do: no mocap, no scanned assets, no 4K PBR library, no baked GI
 farm. The target is a coherent, well-lit, well-optimised style executed consistently — an
@@ -426,7 +443,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 740 tests, no endpoint needed
+make test                                              # 770 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

@@ -146,6 +146,69 @@ class ArtBible:
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
     # ----------------------------------------------------------- for the VLM --
+    def lighting_plan(self) -> dict[str, Any]:
+        """The bible's lighting/post prose translated into what `godot_cli_environment` writes.
+
+        This is where "ACES, glow, SSAO, 4:1 key to fill" stops being a paragraph and becomes engine
+        properties. Every value is *derived from the document* — the tonemapper comes from the post
+        stack, the ambient tint from the palette's darkest entry, the ratio from `lighting` — because
+        a tool that invents its own look is exactly the thing that produces a game whose art direction
+        is whatever the helper function's defaults happened to be.
+
+        Returns {} when there is no bible at all, so the caller can refuse rather than light on guesswork.
+        """
+        if not self.updated_ts:
+            return {}
+        post = " ".join(str(p_).lower() for p_ in self.post)
+        light_txt = " ".join(str(v).lower() for v in self.lighting.values())
+        all_text = post + " " + light_txt
+
+        tonemap = str(self.lighting.get("tonemap", "")).strip()
+        if not tonemap:
+            for name in ("AgX", "ACES", "Filmic", "Reinhard", "Linear"):
+                if name.lower() in all_text:
+                    tonemap = name
+                    break
+        tonemap = tonemap or "ACES"
+
+        def wants(*signs: str) -> bool:
+            return any(sgn in all_text for sgn in signs)
+
+        # The palette's darkest entry is the ambient tint: an ambient colour nobody chose is how a
+        # lit scene drifts away from the look target while still looking "fine" to its author.
+        ambient_color = str(self.lighting.get("ambient_color", "") or "")
+        if not ambient_color:
+            def luma(h: str) -> float:
+                h = str(h).lstrip("#")
+                if len(h) != 6:
+                    return 1.0
+                r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+                return 0.2126 * r + 0.7152 * g + 0.0722 * b
+            shades = [c for c in self.palette if HEX_RE.match(str(c))]
+            ambient_color = min(shades, key=luma) if shades else "#1b2b4a"
+
+        return {
+            "tonemap": tonemap,
+            "exposure": float(self.lighting.get("exposure", 1.0) or 1.0),
+            "glow": wants("glow", "bloom"),
+            "glow_intensity": float(self.lighting.get("glow_intensity", 0.6) or 0.6),
+            "ssao": wants("ssao", "ambient occlusion"),
+            "ssr": wants("ssr", "screen space reflection", "screen-space reflection"),
+            "fog": wants("fog", "haze", "atmospheric"),
+            "fog_density": float(self.lighting.get("fog_density", 0.02) or 0.02),
+            "sky": True,
+            "grade": wants("grade", "grading", "lut", "tonemap", "contrast"),
+            "contrast": float(self.lighting.get("contrast", 1.05) or 1.05),
+            "saturation": float(self.lighting.get("saturation", 1.08) or 1.08),
+            "ambient": str(self.lighting.get("ambient_source", "Color") or "Color"),
+            "ambient_color": ambient_color,
+            "ambient_energy": float(self.lighting.get("ambient_energy", 0.35) or 0.35),
+            "key_energy": float(self.lighting.get("key_energy", 1.4) or 1.4),
+            "key_to_fill": float(self.lighting.get("key_to_fill", 4.0) or 4.0),
+            "rim": bool(self.lighting.get("rim", True)),
+            "shadows": bool(self.lighting.get("shadows")),
+        }
+
     def critique_brief(self) -> str:
         """The art lead's checklist. Concrete, countable, and phrased so "no" is actionable."""
         lines = [f"LOOK TARGET — judge this frame against these, not your taste."]

@@ -42,6 +42,9 @@ CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_p
                        "referenced_by", "actions",
                        # the AAA lane (core/assets.py + core/art_direction.py): measured art facts,
                        # so a chip can say "tris 41,200" only when something actually counted them
+                       # the lighting read-back: what the engine says the scene holds, not what
+                       # someone asked it to hold
+                       "lights", "mismatches", "environment", "counts",
                        "asset_audit", "tris_total", "tris_max", "texture_mp_total",
                        "texture_max_side", "materials", "pbr_materials", "meshes", "images",
                        "unreadable", "art_bible", "fingerprint", "fps_target", "polish",

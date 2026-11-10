@@ -23,6 +23,7 @@ server's 4 sequence slots, and every session is disposed of the moment its role 
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -87,7 +88,7 @@ ROLES: dict[str, Role] = {
         OBSERVE + ("fs_write", "fs_edit", "fs_mkdir",
                    "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
                    "godot_cli_audit", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
-                   "godot_cli_project_setting",
+                   "godot_cli_project_setting", "godot_cli_environment",
                    "godot_cli_validate", "godot_cli_import", "godot_cli_smoke", "godot_cli_status",
                    "unity_cli_compile", "unity_cli_status",
                    "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
@@ -95,7 +96,11 @@ ROLES: dict[str, Role] = {
         "files you are about to change with `godot_cli_inspect` first, then batch all your edits "
         "(`fs_write`/`fs_edit`) and run ONE `godot_cli_validate` (plus `godot_cli_import` first if "
         "you added assets or a `class_name`). Use `godot_cli_eval` instead of guessing what a "
-        "function returns at runtime, and `godot_cli_scene` instead of writing `.tscn` text. Fix "
+        "function returns at runtime, and `godot_cli_scene` instead of writing `.tscn` text. After "
+        "you author or change a scene the player sees, run `godot_cli_environment(apply=true)` once: "
+        "it writes the bible's tonemapper, glow/SSAO/sky and a key/fill/rim rig, then re-reads the "
+        "saved file and names any property the engine would not hold — believe that report over your "
+        "own intent, and do not call a scene lit because you meant to light it. Fix "
         "the first reported error at the reported line. Do NOT commit — QA and the reviewer go "
         "next, and the loop commits. If the design is not implementable as written, `roadmap_skip` "
         "with the reason instead of improvising scope.",
@@ -120,7 +125,8 @@ ROLES: dict[str, Role] = {
         tuple(t for t in OBSERVE if t != "fs_write") + (
             "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_inspect",
             "godot_cli_eval", "godot_cli_test", "godot_cli_smoke",
-            "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status", "vision_inspect",
+            "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
+            "godot_cli_environment", "vision_inspect",
             "assets_audit", "art_status",
             "unity_cli_test", "blender_cli_status", "roadmap_skip"),
         "You are **QA**. Decide whether {title!r} works: `godot_cli_audit` (free), then "
@@ -133,7 +139,10 @@ ROLES: dict[str, Role] = {
         "say. `assets_audit` is part of the verdict too: triangles, texture megapixels and whether "
         "materials are textured-PBR are measured from the files, and a breach there is a FAIL even "
         "with every test green — as is a feel contract nobody implemented (no hit-stop, no SFX on a "
-        "player action, input that drops mid-jump). "
+        "player action, input that drops mid-jump). `godot_cli_environment` (apply=false) is the "
+        "lighting check: a scene with no WorldEnvironment, no glow/SSAO where the target asks for "
+        "them, or one flat light with no fill, is a FAIL at the AAA bar even when the frame looks "
+        "tolerable — that is exactly what an unlit generated game looks like. "
         "Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
@@ -900,8 +909,62 @@ class GameFactory:
                         assets_with_provenance=(min(len(assets), prov) if prov is not None else 0),
                         **self._frame_review_state(frame),
                         **self._art_state(frame),
+                        **self._lighting_state(t_start),
                         **self._asset_state(),
                         **self._acceptance_state(feature))
+
+    def _lighting_state(self, t_start: float) -> dict[str, Any]:
+        """The engine's own answer about the scene's lighting, if one was captured this feature.
+
+        Same rule as the frame review: a report is only evidence if it is about the thing we are
+        shipping now, so a read-back from an earlier feature is reported as *not run* rather than
+        quietly reused. The scene may have been relit, reverted or renamed since.
+        """
+        roots = [Path(self.workspace)]
+        proj = getattr(getattr(self.cfg, "godot", None), "project_path", "") or ""
+        if proj:
+            pp = Path(proj).expanduser()
+            roots.append(pp if pp.is_absolute() else Path(self.workspace) / pp)
+        best: tuple[float, Path] | None = None
+        for root in roots:
+            for f in sorted((root / ".gamebuilder" / "env").glob("*.json")):
+                try:
+                    mtime = f.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or mtime > best[0]:
+                    best = (mtime, f)
+        if best is None:
+            return {"env_report_ran": False, "env_ok": False,
+                    "env_mismatches": ["no lighting read-back exists for any scene"]}
+        mtime, path = best
+        if mtime < t_start:
+            return {"env_report_ran": False, "env_ok": False, "env_report_path": str(path),
+                    "env_mismatches": [f"the newest read-back ({path.name}) predates this feature"]}
+        try:
+            facts = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:                                # noqa: BLE001 - the gate stays closed
+            return {"env_report_ran": False, "env_ok": False, "env_report_path": str(path),
+                    "env_mismatches": [f"read-back unreadable: {type(exc).__name__}: {exc}"]}
+        env = facts.get("environment") or {}
+        names = env.get("tonemap_mode_names") or []
+        idx = int(env.get("tonemap_mode", -1) or -1)
+        tone = names[idx] if 0 <= idx < len(names) else "none"
+        lights = facts.get("lights") or []
+        ratio = ""
+        key_e = next((float(l.get("energy", 0)) for l in lights
+                      if l.get("name") == "gb_key_light"), 0.0)
+        fill_e = next((float(l.get("energy", 0)) for l in lights
+                       if l.get("name") == "gb_fill_light"), 0.0)
+        if key_e > 0 and fill_e > 0:
+            ratio = f", key:fill {key_e / fill_e:.1f}:1"
+        summary = (f"tonemap={tone}, glow={'on' if env.get('glow_enabled') else 'off'}, "
+                   f"ssao={'on' if env.get('ssao_enabled') else 'off'}, "
+                   f"{len(lights)} light(s){ratio}")
+        return {"env_report_ran": True, "env_ok": bool(facts.get("ok")) and not facts.get("mismatches"),
+                "env_report_path": str(path),
+                "env_mismatches": [str(m) for m in (facts.get("mismatches") or [])][:6],
+                "env_summary": summary}
 
     def _acceptance_state(self, feature: Feature | None) -> dict[str, Any]:
         """Read the acceptance verdict back off disk — the gate is answered by artefacts, not memory.

@@ -133,6 +133,11 @@ Craft rules — this project is being held to a shipped-quality bar, not a jam e
   megapixels and whether materials are actually textured-PBR — from the files, for free, no engine.
   A 200k-tri "temporary" prop, an 8K texture, or a material with no texture map is a breach, and a
   file that cannot be parsed is counted as nothing, which is also a breach.
+- **Lighting is written through the engine and then read back**: `godot_cli_environment(apply=true)`
+  puts the bible's tonemapper, glow/SSAO/sky/grade and a key/fill/rim rig into the scene, saves it,
+  and re-reads it in the engine — so the report is what the file holds, not what was asked for. A
+  scene with no `WorldEnvironment` is unlit however tolerable the screenshot looks, and a name→enum
+  the build does not have is a named error rather than a silent no-op.
 - **A feel contract that is not implemented is a FAIL even with green tests.** Input that drops on
   jump-off, an impact with no hit-stop, an action with no sound, and a hit with no screenshake are
   the difference between a prototype and a game; they are the parts no unit test catches.
