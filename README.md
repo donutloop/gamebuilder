@@ -272,6 +272,9 @@ gamebuilder art --set "palette=#0b0f1a,#1b2b4a,#3fd6c9,#ffd166"
 gamebuilder art --set lighting=key_to_fill=4 --set perf=fps=60,frame_ms_p95=16.7
 gamebuilder art --json
 gamebuilder assets --budget max_tris_per_asset=200000        # exits 1 when the budget is breached
+# and the asset lane that satisfies it:
+#   blender_cli_generate(name="hero", preset="crystal", textured=true,
+#                        material_kind="panel", texture_size=512)
 ```
 
 `docs/ART_BIBLE.md` is rendered from `.gamebuilder/art_bible.json`, so the human doc and the machine
@@ -285,7 +288,7 @@ refused: key:fill is 1.0:1 — anything under 2:1 is flat-lit and reads as a gre
 next: name a palette in hex, a key_to_fill of at least 2, and a frame target
 ```
 
-Three honesty rules carry over from the evidence gates:
+Four honesty rules carry over from the evidence gates:
 
 - **A verdict belongs to the target it answered.** Every `vision_inspect` record is stamped with the
   frame's sha256 *and* the look target's fingerprint; change the palette and every previous visual
@@ -298,6 +301,14 @@ Three honesty rules carry over from the evidence gates:
   parsed are all breaches — the last one because an audit that reads a corrupt file as "0 triangles"
   is how a budget passes on a lie. `blender`'s own report agrees with the parser on the same file
   (14 tris either way), which is the oracle these numbers have.
+- **A material without maps is placeholder art, and the loop can now author them.** The audit reads a
+  `.glb`'s own material block, so `metallic`/`roughness` *factors* are not a look — `blender_cli_generate(textured=true,
+  material_kind=metal)` synthesises tileable albedo/normal/ORM maps **from the bible's palette**
+  (`core/textures.py`, stdlib PNG encoder, deterministic per seed) and binds them through the node
+  graph the exporter needs. What makes them real rather than decorative: the maps tile (the noise
+  lattice wraps, verified at the border texels against an independent oracle), they are not constant,
+  the ORM channels follow the glTF packing convention, and the export *reports* which colour space
+  each map landed in — a normal map left in sRGB is a shading bug the material block never mentions.
 - **Lighting is measured in the engine, not in the frame.** A screenshot can look fine on an unlit
   scene and a scene can be fully lit while the frame is mid-transition — so `--bar aaa` asks the
   engine instead: `godot_cli_environment` writes the bible's look and reads the saved file back, and
@@ -305,9 +316,11 @@ Three honesty rules carry over from the evidence gates:
   `WorldEnvironment`, no fill light, or a key:fill that drifted from the bible is a breach — which is
   the honest description of what most generated games ship with.
 
-What one GB10 will not pretend to do: no mocap, no scanned assets, no 4K PBR library, no baked GI
-farm. The target is a coherent, well-lit, well-optimised style executed consistently — an
-artist-direction the machine can hold every feature to — not a texture-pack arms race.
+What one GB10 will not pretend to do: no mocap, no photogrammetry, no scanned 4K asset library, no
+baked-GI farm. The textures here are procedural, tileable and palette-driven — which is what a
+coherent style is actually made of — not a photograph of a rock. The target is a well-lit,
+well-optimised look held to on every feature, not a texture-pack arms race; `TODO.md` keeps that
+distinction on the record rather than letting "AAA" mean whatever shipped last.
 
 ### Looking at the game (`gamebuilder vision`)
 
@@ -443,7 +456,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 770 tests, no endpoint needed
+make test                                              # 796 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

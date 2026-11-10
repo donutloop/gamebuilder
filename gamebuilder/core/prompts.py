@@ -138,6 +138,10 @@ Craft rules — this project is being held to a shipped-quality bar, not a jam e
   and re-reads it in the engine — so the report is what the file holds, not what was asked for. A
   scene with no `WorldEnvironment` is unlit however tolerable the screenshot looks, and a name→enum
   the build does not have is a named error rather than a silent no-op.
+- **A material with no texture maps is placeholder art, not a look.** `assets_audit` reads the
+  `.glb`'s own material block: `baseColorTexture`/`metallicRoughnessTexture`/`normalTexture` or it is
+  not PBR. Generate with `textured=true` + a `material_kind` so the maps come out of the bible's
+  palette — `metallic`/`roughness` *factors* alone are a greybox with a file size attached.
 - **A feel contract that is not implemented is a FAIL even with green tests.** Input that drops on
   jump-off, an impact with no hit-stop, an action with no sound, and a hit with no screenshake are
   the difference between a prototype and a game; they are the parts no unit test catches.

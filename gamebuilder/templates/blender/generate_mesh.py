@@ -61,6 +61,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--color", default="0.8,0.8,0.8")
     ap.add_argument("--metallic", type=float, default=0.1)
     ap.add_argument("--roughness", type=float, default=0.6)
+    # Map files written by gamebuilder.core.textures. A material with only factors is what the
+    # asset audit calls placeholder art, so the AAA bar needs these to be real files.
+    ap.add_argument("--texture-basecolor", default="")
+    ap.add_argument("--texture-normal", default="")
+    ap.add_argument("--texture-orm", default="")
+    ap.add_argument("--texture-kind", default="")
     ap.add_argument("--format", default="")            # glb|gltf|fbx|obj (else from --out)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--tris-budget", dest="tris_budget", type=int, default=0)
@@ -223,6 +229,15 @@ def build(a: argparse.Namespace) -> "tuple[object, int, int]":
                         pass
     except Exception as exc:
         log(f"material wiring skipped: {exc}")
+    wired = _wire_maps(mat, a)
+    if wired:
+        if not obj.data.uv_layers:
+            # A texture on a mesh with no UVs is not a textured mesh; it is a broken one that will
+            # sample one texel and look like flat colour with a file size attached.
+            fail("texture maps were requested but the mesh has no UV layer: pass --uv 1")
+        tris_pre = sum(len(p.vertices) - 2 for p in obj.data.polygons)
+        log(f"GB_MAPS_OK {','.join(wired)} on {obj.name} ({tris_pre} tris, "
+            f"{len(obj.data.uv_layers)} uv layer(s))")
     if obj.data.materials:
         obj.data.materials[0] = mat
     else:
@@ -243,6 +258,86 @@ def build(a: argparse.Namespace) -> "tuple[object, int, int]":
 
     obj.name = os.path.splitext(os.path.basename(a.out))[0] or f"gb_{preset}"
     return obj, len(obj.data.vertices), tris
+
+
+MAP_COLORSPACE: "dict[str, str]" = {}
+
+
+def _wire_maps(mat, a: argparse.Namespace) -> "list[str]":
+    """Wire the lane's albedo/normal/ORM PNGs into the Principled BSDF; returns what landed.
+
+    Two Blender behaviours make this worth its own function, both measured rather than assumed:
+    the data maps must be tagged **Non-Color** or colour management rewrites the numbers (a normal
+    map gets a gamma applied and the surface lights as if it were warped), and the glTF exporter
+    only emits a packed `metallicRoughnessTexture` when the ORM image reaches the BSDF through a
+    Separate Color node — G is roughness, B is metallic, by the glTF convention.
+    """
+    wanted = [("basecolor", getattr(a, "texture_basecolor", "")),
+              ("normal", getattr(a, "texture_normal", "")),
+              ("orm", getattr(a, "texture_orm", ""))]
+    wanted = [(k, v) for k, v in wanted if v and os.path.isfile(str(v))]
+    if not wanted:
+        return []
+    import bpy                                  # the template imports it lazily; so must this helper
+    global MAP_COLORSPACE
+    MAP_COLORSPACE = {}
+    def kind_of(path):
+        for k, v in wanted:
+            if str(v) == str(path):
+                return k
+        return "?"
+    # Reported, not assumed: a normal map that silently kept sRGB gets a gamma applied and the
+    # surface lights as if it were warped, so the export has to say which space each map landed in.
+    MAP_COLORSPACE.update({k: "?" for k, _v in wanted})
+    tree = mat.node_tree
+    bsdf = tree.nodes.get("Principled BSDF") if tree else None
+    if not bsdf:
+        log("no Principled BSDF to wire maps into")
+        return []
+    wired: "list[str]" = []
+
+    def tex(path: str, noncolor: bool):
+        img = bpy.data.images.load(path, check_existing=True)
+        if noncolor:
+            try:
+                img.colorspace_settings.name = "Non-Color"
+            except Exception as exc:
+                log(f"could not tag {os.path.basename(path)} Non-Color: {exc}")
+        node = tree.nodes.new("ShaderNodeTexImage")
+        node.image = img
+        try:
+            node.extension = "REPEAT"        # tileable maps should actually tile
+        except Exception:
+            pass
+        try:
+            MAP_COLORSPACE[kind_of(path)] = str(img.colorspace_settings.name)
+        except Exception:
+            pass
+        return node
+
+    for kind, path in wanted:
+        try:
+            if kind == "basecolor":
+                node = tex(path, False)
+                tree.links.new(node.outputs["Color"], bsdf.inputs["Base Color"])
+            elif kind == "orm":
+                node = tex(path, True)
+                sep = tree.nodes.new("ShaderNodeSeparateColor")
+                tree.links.new(node.outputs["Color"], sep.inputs["Color"])
+                if "Roughness" in bsdf.inputs:
+                    tree.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
+                if "Metallic" in bsdf.inputs:
+                    tree.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
+            else:
+                node = tex(path, True)
+                nm = tree.nodes.new("ShaderNodeNormalMap")
+                tree.links.new(node.outputs["Color"], nm.inputs["Color"])
+                if "Normal" in bsdf.inputs:
+                    tree.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+            wired.append(kind)
+        except Exception as exc:
+            log(f"map {kind} not wired: {exc}")
+    return wired
 
 
 def export(a: argparse.Namespace, obj) -> str:
@@ -308,6 +403,9 @@ def main() -> int:
         "params": {"segments": a.segments, "scale": a.scale, "size": a.size,
                    "height": a.height, "bevel": a.bevel, "subsurf": a.subsurf,
                    "uv": a.uv, "tris_budget": a.tris_budget},
+        # which colour space each map actually landed in — the exporter's behaviour differs between
+        # sRGB and Non-Color, and a normal map run through gamma is a lighting bug you can only see
+        "maps": dict(MAP_COLORSPACE),
     }
     print("GB_RESULT " + json.dumps(result, separators=(",", ":")))
     return 0

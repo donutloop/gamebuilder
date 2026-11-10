@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (770 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (796 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -204,6 +204,19 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     Enum properties are resolved by name against the build's own `hint_string`, so `ACES` is index 3
     *because 4.7 says so* — a hardcoded 3 and a silent `set()` no-op are both ways a scene ships unlit
     while every call reported success (`tests/test_lighting_lane.py` pins both).
+12. **A material is PBR when the file says so, and the loop can author that file**
+    (`core/textures.py`, `blender_cli_generate(textured=true, material_kind=…)`,
+    `tests/test_texture_lane.py`). `core/assets.py` counts a material as textured-PBR only if the
+    `.glb`'s own material block carries `baseColorTexture`/`metallicRoughnessTexture` (or occlusion)
+    plus a normal map — factors are a greybox with a file size attached, and the bar was asking for
+    more than the asset lane could produce until this existed. The maps are stdlib PNGs: **tileable**
+    (the value-noise lattice wraps at its period, and the normal map is checked at the *border*
+    texels — clamping is invisible in the interior), never constant, ORM packed as glTF's
+    occlusion/roughness/metallic, albedo sRGB with the data maps **Non-Color** — and the template
+    *reports* the colour space it applied, because a normal map left in sRGB is a lighting bug the
+    material block never mentions. Two rules this lane keeps honest: colours come from the art bible
+    (a tool with its own taste makes every generated game the same slate grey), and generation is
+    deterministic per seed so a re-run is reviewable rather than a roulette spin.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

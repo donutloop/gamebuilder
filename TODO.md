@@ -281,11 +281,22 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       registry, jail refusals, chip honesty, factory evidence wiring, stale-target refusal, CLI exit
       codes) — each with a mutation check behind it.
       *Still open (and what one GB10 will not pretend to)*:
-      * **Textures the agent can author.** `assets_audit` calls an untextured material placeholder art,
-        and the Blender lane cannot yet dispute that: `generate_mesh.py` sets metallic/roughness
-        *factors* but bakes no maps. Next: procedural albedo/roughness/normal bakes into
-        `res/textures/` with the bible's palette as input, plus `--uv` actually unwrapping rather than
-        defaulting.
+      * **[done] Textures the agent can author.** The AAA bar was demanding textured PBR while the
+        asset lane could only set Principled *factors* — a gate nobody could pass is a bug wearing a
+        standard's clothes. `core/textures.py` now synthesises **tileable albedo / normal / ORM** maps
+        from the art bible's palette (pure stdlib: a hand-rolled PNG encoder, deterministic per seed),
+        and `blender_cli_generate(textured=true, material_kind=metal|panel|rust|stone|rock|circuit|
+        energy|cloth)` binds them through the graph the exporter needs — ORM via Separate Color
+        (G=roughness, B=metallic), data maps tagged Non-Color, albedo sRGB — so the exported `.glb`
+        carries `baseColorTexture` + `metallicRoughnessTexture` + `normalTexture` and the audit stops
+        calling it placeholder art. The claims that make them assets rather than decoration, each with
+        a test and a mutation behind it: the noise lattice wraps at its period (`_hash2` boundary
+        equality), the field is continuous across the seam (limit at 1⁻ equals the value at 0), the
+        normal map is the *wrapped* derivative checked at border texels against an oracle written
+        independently in the test (clamping survives interior checks), no map is constant, ORM keeps
+        the glTF channel convention, and the export **reports** the colour space each map landed in.
+        Verified against the real 4.0.2 arm64 binary, with an untextured control case that must still
+        breach — otherwise "the audit passed" only proves the audit is asleep.
       * **[done] The post stack used to be prose.** `godot_cli_environment`
         (`templates/godot/gb_env.gd`, `gamebuilder godot light [--apply]`) now writes the bible's
         tonemapper/glow/SSAO/SSR/sky/ambient/grade and a key/fill/rim rig into the scene through the

@@ -277,7 +277,8 @@ class QualityBar:
         check("asset-hygiene",
               ev.pbr_materials >= ev.materials or not ev.materials,
               (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "
-                       "untextured — flat colour is placeholder art, not a look"),
+                       "untextured — flat colour is placeholder art, not a look (regenerate with "
+                       "blender_cli_generate(textured=true, material_kind=…))"),
               aaa=aaa_only, applies=bool(ev.asset_audit_ran and ev.materials))
         if ev.target_expected:
             check("look-target-reviewed", ev.target_stamp == ev.target_expected,
