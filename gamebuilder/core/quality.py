@@ -66,6 +66,15 @@ class Evidence:
     # `godot_cli_environment` read-back happened for this feature, `env_ok` that the saved scene
     # holds what the target asked for. A frame can look lit and the scene still have no
     # WorldEnvironment — and vice versa — so this is checked beside the visual verdict, not inside it.
+    # The instrumented playtest (`godot_cli_playtest`): the feel contract, judged from sampled
+    # frames. `playtest_unevidenced` is a breach at the AAA bar even though nothing measured said
+    # "no" — a claim nobody checked is not a claim that held.
+    playtest_ran: bool = False
+    playtest_path: str = ""
+    playtest_ok: bool = False
+    playtest_failed: list[str] = field(default_factory=list)
+    playtest_unevidenced: list[str] = field(default_factory=list)
+    playtest_summary: str = ""
     env_report_ran: bool = False
     env_report_path: str = ""
     env_ok: bool = False
@@ -170,7 +179,7 @@ class QualityBar:
                  max_draw_calls: float = 400_000.0, require_frame_for_visual: bool = True,
                  min_frame_bytes: int = 4096, blocking: str = "slice",
                  min_polish: int = 3, require_asset_budget: bool = True,
-                 require_lighting: bool = True):
+                 require_lighting: bool = True, require_playtest: bool = True):
         self.bar = (bar or "slice").lower()
         self.min_fps = min_fps
         self.max_frame_ms = max_frame_ms
@@ -181,6 +190,7 @@ class QualityBar:
         self.min_polish = int(min_polish)
         self.require_asset_budget = require_asset_budget
         self.require_lighting = require_lighting
+        self.require_playtest = require_playtest
 
     # ---------------------------------------------------------------- assess
     def assess(self, ev: Evidence, feature_visual: bool = False) -> Scorecard:
@@ -274,6 +284,24 @@ class QualityBar:
               # not appear in `passed`, or disabling it would *add* a green claim nobody earned
               aaa=aaa_only,
               applies=bool(feature_visual or self.bar == "aaa") and self.require_lighting)
+        applies_play = bool(feature_visual or self.bar == "aaa") and self.require_playtest
+        check("playtest-ran",
+              (not self.require_playtest) or ev.playtest_ran,
+              lambda: ("the feel contract was never playtested — run godot_cli_playtest; hit-stop, "
+                       "screenshake and sound-per-action are the parts no unit test and no frame "
+                       "review can see"),
+              aaa=aaa_only, applies=applies_play)
+        check("feel-contract", (not self.require_playtest) or ev.playtest_ok,
+              lambda: ("the playtest measured a feel the contract does not allow: "
+                       + ", ".join(ev.playtest_failed[:4]) + f"  ({ev.playtest_summary})"),
+              aaa=aaa_only, applies=applies_play and ev.playtest_ran)
+        check("feel-no-unevidenced",
+              (not self.require_playtest) or not ev.playtest_unevidenced,
+              lambda: ("feel promises nobody could evidence: "
+                       + ", ".join(ev.playtest_unevidenced[:4])
+                       + "  — a headless engine cannot hear, so wire GBFeel.sfx() at the action site "
+                         "rather than hoping the bar looks the other way"),
+              aaa=aaa_only, applies=applies_play and ev.playtest_ran)
         check("asset-hygiene",
               ev.pbr_materials >= ev.materials or not ev.materials,
               (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "

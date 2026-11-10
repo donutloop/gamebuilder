@@ -309,12 +309,26 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         `tests/test_lighting_lane.py` (28) asserts the saved `.tscn` re-reads with the bible's numbers,
         that an unlit scene is *reported* unlit, that a bad enum name is a named refusal, and that a
         read-only scene cannot report a green lighting pass.
-      * **Lighting is verified, feel is not.** The feel contract (`hit_stop_ms`, screenshake budget,
-        coyote time, one SFX per action) is specified and QA is told to fail on it, but the check is
-        still a human-shaped judgement: no measurement yet proves "the jump did not eat input".
-        `gb_harness.gd` already pumps frames and reads monitors — an input-driven playtest that asserts
-        impact produced hit-stop/shake/SFX events is the missing half, and it is the last AAA claim in
-        this file that still rests on the model's word.
+      * **[done] Feel is verified.** `godot_cli_playtest` (`templates/godot/gb_playtest.gd` +
+        `gb_feel.gd`, judged by `core/feel.py`, `gamebuilder godot playtest`) presses the project's own
+        mapped actions through `Input`, pumps real process frames, and samples the tree —
+        `Engine.get_process_frames()/get_physics_frames()`, `Engine.time_scale`, `SceneTree.is_paused()`
+        and the camera's per-frame delta — so the bible's `feel` numbers are measured: a 60 ms hit-stop
+        promise that never freezes time is a **fail** naming the promise, a camera that kicks 3.1 units
+        in one frame breaches the shake budget, and a freeze longer than `hit_stop_ms_max` is called
+        what it is — a hang, not a beat. Verified on real 4.7.2 with two fixtures (one that implements
+        the contract, one that implements none) so the lane cannot go soft, and mutation-checked nine
+        ways: making a silent sound claim "pass", hardcoding the hit-stop verdict, or un-sampling the
+        camera/time_scale each turned the owning test red.
+        *What it deliberately cannot do, said out loud:* headless Godot has **no audio driver**
+        (`AudioStreamPlayer.playing` never turns true — measured, not assumed), so sound is counted from
+        the game's own `GBFeel.sfx("jump")` call. Where a project never wired the recorder, the verdict
+        is `unevidenced` and the `aaa` bar refuses on it; a gate that rewarded silence would ship a
+        silent game. Coyote time and input buffering are the same story — measurable only if the game
+        reports the forgiveness window (`GBFeel.event("coyote_granted")`), otherwise unevidenced.
+      * **Audio is still the open half (M-AUDIO).** No SFX generation, no mix bus, no loudness target.
+        The playtest can now *count* sounds and refuse a silent action; it cannot yet tell a good one
+        from a beep. The cheapest AAA tell left in this file.
       * **Feel is specified, not verified.** The contract exists (`feel`), QA is told to fail on it, and
         no measurement backs that yet — a headless input-driven playtest (`gb_harness.gd` already pumps
         frames and reads monitors) that asserts "the jump did not eat input" and "impact produced

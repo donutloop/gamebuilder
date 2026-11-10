@@ -170,6 +170,9 @@ class GodotVerdict:
     #: the lighting/post lane's read-back (`templates/godot/gb_env.gd`): what the scene's
     #: Environment and lights actually hold, not what someone asked for
     env: dict[str, Any] = field(default_factory=dict)
+    #: the instrumented playtest lane's payload (`templates/godot/gb_playtest.gd`): injected input,
+    #: per-frame samples, and the GBFeel events the game reported about itself
+    playtest: dict[str, Any] = field(default_factory=dict)
     crashes: list[str] = field(default_factory=list)
     #: the harness's own words (GB_* lines and the engine's ERROR/SCRIPT ERROR lines), kept so a
     #: failed lane can show *why* — an exit code alone is not a diagnosis the model can act on
@@ -207,6 +210,15 @@ class GodotVerdict:
             lines.append("frame ms: " + " ".join(f"{k}={val:.2f}" for k, val in self.frame_ms.items()))
         if self.eval_value:
             lines.append(f"eval: {self.eval_value}" + (f"   ({self.eval_type})" if self.eval_type else ""))
+        if self.playtest:
+            m = self.playtest.get("measured") or {}
+            lines.append(
+                f"playtest: {self.playtest.get('frames', 0)} frames pumped, "
+                f"{len(self.playtest.get('actions_injected') or [])} action(s) injected, "
+                f"hit-stop {float(m.get('max_stall_ms', 0) or 0):.0f}ms, "
+                f"camera peak {float(m.get('shake_peak', 0) or 0):.2f}, "
+                f"{len(self.playtest.get('sfx') or [])} sfx event(s), "
+                f"{'instrumented' if self.playtest.get('instrumented') else 'no recorder'}")
         if self.env:
             env = self.env.get("environment") or {}
             lights = self.env.get("lights") or []
@@ -313,6 +325,16 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
         try:
             raw = json.loads(m.group(1))
         except Exception:
+            continue
+        if raw.get("kind") == "playtest":
+            v.playtest = raw
+            v.ok = v.ok and bool(raw.get("ok"))
+            for e in raw.get("events") or []:
+                if str(e.get("name") or "") == "missing_action":
+                    v.errors.append(GodotError(
+                        file=raw.get("scene", "scene"),
+                        message=f"playtest: steps pressed action '{e.get('action')}', which the "
+                                "InputMap does not have"))
             continue
         if "has_world_environment" in raw:
             v.env = raw

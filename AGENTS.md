@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (796 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (827 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -217,11 +217,31 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     material block never mentions. Two rules this lane keeps honest: colours come from the art bible
     (a tool with its own taste makes every generated game the same slate grey), and generation is
     deterministic per seed so a re-run is reviewable rather than a roulette spin.
+13. **Game feel is measured by an instrumented playtest, and `unevidenced` is never `pass`**
+    (`templates/godot/gb_playtest.gd`, `templates/godot/gb_feel.gd`, `core/feel.py`,
+    `godot_cli_playtest`, `gamebuilder godot playtest`). The lane presses the project's own mapped
+    actions through `Input`, pumps frames, and samples `Engine.get_process_frames()/get_physics_frames()`,
+    `Engine.time_scale`, `SceneTree.is_paused()` and the camera's per-frame delta — so the art bible's
+    `feel` numbers (hit_stop_ms, sfx_per_player_action, shake_amplitude_max) are checked instead of
+    admired. Three invariants: (a) **headless Godot has no audio driver** — `AudioStreamPlayer.playing`
+    never turns true (measured on 4.7.2 arm64), so a sound claim is only evidence when the game calls
+    `GBFeel.sfx(...)`, and its absence must be reported `unevidenced`, never passed; (b) artefacts
+    (`.gamebuilder/playtest/<scene>.json`) carry the same currency rule as frame reviews and lighting
+    read-backs — a playtest from an earlier feature is *not* evidence about this one; (c) a check that
+    passes on a game that implements nothing is not a check: `tests/test_playtest_lane.py` keeps a
+    feel-less fixture alongside the feel-full one precisely so the lane cannot go soft.
 
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
   harness force-loads every script (`templates/godot/gb_lint.gd`).
+- A **headless run cannot hear**: `AudioStreamPlayer.playing` stays false without an audio driver, so
+  anything about sound has to be counted from the game's own `GBFeel.sfx()` call — and reported as
+  `unevidenced` when that call is missing. Do not let a future "audio check" read `playing` and call it green.
+- A hit-stop that freezes `Engine.time_scale = 0` must restore on an **unscaled** timer
+  (`create_timer(sec, true, false, true)`); a normal timer is frozen too, and the freeze never ends.
+- A `SceneTree` script (`extends SceneTree`) has **no `get_tree()`** — it *is* the tree: call
+  `is_paused()` / `get_nodes_in_group()` on self.
 - GDScript's `%` has **no `%r`** — a template that uses it dies with "unsupported format character"
   *at the moment it is trying to name the failure*, so the operator gets a crash instead of a
   diagnosis. `%s` and explicit quotes only.

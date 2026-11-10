@@ -58,6 +58,25 @@ def _mesh(ws: Path, name: str, tris: int, *, mat: dict | None = PBR_MAT) -> Path
     return p
 
 
+def _playtest_report(root: Path, scene: str = "main", **over) -> Path:
+    """Drop a `godot_cli_playtest` artefact where the bar looks for it — the gate reads files, so the
+    tests have to produce files."""
+    import json as _json
+    doc = {"contract_source": "art bible (Neon)",
+           "facts": {"frames": 60, "instrumented": True,
+                     "actions_injected": [{"action": "jump", "frame": 6}],
+                     "sfx": [{"name": "sfx", "kind": "jump"}]},
+           "verdict": {"ok": True, "failed": [], "unevidenced": [],
+                       "measured": {"frames_pumped": 60, "process_frames": 60,
+                                    "max_stall_ms": 66.0, "shake_peak": 0.32}}}
+    doc.update(over)
+    d = root / ".gamebuilder" / "playtest"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{scene}.json"
+    f.write_text(_json.dumps(doc), encoding="utf-8")
+    return f
+
+
 def _env_report(root: Path, scene: str = "arena", **over) -> Path:
     """Drop a `godot_cli_environment` read-back where the bar looks for it."""
     import json as _json
@@ -232,6 +251,7 @@ class FactoryEvidenceTests(unittest.TestCase):
         # has to be the artefact `godot_cli_environment` leaves behind, or the test would prove the
         # gate can be satisfied by anything that merely looks like a measurement.
         _env_report(self.tmp)
+        _playtest_report(self.tmp)
         ev = gf._evidence(F.RoleRun(role="qa", verdict="godot_cli_test: 12 passed, 0 failed",
                                     verify_tool="godot_cli_test", ok=True), "", 0.0,
                          ledger.features[0])
@@ -240,7 +260,8 @@ class FactoryEvidenceTests(unittest.TestCase):
         sc = gf._quality_bar().assess(ev, feature_visual=True)
         self.assertTrue(sc.ok, sc.breaches)
         for gate in ("asset-budget", "asset-hygiene", "look-target-palette",
-                     "look-target-lighting", "look-target-polish", "lighting-in-scene"):
+                     "look-target-lighting", "look-target-polish", "lighting-in-scene",
+                     "playtest-ran", "feel-contract", "feel-no-unevidenced"):
             self.assertIn(gate, sc.passed)
         self.assertIn("tonemap=ACES", ev.env_summary)
 

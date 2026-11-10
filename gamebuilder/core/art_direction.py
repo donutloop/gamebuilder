@@ -89,7 +89,13 @@ class ArtBible:
         "input_buffer_s": 0.12,
         "anim_events": "footsteps/impacts are animation events, not timers",
         "sfx_per_player_action": 1,                           # an action with no sound is unfinished
-        "vfx_per_feedback_event": 1})
+        "vfx_per_feedback_event": 1,
+        # numeric halves of the same promises — `godot_cli_playtest` can only gate on a number, and a
+        # budget written as "≤0.6° roll, ≤120 ms" is a sentence, not a limit
+        "shake_amplitude_max": 0.6,                           # world units or degrees of camera roll
+        "shake_ms_max": 160.0,
+        "hit_stop_ms_max": 180.0                             # a freeze that never ends is a hang
+    })
     readability: list[str] = field(default_factory=lambda: [
         "HUD contrast ≥ 4.5:1 against its backdrop",
         "the player object is distinguishable from enemies by silhouette alone",

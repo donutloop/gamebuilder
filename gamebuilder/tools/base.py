@@ -44,6 +44,8 @@ CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_p
                        # so a chip can say "tris 41,200" only when something actually counted them
                        # the lighting read-back: what the engine says the scene holds, not what
                        # someone asked it to hold
+                       # the playtest's measured feel: freeze length, shake peak, what stayed unseen
+                       "measured", "failed", "unevidenced", "instrumented", "checks",
                        "lights", "mismatches", "environment", "counts",
                        "asset_audit", "tris_total", "tris_max", "texture_mp_total",
                        "texture_max_side", "materials", "pbr_materials", "meshes", "images",

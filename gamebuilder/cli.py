@@ -954,7 +954,8 @@ def cmd_vision(args: argparse.Namespace) -> int:
 
 GODOT_VIEWS = {"project": "project", "scenes": "scenes", "tree": "scene", "scripts": "scripts",
                "settings": "settings", "input": "input", "refs": "refs"}
-GODOT_PASSES = ("audit", "validate", "test", "eval", "scene", "light", "import", "status")
+GODOT_PASSES = ("audit", "validate", "test", "eval", "scene", "light", "playtest", "import",
+                "status")
 GODOT_WORDS = tuple(GODOT_VIEWS) + GODOT_PASSES
 
 
@@ -984,6 +985,10 @@ def cmd_godot(args: argparse.Namespace) -> int:
                                    "path": args.target or ""}
         elif verb == "audit":
             name, call = "godot_cli_audit", {}
+        elif verb == "playtest":
+            name, call = "godot_cli_playtest", {
+                "scene": args.target or args.scene or "", "frames": int(args.frames or 240)
+                if args.frames else 240}
         elif verb == "light":
             name, call = "godot_cli_environment", {
                 "apply": bool(args.apply), "scene": args.target or args.scene or "",
@@ -1198,7 +1203,8 @@ def build_parser() -> argparse.ArgumentParser:
                       "seat for the read views)"))
     sp.add_argument("verb", nargs="?", default="project", choices=list(GODOT_WORDS),
                     help="read: project · scenes · tree · scripts · settings · input · refs · audit "
-                         "(all offline); run: validate · test · eval · scene · light · import · status")
+                         "(all offline); run: validate · test · eval · scene · light · playtest · "
+                         "import · status")
     sp.add_argument("target", nargs="?", default="",
                     help="the scene/script/res-path the verb is about, or the GDScript for `eval`")
     sp.add_argument("--only", default="", help="with `test`: one test name (a narrowed run is "

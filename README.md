@@ -64,7 +64,7 @@ gamebuilder steer "<note>"       talk to a run that is already going, from anoth
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
 gamebuilder godot [verb]         read or check the Godot project: audit · tree · refs · input ·
-                                 validate · test · eval · scene · light (read needs no GPU seat)
+                                 validate · test · eval · scene · light · playtest (reads are free)
 gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
 gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
@@ -244,7 +244,29 @@ gamebuilder godot eval 'return InputMap.has_action("jump")'   ask the running pr
 gamebuilder godot scene res://scenes/hud.tscn --op add --parent . --name Score --type Label
 gamebuilder godot light                     what the scene's lighting/post actually measures
 gamebuilder godot light --apply             write the art bible's look into it, then read it back
+gamebuilder godot playtest                  press the mapped actions, pump frames, measure the feel
 ```
+
+`playtest` is the one that stopped "it feels good" being a matter of opinion. It injects the project's
+own input actions through `Input`, pumps real process frames, and samples the running tree — so the
+art bible's **feel contract** becomes numbers: how long the impact froze time, how far the camera
+kicked, how many sounds the actions produced:
+
+```
+GODOT PLAYTEST: FAIL  res://scenes/main.tscn  (from art bible (Neon Arcade))
+  contract: hit-stop 60ms · ≤180ms, 1 sfx/action, shake ≤0.60
+  verdicts: frames-pumped=pass, actions-exist=pass, hit-stop=fail, shake-budget=unevidenced, sfx-per-action=unevidenced
+    hit-stop [fail] measured=0.0 asked=60
+      why: no time-freeze was observed after the impact action — the contract promises a 60 ms hit-stop,
+           and an impact without one is the classic tell of a prototype rather than a game
+```
+
+A headless engine has no audio driver — `AudioStreamPlayer.playing` never turns true (measured, not
+assumed) — so sound cannot be *heard*, only counted where the game reports it through `GBFeel.sfx()`.
+That is why the verdict vocabulary has three members and not two: **`unevidenced` is not `pass`**. A
+project gets no green tick for a claim nobody was able to check, and the `aaa` bar refuses on it.
+Instruments to wire: `GBFeel.sfx("jump")` beside the sound call, `hit_stop(ms)` where the freeze is
+applied, `shake(amplitude, ms)` where it is requested.
 
 `light --apply` is the one write verb here worth knowing about: it puts a `WorldEnvironment` (the
 bible's tonemapper, glow, SSAO, sky, ambient tint, colour grade) and a key/fill/rim directional rig
@@ -288,7 +310,7 @@ refused: key:fill is 1.0:1 — anything under 2:1 is flat-lit and reads as a gre
 next: name a palette in hex, a key_to_fill of at least 2, and a frame target
 ```
 
-Four honesty rules carry over from the evidence gates:
+Five honesty rules carry over from the evidence gates:
 
 - **A verdict belongs to the target it answered.** Every `vision_inspect` record is stamped with the
   frame's sha256 *and* the look target's fingerprint; change the palette and every previous visual
@@ -309,6 +331,11 @@ Four honesty rules carry over from the evidence gates:
   lattice wraps, verified at the border texels against an independent oracle), they are not constant,
   the ORM channels follow the glTF packing convention, and the export *reports* which colour space
   each map landed in — a normal map left in sRGB is a shading bug the material block never mentions.
+- **Feel is measured, and what cannot be measured is named, never passed.** Hit-stop, camera shake and
+  sound-per-action come out of an instrumented playtest (`godot_cli_playtest`, `core/feel.py`) that
+  presses the mapped actions and samples the tree. Anything the harness cannot observe headless is
+  reported `unevidenced` — and `unevidenced` breaches the `aaa` bar, because a gate that rewards
+  silence is the gate that ships a silent game.
 - **Lighting is measured in the engine, not in the frame.** A screenshot can look fine on an unlit
   scene and a scene can be fully lit while the frame is mid-transition — so `--bar aaa` asks the
   engine instead: `godot_cli_environment` writes the bible's look and reads the saved file back, and
@@ -456,7 +483,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 796 tests, no endpoint needed
+make test                                              # 827 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

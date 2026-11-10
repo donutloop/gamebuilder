@@ -403,6 +403,10 @@ class QualityGateWiringTests(unittest.TestCase):
                 frame_reviewed=True, frame_severity="ok", fps=60.0, frame_ms=16.0,
                 draw_calls=1200.0, asset_audit_ran=True, asset_audit_ok=True,
                 materials=2, pbr_materials=2,
+                # the other AAA gates are satisfied here so this class measures exactly one thing:
+                # the lighting read-back gate. An unrelated breach would make every assertion a coin flip.
+                playtest_ran=True, playtest_ok=True,
+                playtest_summary="60 frames, hit-stop 66ms, shake peak 0.32, 1 sfx",
                 diff_text="+++ b/scenes/arena.tscn\n+[node name=\"Arena\" type=\"Node3D\"]")
 
     def _ev(self, **kw):

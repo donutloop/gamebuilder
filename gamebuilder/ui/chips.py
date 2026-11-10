@@ -175,6 +175,23 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             return f"scene {op} ✗"
         return f"scene {op} ✓" + (f" {n} nodes" if isinstance(n, int) else "")
 
+    if name == "godot_cli_playtest":
+        m = d.get("measured") if isinstance(d.get("measured"), dict) else {}
+        failed = d.get("failed") or []
+        unev = d.get("unevidenced") or []
+        if not ok:
+            tag = ", ".join([str(x) for x in (failed or unev)[:3]])
+            tail = f" (+{len(unev)} unevidenced)" if failed and unev else ""
+            return f"feel ✗ {tag}{tail}" if tag else f"feel ✗{tail}"
+        bits = []
+        if m.get("max_stall_ms") is not None:
+            bits.append(f"{float(m['max_stall_ms']):.0f}ms freeze")
+        if m.get("shake_peak") is not None:
+            bits.append(f"shake {float(m['shake_peak']):.2f}")
+        if d.get("unevidenced"):
+            bits.append(f"{len(d['unevidenced'])} unevidenced")
+        return "feel ✓ " + ", ".join(bits) if bits else "feel ✓"
+
     if name == "godot_cli_environment":
         lights = d.get("lights")
         n = len(lights) if isinstance(lights, list) else None

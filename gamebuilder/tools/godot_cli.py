@@ -39,6 +39,8 @@ HARNESS_NAME = "gb_harness.gd"
 LINT_NAME = "gb_lint.gd"
 SCENE_NAME = "gb_scene.gd"
 ENV_NAME = "gb_env.gd"
+PLAYTEST_NAME = "gb_playtest.gd"
+FEEL_NAME = "gb_feel.gd"
 EVAL_TEMPLATE = "gb_eval.gd"
 EVAL_GEN = "gb_eval_gen.gd"
 SHOT_NAME = "gb_screenshot.gd"
@@ -1040,6 +1042,146 @@ class GodotCLI:
                               "the engine could not load the scene — run godot_cli_validate first"),
                           meta={"verdict": v, "env": facts})
 
+    # ------------------------------------------------------ instrumented playtest
+    def playtest(self, scene: str = "", steps: str = "", frames: int = 240,
+                 contract: Any = None, from_bible: bool = True) -> ToolResult:
+        """Play the scene headlessly with real input and judge the **feel contract**.
+
+        The bible promises hit-stop, a shake budget and a sound per player action. Until now the only
+        evidence for those was a model's description of a screenshot. This injects the project's own
+        input actions through `Input`, pumps frames, and samples the tree — a time-freeze, a camera
+        kick and the game's own `GBFeel.sfx(...)` calls are numbers by the end of it.
+
+        The rule that makes it worth running: a claim the harness cannot observe headless (sound: no
+        audio driver, `playing` never turns true — measured, not assumed) comes back **unevidenced**,
+        never passed. Silence is not a green tick.
+        """
+        from ..core.feel import FeelContract, evaluate as judge_feel
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error="no project.godot", kind="no-project",
+                              hint="godot_cli_new_project first")
+        if not scene:
+            import re
+            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
+            scene = f"res://{m.group(1)}" if m else ""
+        if not scene:
+            return ToolResult(False, error="no scene to play", kind="no-project",
+                              hint="pass scene='res://main.tscn'")
+        if not scene.startswith("res://"):
+            scene = "res://" + scene.lstrip("/")
+        scene_abs = gp.res_to_path(proj, scene)
+        if not self.jail.contains(scene_abs):
+            return ToolResult(False, error=f"{scene} resolves outside the workspace", kind="sandbox")
+        if not scene_abs.is_file():
+            return ToolResult(False, error=f"scene {scene} does not exist", kind="not-found",
+                              hint="godot_cli_scene can create it")
+
+        # The contract: from the look target unless the caller hands one over (numbers, not prose).
+        ws = Path(getattr(self.cfg.paths, "workspace", ".")).expanduser()
+        source = "given contract"
+        raw_contract: dict[str, Any] = {}
+        if contract:
+            raw_contract = dict(contract if isinstance(contract, dict) else {})
+        elif from_bible:
+            from ..core.art_direction import BibleStore
+            bible = BibleStore(ws).load()
+            if bible is not None:
+                raw_contract = dict(bible.feel or {})
+                source = f"art bible ({bible.title or 'untitled'})"
+        fc = FeelContract.from_dict(raw_contract)
+
+        # Optional step list: inline JSON, or a file inside the project.
+        steps_arg = ""
+        if steps:
+            inline = steps.strip()[:1] in ("[", "{")
+            if inline:
+                try:
+                    parsed = json.loads(steps)
+                    if not isinstance(parsed, list):
+                        raise ValueError("steps must be a JSON **array** of steps, not one object")
+                except Exception as exc:
+                    return ToolResult(False, error=f"steps is not usable: {exc}",
+                                      kind="bad-arguments",
+                                      hint='[{"action":"jump","frame":6,"press":true}, '
+                                           '{"action":"jump","frame":12,"press":false}] — one object '
+                                           'per injected press')
+                out = proj / ".gamebuilder" / "playtest"
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "steps.json").write_text(json.dumps(parsed), encoding="utf-8")
+                steps_arg = ".gamebuilder/playtest/steps.json"
+            else:
+                f = gp.res_to_path(proj, steps) if steps.startswith("res://") else (proj / steps)
+                if not self.jail.contains(f):
+                    return ToolResult(False, error="steps file resolves outside the workspace",
+                                      kind="sandbox")
+                if not f.is_file():
+                    return ToolResult(False, error=f"steps file {steps} does not exist",
+                                      kind="not-found")
+                steps_arg = steps
+
+        rel = self._ensure_script(PLAYTEST_NAME)
+        self._ensure_script(FEEL_NAME)          # the recorder the harness instantiates
+        self._ensure_imported()
+        argv = [self.binary(), "--headless", "--path", str(proj), "--script", rel, "--",
+                f"--scene={scene}", f"--frames={max(8, int(frames))}"]
+        if steps_arg:
+            argv.append(f"--steps={steps_arg}")
+        v = self._run(argv, self.cfg.godot.validate_timeout_s * 2, "playtest", "playtest")
+        facts = dict(v.playtest or {})
+        if not facts:
+            return ToolResult(False,
+                              content=v.brief(),
+                              error="the playtest harness reported nothing",
+                              kind="playtest-silent",
+                              hint="run godot_cli_validate first; a scene that cannot boot produces "
+                                   "no samples",
+                              meta={"verdict": v})
+        verdict = judge_feel(facts, fc)
+        ok = v.ok and bool(verdict["ok"])
+
+        # The artefact the quality bar reads — same currency discipline as the lighting read-back and
+        # the frame review: a playtest from an earlier feature is not evidence about this one.
+        ev = proj / ".gamebuilder" / "playtest"
+        ev.mkdir(parents=True, exist_ok=True)
+        slug = scene.split("/")[-1].replace(".tscn", "")
+        art = ev / f"{slug}.json"
+        art.write_text(json.dumps({"facts": facts, "verdict": verdict, "contract_source": source},
+                                  indent=2, sort_keys=True), encoding="utf-8")
+
+        lines = [f"GODOT PLAYTEST: {'PASS' if ok else 'FAIL'}  {scene}  (from {source})"]
+        lines.append(v.brief(max_errors=6))
+        lines.append(f"  contract: hit-stop {fc.hit_stop_ms:.0f}ms · ≤{fc.hit_stop_ms_max:.0f}ms, "
+                     f"{fc.sfx_per_player_action} sfx/action, shake ≤{fc.shake_amplitude_max:.2f}")
+        lines.append("  verdicts: " + ", ".join(f"{c['name']}={c['verdict']}"
+                                                for c in verdict["checks"]))
+        for c in verdict["checks"]:
+            if c["verdict"] in ("fail", "unevidenced"):
+                lines.append(f"    {c['name']} [{c['verdict']}] measured={c['measured']} "
+                             f"asked={c['asked']}")
+                if c["why"]:
+                    lines.append(f"      why: {c['why']}")
+        if verdict["unevidenced"]:
+            lines.append("  unevidenced (not passed): " + ", ".join(verdict["unevidenced"])
+                         + " — a headless engine cannot hear; wire GBFeel.sfx() at the action site")
+        return ToolResult(ok, content="\n".join(lines),
+                          data={"scene": scene, "frames": facts.get("frames", 0),
+                                "measured": verdict.get("measured", {}),
+                                "checks": verdict["checks"],
+                                "failed": verdict["failed"],
+                                "unevidenced": verdict["unevidenced"],
+                                "instrumented": bool(facts.get("instrumented")),
+                                "contract": verdict.get("contract", {}),
+                                "artefact": str(art)},
+                          kind="playtest" if not ok else "ok",
+                          hint="" if ok else (
+                              "the feel contract is not implemented, or cannot be evidenced: press "
+                              "the actions in a real run and wire GBFeel where the sound/shake happens"
+                              if verdict["failed"] or verdict["unevidenced"] else
+                              "the engine could not boot the scene — run godot_cli_validate"),
+                          meta={"verdict": v, "playtest": facts, "feel": verdict})
+
     # ------------------------------------------------------- project settings
     def project_setting(self, op: str = "get", key: str = "", value: str = "",
                         action: str = "", key_name: str = "", ctrl: bool = False,
@@ -1287,6 +1429,29 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                  when_to_use="apply=true once per scene after authoring it, then check the report. A "
                              "frame with no WorldEnvironment is unlit no matter how good the assets "
                              "are, and the AAA quality bar fails on it."),
+        ToolSpec("godot_cli_playtest",
+                 "Play the scene headlessly with injected input and judge the art bible's feel "
+                 "contract from measured frames: hit-stop freeze length, camera-shake amplitude and "
+                 "sound-per-action. Samples the engine's own counters, so 'the loop ran' is a number; "
+                 "claims that cannot be evidenced headless come back `unevidenced`, never passed.",
+                 {"type": "object", "properties": {
+                     "scene": {"type": "string", "default": "",
+                               "description": "res://main.tscn (defaults to the project main scene)"},
+                     "steps": {"type": "string", "default": "",
+                               "description": 'JSON array or in-project file: '
+                                              '[{"action":"jump","frame":6,"press":true}]'},
+                     "frames": {"type": "integer", "default": 240,
+                                "description": "process frames to pump"},
+                     "contract": {"type": "object",
+                                  "description": "override the bible's feel numbers "
+                                                 "(hit_stop_ms, sfx_per_player_action, "
+                                                 "shake_amplitude_max, hit_stop_ms_max)"},
+                     "from_bible": {"type": "boolean", "default": True}},
+                  "additionalProperties": False},
+                 cli.playtest, tier=Tier.HEAVY, category="godot", requires=req,
+                 when_to_use="Before claiming a feature 'feels good': it is the only check that can "
+                             "see a missing hit-stop or an over-shaking camera, and QA's AAA verdict "
+                             "reads its artefact."),
         ToolSpec("godot_cli_eval",
                  "Run a GDScript snippet inside the running project and get the value back — the "
                  "fast way to answer 'what does this function actually return', 'is the input action "

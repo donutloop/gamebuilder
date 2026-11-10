@@ -88,7 +88,7 @@ ROLES: dict[str, Role] = {
         OBSERVE + ("fs_write", "fs_edit", "fs_mkdir",
                    "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
                    "godot_cli_audit", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
-                   "godot_cli_project_setting", "godot_cli_environment",
+                   "godot_cli_project_setting", "godot_cli_environment", "godot_cli_playtest",
                    "godot_cli_validate", "godot_cli_import", "godot_cli_smoke", "godot_cli_status",
                    "unity_cli_compile", "unity_cli_status",
                    "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
@@ -130,7 +130,7 @@ ROLES: dict[str, Role] = {
             "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_inspect",
             "godot_cli_eval", "godot_cli_test", "godot_cli_smoke",
             "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
-            "godot_cli_environment", "vision_inspect",
+            "godot_cli_environment", "godot_cli_playtest", "vision_inspect",
             "assets_audit", "art_status",
             "unity_cli_test", "blender_cli_status", "roadmap_skip"),
         "You are **QA**. Decide whether {title!r} works: `godot_cli_audit` (free), then "
@@ -146,7 +146,11 @@ ROLES: dict[str, Role] = {
         "player action, input that drops mid-jump). `godot_cli_environment` (apply=false) is the "
         "lighting check: a scene with no WorldEnvironment, no glow/SSAO where the target asks for "
         "them, or one flat light with no fill, is a FAIL at the AAA bar even when the frame looks "
-        "tolerable — that is exactly what an unlit generated game looks like. "
+        "tolerable — that is exactly what an unlit generated game looks like. Run "
+        "`godot_cli_playtest` for anything with a control scheme: it presses the mapped actions, "
+        "pumps frames and measures hit-stop, camera shake and sound-per-action, so the feel contract "
+        "is checked rather than admired. `unevidenced` is not a pass — a game that never called "
+        "GBFeel.sfx() is a defect you should name, not a gap you round up. "
         "Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
@@ -914,8 +918,57 @@ class GameFactory:
                         **self._frame_review_state(frame),
                         **self._art_state(frame),
                         **self._lighting_state(t_start),
+                        **self._playtest_state(t_start),
                         **self._asset_state(),
                         **self._acceptance_state(feature))
+
+    def _playtest_state(self, t_start: float) -> dict[str, Any]:
+        """The instrumented playtest's verdict, if one was captured for *this* feature.
+
+        Currency matters exactly as it does for frames and lighting: a playtest of last week's build
+        cannot say whether this feature has hit-stop. The numbers come from the artefact the lane
+        wrote, not from what the model remembered of the run.
+        """
+        roots = [Path(self.workspace)]
+        proj = getattr(getattr(self.cfg, "godot", None), "project_path", "") or ""
+        if proj:
+            pp = Path(proj).expanduser()
+            roots.append(pp if pp.is_absolute() else Path(self.workspace) / pp)
+        best = None
+        for root in roots:
+            for f in sorted((root / ".gamebuilder" / "playtest").glob("*.json")):
+                if f.name == "steps.json":
+                    continue
+                try:
+                    m = f.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or m > best[0]:
+                    best = (m, f)
+        if best is None:
+            return {"playtest_ran": False, "playtest_ok": False,
+                    "playtest_failed": ["no instrumented playtest exists for any scene"]}
+        mtime, path = best
+        if mtime < t_start:
+            return {"playtest_ran": False, "playtest_ok": False, "playtest_path": str(path),
+                    "playtest_failed": [f"the newest playtest ({path.name}) predates this feature"]}
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:                                # noqa: BLE001 - the gate stays closed
+            return {"playtest_ran": False, "playtest_ok": False, "playtest_path": str(path),
+                    "playtest_failed": [f"playtest artefact unreadable: {type(exc).__name__}: {exc}"]}
+        verdict = doc.get("verdict") or {}
+        measured = verdict.get("measured") or {}
+        facts = doc.get("facts") or {}
+        summary = (f"{facts.get('frames', 0)} frames, hit-stop "
+                   f"{float(measured.get('max_stall_ms', 0) or 0):.0f}ms, shake peak "
+                   f"{float(measured.get('shake_peak', 0) or 0):.2f}, "
+                   f"{len(facts.get('sfx') or [])} sfx")
+        return {"playtest_ran": True, "playtest_ok": bool(verdict.get("ok")),
+                "playtest_path": str(path),
+                "playtest_failed": list(verdict.get("failed") or []),
+                "playtest_unevidenced": list(verdict.get("unevidenced") or []),
+                "playtest_summary": summary}
 
     def _lighting_state(self, t_start: float) -> dict[str, Any]:
         """The engine's own answer about the scene's lighting, if one was captured this feature.

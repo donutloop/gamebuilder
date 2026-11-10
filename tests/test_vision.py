@@ -479,6 +479,10 @@ class QualityGateTests(unittest.TestCase):
     #: claim an AAA pass have to say they measured it.
     LIT = dict(env_report_ran=True, env_ok=True, env_report_path=".gamebuilder/env/main.json",
                env_summary="tonemap=ACES, glow=on, ssao=on, 3 light(s), key:fill 4.0:1")
+    # the feel half of an AAA feature: `godot_cli_playtest` measured the contract for this build
+    PLAY = dict(playtest_ran=True, playtest_ok=True,
+                playtest_path=".gamebuilder/playtest/main.json",
+                playtest_summary="60 frames, hit-stop 66ms, shake peak 0.32, 1 sfx")
 
     def test_an_unreviewed_frame_blocks_the_aaa_bar_and_is_a_note_at_slice(self):
         sc = QualityBar("aaa").assess(self.GREEN)
@@ -502,7 +506,7 @@ class QualityGateTests(unittest.TestCase):
         ev = replace_ev(self.GREEN, frame_reviewed=True, frame_severity="ok", fps=60.0,
                         frame_ms=16.0, draw_calls=1200.0,
                         asset_audit_ran=True, asset_audit_ok=True, materials=3, pbr_materials=3,
-                        tris_total=48_000, tris_max=12_000, texture_mp_total=4.0, **QualityGateTests.LIT)
+                        tris_total=48_000, tris_max=12_000, texture_mp_total=4.0, **QualityGateTests.LIT, **QualityGateTests.PLAY)
         sc = QualityBar("aaa").assess(ev)
         self.assertTrue(sc.ok, sc.breaches)
         self.assertIn("frame-reviewed", sc.passed)
@@ -532,7 +536,7 @@ class QualityGateTests(unittest.TestCase):
                     draw_calls=1200.0, asset_audit_ran=True, asset_audit_ok=True,
                     materials=2, pbr_materials=2, target_expected="abc123abc123",
                     palette_ok=True, lighting_ok=True, readability_ok=True, polish=4,
-                    **QualityGateTests.LIT)
+                    **QualityGateTests.LIT, **QualityGateTests.PLAY)
         stale = QualityBar("aaa").assess(replace_ev(self.GREEN, target_stamp="zzz000zzz000", **base))
         self.assertTrue(any("different look target" in b for b in stale.breaches), stale.breaches)
         current = QualityBar("aaa").assess(replace_ev(self.GREEN, target_stamp="abc123abc123", **base))
@@ -543,7 +547,7 @@ class QualityGateTests(unittest.TestCase):
                     draw_calls=1200.0, asset_audit_ran=True, asset_audit_ok=True, materials=2,
                     pbr_materials=2, target_expected="abc123abc123", target_stamp="abc123abc123",
                     palette_ok=True, lighting_ok=True, readability_ok=True, polish=4,
-                    **QualityGateTests.LIT)
+                    **QualityGateTests.LIT, **QualityGateTests.PLAY)
         flat = QualityBar("aaa").assess(replace_ev(self.GREEN, **dict(base, lighting_ok=False)))
         self.assertTrue(any("flat-lit" in b for b in flat.breaches), flat.breaches)
         rough = QualityBar("aaa").assess(replace_ev(self.GREEN, **dict(base, polish=1)))
