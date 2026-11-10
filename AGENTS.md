@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (681 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (740 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -177,6 +177,21 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    summary row come from one renderer (`outcome_row`), and the costs they print are the **team's**,
    billed in `_feature_pipeline`/`_run_role` rather than on the success path — a feature that burned
    four role sessions and then failed must not report `0t 0c 0s`.
+10. **AAA is two measured things, never a mood** (`core/art_direction.py`, `core/assets.py`,
+    `tools/art.py`, `gamebuilder art` / `gamebuilder assets`). A look target that cannot be enforced is
+    *refused* — a 1:1 key-to-fill ratio, a palette of words, or a missing frame target come back as
+    `[bible-invalid]` naming the field, because an unmeasurable target launders a subjective verdict
+    into a gate. `docs/ART_BIBLE.md` is generated from `.gamebuilder/art_bible.json` (never hand
+    -written) so the human doc cannot drift from the machine truth. A visual verdict is stamped with
+    the frame's sha256 **and** the target's fingerprint (`vision.target_stamp`); changing the palette
+    invalidates every prior review, exactly as re-capturing a frame does. The art budget is read out of
+    the files — GLB accessor tables, PNG/JPEG/WebP/BMP/TGA headers, OBJ face lists — and an asset that
+    cannot be parsed is a breach, never a zero (`tests/test_assets.py` pins the byte order and the
+    `BIN\0` chunk tag, both of which were wrong the first time). At the `aaa` bar, `asset-budget`,
+    `asset-hygiene` and the four `look-target-*` gates are breaches on absence; the frame numbers come
+    from the bible's `perf` when it has them, so nobody ships to a budget nobody chose. What remains
+    out of reach on one GB10 (mocap, scanned/4K PBR assets, baked GI farms) stays in `TODO.md` as
+    unreachable, not as pending.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

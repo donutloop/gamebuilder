@@ -39,7 +39,13 @@ CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_p
                        # the godot lane's measured facts (validate cache state, audit, scene authoring)
                        "cached", "lint", "problems", "nodes", "value", "type", "errors",
                        "warnings", "narrowed", "frame_ms", "gl", "op", "target", "bound",
-                       "referenced_by", "actions"})
+                       "referenced_by", "actions",
+                       # the AAA lane (core/assets.py + core/art_direction.py): measured art facts,
+                       # so a chip can say "tris 41,200" only when something actually counted them
+                       "asset_audit", "tris_total", "tris_max", "texture_mp_total",
+                       "texture_max_side", "materials", "pbr_materials", "meshes", "images",
+                       "unreadable", "art_bible", "fingerprint", "fps_target", "polish",
+                       "palette_ok", "lighting_ok", "readability_ok"})
 
 
 class ToolError(Exception):

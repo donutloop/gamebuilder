@@ -941,11 +941,16 @@ class QualityBarTests(unittest.TestCase):
     # "Green" here means *measured*, and at the aaa bar that includes someone having looked at the
     # frame: `frame_reviewed` is the vision lane's claim (see tests/test_vision.py for the gate
     # itself), so this fixture carries it the way a real QA pass would after `vision_inspect`.
+    # The AAA baseline. `asset_audit_*` is part of it because the bar stopped being satisfiable by
+    # prose: since `core/assets.py` the budget has to have been *read off the files*, and a feature
+    # whose art budget was never measured is refused at the aaa bar whatever the tests say.
     GREEN = Evidence(verify_tool="godot_cli_test",
                      verdict="godot_cli_test: 12 passed, 0 failed", tests_passed=12,
                      tests_failed=0, changed_code=2,
                      frame_path=".gamebuilder/frames/last.png", frame_bytes=118_000,
                      frame_reviewed=True, frame_severity="ok",
+                     asset_audit_ran=True, asset_audit_ok=True, materials=3, pbr_materials=3,
+                     tris_total=42_000, tris_max=9_000, texture_mp_total=3.0,
                      diff_text="+++ b/scripts/player.gd\n+var score := 0")
 
     def test_zero_tests_passing_is_not_green_at_any_bar(self):

@@ -184,6 +184,33 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
     if name == "godot_cli_project_setting":
         return "setting ✓" if ok else f"setting ✗ {kind or 'refused'}"
 
+    if name == "assets_audit":
+        if not d:
+            return "assets ?  (nothing was measured — that is not a pass)"
+        tris, mats, pbr = d.get("tris_total"), d.get("materials", 0), d.get("pbr_materials", 0)
+        mp = d.get("texture_mp_total")
+        if tris is None:
+            return "assets ?  (no tally — that is not green)"
+        out = f"assets {tris:,} tris · {mp} MP"
+        out += f" · {pbr}/{mats} PBR" if mats else " · no materials"
+        bad = d.get("breaches") or []
+        return ("✓ " + out) if ok else (f"✗ {out} · {len(bad)} budget breach(es)")
+
+    if name in ("art_bible", "art_status"):
+        if not ok and kind in ("no-bible", "no-target"):
+            return "look target ✗ none (visual gates closed)"
+        if not ok:
+            return f"look target ✗ {kind or 'unenforceable'}"
+        fp = str(d.get("fingerprint") or d.get("fps_target") or "")
+        return f"look target ✓ {fp[:12]}" if fp else "look target ✓"
+
+    if name == "vision_inspect" and (d.get("polish") is not None or d.get("palette_ok") is not None):
+        # the AAA dimensions ride on the same artefact as the blank/readable check
+        bits = [("pal", d.get("palette_ok")), ("lit", d.get("lighting_ok")),
+                ("read", d.get("readability_ok"))]
+        flags = " ".join(f"{k}{'' if v else '✗'}" for k, v in bits if v is not None)
+        return f"vision {d.get('polish')}/5 {flags}".strip()
+
     if name == "shell_run":
         code = _first([_EXIT], text)
         return f"exit={code if code is not None else '?'}"

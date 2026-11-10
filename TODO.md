@@ -254,6 +254,50 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       on real ledger + credit state, brief delivery per role, the turn seam's cap, the cap-extension
       path and its bounds, the permission-by-prose attack, plus the feed line and the CLI exit codes;
       `tests/test_ui_lane.py` for the shell's half.
+- [~] **M-AAA** **Ship at quality: a look target that can fail you, and an art budget that is measured (P1).**
+      "Make it AAA" is a mood; the technique AAA is built from is a set of numbers somebody has to
+      refuse on. Two artefacts now exist for that, both offline — no engine, no GPU seat, no tokens:
+      * **The look target** (`core/art_direction.py`, `.gamebuilder/art_bible.json` →
+        `docs/ART_BIBLE.md`, `gamebuilder art`, `art_bible`/`art_status` tools): palette in hex, a
+        key-to-fill ratio, a post stack, camera FOV, readability rules, a **feel contract**
+        (`hit_stop_ms`, screenshake budget, coyote time, one SFX per player action) and a frame
+        contract (`fps`, `frame_ms_p95`, `draw_calls`). The tool *refuses* a target it cannot enforce
+        — a 1:1 key:fill, a palette of words, a missing fps target — because an unmeasurable target
+        launders a taste verdict into a gate. The designer role authors it; every role's brief carries
+        the part it can act on; the doc is generated from the data so the two cannot drift.
+      * **The art budget** (`core/assets.py`, `assets_audit`, `gamebuilder assets`): triangles from a
+        `.glb`'s accessor table, megapixels from PNG/JPEG/WebP/BMP/TGA headers, materials counted as
+        textured-PBR or not, LOD coverage as advice. Breaches name the file and the number; an asset
+        that cannot be parsed is a breach, never a zero. Cross-checked against Blender's own report on
+        the same exported file (14 tris either way).
+      * **The gates** (`core/quality.py`, at `--bar aaa`): `asset-budget`, `asset-hygiene`, and four
+        `look-target-*` checks — all breach on *absence*, and the frame numbers come from the bible's
+        `perf` rather than a config default nobody chose. Visual verdicts are stamped with the frame's
+        sha256 **and** the target's fingerprint (`vision.target_stamp`), so editing the palette
+        invalidates every previous review instead of approving the new look on the old review's ticket.
+      *Verified*: `tests/test_assets.py` (17: byte order, the `BIN\0` chunk tag, OBJ fan triangulation,
+      embedded textures, unreadable-is-a-breach), `tests/test_art_direction.py` (14: enforceability,
+      doc/data agreement, per-role briefs), `tests/test_aaa_lane.py` (24: tools through the Harness
+      registry, jail refusals, chip honesty, factory evidence wiring, stale-target refusal, CLI exit
+      codes) — each with a mutation check behind it.
+      *Still open (and what one GB10 will not pretend to)*:
+      * **Textures the agent can author.** `assets_audit` calls an untextured material placeholder art,
+        and the Blender lane cannot yet dispute that: `generate_mesh.py` sets metallic/roughness
+        *factors* but bakes no maps. Next: procedural albedo/roughness/normal bakes into
+        `res/textures/` with the bible's palette as input, plus `--uv` actually unwrapping rather than
+        defaulting.
+      * **Post stack is prose today.** The bible names ACES/glow/SSAO; nothing writes a
+        `WorldEnvironment` into a scene. Needs a `godot_cli_environment` lane (env + tonemap + glow +
+        fog + light nodes) with an engine read-back, the way input bindings already prove themselves.
+      * **Feel is specified, not verified.** The contract exists (`feel`), QA is told to fail on it, and
+        no measurement backs that yet — a headless input-driven playtest (`gb_harness.gd` already pumps
+        frames and reads monitors) that asserts "the jump did not eat input" and "impact produced
+        audible/SFX + shake events" is the missing half.
+      * **Audio lane absent** (M-AUDIO): SFX generation, one mix bus, a loudness target, and a check
+        that every player-visible action has a sound — the cheapest AAA tell there is, and the loop is
+        blind to it.
+      * **No mocap, no scanned or 4K PBR asset libraries, no baked-GI farm.** That is the box, not the
+        code: the target is a coherent, well-lit, well-optimised style held to on every feature.
 - [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
       Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
       (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**

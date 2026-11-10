@@ -52,6 +52,24 @@ class Evidence:
     frame_severity: str = ""          # "" | ok | minor | blocking
     # The planned "done", answered as data (core/acceptance.py). `acceptance_expected == 0` means no
     # criteria were agreed for this feature — which is not the same claim as criteria that passed.
+    # ---- AAA: the look target and the asset budget. Both are measurements; absence is a breach.
+    # `target_stamp` is the look target this frame verdict was given *against*, `target_expected` the
+    # one the project asks for now; a verdict against the old target is as stale as a screenshot of
+    # yesterday's build, and just as easy to mistake for evidence.
+    target_stamp: str = ""
+    target_expected: str = ""
+    palette_ok: bool | None = None
+    lighting_ok: bool | None = None
+    readability_ok: bool | None = None
+    polish: int | None = None
+    asset_audit_ran: bool = False
+    asset_audit_ok: bool = True
+    asset_breaches: list[str] = field(default_factory=list)
+    tris_total: int = 0
+    tris_max: int = 0
+    texture_mp_total: float = 0.0
+    pbr_materials: int = 0
+    materials: int = 0
     acceptance_expected: int = 0
     acceptance_met: int = 0
     acceptance_unmet: int = 0
@@ -141,7 +159,8 @@ class Scorecard:
 class QualityBar:
     def __init__(self, bar: str = "slice", *, min_fps: float = 55.0, max_frame_ms: float = 20.0,
                  max_draw_calls: float = 400_000.0, require_frame_for_visual: bool = True,
-                 min_frame_bytes: int = 4096, blocking: str = "slice"):
+                 min_frame_bytes: int = 4096, blocking: str = "slice",
+                 min_polish: int = 3, require_asset_budget: bool = True):
         self.bar = (bar or "slice").lower()
         self.min_fps = min_fps
         self.max_frame_ms = max_frame_ms
@@ -149,6 +168,8 @@ class QualityBar:
         self.require_frame_for_visual = require_frame_for_visual
         self.min_frame_bytes = min_frame_bytes
         self.blocking = (blocking or "slice").lower()      # which gates can stop a commit
+        self.min_polish = int(min_polish)
+        self.require_asset_budget = require_asset_budget
 
     # ---------------------------------------------------------------- assess
     def assess(self, ev: Evidence, feature_visual: bool = False) -> Scorecard:
@@ -220,6 +241,38 @@ class QualityBar:
               lambda: f"frame time {ev.frame_ms:.1f}ms > {self.max_frame_ms:.0f}ms", aaa=aaa_only)
         check("draw-calls", ev.draw_calls is None or ev.draw_calls <= self.max_draw_calls,
               lambda: f"draw calls {ev.draw_calls:.0f} > {self.max_draw_calls:.0f}", aaa=aaa_only)
+        # ---- AAA: the look target, judged from the frame; the asset budget, read from the bytes.
+        # These are `aaa` gates: scored always, blocking only when the bar is `aaa`. Absence of the
+        # measurement is the breach — a missing critique, a missing audit, an ungraded frame.
+        check("asset-budget",
+              (not self.require_asset_budget) or (ev.asset_audit_ran and ev.asset_audit_ok),
+              (lambda: "the asset budget was never measured (run `assets_audit`)"
+                       if not ev.asset_audit_ran
+                       else "asset budget: " + "; ".join(ev.asset_breaches[:3])),
+              aaa=aaa_only, applies=bool(feature_visual or self.bar == "aaa"))
+        check("asset-hygiene",
+              ev.pbr_materials >= ev.materials or not ev.materials,
+              (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "
+                       "untextured — flat colour is placeholder art, not a look"),
+              aaa=aaa_only, applies=bool(ev.asset_audit_ran and ev.materials))
+        if ev.target_expected:
+            check("look-target-reviewed", ev.target_stamp == ev.target_expected,
+                  "the frame was judged against a different look target — re-run `vision_inspect` "
+                  "after any change to the art bible",
+                  aaa=aaa_only, applies=bool(ev.frame_reviewed))
+            check("look-target-palette", ev.palette_ok is True,
+                  "the frame does not match the agreed palette", aaa=aaa_only)
+            check("look-target-lighting", ev.lighting_ok is True,
+                  (lambda: "the frame is flat-lit against the bible's key:fill requirement"
+                           if ev.lighting_ok is False else
+                           "lighting was never judged against the target"), aaa=aaa_only)
+            check("look-target-readability", ev.readability_ok is True,
+                  "the frame fails the readability rules (silhouette, HUD contrast, text size)",
+                  aaa=aaa_only)
+            check("look-target-polish", ev.polish is not None and ev.polish >= self.min_polish,
+                  (lambda: f"polish {ev.polish}/5 under the bar of {self.min_polish}"
+                           if ev.polish is not None else "polish was never scored"), aaa=aaa_only)
+
         check("provenance", ev.assets_added == ev.assets_with_provenance,
               lambda: f"{ev.assets_added - ev.assets_with_provenance} asset(s) with no provenance",
               applies=ev.assets_added > 0)

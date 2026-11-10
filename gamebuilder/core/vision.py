@@ -62,9 +62,16 @@ CRITIQUE_SCHEMA: dict[str, Any] = {
         "missing": {"type": "array", "items": {"type": "string"}},
         "severity": {"type": "string", "enum": ["ok", "minor", "blocking"]},
         "fix": {"type": "string"},
+        # The AAA dimensions. Separate booleans rather than one score: a frame that nails the
+        # palette and fails the readability rule needs an actionable "no", and a single 0-10
+        # number is where subjective judgement goes to hide behind a plausible digit.
+        "palette_ok": {"type": "boolean"},
+        "lighting_ok": {"type": "boolean"},
+        "readability_ok": {"type": "boolean"},
+        "polish": {"type": "integer", "minimum": 0, "maximum": 5},
     },
     "required": ["blank", "readable", "observed", "matches_brief", "missing",
-                 "severity", "fix"],
+                 "severity", "fix", "palette_ok", "lighting_ok", "readability_ok", "polish"],
     "additionalProperties": False,
 }
 
@@ -78,6 +85,10 @@ SYSTEM = (
     "(3) `matches_brief` is about the stated design, not your taste. "
     "(4) `missing` lists concrete gaps a programmer could act on ('player ship not visible', "
     "'no HUD', 'text unreadable at this size'), and `fix` names the single most important one. "
+    "(5) When a LOOK TARGET is supplied, `palette_ok` / `lighting_ok` / `readability_ok` answer it "
+    "from what is visible in THIS frame — a target you cannot see evidence of is `false`, not "
+    "`true` by charity. `polish` is 0-5: 3 is a competent game frame, 5 is a store screenshot, and "
+    "anything 0-2 must be justified in `missing`. Judge the target, never your taste. "
     "Output ONLY JSON matching the schema."
 )
 
@@ -169,6 +180,19 @@ class VisionResult:
         if c.get("missing"):
             bits.append("missing: " + ", ".join(str(m)[:40] for m in list(c["missing"])[:3]))
         return " · ".join(bits)
+
+
+def target_stamp(art_direction: str | None) -> str:
+    """A stable id for the look target a verdict was given against.
+
+    A frame reviewed against yesterday's palette is as stale as a screenshot of yesterday's build,
+    and just as easy to mistake for evidence — so the review carries the target's stamp and the
+    gates compare it before crediting the verdict.
+    """
+    text = (art_direction or "").strip()
+    if not text:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def review_path(frame_path: Path | str) -> Path:
@@ -366,7 +390,14 @@ class VisionReviewer:
                       "matches_brief": bool(data.get("matches_brief")),
                       "missing": [str(m)[:120] for m in (data.get("missing") or [])][:8],
                       "severity": str(data.get("severity") or "ok").lower(),
-                      "fix": str(data.get("fix") or "")[:400]},
+                      "fix": str(data.get("fix") or "")[:400],
+                      "palette_ok": bool(data.get("palette_ok")),
+                      "lighting_ok": bool(data.get("lighting_ok")),
+                      "readability_ok": bool(data.get("readability_ok")),
+                      "polish": int(data.get("polish") or 0),
+                      # which LOOK TARGET this verdict belongs to: a review of the old target is
+                      # not a review of this one, so `review_is_current` can say so
+                      "target": target_stamp(art_direction)},
             model=str(getattr(res, "model", "") or getattr(self.cfg.llm, "model", "")),
             tokens=int(getattr(usage, "total", 0) or 0), wall_s=time.time() - t0)
         if record:

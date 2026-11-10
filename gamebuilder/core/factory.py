@@ -37,6 +37,9 @@ from .acceptance import (
 from .autopilot import Autopilot, FeatureOutcome, Progress
 from .evidence import Artefact, EvidenceLedger
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
+from .art_direction import ArtBible, BibleStore, BibleError            # noqa: E402
+from .assets import AssetBudget, audit_assets                          # noqa: E402
+from .vision import target_stamp                                        # noqa: E402
 from .roadmap import BLOCKED, Feature, Roadmap
 
 import re
@@ -49,7 +52,10 @@ ASSET_EXTS = (".glb", ".gltf", ".fbx", ".png", ".jpg", ".jpeg", ".tga", ".ktx", 
 log = logging.getLogger("gamebuilder.factory")
 
 OBSERVE = ("fs_ls", "fs_read", "fs_find", "fs_grep", "docs_read", "docs_status",
-           "git_status", "git_diff", "git_log", "memory_status", "roadmap_status")
+           "git_status", "git_diff", "git_log", "memory_status", "roadmap_status",
+           # cheap and offline, so everyone may ask: the art budget is read out of the files, and the
+           # look target is a read of one small JSON. Neither takes the GPU seat nor a completion.
+           "assets_audit", "art_status")
 
 
 @dataclass
@@ -66,11 +72,15 @@ class Role:
 ROLES: dict[str, Role] = {
     "designer": Role(
         "designer", "designs the feature and writes its acceptance criteria",
-        OBSERVE + ("docs_write_gdd", "docs_append", "roadmap_add"),
+        OBSERVE + ("docs_write_gdd", "docs_append", "roadmap_add", "art_bible"),
         "You are the game **designer**. Turn {title!r} into something buildable: state the rule, "
         "the player-visible outcome, the exact scope (counts, not vibes) and the acceptance test in "
         "docs/GDD.md via `docs_write_gdd`/`docs_append`. Do not write code, do not touch scenes — "
-        "an engineer session picks this up next and they cannot see your screen.",
+        "an engineer session picks this up next and they cannot see your screen. If "
+        "`art_status` says there is no look target yet, author one with `art_bible` before "
+        "designing: palette in hex, key-to-fill ratio ≥2, a post stack, camera FOV, and the feel "
+        "contract (hit-stop, screenshake budget, coyote time, one SFX per player action) — the "
+        "visual gates are shut without it, and vague words are refused by the tool itself.",
         ),
     "engineer": Role(
         "engineer", "implements the feature",
@@ -100,7 +110,10 @@ ROLES: dict[str, Role] = {
         "`blender_cli_generate_many` (one Blender process for the whole batch) inside the triangle "
         "budget in the GDD, then `godot_cli_import`. Provenance is recorded for you in docs/ASSETS.md; "
         "never claim an asset you did not generate. You may write asset files; you may NOT edit "
-        "gameplay code — `fs_edit` is deliberately not in your toolkit.",
+        "gameplay code — `fs_edit` is deliberately not in your toolkit. Author the materials the "
+        "art bible names (metallic/roughness are numbers, not adjectives), stay inside the budget "
+        "`assets_audit` reports, and check it again after the batch: an untextured material or a "
+        "200k-tri prop is a breach the bar will refuse, whatever Blender's exit code said.",
         needs=("blender",), optional=True),
     "qa": Role(
         "qa", "runs the engine's own checks and reports the verdict",
@@ -108,6 +121,7 @@ ROLES: dict[str, Role] = {
             "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_inspect",
             "godot_cli_eval", "godot_cli_test", "godot_cli_smoke",
             "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status", "vision_inspect",
+            "assets_audit", "art_status",
             "unity_cli_test", "blender_cli_status", "roadmap_skip"),
         "You are **QA**. Decide whether {title!r} works: `godot_cli_audit` (free), then "
         "`godot_cli_validate`, then the test lane `godot_cli_test` **unfiltered** — a narrowed "
@@ -116,7 +130,11 @@ ROLES: dict[str, Role] = {
         "on that frame. `godot_cli_eval` settles a disputed runtime question in one call instead "
         "of you reasoning about it — a visual claim with no "
         "critique behind it is not a pass, and a blank or black frame is a FAIL whatever the tests "
-        "say. Read the code, do NOT edit it — you have no write tools and faking a "
+        "say. `assets_audit` is part of the verdict too: triangles, texture megapixels and whether "
+        "materials are textured-PBR are measured from the files, and a breach there is a FAIL even "
+        "with every test green — as is a feel contract nobody implemented (no hit-stop, no SFX on a "
+        "player action, input that drops mid-jump). "
+        "Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
         "FAIL and the command that decided it."),
@@ -227,6 +245,9 @@ class GameFactory:
         self.roles = roles or ROLES
         self.review_rounds = max(0, int(review_rounds))
         self.bar = bar                                  # None -> cfg.quality.bar
+        # The look target and the asset budget are the two things an 'AAA' loop can actually
+        # enforce, so they live beside the roadmap rather than inside a prompt.
+        self.bibles = BibleStore(self.workspace)
         # M-SNAPSHOT: revert a feature that provably broke the build. Off by default — a feature that
         # merely *failed to prove itself* keeps its work, because those are different facts.
         self.rollback_on_fail = bool(rollback_on_fail)
@@ -466,7 +487,7 @@ class GameFactory:
                 return out
             diff_text = self._working_diff(git)
             ev = self._evidence(qa, diff_text, t_start, feature)
-            sc = QualityBar.from_cfg(self.cfg, self.bar).assess(ev, feature_visual=self._needs_art(feature))
+            sc = self._quality_bar().assess(ev, feature_visual=self._needs_art(feature))
             out.quality = {"bar": sc.bar, "score": sc.score, "possible": sc.possible,
                            "passed": sc.passed, "breaches": sc.breaches, "notes": sc.notes}
             self.progress.quality(sc)
@@ -543,7 +564,9 @@ class GameFactory:
                     ap._note_heard(n, to=role.name, via=f"brief:{role.name}")
             except Exception as exc:                            # noqa: BLE001 - the lane never stops a role
                 log.debug("role-start steer drain failed: %s", exc)
-            brief = self._role_brief(role, feature, seed) + ap.guidance_block(role.name)
+            brief = (self._role_brief(role, feature, seed)
+                     + (self._bible().brief_block(role.name) if self._bible() else "")
+                     + ap.guidance_block(role.name))
             budget = ap.turn_cap(role.turns)
             limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
             # The operator's only view of a minutes-long role session is this line and the beat that
@@ -790,6 +813,75 @@ class GameFactory:
         except Exception:                                       # noqa: BLE001
             return ""
 
+    def _bible(self) -> ArtBible | None:
+        """The look target, or None. A corrupt one is *reported* as none-of-the-above, never treated
+        as 'no target', because that is how every visual gate quietly reopens."""
+        try:
+            return self.bibles.load()
+        except BibleError as exc:
+            log.warning("art bible unusable (%s): %s — the AAA look gates stay closed until it is "
+                        "re-written", exc.kind, exc)
+            return None
+
+    def _target_text(self) -> str:
+        b = self._bible()
+        return b.critique_brief() if b is not None else ""
+
+    def _quality_bar(self) -> QualityBar:
+        """The bar, with the frame numbers taken from the agreed target where one exists.
+
+        `fps 60` written in the art bible and `fps 55` in config are the same claim twice; the target
+        the team is being judged on wins, otherwise the project ships to a number nobody chose.
+        """
+        bar = QualityBar.from_cfg(self.cfg, self.bar)
+        b = self._bible()
+        if b is not None:
+            perf = b.perf or {}
+            if perf.get("fps"):
+                bar.min_fps = float(perf["fps"])
+            if perf.get("frame_ms_p95"):
+                bar.max_frame_ms = float(perf["frame_ms_p95"])
+            if perf.get("draw_calls"):
+                bar.max_draw_calls = float(perf["draw_calls"])
+        return bar
+
+    def _art_state(self, frame: str) -> dict[str, Any]:
+        """What the art lead actually said about *this* frame, and which target it answered."""
+        if not frame:
+            return {}
+        try:
+            from .vision import load_review, review_is_current
+            if not review_is_current(frame):
+                return {}
+            rv = load_review(frame) or {}
+        except Exception:                                       # noqa: BLE001 - evidence gathering
+            return {}
+        expected = target_stamp(self._target_text())
+        if not expected:
+            return {}
+        return {"target_expected": expected,
+                "target_stamp": str(rv.get("target") or ""),
+                "palette_ok": rv.get("palette_ok"),
+                "lighting_ok": rv.get("lighting_ok"),
+                "readability_ok": rv.get("readability_ok"),
+                "polish": rv.get("polish")}
+
+    def _asset_state(self) -> dict[str, Any]:
+        """The asset budget, read out of the bytes. Cheap, offline, and now part of the verdict."""
+        b = self._bible()
+        budget = AssetBudget.from_dict(dict(b.assets or {})) if b is not None else AssetBudget()
+        try:
+            audit = audit_assets(self.workspace, budget=budget)
+        except Exception as exc:                                # noqa: BLE001 - the gate stays closed
+            log.debug("asset audit failed", exc_info=True)
+            return {"asset_audit_ran": False, "asset_audit_ok": False,
+                    "asset_breaches": [f"audit could not run: {type(exc).__name__}: {exc}"]}
+        return {"asset_audit_ran": True, "asset_audit_ok": audit.ok,
+                "asset_breaches": list(audit.breaches)[:6],
+                "tris_total": audit.tris_total, "tris_max": audit.tris_max,
+                "texture_mp_total": audit.texture_mp_total,
+                "materials": audit.materials, "pbr_materials": audit.pbr_materials}
+
     def _evidence(self, qa: RoleRun, diff_text: str, t_start: float,
                   feature: Feature | None = None) -> Evidence:
         passed, failed = parse_verdict(qa.verdict)
@@ -807,6 +899,8 @@ class GameFactory:
                         changed_code=len(code), assets_added=len(assets),
                         assets_with_provenance=(min(len(assets), prov) if prov is not None else 0),
                         **self._frame_review_state(frame),
+                        **self._art_state(frame),
+                        **self._asset_state(),
                         **self._acceptance_state(feature))
 
     def _acceptance_state(self, feature: Feature | None) -> dict[str, Any]:

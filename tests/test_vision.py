@@ -492,11 +492,57 @@ class QualityGateTests(unittest.TestCase):
             self.assertTrue(any("blank/black" in b for b in sc.breaches), sc.breaches)
 
     def test_a_reviewed_clean_frame_clears_the_visual_gates_at_aaa(self):
+        # The AAA facts a real feature carries: an audit that ran, and materials that are authored
+        # rather than flat-coloured. Before `core/assets.py` existed this bar passed without either.
         ev = replace_ev(self.GREEN, frame_reviewed=True, frame_severity="ok", fps=60.0,
-                        frame_ms=16.0, draw_calls=1200.0)
+                        frame_ms=16.0, draw_calls=1200.0,
+                        asset_audit_ran=True, asset_audit_ok=True, materials=3, pbr_materials=3,
+                        tris_total=48_000, tris_max=12_000, texture_mp_total=4.0)
         sc = QualityBar("aaa").assess(ev)
         self.assertTrue(sc.ok, sc.breaches)
         self.assertIn("frame-reviewed", sc.passed)
+        self.assertIn("asset-budget", sc.passed)
+        self.assertIn("asset-hygiene", sc.passed)
+
+    def test_the_aaa_bar_no_longer_passes_a_feature_nobody_measured_the_art_budget_of(self):
+        """The vacuous pass this gate exists to close: fps/frame/draw-calls were all satisfied while
+        nothing had ever counted a triangle or a texture, so a 2M-tri prop shipped green."""
+        ev = replace_ev(self.GREEN, frame_reviewed=True, frame_severity="ok", fps=60.0,
+                        frame_ms=16.0, draw_calls=1200.0)
+        sc = QualityBar("aaa").assess(ev)
+        self.assertFalse(sc.ok)
+        self.assertTrue(any("asset budget was never measured" in b for b in sc.breaches), sc.breaches)
+
+    def test_untextured_materials_are_placeholder_art_not_a_look(self):
+        ev = replace_ev(self.GREEN, frame_reviewed=True, frame_severity="ok", fps=60.0,
+                        frame_ms=16.0, draw_calls=1200.0, asset_audit_ran=True,
+                        asset_audit_ok=False, asset_breaches=["res/models/hero.glb: no textured PBR"],
+                        materials=4, pbr_materials=1)
+        sc = QualityBar("aaa").assess(ev)
+        self.assertTrue(any("ship untextured" in b for b in sc.breaches), sc.breaches)
+
+    def test_a_verdict_against_the_old_look_target_is_not_a_verdict_about_this_one(self):
+        """Same discipline as the frame's sha256: the review must belong to the thing it gates."""
+        base = dict(frame_reviewed=True, frame_severity="ok", fps=60.0, frame_ms=16.0,
+                    draw_calls=1200.0, asset_audit_ran=True, asset_audit_ok=True,
+                    materials=2, pbr_materials=2, target_expected="abc123abc123",
+                    palette_ok=True, lighting_ok=True, readability_ok=True, polish=4)
+        stale = QualityBar("aaa").assess(replace_ev(self.GREEN, target_stamp="zzz000zzz000", **base))
+        self.assertTrue(any("different look target" in b for b in stale.breaches), stale.breaches)
+        current = QualityBar("aaa").assess(replace_ev(self.GREEN, target_stamp="abc123abc123", **base))
+        self.assertTrue(current.ok, current.breaches)
+
+    def test_a_frame_that_misses_the_target_fails_even_with_every_test_green(self):
+        base = dict(frame_reviewed=True, frame_severity="ok", fps=60.0, frame_ms=16.0,
+                    draw_calls=1200.0, asset_audit_ran=True, asset_audit_ok=True, materials=2,
+                    pbr_materials=2, target_expected="abc123abc123", target_stamp="abc123abc123",
+                    palette_ok=True, lighting_ok=True, readability_ok=True, polish=4)
+        flat = QualityBar("aaa").assess(replace_ev(self.GREEN, **dict(base, lighting_ok=False)))
+        self.assertTrue(any("flat-lit" in b for b in flat.breaches), flat.breaches)
+        rough = QualityBar("aaa").assess(replace_ev(self.GREEN, **dict(base, polish=1)))
+        self.assertTrue(any("polish 1/5" in b for b in rough.breaches), rough.breaches)
+        unread = QualityBar("aaa").assess(replace_ev(self.GREEN, **dict(base, polish=None)))
+        self.assertTrue(any("polish was never scored" in b for b in unread.breaches), unread.breaches)
 
     def test_a_feature_with_no_frame_owes_no_review(self):
         """No frame ⇒ the frame gate speaks; the review gate must not pile on for a frame that was

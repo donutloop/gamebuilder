@@ -69,6 +69,8 @@ gamebuilder vision [shot]        what a captured frame actually shows (multimoda
 gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
 gamebuilder snapshot [--list | --rollback ID]  whole-project undo, untracked files included
+gamebuilder art [--seed|--set|--json]  the look target the quality gates enforce
+gamebuilder assets [--budget K=N]      the art budget measured from the files: tris · MP · PBR
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | sessions
 ```
@@ -247,6 +249,49 @@ the one GPU seat all apply — a debug command that skipped them would print a g
 the agent ever gets. Exit codes: `0` the lane said yes, `1` it said no, `2` it could not be asked
 (no binary, unknown verb).
 
+### Shipping at quality (`gamebuilder art`, `gamebuilder assets`)
+
+"Make it AAA" is a mood, not a requirement — so the loop does not accept it as one. What ships is a
+**look target** that can fail you and an **art budget** that is measured, both of which cost nothing
+to check (no engine, no GPU seat, no tokens):
+
+```bash
+gamebuilder art --seed "a neon snake eats data packets"      # the designer role authors this
+gamebuilder art --set "palette=#0b0f1a,#1b2b4a,#3fd6c9,#ffd166"
+gamebuilder art --set lighting=key_to_fill=4 --set perf=fps=60,frame_ms_p95=16.7
+gamebuilder art --json
+gamebuilder assets --budget max_tris_per_asset=200000        # exits 1 when the budget is breached
+```
+
+`docs/ART_BIBLE.md` is rendered from `.gamebuilder/art_bible.json`, so the human doc and the machine
+gate cannot drift. The target is opinionated on purpose — palette in hex, a key-to-fill ratio, a post
+stack, a camera FOV, and a **feel contract** (`hit_stop_ms`, screenshake budget, coyote time, one SFX
+per player action) — because an agent that is never told what AAA *feels* like never invents it. It
+refuses anything it could not enforce:
+
+```
+refused: key:fill is 1.0:1 — anything under 2:1 is flat-lit and reads as a greybox, whatever the assets are
+next: name a palette in hex, a key_to_fill of at least 2, and a frame target
+```
+
+Two honesty rules carry over from the evidence gates:
+
+- **A verdict belongs to the target it answered.** Every `vision_inspect` record is stamped with the
+  frame's sha256 *and* the look target's fingerprint; change the palette and every previous visual
+  verdict stops counting, instead of quietly approving the new look on the strength of the old review.
+  At the `aaa` bar, a frame that misses the palette, the lighting ratio, the readability rules or the
+  polish floor is a FAIL with every test green.
+- **The budget is read out of the files.** `core/assets.py` sums triangles from a `.glb`'s accessor
+  table, texture megapixels from PNG/JPEG/WebP headers, and counts materials that are *actually*
+  textured-PBR. A 2M-tri prop, an 8K texture, a flat-coloured material or a `.glb` that cannot be
+  parsed are all breaches — the last one because an audit that reads a corrupt file as "0 triangles"
+  is how a budget passes on a lie. `blender`'s own report agrees with the parser on the same file
+  (14 tris either way), which is the oracle these numbers have.
+
+What one GB10 will not pretend to do: no mocap, no scanned assets, no 4K PBR library, no baked GI
+farm. The target is a coherent, well-lit, well-optimised style executed consistently — an
+artist-direction the machine can hold every feature to — not a texture-pack arms race.
+
 ### Looking at the game (`gamebuilder vision`)
 
 The endpoint is multimodal and the agent now uses it: a frame goes over as OpenAI `image_url`
@@ -381,7 +426,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 681 tests, no endpoint needed
+make test                                              # 740 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

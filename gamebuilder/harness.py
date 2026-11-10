@@ -146,6 +146,13 @@ class Harness:
         vt = vision_tools.VisionTools(cfg, caps, jail, wd, guard, journal)
         registry.extend(vision_tools.specs(vt))
 
+        # The AAA lane: the look target and the asset budget. Registered unconditionally so the
+        # designer can author a target before a single asset exists, and so `assets_audit` costs
+        # nothing (no engine, no GPU seat) — an agent that can ask cheap, asks.
+        from .tools import art as art_tools
+        at = art_tools.ArtTools(cfg, jail, wd)
+        registry.extend(art_tools.specs(at))
+
         session = cls._open_session(cfg, resume, brief, engine)
         ctx = ContextManager(cfg, est, journal=journal, client=client)
         breaker = CircuitBreaker(journal=journal,

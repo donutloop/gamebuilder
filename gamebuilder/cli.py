@@ -524,6 +524,202 @@ def cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_art(args: argparse.Namespace) -> int:
+    """`gamebuilder art` — read, seed and enforce the look target.
+
+    The AAA gates need something to refuse against, and a design-doc paragraph cannot be hashed or
+    validated. So the target is data (`.gamebuilder/art_bible.json`) with a rendered doc beside it;
+    this command is the human's way in, and the same lane the designer role uses.
+    """
+    from .core.art_direction import ArtBible, BibleError, BibleStore
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    store = BibleStore(ws)
+
+    if args.json:
+        try:
+            b = store.load()
+        except BibleError as exc:
+            print(json.dumps({"ok": False, "error": str(exc), "kind": exc.kind,
+                              "hint": exc.hint}), file=sys.stdout)
+            return 1
+        print(json.dumps({"ok": b is not None, "exists": b is not None,
+                          "path": str(store.path), "doc": str(store.doc_path),
+                          "problems": b.problems() if b else [],
+                          "bible": None if b is None else _bible_json(b)}, indent=2))
+        return 0 if b is not None and b.valid() else (0 if b is None else 1)
+
+    if args.reset:
+        if store.path.exists():
+            store.path.unlink()
+        print(f"  {t.yellow}look target cleared{t.reset} — the AAA look gates are closed until the "
+              f"designer authors one ({store.path})")
+        return 0
+
+    if args.seed:
+        b = store.load() or ArtBible(title=args.title or "", seed=args.seed)
+        if not b.title:
+            b.title = args.title or args.seed[:48]
+        b.seed = args.seed
+        try:
+            path = store.save(b, note="seeded from the CLI")
+        except BibleError as exc:
+            print(f"  {t.red}refused:{t.reset} {exc}", file=sys.stderr)
+            print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+            return 1
+        print(f"  {t.green}look target set{t.reset} {b.fingerprint()} — {b.title}")
+        print(f"  {t.muted}{path} · {store.doc_path}{t.reset}")
+        _print_bible(b, t)
+        return 0
+
+    if args.set:
+        try:
+            b = store.load() or ArtBible()
+        except BibleError as exc:
+            print(f"  {t.red}{exc}{t.reset}", file=sys.stderr)
+            print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+            return 1
+        fields: dict[str, Any] = {}
+        if args.title:
+            fields["title"] = args.title
+        for item in args.set:
+            if "=" not in item:
+                print(f"  {t.red}bad field{t.reset} {item!r} — write key=value", file=sys.stderr)
+                print(f"  {t.muted}next: gamebuilder art --set palette=#0b0f1a,#1b2b4a,#3fd6c9,"
+                      f"#ffd166{t.reset}", file=sys.stderr)
+                return 1
+            k, v = item.split("=", 1)
+            fields[k.strip()] = _bible_value(k.strip(), v)
+        try:
+            from .tools.art import ArtTools
+            res = ArtTools(load_config(workspace=ws), None, None).bible("set", fields, "operator")
+        except Exception as exc:                                # ToolError surfaces as a refusal
+            print(f"  {t.red}refused:{t.reset} {exc}", file=sys.stderr)
+            print(f"  {t.muted}next: name a palette in hex, a key_to_fill of at least 2, and a "
+                  f"frame target{t.reset}", file=sys.stderr)
+            return 1
+        if not res.ok:
+            print(f"  {t.red}{res.error}{t.reset}", file=sys.stderr)
+            return 1
+        print(f"  {t.green}{res.content.splitlines()[0]}{t.reset}")
+        for line in res.content.splitlines()[1:]:
+            print(f"  {t.muted}{line.strip()}{t.reset}")
+        return 0
+
+    try:
+        b = store.load()
+    except BibleError as exc:
+        print(f"  {t.red}{exc}{t.reset}", file=sys.stderr)
+        print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+        return 1
+    if b is None:
+        print(f"  {t.yellow}no look target{t.reset} — the AAA look gates are closed, so nothing "
+              f"about the frame has been judged")
+        print(f"  {t.muted}next: gamebuilder art --seed 'the idea' (or let the designer role "
+              f"author it with art_bible){t.reset}")
+        return 0
+    if args.doc:
+        print(f"  {store.render_doc(b)}")
+        return 0
+    _print_bible(b, t)
+    for p in b.problems():
+        print(f"  {t.yellow}·{t.reset} {p}")
+    return 0 if b.valid() else 1
+
+
+def _bible_json(b: ArtBible) -> dict[str, Any]:
+    from dataclasses import asdict
+    d = asdict(b)
+    d["fingerprint"] = b.fingerprint()
+    return d
+
+
+def _bible_value(key: str, raw: str) -> Any:
+    """CLI strings into the shapes the dataclass expects."""
+    if key in ("palette", "post", "references", "readability", "materials"):
+        return [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
+    if key in ("lighting", "camera", "feel", "perf", "assets"):
+        out: dict[str, Any] = {}
+        for pair in [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]:
+            if "=" not in pair:
+                continue
+            k, v = pair.split("=", 1)
+            v = v.strip()
+            try:
+                out[k.strip()] = int(v) if v.lstrip("-").isdigit() else float(v)
+            except ValueError:
+                out[k.strip()] = v
+        return out
+    return raw
+
+
+def _print_bible(b: ArtBible, t) -> None:
+    print(f"  {t.bold}look target{t.reset} {b.fingerprint()} · {b.title or '(untitled)'}")
+    print(f"  palette  {' '.join(b.palette[:8])}")
+    print(f"  lighting key:fill {b.lighting.get('key_to_fill')}:1 · post "
+          f"{', '.join(b.post[:4]) if b.post else '(none)'}")
+    print(f"  camera   fov {b.camera.get('fov')} · {str(b.camera.get('framing', ''))[:60]}")
+    print(f"  feel     " + ", ".join(f"{k}={v}" for k, v in list(b.feel.items())[:4]))
+    print(f"  frame    {b.perf.get('fps')} fps · p95 {b.perf.get('frame_ms_p95')}ms · "
+          f"{b.perf.get('draw_calls')} draws")
+
+
+def cmd_assets(args: argparse.Namespace) -> int:
+    """`gamebuilder assets` — the art budget, read out of the files.
+
+    The engine is not involved and should not be: a `.glb` states its triangle count in its accessor
+    table and a PNG states its size in its IHDR, so the operator (and the CI job) can ask what the
+    art costs for the price of a directory walk. Exit codes: 0 inside budget, 1 breached, 2 could not
+    look.
+    """
+    from .core.assets import AssetBudget, audit_assets
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    budget: dict[str, Any] = {}
+    for spec in args.budget or []:
+        if "=" not in spec:
+            print(f"  {t.red}bad budget{t.reset} {spec!r} — write key=N", file=sys.stderr)
+            return 2
+        k, v = spec.split("=", 1)
+        budget[k.strip()] = v
+    try:
+        bud = AssetBudget.from_dict(budget)
+    except (TypeError, ValueError) as exc:
+        print(f"  {t.red}bad budget:{t.reset} {exc}", file=sys.stderr)
+        print(f"  {t.muted}next: --budget max_tris_per_asset=200000 "
+              f"--budget max_texture_side=4096{t.reset}", file=sys.stderr)
+        return 2
+    audit = audit_assets(ws, only=args.only or None, budget=bud)
+    if args.json:
+        print(json.dumps(audit.summary(), indent=2))
+        return 0 if audit.ok else 1
+    s = audit.summary()
+    colour = t.green if audit.ok else t.red
+    print(f"  {colour}{'budget ok' if audit.ok else 'BUDGET BREACHED'}{t.reset} "
+          f"{s['meshes']} mesh · {s['images']} image · {s['tris_total']:,} tris "
+          f"(max {s['tris_max']:,}) · {s['texture_mp_total']} MP · "
+          f"{s['pbr_materials']}/{s['materials']} textured-PBR")
+    top = sorted((a for a in audit.assets if a.kind == "mesh"), key=lambda a: -a.tris)[:8]
+    if top:
+        print(f"  {t.muted}heaviest meshes{t.reset}")
+        for a in top:
+            print(f"    {a.tris:>9,} tris  {a.materials} mat  {a.width}x{a.height} emb  {a.path}")
+    if args.all:
+        for a in audit.images:
+            print(f"    {a.width:>5}x{a.height:<5} {a.megapixels:>6} MP  {a.path}")
+    for breach in audit.breaches:
+        print(f"  {t.red}✗{t.reset} {breach}")
+    for note in audit.notes:
+        print(f"  {t.muted}· {note}{t.reset}")
+    if not audit.ok:
+        # stdout first, then the hint: one writer per line, and a stderr hint that overtakes a
+        # buffered verdict prints *above* the thing it is advising on
+        sys.stdout.flush()
+        print(f"  {t.muted}next: decimate or LOD the named meshes, resize the named textures, "
+              f"author real materials — then run this again{t.reset}", file=sys.stderr)
+    return 0 if audit.ok else 1
+
+
 def cmd_sessions(args: argparse.Namespace) -> int:
     """`gamebuilder sessions [id]` — the receipts a run left behind, without `cat`-ing JSONL.
 
@@ -947,6 +1143,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+    sp = common(sub.add_parser("art",
+                               help="the look target the AAA gates enforce (read, seed, set)"))
+    sp.add_argument("--seed", metavar="IDEA", default="", help="write a default target for this idea")
+    sp.add_argument("--title", default="", help="name the project in the target")
+    sp.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="palette=#0b0f1a,#1b2b4a,… | lighting=key_to_fill=4 | "
+                         "perf=fps=60,frame_ms_p95=16.7 | materials=wet metal:0.9:0.25")
+    sp.add_argument("--reset", action="store_true", help="clear the target (closes the look gates)")
+    sp.add_argument("--doc", action="store_true", help="just re-render docs/ART_BIBLE.md")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_art)
+
+    sp = common(sub.add_parser("assets",
+                               help="the art budget measured from the files: tris, MP, PBR hygiene"))
+    sp.add_argument("--only", default="", help="subdirectory to audit (default: the project)")
+    sp.add_argument("--budget", action="append", default=[], metavar="KEY=N",
+                    help="max_tris_per_asset / max_tris_total / max_texture_side / "
+                         "max_texture_mp / max_texture_mp_total / require_pbr")
+    sp.add_argument("--all", action="store_true", help="list every texture, not just the meshes")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_assets)
+
     sp = common(sub.add_parser("sessions",
                                help="the transcripts a run left behind (costs, then a transcript)"))
     sp.add_argument("--limit", type=int, default=20, help="how many sessions to list")
@@ -1438,7 +1656,7 @@ def main(argv: list[str] | None = None) -> int:
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
     known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "steer", "godot",
              "vision", "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
-             "--version", "--help", "-h"}
+             "art", "assets", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()
