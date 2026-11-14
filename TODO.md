@@ -327,6 +327,30 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         `GBFeel.sfx("jump")`; where that call is missing the verdict is `unevidenced` and the `aaa` bar
         refuses on it. A gate that rewarded silence would ship a silent game. Coyote time and input buffering are the same story — measurable only if the game
         reports the forgiveness window (`GBFeel.event("coyote_granted")`), otherwise unevidenced.
+      * **[done] Borrowed art, with the receipt to prove it.** `core/library.py` +
+        `gamebuilder assets search|vendor|library` reach the open toolbox (59k assets: 21k models,
+        31k sprites, 2.9k materials, 1.4k HDRI, 2.5k audio/music — 54,681 counted ready when this was
+        written) over its public API, and the artist role searches it before synthesising a prop.
+        Borrowed art is where a loop can lie without noticing, so the lane is built out of refusals:
+        a licence off the allowlist, a CC-BY record whose credit line never reached `docs/CREDITS.md`,
+        bytes that are not the file they claim (an HTML landing page under a `.glb` name), a sha256
+        that does not match, a catalogue that overstates its triangles — each refuses **and deletes**,
+        and a receipt exists only for what passed. The unit is a *variant*, not a file: a material is
+        its whole map set (five JPEGs for ambientCG, filed under `baseColor`), and the `preview`
+        variant — a decimated mesh with postage-stamp maps — is refused at the `aaa` bar instead of
+        being quietly taken because it was the cheapest. The download cache keys on the URL, because
+        two materials both called `texture.png` are not each other's swapped mirror. Library prose
+        (titles, tags, creators: the API's own `untrusted_fields`) is quoted data and cannot move
+        `allow_only`. `library_state()` re-hashes every file before a commit
+        (`gamebuilder assets library --receipts` prints the same check), so a vendored asset edited
+        afterwards is drift rather than a shipping feature.
+        *Verified*: `tests/test_library_lane.py` (61) against `tests/fakes/patch_api.py`, a contract
+        mirror captured from the live endpoint and including the habits that hurt (403
+        `sign_in_required` rather than 404, an HTML page under a `.glb`, a catalogue that lies about
+        its triangle count), plus the install probe and the vendor path run against the real service
+        (`GB_LIVE_ASSET_LIBRARY=1`). Installed by `gamebuilder init --only asset-library` — a `net`
+        step: probe `/health`, cache the allowlist's licence texts — and reported by `doctor` from a
+        stamp that expires, not from hope.
       * **Audio is still the open half (M-AUDIO).** No SFX generation, no mix bus, no loudness target.
         The playtest can now *count* sounds and refuse a silent action; it cannot yet tell a good one
         from a beep. The cheapest AAA tell left in this file.
@@ -337,8 +361,11 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       * **Audio lane absent** (M-AUDIO): SFX generation, one mix bus, a loudness target, and a check
         that every player-visible action has a sound — the cheapest AAA tell there is, and the loop is
         blind to it.
-      * **No mocap, no scanned or 4K PBR asset libraries, no baked-GI farm.** That is the box, not the
-        code: the target is a coherent, well-lit, well-optimised style held to on every feature.
+      * **No mocap, no baked-GI farm, and no *scanned* assets.** The 4K PBR library part of this line
+        is paid for — `assets vendor` pulls measured, licensed, textured materials and models from the
+        open toolbox (Poly Haven, ambientCG, Kenney, SimReady) and the bar re-hashes them. What one
+        GB10 still will not do is mocap and a baked-GI farm: the target stays a coherent, well-lit,
+        well-optimised style held to on every feature.
 - [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
       Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
       (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**

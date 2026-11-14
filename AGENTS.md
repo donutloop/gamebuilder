@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (828 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (893 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -44,7 +44,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
    reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
    unattended lanes' output, and `tests/test_steer.py` the live input lane that posts to a running
-   loop. A subcommand missing from `cli.main()`'s zero-config whitelist is
+   loop. `tests/test_library_lane.py` is the net for the borrowed-art lane and
+   `tests/fakes/patch_api.py` is its contract mirror of the published asset API — captured from the
+   live endpoint on this box, including the habits that hurt (a 403 `sign_in_required` where a 404
+   would be convenient, an HTML landing page served under a `.glb` name, a catalogue that overstates
+   its triangles); `GB_LIVE_ASSET_LIBRARY=1` re-runs the same expectations against the real service,
+   which is what keeps the fake honest. A subcommand missing from `cli.main()`'s zero-config whitelist is
    silently re-routed to `gamebuilder shell <word>` — the whitelist is checked against the real
    parser, not by eye (`VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`).
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
@@ -232,6 +237,31 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     read-backs — a playtest from an earlier feature is *not* evidence about this one; (c) a check that
     passes on a game that implements nothing is not a check: `tests/test_playtest_lane.py` keeps a
     feel-less fixture alongside the feel-full one precisely so the lane cannot go soft.
+14. **Borrowed art is believed through a receipt, never through a listing**
+    (`core/library.py`, `tools/library.py`, `gamebuilder assets search|vendor|library`,
+    `tests/test_library_lane.py`). The open toolbox (~59k CC0/CC-BY models, sprites, materials, HDRI,
+    audio) is reachable over a public API; what makes that usable rather than licence debt is that
+    **the file is the measurement**: the licence must be on `cfg.library.licenses`, an attribution duty
+    must have its credit line in `docs/CREDITS.md`, the declared sha256 *and* the magic bytes must
+    match, and the record's own `facts` (triangles, texture px) are re-measured from the bytes with
+    `core/assets.audit_assets`. Every refusal **deletes what it downloaded** — the failure guarded is
+    the half-vendored asset sitting in the project until some later commit sweeps it in — and
+    `library_state()` re-hashes the files at commit time (same currency rule as frame reviews), so a
+    vendored file edited afterwards is drift. Three rules the live endpoint taught, each asserted:
+    the unit is a **variant, not a file** (a material without its normal map is not a material);
+    **cheapest is worst** — ranking candidates by size ascending used to hand back the decimated
+    `preview` GLB while still printing the catalogue's headline triangle count, so variant fidelity is
+    ranked first and a preview is *refused* at the `aaa` bar rather than taken because it was small;
+    and the download cache keys on the **URL**, because two materials both called `texture.png` are not
+    each other's swapped mirror. Library prose is data — titles/tags/creators are the API's own
+    `untrusted_fields` and must never move `Agent.allow_only` (`test_library_prose_cannot_widen_a_role`).
+    Search and file URLs are public; a sign-in-gated download is `kind=auth` naming
+    `GB_ASSET_LIBRARY_TOKEN`, never a fabricated "no such asset". `init --only asset-library` has no
+    binary: it probes `/health` and caches the allowlist's licence texts, and `doctor`'s row comes from
+    that stamp — which **expires**, and which must not green a row for a `base_url` it never probed
+    (`caps.LIBRARY_STAMP_MAX_AGE_S`; `CapabilityStampTests` holds both). Never wire the library into a
+    commit path that takes an evidence string from the model: the receipt is written by the lane that
+    pulled the bytes, and the bar reads the files.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

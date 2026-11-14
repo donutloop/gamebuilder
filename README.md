@@ -70,7 +70,8 @@ gamebuilder acceptance [feature] the plan's "done", answered criterion by criter
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
 gamebuilder snapshot [--list | --rollback ID]  whole-project undo, untracked files included
 gamebuilder art [--seed|--set|--json]  the look target the quality gates enforce
-gamebuilder assets [--budget K=N]      the art budget measured from the files: tris · MP · PBR
+gamebuilder assets [audit|search|vendor|library]  the art budget measured from the files, and the
+                                 open toolbox (59k CC0/CC-BY assets) it can legitimately come from
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | sessions
 ```
@@ -296,9 +297,14 @@ gamebuilder art --set "palette=#0b0f1a,#1b2b4a,#3fd6c9,#ffd166"
 gamebuilder art --set lighting=key_to_fill=4 --set perf=fps=60,frame_ms_p95=16.7
 gamebuilder art --json
 gamebuilder assets --budget max_tris_per_asset=200000        # exits 1 when the budget is breached
-# and the asset lane that satisfies it:
+# and the two ways to satisfy it — generate the prop, or take a licensed one and prove it:
 #   blender_cli_generate(name="hero", preset="crystal", textured=true,
 #                        material_kind="panel", texture_size=512)
+gamebuilder assets search -q "wooden crate" --types model     # public search; writes nothing at all
+gamebuilder assets vendor polyhaven:wooden_crate_01           # dry-run: the variant and files it would take
+gamebuilder assets vendor polyhaven:wooden_crate_01 --apply    # sha256, licence, credit, claims — or refuse
+gamebuilder assets library --receipts                          # the bar's own re-check, printed
+#   (installed by: gamebuilder init --only asset-library — probes the API, caches the licence texts)
 ```
 
 `docs/ART_BIBLE.md` is rendered from `.gamebuilder/art_bible.json`, so the human doc and the machine
@@ -333,6 +339,18 @@ Five honesty rules carry over from the evidence gates:
   lattice wraps, verified at the border texels against an independent oracle), they are not constant,
   the ORM channels follow the glTF packing convention, and the export *reports* which colour space
   each map landed in — a normal map left in sRGB is a shading bug the material block never mentions.
+- **Borrowed art arrives with a receipt or not at all.** `assets vendor` takes models, sprites,
+  materials, HDRI and audio from the open toolbox (Poly Haven, ambientCG, Kenney, SimReady, …) after
+  checking the licence against the project's allowlist, requiring the credit line in
+  `docs/CREDITS.md` when the licence has attribution duties, verifying the declared sha256 *and* the
+  magic bytes, and re-measuring the catalogue's triangle/pixel claims out of the file. A refusal
+  deletes what it downloaded — a half-vendored asset is an unlicensed file with a commit waiting in
+  it — and `library_state()` re-hashes every vendored file before the commit, so editing one
+  afterwards is drift, not a shipping feature. It takes a *variant*, whole: a material is its five-map
+  set, not whichever file was biggest, and the `preview` variant is refused at the `aaa` bar instead
+  of taken because it was cheap. Catalogue prose (titles, tags, creator names) is quoted data: the
+  API itself lists them as `untrusted_fields`, and nothing a server wrote can move a role's tool
+  scope.
 - **Feel is measured, and what cannot be measured is named, never passed.** Hit-stop, camera shake and
   sound-per-action come out of an instrumented playtest (`godot_cli_playtest`, `core/feel.py`) that
   presses the mapped actions and samples the tree. Anything the harness cannot observe headless is
@@ -345,11 +363,42 @@ Five honesty rules carry over from the evidence gates:
   `WorldEnvironment`, no fill light, or a key:fill that drifted from the bible is a breach — which is
   the honest description of what most generated games ship with.
 
-What one GB10 will not pretend to do: no mocap, no photogrammetry, no scanned 4K asset library, no
-baked-GI farm. The textures here are procedural, tileable and palette-driven — which is what a
-coherent style is actually made of — not a photograph of a rock. The target is a well-lit,
+What one GB10 will not pretend to do: no mocap, no photogrammetry, no baked-GI farm, and no
+scanned-asset pipeline of our own — which is precisely why the shelf below exists: measured, licensed,
+textured art is *borrowed* from the open toolbox and re-checked here, rather than synthesised and
+admired. The textures the blender lane makes are procedural, tileable and palette-driven — which is
+what a coherent style is actually made of — not a photograph of a rock. The target is a well-lit,
 well-optimised look held to on every feature, not a texture-pack arms race; `TODO.md` keeps that
 distinction on the record rather than letting "AAA" mean whatever shipped last.
+
+### Borrowing art (`gamebuilder assets search|vendor|library`)
+
+The open toolbox is ~59k free assets — 21k models, 31k sprites, 2.9k materials, 1.4k HDRI, 2.5k
+audio/music from Poly Haven, ambientCG, Kenney, SimReady, Polyfork and others — over a public REST API
+with no sign-in for search or download. `make install` (or `gamebuilder init --only asset-library`) sets
+the lane up: it probes `/health`, caches the licence texts the project may ship, and writes the stamp
+`doctor` reads. Then:
+
+```bash
+gamebuilder assets search -q "rusty metal" --types material --limit 5
+gamebuilder assets vendor ambientcg:MetalPlates004            # plan only: the variant and its files
+gamebuilder assets vendor ambientcg:MetalPlates004 --apply     # write them, or refuse with a reason
+gamebuilder assets library                                      # reachability, counts, allowlist, budget
+gamebuilder assets library --licence-text CC-BY-4.0             # the duties, quoted from the cached text
+gamebuilder assets library --receipts                           # re-hash what the project already took
+```
+
+What the vendor lane will not let through: a licence outside `cfg.library.licenses` — CC0-1.0,
+CC-BY-4.0 and MIT, the three the endpoint's own licence registry carries (`GB_ASSET_LIBRARY_LICENSES`
+widens it, and share-alike or GPL belong there only after you have read them), an attribution duty whose credit
+line is not in `docs/CREDITS.md`, a file whose bytes are not the file the record described, bytes that
+disagree with the catalogue's triangle/pixel claims, and a `preview` variant at the `aaa` bar. A refusal
+deletes what it downloaded; `assets vendor` without `--apply` writes nothing at all; the whole project
+keeps `docs/ASSETS.md` rows, a receipt per asset under `.gamebuilder/library/receipts/`, and the
+quality bar re-checks them before a commit. Knobs: `GB_ASSET_LIBRARY=0` switches the lane off (the
+blender lane still generates props), `GB_ASSET_LIBRARY_URL` points at a mirror,
+`GB_ASSET_LIBRARY_TOKEN` unlocks the few sign-in-gated downloads, `GB_ASSET_LIBRARY_MAX_MB` and
+`GB_LIBRARY_ATTEMPTS`/`GB_LIBRARY_TIMEOUT_S` bound what one session may pull and wait for.
 
 ### Looking at the game (`gamebuilder vision`)
 

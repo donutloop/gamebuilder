@@ -50,7 +50,12 @@ CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_p
                        "asset_audit", "tris_total", "tris_max", "texture_mp_total",
                        "texture_max_side", "materials", "pbr_materials", "meshes", "images",
                        "unreadable", "art_bible", "fingerprint", "fps_target", "polish",
-                       "palette_ok", "lighting_ok", "readability_ok"})
+                       "palette_ok", "lighting_ok", "readability_ok",
+                       # the open asset library (core/library.py): what the shelf offered, what the
+                       # licence policy withheld, what actually landed. `total` is the endpoint's own
+                       # count — a chip may print it because a probe said it, not because we hoped
+                       "library", "reachable", "offered", "withheld", "vendored", "total",
+                       "licenses"})
 
 
 class ToolError(Exception):

@@ -132,8 +132,16 @@ COUNTED = {n for n, tier in toolchain.TIERS.items() if tier in ("required", "rec
 
 
 def _hosts_needed(steps: list[toolchain.Step]) -> list[str]:
-    """Who has to be reachable for this plan to work — apt's mirrors count too."""
-    hosts = [urllib.parse.urlsplit(s.url).hostname or "" for s in steps if s.kind == "download" and s.url]
+    """Who has to be reachable for this plan to work — apt's mirrors count too.
+
+    `net` lanes (the open asset library) name their hosts explicitly, because the ones that matter
+    are two: the API and the CDN its file URLs live on. A plan that can search but cannot fetch is a
+    demo, and `--net-check` would have said `patch.gg ok` while the vendoring lane was dead.
+    """
+    hosts = [urllib.parse.urlsplit(s.url).hostname or ""
+             for s in steps if s.kind in ("download", "net") and s.url]
+    for s in steps:
+        hosts += [h for h in (s.hosts or []) if h]
     if any(s.kind == "apt" for s in steps):
         hosts += toolchain.apt_hosts()
     return list(dict.fromkeys(h for h in hosts if h))
@@ -664,14 +672,140 @@ def _print_bible(b: ArtBible, t) -> None:
           f"{b.perf.get('draw_calls')} draws")
 
 
-def cmd_assets(args: argparse.Namespace) -> int:
-    """`gamebuilder assets` — the art budget, read out of the files.
+def _library_lane(ws: Path):
+    """The library lane, built without a Harness.
 
-    The engine is not involved and should not be: a `.glb` states its triangle count in its accessor
-    table and a PNG states its size in its IHDR, so the operator (and the CI job) can ask what the
-    art costs for the price of a directory walk. Exit codes: 0 inside budget, 1 breached, 2 could not
-    look.
+    `Harness.build` prepares an Agent, and an Agent prepares docs — a read-only `assets search` that
+    seeds a GDD into a folder it was only asked to look at is the bug rule 8 exists for, so this
+    command builds the one lane it needs and nothing else.
     """
+    from .core.journal import Journal
+    from .safety.sandbox import WorkspaceJail
+    from .tools.library import AssetLibraryTools
+    cfg = load_config(workspace=ws)
+    jail = WorkspaceJail(cfg.paths.workspace, cfg.safety.deny_write_globs)
+    return cfg, AssetLibraryTools(cfg, jail, Journal(cfg, jail))
+
+
+def _cmd_assets_library(args: argparse.Namespace, action: str) -> int:
+    """`assets search|vendor|library` — the open toolbox, with the operator's judgement required."""
+    from .core.library import LibraryError
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg, lane = _library_lane(ws)
+    if action == "library":
+        if args.receipts:
+            return _cmd_assets_receipts(args, ws, cfg)
+        res = lane.status(action="licence" if args.licence_text else "status",
+                         license=args.licence_text or "")
+        print(f"  {t.green if res.ok else t.red}{res.content or res.error}{t.reset}")
+        if not res.ok and res.hint:
+            print(f"  {t.muted}next: {res.hint}{t.reset}")
+        return 0 if res.ok else 1
+    if action == "search":
+        query = args.query or " ".join(args.ids or []).strip()
+        res = lane.search(query=query, types=args.types, license=args.license,
+                         where=args.where, source=args.source, sort=args.sort, limit=args.limit)
+        if args.json:
+            print(json.dumps({"ok": res.ok, "content": res.content, "kind": res.kind,
+                              "hint": res.hint, "data": res.data}, indent=2))
+            return 0 if res.ok else 1
+        if not res.ok:
+            print(f"  {t.red}search refused{t.reset} [{res.kind}] {res.error}")
+            print(f"  {t.muted}next: {res.hint}{t.reset}")
+            return 1
+        print(f"  {t.bold}{res.content}{t.reset}")
+        return 0
+    # vendor: dry-run unless --apply. `init` set the precedent: a plan the operator can read is not
+    # an action, and an operator asking "what would this add" must not get files in their repo.
+    ids = [i for i in (args.ids or []) if i.strip()]
+    if args.apply:
+        res = lane.vendor(ids=ids, out_dir=args.out, variant=args.variant, license=args.license,
+                         max_mb=args.max_mb)
+        print(f"  {t.bold}{res.content}{t.reset}")
+        if not res.ok:
+            nxt = res.hint or ("pick other ids with `assets search`, or generate the prop with the "
+                               "blender lane")
+            print(f"  {t.muted}next: {nxt}{t.reset}")
+        return 0 if res.ok else 1
+    print(f"  {t.bold}plan (dry-run — nothing is written){t.reset}  {len(ids)} asset(s) → "
+          f"{args.out or cfg.library.vendor_dir}/")
+    from .core.library import choose_files
+    for one in ids:
+        try:
+            asset = lane.library.get(one)
+        except LibraryError as exc:
+            print(f"  {t.red}✗ {one}: {exc.line()}{t.reset}")
+            print(f"    {t.muted}↳ {exc.hint}{t.reset}")
+            continue
+        lic = asset.get("license") or {}
+        duties = ", ".join(lic.get("duties") or []) or "none"
+        # the plan must predict the action: show the one variant --apply would take, with every map in
+        # it. Listing the whole variant table instead shows the operator bytes that will never arrive.
+        cap = float(args.max_mb or getattr(cfg.library, "max_mb_per_asset", 40.0) or 0.0)
+        chosen = choose_files(asset, want_variant=args.variant or "auto",
+                              max_bytes=cap * (1 << 20) if cap else 0.0)
+        rows = (chosen or {}).get("files") or []
+        print(f"  {t.cyan}· {one}{t.reset}  {asset.get('title')!r} [{asset.get('type')}]  "
+              f"{lic.get('spdx') or '?'} ({duties})  variant {(chosen or {}).get('variant') or '-'!r}"
+              f"  {len(rows)} file(s)")
+        for f in rows[:6]:
+            print(f"    {(f.get('size') or 0) >> 10:>7} KiB  {f.get('name')}  "
+                  f"sha256:{str(f.get('sha256') or '')[:12]}")
+        if len(rows) > 6:
+            print(f"    … {len(rows) - 6} more")
+        if not rows:
+            reason = ("nothing in it is a file this engine can load" if chosen is None else
+                      f"no variant fits the {cap:g} MiB cap")
+            print(f"    {t.red}✗ {reason}{t.reset}")
+    print(f"  {t.muted}licence duties are checked, bytes are sha256- and magic-checked, and the "
+          f"catalogue's triangle count is re-measured from the file on --apply{t.reset}")
+    print(f"  run {t.cyan}gamebuilder assets vendor --apply {' '.join(ids)}{t.reset} to write them")
+    return 0
+
+
+def _cmd_assets_receipts(args: argparse.Namespace, ws: Path, cfg) -> int:
+    """`assets library --receipts` — what this project took, and whether it still proves itself.
+
+    The bar's own re-check, printed: a vendored file edited or deleted since the receipt, a licence off
+    the allowlist, a credit line removed. It exits 1 when the ledger does not hold — a diagnostic that
+    always says fine is wallpaper.
+    """
+    from .core.library import library_state
+    t = _theme(args)
+    st = library_state(ws, since=float(getattr(args, "since", 0.0) or 0.0),
+                       licenses=tuple(cfg.library.licenses or ()))
+    if not st["library_vendored"]:
+        print(f"  {t.muted}no library assets" + (" in this window" if args.since else "")
+              + " — `gamebuilder assets search -q …` first" + t.reset)
+        return 0
+    print(f"  {t.bold}{st['library_vendored']} asset(s) vendored{t.reset}  "
+          f"{len(st['library_files'])} file(s)  "
+          f"{st['library_bytes_total'] / (1 << 20):.1f} MiB  "
+          f"{st['library_tris_total']:,} tris")
+    bad = (st["library_unverified"] + st["library_licence_breaches"]
+           + st["library_claim_gaps"])
+    for line in bad:
+        print(f"  {t.red}✗ {line}{t.reset}")
+    if not bad:
+        print(f"  {t.green}✓ every receipt still hashes, every licence is on the allowlist, every "
+              f"credit line is in docs/CREDITS.md{t.reset}")
+    print(f"  {t.muted}next: same check the quality bar applies before a commit — fix it or "
+          f"re-vendor (`assets vendor --apply <id>`); do not edit a vendored file in place{t.reset}")
+    return 0 if st["library_ok"] else 1
+
+
+def cmd_assets(args: argparse.Namespace) -> int:
+    """`gamebuilder assets [audit|search|vendor|library]` — the budget, and the shelf it comes from.
+
+    The default (`audit`) is the art budget read out of the files: a `.glb` states its triangle count
+    in its accessor table and a PNG states its size in its IHDR, so the operator (and the CI job) can
+    ask what the art costs for the price of a directory walk. Exit codes: 0 inside budget, 1 breached,
+    2 could not look.
+    """
+    action = getattr(args, "action", "audit") or "audit"
+    if action in ("search", "vendor", "library"):
+        return _cmd_assets_library(args, action)
     from .core.assets import AssetBudget, audit_assets
     t = _theme(args)
     ws = Path(args.dir or os.getcwd()).expanduser().resolve()
@@ -1165,12 +1299,41 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_art)
 
     sp = common(sub.add_parser("assets",
-                               help="the art budget measured from the files: tris, MP, PBR hygiene"))
+                               help="the art budget, and the open asset library it can come from"))
+    sp.add_argument("action", nargs="?", default="audit",
+                    choices=["audit", "search", "vendor", "library"],
+                    help="audit (default) | search | vendor | library")
+    sp.add_argument("ids", nargs="*", default=[], metavar="ID",
+                    help="asset ids for 'vendor' (from 'assets search')")
     sp.add_argument("--only", default="", help="subdirectory to audit (default: the project)")
     sp.add_argument("--budget", action="append", default=[], metavar="KEY=N",
                     help="max_tris_per_asset / max_tris_total / max_texture_side / "
                          "max_texture_mp / max_texture_mp_total / require_pbr")
     sp.add_argument("--all", action="store_true", help="list every texture, not just the meshes")
+    sp.add_argument("-q", "--query", default="", help="what to search for, e.g. 'sci-fi crate'")
+    sp.add_argument("--types", default="",
+                    help="model,sprite,material,hdri,audio,music (comma list)")
+    sp.add_argument("--license", dest="license", default="",
+                    help="SPDX ids to allow for this call (default: the project allowlist)")
+    sp.add_argument("--where", default="", action="append",
+                    help="facet filter: 'triangles<=2000' (repeatable)")
+    sp.add_argument("--source", default="", help="Kenney, Poly Haven, ambientCG, …")
+    sp.add_argument("--sort", default="best", choices=["best", "light", "triangles", "name"])
+    sp.add_argument("--limit", type=int, default=12, help="how many candidates to show")
+    sp.add_argument("--out", default="", help="project-relative folder to vendor into")
+    sp.add_argument("--variant", default="auto", help="a named variant, or 'auto'")
+    sp.add_argument("--max-mb", dest="max_mb", type=float, default=0.0,
+                    help="per-asset byte cap for this call")
+    sp.add_argument("--apply", action="store_true",
+                    help="vendor for real (without it, 'vendor' only prints the plan)")
+    sp.add_argument("--licence-text", dest="licence_text", default="",
+                    help="with 'library': print this licence's duties and full text")
+    sp.add_argument("--receipts", action="store_true",
+                    help="with 'library': re-check what this project took from the library "
+                         "(files, hashes, licences, credit lines) — the bar's own check, printed")
+    sp.add_argument("--since", type=float, default=0.0,
+                    help="with --receipts: only receipts newer than this epoch seconds "
+                         "(0 = the project's whole history)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_assets)
 

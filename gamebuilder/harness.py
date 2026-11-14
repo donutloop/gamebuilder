@@ -153,6 +153,14 @@ class Harness:
         at = art_tools.ArtTools(cfg, jail, wd)
         registry.extend(art_tools.specs(at))
 
+        # The open asset toolbox (50k+ open-licence models/sprites/materials/audio). Registered
+        # unconditionally like the vision lane: reachability is not a toolchain install, so a DNS blip
+        # must reach the model as a classified fault with the fix in the hint, not as
+        # `[unavailable] run gamebuilder init` — installing nothing fixes a network.
+        from .tools import library as library_tools
+        lib = library_tools.AssetLibraryTools(cfg, jail, journal)
+        registry.extend(library_tools.specs(lib))
+
         session = cls._open_session(cfg, resume, brief, engine)
         ctx = ContextManager(cfg, est, journal=journal, client=client)
         breaker = CircuitBreaker(journal=journal,

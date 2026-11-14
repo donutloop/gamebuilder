@@ -33,6 +33,10 @@ BLENDER_DIRS = ("/usr/bin/blender", "/usr/local/bin/blender", "/opt/blender*/ble
                 "{home}/.local/bin/blender", "/snap/bin/blender", "/opt/blender/blender")
 #: The probe string lives in `toolchain` so the installer's "did it actually work" check and the
 #: capability probe can never disagree about what "blender works" means.
+#: How long a cached "I reached the open asset library" stamp counts as evidence. The library is a
+#: network service with no install step, so this row is a claim about *someone else's* uptime; past
+#: the window it says "probe it again" rather than "installed", exactly as a frame review expires.
+LIBRARY_STAMP_MAX_AGE_S = 14 * 86400.0
 
 
 @dataclass
@@ -96,6 +100,12 @@ def export_lane(binary: str, workspace: Path, timeout: float = 40.0) -> tuple[bo
 class Caps:
     """Memoised capability table. `refresh()` is cheap enough to call per command."""
 
+    #: `asset-library` is in the list because the lane's honesty depends on it being *measured* —
+    #: but the probe reads a cached stamp from the last real probe (see `_probe_asset_library`), so
+    #: `doctor` on a train with no Wi-Fi costs one file read, not a hung TCP connect.
+    NAMES = ("godot", "godot-templates", "unity", "blender", "xvfb", "git", "git-lfs", "uv",
+             "inference", "unity-mcp", "blender-mcp", "asset-library")
+
     def __init__(self, cfg, workspace: Path | None = None):
         self.cfg = cfg
         self.workspace = Path(workspace or cfg.paths.workspace)
@@ -122,15 +132,12 @@ class Caps:
 
     def refresh(self) -> "Caps":
         self._cache.clear()
-        for name in ("godot", "godot-templates", "unity", "blender", "xvfb", "git",
-                     "git-lfs", "uv", "inference", "unity-mcp", "blender-mcp"):
+        for name in self.NAMES:
             self.get(name)
         return self
 
     def all(self) -> list[CapInfo]:
-        return [self.get(n) for n in ("godot", "godot-templates", "unity", "blender",
-                                      "xvfb", "git", "git-lfs", "uv", "inference",
-                                      "unity-mcp", "blender-mcp")]
+        return [self.get(n) for n in self.NAMES]
 
     def install_hint(self, name: str) -> str:
         info = self.get(name)
@@ -333,3 +340,83 @@ class Caps:
 
     def _probe_blender_mcp(self) -> CapInfo:
         return self._mcp_probe("blender")
+
+    def _probe_asset_library(self) -> CapInfo:
+        """The open toolbox: reachable, and how many assets does it actually hold.
+
+        Two things make this probe safe to put next to the engine probes. It reads the stamp the last
+        real probe (`gamebuilder init --only asset-library`, or `gamebuilder assets library`) wrote,
+        and it does not go on the wire by itself: `doctor` on a box with no Wi-Fi, and every test that
+        builds a Harness, cost a file read and print an honest `-`. Only an explicit
+        `GB_ASSET_LIBRARY_PROBE=1` makes the capability table ask the endpoint live.
+        """
+        info = CapInfo(name="asset-library", install="gamebuilder init --only asset-library")
+        lib_cfg = getattr(self.cfg, "library", None)
+        if lib_cfg is not None and not getattr(lib_cfg, "enabled", True):
+            info.detail = "lane switched off (GB_ASSET_LIBRARY=0); blender still generates props"
+            info.note = "re-enable with GB_ASSET_LIBRARY=1"
+            return info
+        import json
+        import time as _t
+        cache = Path(getattr(lib_cfg, "cache_dir", "~/.cache/gamebuilder/library")).expanduser()
+        stamp = cache / "health.json"
+        base = str(getattr(lib_cfg, "base_url", "") or "")
+        doc: dict = {}
+        if stamp.is_file():
+            try:
+                doc = json.loads(stamp.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                doc = {}
+        if os.environ.get("GB_ASSET_LIBRARY_PROBE", "") in ("1", "true", "yes", "on"):
+            from .core.library import AssetLibrary, LibraryError
+            probe = AssetLibrary(base_url=getattr(lib_cfg, "base_url", ""),
+                                 timeout_s=min(6.0, float(getattr(lib_cfg, "timeout_s", 20.0))),
+                                 attempts=1, cache_dir=cache,
+                                 licenses=tuple(getattr(lib_cfg, "licenses", ()) or ()))
+            try:
+                st = probe.status()
+            except LibraryError as exc:                            # status() swallows these; belt and braces
+                st = {"reachable": False, "detail": exc.line()}
+            if st.get("reachable"):
+                doc = {"ts": _t.time(), "base_url": str(getattr(lib_cfg, "base_url", "") or ""),
+                       "total": st.get("total", 0), "ready": st.get("ready", 0),
+                       "environment": st.get("environment", ""), "kinds": st.get("kinds", {}),
+                       "licenses": sorted((st.get("kinds") or {}).keys())}
+                try:
+                    cache.mkdir(parents=True, exist_ok=True)
+                    stamp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+                except OSError:
+                    pass
+            else:
+                doc = {"ts": _t.time(), "total": 0, "detail": st.get("detail", "unreachable")}
+        else:
+            # A stamp is evidence about *one* endpoint at *one* moment. One written for a different
+            # `base_url` — or weeks ago — says nothing about the library this command is about to
+            # ask, and must not be able to talk `doctor` into a green row. Same currency rule the
+            # evidence ledger applies to frame reviews and acceptance reports.
+            stamp_base = str(doc.get("base_url") or "").rstrip("/")
+            if doc and stamp_base and stamp_base != str(base).rstrip("/"):
+                doc, stale = {}, f"the stamp on disk was written for {stamp_base}"
+            elif doc.get("ts") and _t.time() - float(doc["ts"]) > LIBRARY_STAMP_MAX_AGE_S:
+                days = (_t.time() - float(doc["ts"])) / 86400.0
+                doc, stale = {}, f"last probed {days:.0f} days ago"
+            else:
+                stale = ""
+        total = int(doc.get("total") or 0)
+        if total <= 0:
+            info.detail = doc.get("detail") or stale or \
+                "the library has never been probed from this box"
+            info.note = (f"run `gamebuilder init --only asset-library` (no binary: it probes the "
+                         f"API and caches the licence texts the project may ship)")
+            return info
+        info.present, info.path = True, str(stamp)
+        seen = (" · seen " + time.strftime("%H:%M", time.localtime(float(doc.get("ts") or 0)))
+                if doc.get("ts") else "")
+        info.version = f"{total:,} assets{seen}"
+        kinds = ", ".join(f"{k}:{v}" for k, v in sorted((doc.get("kinds") or {}).items())[:4])
+        info.detail = f"{getattr(lib_cfg, 'base_url', '')} ({kinds})" if kinds else \
+            str(getattr(lib_cfg, "base_url", ""))
+        if not os.environ.get(getattr(lib_cfg, "token_env", "GB_ASSET_LIBRARY_TOKEN"), ""):
+            info.note = ("no API token: search and file URLs are public, but a sign-in-gated "
+                         "download refuses with kind=auth rather than faking an asset")
+        return info

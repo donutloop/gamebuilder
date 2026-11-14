@@ -80,7 +80,13 @@ endif
 # outage resumes instead of re-pulling 900 MiB. godot-templates (1.2 GiB, exports only) is opt-in:
 # TOOLCHAIN=godot,git-lfs,xvfb,blender,godot-templates. Lanes with no supported install path here
 # (Unity has no official Linux arm64 Editor) are not in the manifest at all — see toolchain.UNSUPPORTED.
-TOOLCHAIN         ?= godot,git-lfs,xvfb,blender
+#
+# `asset-library` is the one lane with nothing to install: the open asset toolbox (50k+ CC0/CC-BY
+# models, sprites, materials, HDRI, audio) is a documented REST API, so the step *measures* it —
+# /health and /assets/count — and warms the licence-text cache for the project's allowlist. That
+# cache is the point: an offline run can still state a CC-BY asset's duties from disk instead of
+# guessing them. Offline the step prints FAILED and the install carries on; it is optional by design.
+TOOLCHAIN         ?= godot,git-lfs,xvfb,blender,asset-library
 SKIP_TOOLCHAIN    ?= 0
 ENGINE_OPTIONAL   ?= $(SKIP_TOOLCHAIN)
 RETRIES           ?= 3

@@ -165,6 +165,41 @@ class GodotConfig:
 
 
 @dataclass
+class AssetLibraryConfig:
+    """The open asset toolbox (50k+ open-licence models/sprites/materials/audio).
+
+    Nothing here is a binary: the lane is one documented public REST API plus content-addressed CDN
+    files, so the knobs are *policy* knobs — which licences may enter a project, how much a feature
+    may pull, and how hard a session may search. The budget itself is not here: triangles and
+    texture megapixels come from the art bible's `assets` block, so one number is authoritative
+    (`core/assets.py` measures the bytes against it either way).
+    """
+
+    enabled: bool = True
+    base_url: str = "https://patch.gg/api/v1"
+    #: Name of the environment variable holding an optional API key. Search and the file URLs are
+    #: public; a sign-in-gated download stays a named refusal until this is exported.
+    token_env: str = "GB_ASSET_LIBRARY_TOKEN"
+    timeout_s: float = 20.0
+    attempts: int = 3
+    licenses: list[str] = field(default_factory=lambda: list(_safe_licenses()))
+    vendor_dir: str = "assets"
+    max_mb_per_asset: float = 40.0
+    max_mb_per_feature: float = 250.0
+    max_items: int = 20
+    max_searches_per_session: int = 60
+    require_ready: bool = True
+    #: A model with flat-coloured materials is placeholder art; the AAA bar breaches on it anyway,
+    #: so refusing it at the door saves the feature the download and the disappointment.
+    require_pbr_for_library_models: bool = True
+    #: Shared with `make install` (the same `GB_ASSET_LIBRARY_CACHE`): the installer warms the licence
+    #: texts here, the lane reads them offline. Two directories would mean an offline run with nothing
+    #: to quote.
+    cache_dir: str = field(default_factory=lambda: os.environ.get(
+        "GB_ASSET_LIBRARY_CACHE", "~/.cache/gamebuilder/library"))
+
+
+@dataclass
 class QualityConfig:
     """The bar a feature must clear before the factory commits it (see core/quality.py).
 
@@ -295,6 +330,7 @@ class AppConfig:
     godot: GodotConfig = field(default_factory=GodotConfig)
     blender: BlenderConfig = field(default_factory=BlenderConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
+    library: AssetLibraryConfig = field(default_factory=AssetLibraryConfig)
     quality: QualityConfig = field(default_factory=QualityConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
@@ -322,6 +358,7 @@ _SECTIONS = {
     "llm": LLMConfig, "ctx": ContextConfig, "host": HostSafetyConfig,
     "unity": UnityConfig, "godot": GodotConfig, "blender": BlenderConfig,
     "autopilot": AutopilotConfig,
+    "library": AssetLibraryConfig,
     "quality": QualityConfig,
     "safety": SafetyConfig, "paths": PathsConfig,
 }
@@ -329,13 +366,15 @@ _SECTIONS = {
 _BOOLS = {"allow_shell", "block_force_push", "block_hard_reset", "block_clean",
           "require_approval_for_heavy", "require_approval_for_risk", "auto_approve",
           "allow_push", "enable_thinking", "verbose", "trace_llm",
-          "push", "plan_from_transcript"}
+          "push", "plan_from_transcript",
+          "enabled", "require_ready", "require_pbr_for_library_models"}
 _INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retries",
          "keep_recent_tokens", "reserve_tokens", "summary_max_tokens",
          "max_tool_result_chars", "max_file_read_chars", "top_k", "seed",
          "samples", "compile_timeout_s", "test_timeout_s",
          "max_turns_per_feature", "max_feature_attempts", "halt_after_failures",
-         "max_idle_cycles"}
+         "max_idle_cycles",
+         "attempts", "max_items", "max_searches_per_session"}
 _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "critical_gib", "emergency_gib", "poll_interval_s", "blender_as_cap_gib",
            "unity_as_cap_gib", "unity_data_cap_gib", "shell_as_cap_gib",
@@ -346,7 +385,7 @@ _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "import_timeout_s", "test_timeout_s", "smoke_timeout_s", "export_timeout_s",
            "min_fps", "minutes_per_feature", "idle_sleep_s", "idle_replan_s",
            "failure_backoff_base_s", "failure_backoff_cap_s", "min_available_gib",
-           "max_psi_some_avg10"}
+           "max_psi_some_avg10", "max_mb_per_asset", "max_mb_per_feature"}
 
 
 def _default_state_dir() -> Path:
@@ -356,6 +395,17 @@ def _default_state_dir() -> Path:
     xdg = os.environ.get("XDG_STATE_HOME")
     base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
     return base / "gamebuilder"
+
+
+def _safe_licenses() -> tuple[str, ...]:
+    """The allowlist's one spelling lives in `core.library`; a copy here is one refactor away from
+    shipping a game under a licence somebody removed on purpose.
+    """
+    try:
+        from .core.library import SAFE_LICENSES
+        return tuple(SAFE_LICENSES)
+    except Exception:                                       # noqa: BLE001 - a config load never raises
+        return ("CC0-1.0", "CC-BY-4.0", "MIT")
 
 
 def _env(name: str) -> str | None:
@@ -401,6 +451,10 @@ def _apply_json(cfg: AppConfig, data: dict[str, Any]) -> None:
                 v = int(v)
             elif isinstance(current, float):
                 v = float(v)
+            elif isinstance(current, list):
+                v = [str(x).strip() for x in (v if isinstance(v, (list, tuple))
+                                              else str(v).replace(";", ",").split(","))
+                     if str(x).strip()]
             setattr(section, k, v)
 
 
@@ -449,6 +503,18 @@ def _apply_env(cfg: AppConfig) -> None:
         "AUTOPILOT_TURNS": ("autopilot", "max_turns_per_feature"),
         "AUTOPILOT_MINUTES": ("autopilot", "minutes_per_feature"),
         "AUTOPILOT_IDLE_S": ("autopilot", "idle_replan_s"),
+        "ASSET_LIBRARY": ("library", "enabled"),
+        "ASSET_LIBRARY_URL": ("library", "base_url"),
+        "ASSET_LIBRARY_LICENSES": ("library", "licenses"),
+        "ASSET_LIBRARY_DIR": ("library", "vendor_dir"),
+        "ASSET_LIBRARY_MAX_MB": ("library", "max_mb_per_asset"),
+        "ASSET_LIBRARY_CACHE": ("library", "cache_dir"),
+        # The two knobs that decide how long a session waits on someone else's endpoint. A CI box with
+        # no route to the library wants one fast attempt, not three with backoff — and a test that
+        # points the lane at a refused port must not spend a minute discovering that.
+        "LIBRARY_TIMEOUT_S": ("library", "timeout_s"),
+        "LIBRARY_ATTEMPTS": ("library", "attempts"),
+        "LIBRARY_MAX_MB_FEATURE": ("library", "max_mb_per_feature"),
         "QUALITY_BAR": ("quality", "bar"),
         "QUALITY_BLOCKING": ("quality", "blocking"),
         "AUTOPILOT_FOREVER": ("autopilot", "max_idle_cycles"),
@@ -467,6 +533,11 @@ def _apply_env(cfg: AppConfig) -> None:
             val = int(float(raw))
         elif isinstance(current, float):
             val = float(raw)
+        elif isinstance(current, list):
+            # An env var is a comma list; without this `GB_ASSET_LIBRARY_LICENSES=CC0-1.0,MIT`
+            # landed as one string, and iterating a string yields characters — so the licence
+            # allowlist silently became {C,C,0,-,1,...} and every asset was refused.
+            val = [s.strip() for s in str(raw).replace(";", ",").split(",") if s.strip()]
         else:
             val = raw
         setattr(section, key, val)

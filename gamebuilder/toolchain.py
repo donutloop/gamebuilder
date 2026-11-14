@@ -22,6 +22,7 @@ a filename, and let success be measured by running the binary — never by the i
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import re
@@ -689,7 +690,10 @@ def pick_release(url: str, *, want: str, min_version: str = "",
 #: true caveat to make public. scripts/verify_install.py keeps its own copy because it must run
 #: standalone — tests/test_toolchain.py asserts the two agree, which is what catches drift.
 TIERS: dict[str, str] = {"godot": "required", "git-lfs": "recommended", "xvfb": "recommended",
-                         "blender": "recommended", "godot-templates": "optional"}
+                         "blender": "recommended", "godot-templates": "optional",
+                         # A network lane: nothing to install, so it may never make an install red. It
+                         # is checked the same way everything else here is — by asking the endpoint.
+                         "asset-library": "optional"}
 
 #: Lanes with **no supported install path on this host** — deliberately absent from the manifest
 #: rather than planned as "manual" noise. `init` will not fetch a random binary for them and
@@ -709,6 +713,18 @@ EXPORT_PROBE = "import numpy, bpy; print('GB_EXPORT_LANE_OK', bpy.app.version_st
 
 GODOT_VERSION = os.environ.get("GB_GODOT_VERSION", "4.3")
 BLENDER_SERIES = os.environ.get("GB_BLENDER_SERIES", "4.2")
+
+#: What the asset library may pull without a human deciding, and what `init` warms the cache for.
+#: `core/library.py` keeps its own copy (the lane must not import the installer); the agreement is
+#: asserted in tests/test_toolchain.py, which is what catches drift between the two.
+#: The licences the lane accepts by default, measured against the endpoint's own registry on this
+#: box (`/assets/licenses/{spdx}` lists exactly these three; everything else it carries is one of
+#: them). Two deliberate omissions: **CC-BY-SA** is share-alike — a real obligation on a shipped game,
+#: so it belongs in an operator's `GB_ASSET_LIBRARY_LICENSES`, never in a default — and no licence the
+#: registry does not list is pre-approved, because a shelf that gains a new licence tomorrow should
+#: meet a decision, not a rule somebody wrote in advance.
+LIBRARY_LICENSES = ["CC0-1.0", "CC-BY-4.0", "MIT"]
+LIBRARY_BASE_URL = os.environ.get("GB_ASSET_LIBRARY_URL", "https://patch.gg/api/v1").rstrip("/")
 
 DEPS: dict[str, dict[str, Any]] = {
     "git-lfs": {
@@ -769,6 +785,25 @@ DEPS: dict[str, dict[str, Any]] = {
                  "`-b -P generate_mesh.py` produced a real GLB on this box). GB_BLENDER_URL="
                  "<tarball> overrides with a build you trust."),
     },
+    "asset-library": {
+        # The one lane here that installs nothing: the toolbox is a documented REST API plus
+        # content-addressed CDN files, so "installed" can only ever mean *reachable and measured*.
+        # The step therefore asks /health, reads /assets/count, and warms the licence-text cache for
+        # the allowlist — so an offline run can still state a licence's duties from disk instead of
+        # guessing them, and so `doctor` prints a number the endpoint gave us rather than a hope.
+        "purpose": "open asset toolbox: 50k+ CC0/CC-BY models, sprites, materials, HDRI and audio, "
+                   "searchable and vendorable over a public API",
+        "net": {"base_url": LIBRARY_BASE_URL,
+                "hosts": ["patch.gg", "assets.patchusercontent.com"],
+                "licenses": LIBRARY_LICENSES},
+        "verify_dir": "~/.cache/gamebuilder/library",
+        "size_mib": 1,
+        "note": ("no binary to install. Search and the file URLs are public; a sign-in-gated "
+                 "download refuses until GB_ASSET_LIBRARY_TOKEN is exported (create one with "
+                 "POST /tokens). GB_ASSET_LIBRARY_URL=<base> points the lane at a mirror; "
+                 "GB_ASSET_LIBRARY=0 switches the lane off, and the blender lane still generates "
+                 "props offline."),
+    },
 }
 
 
@@ -790,8 +825,10 @@ class Step:
     purpose: str = ""
     note: str = ""
     size_mib: int = 0
-    kind: str = ""                                            # "apt" | "download" | ""
+    kind: str = ""                                            # "apt" | "download" | "net" | ""
     url: str = ""
+    hosts: list[str] = field(default_factory=list)             # net lanes: who must be reachable
+    net: dict[str, Any] = field(default_factory=dict)          # net lanes: the endpoint contract
     install_dir: str = ""
     packages: list[str] = field(default_factory=list)
     verify: tuple[str, ...] | None = None
@@ -838,6 +875,22 @@ def plan(names: list[str], *, have: dict[str, bool] | None = None, arch: str = "
             continue
         if dep.get("manual"):
             steps.append(Step(name, "manual — see note", **base))
+            continue
+        if dep.get("net"):
+            net = dict(dep["net"] or {})
+            override = env(name)
+            if override:                                        # GB_ASSET_LIBRARY_URL, same as the client
+                net = {**net, "base_url": override.strip().rstrip("/")}
+            base_url = str(net.get("base_url") or "").rstrip("/")
+            # the same cache the client reads, so a licence text `init` warmed is one an offline
+            # `assets vendor` can still quote the duties from
+            dest = Path(os.environ.get("GB_ASSET_LIBRARY_CACHE")
+                        or dep.get("verify_dir") or "~/.cache/gamebuilder/library").expanduser()
+            steps.append(Step(name, f"probe {base_url or '?'} and warm the licence cache",
+                              kind="net", url=f"{base_url}/health" if base_url else "",
+                              hosts=list(net.get("hosts") or []), net=net,
+                              verify_dir=str(dest), install_dir=str(dest),
+                              **_drop(base, "verify_dir")))
             continue
         if dep.get("apt"):
             steps.append(Step(name, "apt: " + " ".join(dep["apt"]), kind="apt",
@@ -911,6 +964,9 @@ def apply_plan(steps: list[Step], *, cwd: Path, arch: str = "", attempts: int = 
                 _apply_download(step, cwd=cwd, arch=arch, attempts=attempts, runner=runner,
                                 sleep=sleep, expect_sha=expect_sha, progress=progress,
                                 fetcher=fetcher, on_path=on_path)
+            elif step.kind == "net":
+                _apply_net(step, attempts=attempts, sleep=sleep, progress=progress,
+                           opener=opener)
         except FaultError as exc:
             step.ok, step.fault, step.result = False, exc.fault, exc.fault.line()
         except Exception as exc:                              # noqa: BLE001 - the loop must survive
@@ -956,6 +1012,124 @@ def _apply_download(step: Step, *, cwd: Path, arch: str, attempts: int, runner: 
              f"{', from cache' if got.from_cache else ''})")
     exe = _install(step, dest, dest_dir, on_path=on_path, progress=progress)
     _verify_step(step, cwd=cwd, runner=runner, exe=exe)
+
+
+def _get_json(url: str, *, opener: Callable = urllib.request.urlopen,
+              timeout_s: float = 25.0) -> dict[str, Any]:
+    """One GET, parsed, with the installer's fault taxonomy. Raises FaultError."""
+    req = urllib.request.Request(url, headers={"User-Agent": f"gamebuilder/{__version__}",
+                                               "Accept": "application/json"})
+    try:
+        with opener(req, timeout=timeout_s) as resp:
+            blob = resp.read(4 << 20)
+    except Exception as exc:                                    # noqa: BLE001 - classified below
+        raise FaultError(classify(exc)) from exc
+    try:
+        doc = json.loads(blob.decode("utf-8", "replace") or "{}")
+    except json.JSONDecodeError as exc:
+        raise FaultError(Fault(K_SIZE, f"{url} answered non-JSON: {exc}",
+                               hint="a captive portal or a changed API; open the endpoint in a "
+                                    "browser and see what actually answered")) from exc
+    if not isinstance(doc, dict):
+        raise FaultError(Fault(K_SIZE, f"{url} answered {type(doc).__name__}"))
+    err = doc.get("error")
+    if isinstance(err, dict):
+        raise FaultError(Fault(K_HTTP, f"{url} → {err.get('code')}: {str(err.get('message'))[:120]}",
+                               retryable=str(err.get("code")) in ("rate_limited", "unavailable")))
+    return doc
+
+
+def _apply_net(step: Step, *, attempts: int, sleep: Callable, progress: Callable,
+               opener: Callable = urllib.request.urlopen) -> None:
+    """A lane with nothing to install is still measured, not assumed.
+
+    Success here is: `/health` says ok, `/assets/count` gives a number, and the licence texts the
+    project may rely on are on disk. That last part is why this is an install step at all — an
+    offline run can then still state a CC-BY asset's duties from the cache instead of inventing them.
+    """
+    net = step.net or {}
+    base = str(net.get("base_url") or "").rstrip("/")
+    if not base:
+        step.fault = Fault(K_OTHER, "the asset library lane has no base url",
+                           hint="GB_ASSET_LIBRARY_URL=https://host/api/v1, or unset it for the "
+                                "published endpoint")
+        step.ok, step.result = False, step.fault.line()
+        return
+    progress(f"  probing the asset library at {base}")
+    state = {"n": 0}
+
+    def once() -> dict[str, Any]:   # noqa: ANN202 - local
+        state["n"] += 1
+        health = _get_json(f"{base}/health", opener=opener)
+        if not health.get("ok"):
+            raise FaultError(Fault(K_HTTP, f"{base}/health did not report ok",
+                                   hint="the endpoint answered but says it is down; retry later or "
+                                        "point GB_ASSET_LIBRARY_URL at a mirror"))
+        return health
+
+    try:
+        health = retry(once, attempts=attempts, sleep=sleep, progress=progress)
+    except FaultError as exc:
+        step.ok, step.fault, step.result = False, exc.fault, exc.fault.line()
+        return
+    try:
+        total = int(_get_json(f"{base}/assets/count", opener=opener).get("total") or 0)
+    except FaultError as exc:
+        step.ok, step.fault, step.result = False, exc.fault, exc.fault.line()
+        return
+    if total <= 0:
+        step.fault = Fault(K_SIZE, "the library reported 0 assets — nothing to build with",
+                           hint="the endpoint answered but the catalogue is empty; check "
+                                f"{base}/assets/status before pointing the factory at it")
+        step.ok, step.result = False, step.fault.line()
+        return
+    cache = Path(step.verify_dir or step.install_dir or "~/.cache/gamebuilder/library").expanduser()
+    from .core.library import licence_cache_name      # one spelling; the client reads what we write
+    warmed, absent, missing = [], [], []
+    for spdx in (net.get("licenses") or []):
+        try:
+            doc = _get_json(f"{base}/assets/licenses/"
+                            f"{urllib.parse.quote(str(spdx), safe='')}", opener=opener)
+        except FaultError as exc:
+            # "not in the registry" is a fact about the shelf, not a fault: the registry lists the
+            # licences its own assets actually carry. Calling it `missing` made a green install read
+            # as though something had broken.
+            why = f"{exc.fault.kind} {exc.fault.detail}".lower()
+            (absent if ("404" in why or "not_found" in why or "not in the library" in why)
+             else missing).append(str(spdx))
+            continue
+        if not doc.get("spdx"):
+            missing.append(str(spdx))
+            continue
+        try:
+            out = cache / "licenses" / licence_cache_name(spdx)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            warmed.append(str(spdx))
+        except OSError:
+            missing.append(str(spdx))
+    try:                                                        # what `doctor` prints, with a timestamp
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "health.json").write_text(json.dumps(
+            {"ts": time.time(), "base_url": base, "total": total, "environment":
+             health.get("environment") or "", "licenses": warmed}, ensure_ascii=False),
+            encoding="utf-8")
+    except OSError:
+        pass
+    if not warmed:
+        step.fault = Fault(K_OTHER, f"reachable but no licence text could be cached "
+                                   f"({', '.join(missing) or 'none asked'})",
+                           hint="licences are what makes a third-party asset safe to ship; without "
+                                "them the lane would be vendoring on trust")
+        step.ok, step.result = False, step.fault.line()
+        return
+    step.attempts = state["n"]
+    step.ok = True
+    step.result = (f"{total:,} assets reachable; {len(warmed)} licence text(s) cached"
+                   + (f"; not on the shelf: {', '.join(absent[:3])} — nothing catalogued carries "
+                      f"them, so widening GB_ASSET_LIBRARY_LICENSES to include them is a decision, "
+                      f"not a default" if absent else "")
+                   + (f"; could not cache: {', '.join(missing[:3])}" if missing else ""))
 
 
 def _install(step: Step, archive: Path, dest_dir: Path, *, on_path: Path,

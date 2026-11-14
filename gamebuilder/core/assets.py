@@ -394,20 +394,25 @@ def audit_assets(workspace: str | Path, *, only: str | Path | None = None,
         root = ws / root
     budget = budget or AssetBudget()
     audit = AssetAudit()
-    if not root.is_dir():
+    if root.is_file():
+        # `only=` may name ONE asset — what the vendor lane asks after pulling a file, and what the
+        # claim-corroboration compares the catalogue's numbers against. Auditing the whole folder to
+        # ask about one file would bill the siblings' triangles against that file's claims.
+        files = [root] if _classify(root) != "other" else []
+    elif not root.is_dir():
         audit.ok = False
         audit.breaches.append(f"nothing to audit: {root} is not a directory")
         return audit
-
-    files: list[Path] = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file():
-            continue
-        if any(part in ignore for part in p.relative_to(root).parts):
-            continue
-        if _classify(p) == "other":
-            continue
-        files.append(p)
+    else:
+        files = []
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            if any(part in ignore for part in p.relative_to(root).parts):
+                continue
+            if _classify(p) == "other":
+                continue
+            files.append(p)
 
     for p in files:
         rel = _rel(p, ws)

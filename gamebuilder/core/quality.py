@@ -88,6 +88,18 @@ class Evidence:
     texture_mp_total: float = 0.0
     pbr_materials: int = 0
     materials: int = 0
+    # ---- Third-party assets taken from the open library (`core/library.py`). The receipt is the
+    # artefact: written by the lane that pulled the bytes, re-hashed by the bar. A vendored file that
+    # is missing, whose bytes drifted, whose licence is off the allowlist or whose CC-BY credit line
+    # never reached docs/CREDITS.md is a breach — none of those are things a test suite can see.
+    library_vendored: int = 0
+    library_ok: bool = True
+    library_files: list[str] = field(default_factory=list)
+    library_unverified: list[str] = field(default_factory=list)
+    library_licence_breaches: list[str] = field(default_factory=list)
+    library_claim_gaps: list[str] = field(default_factory=list)
+    library_tris_total: int = 0
+    library_bytes_total: int = 0
     acceptance_expected: int = 0
     acceptance_met: int = 0
     acceptance_unmet: int = 0
@@ -330,6 +342,29 @@ class QualityBar:
         check("provenance", ev.assets_added == ev.assets_with_provenance,
               lambda: f"{ev.assets_added - ev.assets_with_provenance} asset(s) with no provenance",
               applies=ev.assets_added > 0)
+        # ---- Borrowed assets. Three gates, all honesty gates (blocking at every bar), because what
+        # they guard is not craft but *permission to ship*: a receipt that cannot be re-hashed, a
+        # licence nobody allowed, an attribution nobody recorded. The claims gate is the craft case:
+        # the catalogue's triangle count is a claim, and the file is the measurement.
+        applies_lib = ev.library_vendored > 0
+        check("library-provenance", not ev.library_unverified,
+              lambda: ("vendored asset(s) the receipt cannot prove: "
+                       + "; ".join(ev.library_unverified[:3])
+                       + "  — re-vendor them (assets_vendor) instead of shipping bytes nothing "
+                         "checked"),
+              applies=applies_lib)
+        check("library-license", not ev.library_licence_breaches,
+              lambda: ("licence policy breached by "
+                       + "; ".join(ev.library_licence_breaches[:3])
+                       + "  — an unattributed CC-BY asset is a legal defect no test can catch; fix "
+                         "docs/CREDITS.md or drop the asset"),
+              applies=applies_lib)
+        check("library-claims", not ev.library_claim_gaps,
+              lambda: ("the catalogue and the bytes disagree: "
+                       + "; ".join(ev.library_claim_gaps[:3])
+                       + "  — replace the asset or decimate it; a budget built on numbers nobody "
+                         "verified is not a budget"),
+              aaa=aaa_only, applies=applies_lib)
         return sc
 
     @staticmethod
