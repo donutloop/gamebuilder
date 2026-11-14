@@ -176,6 +176,38 @@ class NarrationTests(unittest.TestCase):
         self.assertIn("waiting on the model", out)
         self.assertIn("\r\x1b[2K", raw)                   # it really is a repaint, not a reprint
 
+    def test_the_turn_count_is_the_present_not_a_snapshot_of_the_opening(self):
+        """`turn 0/18` for a role that had run eleven turns was a snapshot, not a reading.
+
+        Lanes hand the feed a callable now; the number is read when the line is painted. This
+        asserts it actually moves, because a counter that only ever prints what the session had
+        done before it started is worse than no counter — it answers "is it making progress?"
+        with a lie.
+        """
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        live = {"turns": 0, "prompt_tokens": 500, "completion_tokens": 40}
+        feed.role_start("engineer", "implements the feature", turns=0, limit_s=120.0,
+                        stats=lambda: dict(live))
+        feed.beat()
+        self.assertNotIn("turn ", last_paint(stream.getvalue()),
+                         "nothing has run yet, so no turn segment may be on the line")
+        NOW[0] += 30.0
+        live["turns"] = 11
+        feed.beat()
+        out = last_paint(stream.getvalue())
+        self.assertIn("turn 11", out, f"the counter never advanced: {out}")
+        self.assertNotIn("turn 11/", out,
+                         "no one asked for a ceiling, so no ceiling may be printed")
+
+    def test_a_cap_someone_asked_for_is_still_shown_as_a_ceiling(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed.role_start("qa", "runs the engine's own checks", turns=18, limit_s=120.0,
+                        stats=lambda: {"turns": 6})
+        feed.beat()
+        self.assertIn("turn 6/18", last_paint(stream.getvalue()))
+
     def test_free_memory_shows_up_when_it_is_news_and_not_otherwise(self):
         """The RAM segment used to be permanent wallpaper, and permanence is why nobody read it.
 

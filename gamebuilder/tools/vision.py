@@ -8,12 +8,15 @@ by a critique of the pixels that are actually on disk.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from ..core.vision import VisionReviewer, art_direction_from, review_path
 from ..safety.guard import Tier
 from .base import ToolResult, ToolSpec
+
+log = logging.getLogger("gamebuilder.tools.art")
 
 _IMG_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 
@@ -50,6 +53,21 @@ class VisionTools:
         return VisionReviewer(self.cfg, client, gate=self.wd)
 
     def _gdd_art_direction(self) -> str:
+        """What the frame is judged against: the agreed look target first, GDD prose otherwise.
+
+        The bible is machine truth with a fingerprint, so a verdict can later be checked against the
+        target it was given for; a paragraph in the design doc cannot be hashed, which is why it is
+        the fallback rather than the source.
+        """
+        try:
+            from ..core.art_direction import BibleStore, BibleError
+            b = BibleStore(self.cfg.paths.workspace).load()
+            if b is not None:
+                return b.critique_brief()
+        except BibleError as exc:
+            log.warning("art bible unreadable, judging against the GDD instead: %s", exc)
+        except Exception:                                        # noqa: BLE001 - absence is not a
+            return ""                                            #        failure worth crashing on
         if self.journal is None:
             return ""
         try:
@@ -89,8 +107,8 @@ class VisionTools:
             return ToolResult(False, error=res.error, kind=res.kind or "vision-failed",
                               hint=res.hint, meta={"frame": str(target)})
         c, fr = res.critique, res.frame
-        judged = ("docs/GDD.md Art Direction" if art_direction
-                  else "nothing (no Art Direction section in the GDD)")
+        judged = ("the art bible (its fingerprint is stamped on this verdict)" if art_direction
+                  else "nothing (no art bible, no Art Direction section in the GDD)")
         lines = [res.verdict_line(),
                  f"  saw: {c['observed'] or '(nothing reported)'}",
                  f"  frame: {fr.brief()}",

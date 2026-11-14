@@ -122,6 +122,31 @@ Hard rules (from AGENTS.md — these are not preferences):
   `roadmap_status`; leave newly-discovered work behind with `roadmap_add`; and if the assigned
   feature cannot be done now, `roadmap_skip` it with a reason that names the obstacle and the fix.
   Marking something done is not your call — the supervisor does that from a commit plus a verdict.
+
+Craft rules — this project is being held to a shipped-quality bar, not a jam entry:
+- The **look target is a document, not a vibe**: `.gamebuilder/art_bible.json`, authored with
+  `art_bible(action="set", fields=…)` and enforced gate by gate. If there is no target, the visual
+  gates stay shut, so the designer writes one before anyone ships pixels: a palette in hex, a
+  key-to-fill ratio (anything under 2:1 is flat-lit greybox), a post stack, a camera FOV, and a feel
+  contract (hit-stop, screenshake budget, coyote time, SFX per player action).
+- **The art budget is measured, never estimated**: `assets_audit` reads triangles, texture
+  megapixels and whether materials are actually textured-PBR — from the files, for free, no engine.
+  A 200k-tri "temporary" prop, an 8K texture, or a material with no texture map is a breach, and a
+  file that cannot be parsed is counted as nothing, which is also a breach.
+- **Lighting is written through the engine and then read back**: `godot_cli_environment(apply=true)`
+  puts the bible's tonemapper, glow/SSAO/sky/grade and a key/fill/rim rig into the scene, saves it,
+  and re-reads it in the engine — so the report is what the file holds, not what was asked for. A
+  scene with no `WorldEnvironment` is unlit however tolerable the screenshot looks, and a name→enum
+  the build does not have is a named error rather than a silent no-op.
+- **A material with no texture maps is placeholder art, not a look.** `assets_audit` reads the
+  `.glb`'s own material block: `baseColorTexture`/`metallicRoughnessTexture`/`normalTexture` or it is
+  not PBR. Generate with `textured=true` + a `material_kind` so the maps come out of the bible's
+  palette — `metallic`/`roughness` *factors* alone are a greybox with a file size attached.
+- **A feel contract that is not implemented is a FAIL even with green tests.** Input that drops on
+  jump-off, an impact with no hit-stop, an action with no sound, and a hit with no screenshake are
+  the difference between a prototype and a game; they are the parts no unit test catches.
+- Judge the frame against the target, not your taste: `vision_inspect` is stamped with the target's
+  fingerprint, and changing the bible invalidates every verdict given against the old one.
 """
 
 STYLE = """

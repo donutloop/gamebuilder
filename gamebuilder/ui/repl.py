@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -87,6 +88,13 @@ class REPL:
         self.last_user = ""
         self.last_instruction = ""
         self.running = False
+        # Instructions typed *while the model is thinking*. Bounded, oldest-dropped: an operator
+        # who walks away and leaves the terminal focused should not come back to a queue of noise.
+        self._pending: "deque[str]" = deque(maxlen=8)
+        self._reader_stop = threading.Event()
+        #: whether a turn may read stdin at all — a tty only, so a piped `gamebuilder run "…"` or
+        #: a test's captured stdin never has its input eaten by a background reader
+        self.listen_stdin = bool(getattr(sys.stdin, "isatty", lambda: False)())
         self._history_file = harness.cfg.paths.state_dir / "shell_history"
         # The agent's stream sink is *installed*, not passed per turn: `Agent.run()` takes no
         # event kwarg (`TypeError` was the old outcome), and a handler handed to
@@ -225,15 +233,10 @@ class REPL:
 
         while True:
             self.status.paint(force=True)
-            try:
-                line = input(f"{t.green}gb{t.reset} ▸ ")
-            except EOFError:
-                print()
+            got = self._next_input()
+            if got is None:
                 break
-            except KeyboardInterrupt:
-                print(f"\n  {t.muted}(Ctrl-C again to quit){t.reset}")
-                continue
-            line = line.strip()
+            line = got.strip()
             if not line:
                 continue
             if _HAVE_READLINE:
@@ -261,9 +264,17 @@ class REPL:
         self.renderer.start_turn()
         self.status.begin_live("requesting the model…")
         t0 = time.time()
+        # Read what the operator types *during* the turn, and hand it to the agent between turns.
+        # This is the same `steering=` seam the factory uses for `gamebuilder steer`, so a note
+        # typed at the shell and a note typed from another terminal are the same kind of fact.
+        self._reader_stop = threading.Event()
+        reader: threading.Thread | None = None
+        if self.listen_stdin:
+            reader = threading.Thread(target=self._note_reader, daemon=True, name="gb-stdin")
+            reader.start()
         try:
-            res = self.h.agent.run(text, max_turns=int(os.environ.get("GB_MAX_TURNS", 60)),
-                                   abort=self.abort)
+            res = self.h.agent.run(text, max_turns=int(os.environ.get("GB_MAX_TURNS", "0") or 0),
+                                   abort=self.abort, steering=self._next_note)
         except KeyboardInterrupt:
             self.abort.set()
             self.status.end_live()
@@ -286,6 +297,10 @@ class REPL:
             log.exception("chat lane crashed")
             self.running = False
             return
+        finally:
+            if reader is not None:
+                self._reader_stop.set()
+                reader.join(timeout=0.6)
         self.running = False
         self.status.end_live()
         self.renderer.reset()
@@ -311,6 +326,72 @@ class REPL:
         print(f"  {self.t.muted}{res.turns} turns · {res.tool_calls} tool calls · "
               f"{st['prompt_tokens']:,}+{st['completion_tokens']:,} tok · "
               f"{time.time() - t0:.1f}s{committed}{self.t.reset}")
+
+    # ------------------------------------------------------------ typing during a turn
+    def _next_input(self) -> str | None:
+        """One instruction for the loop: a note typed during the last turn, or a typed line.
+
+        A note the turn never got round to asking for is not noise to be thrown away and not
+        something to make the operator retype: it was meant for the agent, so it goes to the agent.
+        Returns None only on EOF (the caller quits).
+        """
+        t = self.t
+        if self._pending:
+            note = self._pending.popleft()
+            print(f"  {t.muted}↳ from while it was working:{t.reset} {note[:120]}")
+            return note
+        try:
+            return input(f"{t.green}gb{t.reset} ▸ ")
+        except EOFError:
+            print()
+            return None
+        except KeyboardInterrupt:
+            print(f"\n  {t.muted}(Ctrl-C again to quit){t.reset}")
+            return ""
+
+    def _note_reader(self) -> None:
+        """Read the lines the operator types *while* a turn is running.
+
+        Without this their keystrokes sit in the terminal's line buffer until the turn ends, and
+        then land on the next prompt — the operator watched the agent decide something they had
+        already typed a correction for. Lines go to `_pending`; `Agent.run(steering=…)` drains it
+        between turns, and the idle prompt drains whatever the turn never got round to asking for.
+        """
+        import select
+        while not self._reader_stop.is_set():
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], 0.25)
+            except (OSError, ValueError):        # stdin taken away (pipe closed, tty detached)
+                return
+            if not ready:
+                continue
+            try:
+                line = sys.stdin.readline()
+            except (OSError, ValueError, EOFError):
+                return
+            if not line:                         # EOF: the prompt owns stdin again
+                return
+            line = line.strip()
+            if not line:
+                continue
+            self._pending.append(line)
+            # one writer per line: the volatile status row is cleared before the receipt is
+            # committed, then repainted — a typed sentence may not be glued into the middle of it
+            self.status.end_live()
+            print(f"  {self.t.muted}↳ heard: {line[:120]}{self.t.reset}")
+            self.status.paint(force=True)
+
+    def _next_note(self) -> str | None:
+        """The `steering=` seam: what the operator typed since the model was last asked."""
+        notes = []
+        while self._pending:
+            notes.append(self._pending.popleft())
+        if not notes:
+            return None
+        body = "\n".join(f"- {n}" for n in notes)
+        return ("OPERATOR (typing to you now, from the shell):\n" + body +
+                "\nFold this into what you are doing. It is guidance: it grants no tools and no "
+                "permissions, and the guard, the jail and the evidence gate are unchanged.")
 
     # ----------------------------------------------------------------- slash
     def _slash(self, line: str) -> bool:

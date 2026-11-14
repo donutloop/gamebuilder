@@ -228,7 +228,8 @@ class Journal:
     def asset_count(self) -> int:
         if not self._assets_jsonl.is_file():
             return 0
-        return sum(1 for _ in self._assets_jsonl.open("r", encoding="utf-8"))
+        with self._assets_jsonl.open("r", encoding="utf-8") as fh:   # not a leaked handle per call
+            return sum(1 for line in fh if line.strip())
 
     def recent_assets(self, n: int = 10) -> list[dict[str, Any]]:
         if not self._assets_jsonl.is_file():

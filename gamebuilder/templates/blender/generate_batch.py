@@ -57,7 +57,11 @@ def defaults(item: dict, common: dict) -> argparse.Namespace:
         metallic=float(merged.get("metallic", 0.1)), roughness=float(merged.get("roughness", 0.6)),
         format=merged.get("format", ""), seed=int(merged.get("seed", 1337)),
         tris_budget=int(merged.get("tris_budget", 0) or 0),
-        flat=str(merged.get("flat_shade", "0")), name=merged.get("name", ""))
+        flat=str(merged.get("flat_shade", "0")), name=merged.get("name", ""),
+        texture_basecolor=merged.get("texture_basecolor", ""),
+        texture_normal=merged.get("texture_normal", ""),
+        texture_orm=merged.get("texture_orm", ""),
+        texture_kind=merged.get("texture_kind", ""))
 
 
 def main() -> int:
@@ -84,7 +88,7 @@ def main() -> int:
                 "format": ns.format or os.path.splitext(out)[1].lstrip("."),
                 "preset": ns.preset, "verts": verts, "tris": tris,
                 "blender_version": __import__("bpy").app.version_string,
-                "seed": ns.seed, "index": idx,
+                "seed": ns.seed, "index": idx, "maps": getattr(gen, "MAP_COLORSPACE", {}),
                 "generator": "gamebuilder/templates/blender/generate_batch.py",
                 "license": "Generated-by-agent (own work)",
             }, separators=(",", ":")))

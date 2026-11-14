@@ -52,6 +52,54 @@ class Evidence:
     frame_severity: str = ""          # "" | ok | minor | blocking
     # The planned "done", answered as data (core/acceptance.py). `acceptance_expected == 0` means no
     # criteria were agreed for this feature — which is not the same claim as criteria that passed.
+    # ---- AAA: the look target and the asset budget. Both are measurements; absence is a breach.
+    # `target_stamp` is the look target this frame verdict was given *against*, `target_expected` the
+    # one the project asks for now; a verdict against the old target is as stale as a screenshot of
+    # yesterday's build, and just as easy to mistake for evidence.
+    target_stamp: str = ""
+    target_expected: str = ""
+    palette_ok: bool | None = None
+    lighting_ok: bool | None = None
+    readability_ok: bool | None = None
+    polish: int | None = None
+    # Lighting is measured in the engine, not in the frame: `env_report_ran` means a
+    # `godot_cli_environment` read-back happened for this feature, `env_ok` that the saved scene
+    # holds what the target asked for. A frame can look lit and the scene still have no
+    # WorldEnvironment — and vice versa — so this is checked beside the visual verdict, not inside it.
+    # The instrumented playtest (`godot_cli_playtest`): the feel contract, judged from sampled
+    # frames. `playtest_unevidenced` is a breach at the AAA bar even though nothing measured said
+    # "no" — a claim nobody checked is not a claim that held.
+    playtest_ran: bool = False
+    playtest_path: str = ""
+    playtest_ok: bool = False
+    playtest_failed: list[str] = field(default_factory=list)
+    playtest_unevidenced: list[str] = field(default_factory=list)
+    playtest_summary: str = ""
+    env_report_ran: bool = False
+    env_report_path: str = ""
+    env_ok: bool = False
+    env_mismatches: list[str] = field(default_factory=list)
+    env_summary: str = ""
+    asset_audit_ran: bool = False
+    asset_audit_ok: bool = True
+    asset_breaches: list[str] = field(default_factory=list)
+    tris_total: int = 0
+    tris_max: int = 0
+    texture_mp_total: float = 0.0
+    pbr_materials: int = 0
+    materials: int = 0
+    # ---- Third-party assets taken from the open library (`core/library.py`). The receipt is the
+    # artefact: written by the lane that pulled the bytes, re-hashed by the bar. A vendored file that
+    # is missing, whose bytes drifted, whose licence is off the allowlist or whose CC-BY credit line
+    # never reached docs/CREDITS.md is a breach — none of those are things a test suite can see.
+    library_vendored: int = 0
+    library_ok: bool = True
+    library_files: list[str] = field(default_factory=list)
+    library_unverified: list[str] = field(default_factory=list)
+    library_licence_breaches: list[str] = field(default_factory=list)
+    library_claim_gaps: list[str] = field(default_factory=list)
+    library_tris_total: int = 0
+    library_bytes_total: int = 0
     acceptance_expected: int = 0
     acceptance_met: int = 0
     acceptance_unmet: int = 0
@@ -141,7 +189,9 @@ class Scorecard:
 class QualityBar:
     def __init__(self, bar: str = "slice", *, min_fps: float = 55.0, max_frame_ms: float = 20.0,
                  max_draw_calls: float = 400_000.0, require_frame_for_visual: bool = True,
-                 min_frame_bytes: int = 4096, blocking: str = "slice"):
+                 min_frame_bytes: int = 4096, blocking: str = "slice",
+                 min_polish: int = 3, require_asset_budget: bool = True,
+                 require_lighting: bool = True, require_playtest: bool = True):
         self.bar = (bar or "slice").lower()
         self.min_fps = min_fps
         self.max_frame_ms = max_frame_ms
@@ -149,6 +199,10 @@ class QualityBar:
         self.require_frame_for_visual = require_frame_for_visual
         self.min_frame_bytes = min_frame_bytes
         self.blocking = (blocking or "slice").lower()      # which gates can stop a commit
+        self.min_polish = int(min_polish)
+        self.require_asset_budget = require_asset_budget
+        self.require_lighting = require_lighting
+        self.require_playtest = require_playtest
 
     # ---------------------------------------------------------------- assess
     def assess(self, ev: Evidence, feature_visual: bool = False) -> Scorecard:
@@ -220,9 +274,97 @@ class QualityBar:
               lambda: f"frame time {ev.frame_ms:.1f}ms > {self.max_frame_ms:.0f}ms", aaa=aaa_only)
         check("draw-calls", ev.draw_calls is None or ev.draw_calls <= self.max_draw_calls,
               lambda: f"draw calls {ev.draw_calls:.0f} > {self.max_draw_calls:.0f}", aaa=aaa_only)
+        # ---- AAA: the look target, judged from the frame; the asset budget, read from the bytes.
+        # These are `aaa` gates: scored always, blocking only when the bar is `aaa`. Absence of the
+        # measurement is the breach — a missing critique, a missing audit, an ungraded frame.
+        check("asset-budget",
+              (not self.require_asset_budget) or (ev.asset_audit_ran and ev.asset_audit_ok),
+              (lambda: "the asset budget was never measured (run `assets_audit`)"
+                       if not ev.asset_audit_ran
+                       else "asset budget: " + "; ".join(ev.asset_breaches[:3])),
+              aaa=aaa_only, applies=bool(feature_visual or self.bar == "aaa"))
+        check("lighting-in-scene",
+              (not self.require_lighting) or (ev.env_report_ran and ev.env_ok),
+              (lambda: "the scene's lighting was never read back from the engine — run "
+                       "godot_cli_environment(apply=true); an unlit scene is the single most common "
+                       "reason a generated game looks generated"
+                       if not ev.env_report_ran else
+                       "the saved scene does not hold the lighting the target asked for: " +
+                       (ev.env_summary or "; ".join(ev.env_mismatches[:3]) or
+                        "the engine reported a mismatch between asked and measured")),
+              # `applies`, not merely a true condition: a gate switched off for a 2D project must
+              # not appear in `passed`, or disabling it would *add* a green claim nobody earned
+              aaa=aaa_only,
+              applies=bool(feature_visual or self.bar == "aaa") and self.require_lighting)
+        applies_play = bool(feature_visual or self.bar == "aaa") and self.require_playtest
+        check("playtest-ran",
+              (not self.require_playtest) or ev.playtest_ran,
+              lambda: ("the feel contract was never playtested — run godot_cli_playtest; hit-stop, "
+                       "screenshake and sound-per-action are the parts no unit test and no frame "
+                       "review can see"),
+              aaa=aaa_only, applies=applies_play)
+        check("feel-contract", (not self.require_playtest) or ev.playtest_ok,
+              lambda: ("the playtest measured a feel the contract does not allow: "
+                       + ", ".join(ev.playtest_failed[:4]) + f"  ({ev.playtest_summary})"),
+              aaa=aaa_only, applies=applies_play and ev.playtest_ran)
+        check("feel-no-unevidenced",
+              (not self.require_playtest) or not ev.playtest_unevidenced,
+              lambda: ("feel promises nobody could evidence: "
+                       + ", ".join(ev.playtest_unevidenced[:4])
+                       + "  — the Dummy audio driver reports play() without mixing anything, so only "
+                         "the game's own GBFeel.sfx() says which action made which sound; wire it "
+                         "rather than hoping the bar looks the other way"),
+              aaa=aaa_only, applies=applies_play and ev.playtest_ran)
+        check("asset-hygiene",
+              ev.pbr_materials >= ev.materials or not ev.materials,
+              (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "
+                       "untextured — flat colour is placeholder art, not a look (regenerate with "
+                       "blender_cli_generate(textured=true, material_kind=…))"),
+              aaa=aaa_only, applies=bool(ev.asset_audit_ran and ev.materials))
+        if ev.target_expected:
+            check("look-target-reviewed", ev.target_stamp == ev.target_expected,
+                  "the frame was judged against a different look target — re-run `vision_inspect` "
+                  "after any change to the art bible",
+                  aaa=aaa_only, applies=bool(ev.frame_reviewed))
+            check("look-target-palette", ev.palette_ok is True,
+                  "the frame does not match the agreed palette", aaa=aaa_only)
+            check("look-target-lighting", ev.lighting_ok is True,
+                  (lambda: "the frame is flat-lit against the bible's key:fill requirement"
+                           if ev.lighting_ok is False else
+                           "lighting was never judged against the target"), aaa=aaa_only)
+            check("look-target-readability", ev.readability_ok is True,
+                  "the frame fails the readability rules (silhouette, HUD contrast, text size)",
+                  aaa=aaa_only)
+            check("look-target-polish", ev.polish is not None and ev.polish >= self.min_polish,
+                  (lambda: f"polish {ev.polish}/5 under the bar of {self.min_polish}"
+                           if ev.polish is not None else "polish was never scored"), aaa=aaa_only)
+
         check("provenance", ev.assets_added == ev.assets_with_provenance,
               lambda: f"{ev.assets_added - ev.assets_with_provenance} asset(s) with no provenance",
               applies=ev.assets_added > 0)
+        # ---- Borrowed assets. Three gates, all honesty gates (blocking at every bar), because what
+        # they guard is not craft but *permission to ship*: a receipt that cannot be re-hashed, a
+        # licence nobody allowed, an attribution nobody recorded. The claims gate is the craft case:
+        # the catalogue's triangle count is a claim, and the file is the measurement.
+        applies_lib = ev.library_vendored > 0
+        check("library-provenance", not ev.library_unverified,
+              lambda: ("vendored asset(s) the receipt cannot prove: "
+                       + "; ".join(ev.library_unverified[:3])
+                       + "  — re-vendor them (assets_vendor) instead of shipping bytes nothing "
+                         "checked"),
+              applies=applies_lib)
+        check("library-license", not ev.library_licence_breaches,
+              lambda: ("licence policy breached by "
+                       + "; ".join(ev.library_licence_breaches[:3])
+                       + "  — an unattributed CC-BY asset is a legal defect no test can catch; fix "
+                         "docs/CREDITS.md or drop the asset"),
+              applies=applies_lib)
+        check("library-claims", not ev.library_claim_gaps,
+              lambda: ("the catalogue and the bytes disagree: "
+                       + "; ".join(ev.library_claim_gaps[:3])
+                       + "  — replace the asset or decimate it; a budget built on numbers nobody "
+                         "verified is not a budget"),
+              aaa=aaa_only, applies=applies_lib)
         return sc
 
     @staticmethod

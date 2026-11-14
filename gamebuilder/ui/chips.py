@@ -175,6 +175,41 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             return f"scene {op} ✗"
         return f"scene {op} ✓" + (f" {n} nodes" if isinstance(n, int) else "")
 
+    if name == "godot_cli_playtest":
+        m = d.get("measured") if isinstance(d.get("measured"), dict) else {}
+        failed = d.get("failed") or []
+        unev = d.get("unevidenced") or []
+        if not ok:
+            tag = ", ".join([str(x) for x in (failed or unev)[:3]])
+            tail = f" (+{len(unev)} unevidenced)" if failed and unev else ""
+            return f"feel ✗ {tag}{tail}" if tag else f"feel ✗{tail}"
+        bits = []
+        if m.get("max_stall_ms") is not None:
+            bits.append(f"{float(m['max_stall_ms']):.0f}ms freeze")
+        if m.get("shake_peak") is not None:
+            bits.append(f"shake {float(m['shake_peak']):.2f}")
+        if d.get("unevidenced"):
+            bits.append(f"{len(d['unevidenced'])} unevidenced")
+        return "feel ✓ " + ", ".join(bits) if bits else "feel ✓"
+
+    if name == "godot_cli_environment":
+        lights = d.get("lights")
+        n = len(lights) if isinstance(lights, list) else None
+        mis = d.get("mismatches") or []
+        env = d.get("environment") or {}
+        if not ok:
+            if mis and not env:
+                return f"light ✗ {len(mis)} mismatch" + ("" if len(mis) == 1 else "es")
+            return "light ✗ unlit" if not env else "light ✗"
+        names = env.get("tonemap_mode_names") or []
+        idx = env.get("tonemap_mode")
+        tone = names[idx] if isinstance(idx, int) and 0 <= idx < len(names) else ""
+        bits = [b for b in [str(tone).lower() if tone else "",
+                            "glow" if env.get("glow_enabled") else "",
+                            "ssao" if env.get("ssao_enabled") else "",
+                            f"{n} lights" if n else ""] if b]
+        return "light ✓ " + ", ".join(bits) if bits else "light ✓"
+
     if name == "godot_cli_eval":
         if not ok:
             return f"eval ✗ {kind or 'failed'}"
@@ -183,6 +218,33 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
 
     if name == "godot_cli_project_setting":
         return "setting ✓" if ok else f"setting ✗ {kind or 'refused'}"
+
+    if name == "assets_audit":
+        if not d:
+            return "assets ?  (nothing was measured — that is not a pass)"
+        tris, mats, pbr = d.get("tris_total"), d.get("materials", 0), d.get("pbr_materials", 0)
+        mp = d.get("texture_mp_total")
+        if tris is None:
+            return "assets ?  (no tally — that is not green)"
+        out = f"assets {tris:,} tris · {mp} MP"
+        out += f" · {pbr}/{mats} PBR" if mats else " · no materials"
+        bad = d.get("breaches") or []
+        return ("✓ " + out) if ok else (f"✗ {out} · {len(bad)} budget breach(es)")
+
+    if name in ("art_bible", "art_status"):
+        if not ok and kind in ("no-bible", "no-target"):
+            return "look target ✗ none (visual gates closed)"
+        if not ok:
+            return f"look target ✗ {kind or 'unenforceable'}"
+        fp = str(d.get("fingerprint") or d.get("fps_target") or "")
+        return f"look target ✓ {fp[:12]}" if fp else "look target ✓"
+
+    if name == "vision_inspect" and (d.get("polish") is not None or d.get("palette_ok") is not None):
+        # the AAA dimensions ride on the same artefact as the blank/readable check
+        bits = [("pal", d.get("palette_ok")), ("lit", d.get("lighting_ok")),
+                ("read", d.get("readability_ok"))]
+        flags = " ".join(f"{k}{'' if v else '✗'}" for k, v in bits if v is not None)
+        return f"vision {d.get('polish')}/5 {flags}".strip()
 
     if name == "shell_run":
         code = _first([_EXIT], text)

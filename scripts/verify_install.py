@@ -26,14 +26,19 @@ from pathlib import Path
 NEED_MODULES = ["gamebuilder.caps", "gamebuilder.cli", "gamebuilder.config", "gamebuilder.detect",
                 "gamebuilder.harness", "gamebuilder.mcp.client", "gamebuilder.core.agent",
                 "gamebuilder.core.context", "gamebuilder.safety.guard", "gamebuilder.tools.base",
-                "gamebuilder.tools.godot_cli", "gamebuilder.ui.repl", "gamebuilder.util.procs"]
+                "gamebuilder.tools.godot_cli", "gamebuilder.ui.repl", "gamebuilder.util.procs",
+                # the asset-library lane is imported lazily by the harness, so a wheel that dropped
+                # either file would only fail on the first `assets search` of the first factory run
+                "gamebuilder.core.library", "gamebuilder.tools.library"]
 NEED_TEMPLATES = [("templates/godot", ["gb_harness.gd", "gb_lint.gd", "gb_assert.gd"]),
                   ("templates/blender", ["generate_mesh.py", "generate_batch.py"])]
 
 # What "installed" has to mean. A wheel can be perfect and the machine still useless.
 REQUIRED = ("godot",)                          # the primary engine lane: no engine, no verification
 RECOMMENDED = ("git-lfs", "xvfb", "blender")   # asset/versioning lanes: warn when absent
-OPTIONAL = ("godot-templates", "unity")        # export templates / no official arm64 editor
+OPTIONAL = ("godot-templates", "unity", "asset-library")
+# export templates / no official arm64 editor / the open asset library — a network lane: absent
+# offline, and an offline box is not a failed install
 
 _COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 t_ok = "\x1b[32m" if _COLOR else ""

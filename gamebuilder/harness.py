@@ -146,10 +146,25 @@ class Harness:
         vt = vision_tools.VisionTools(cfg, caps, jail, wd, guard, journal)
         registry.extend(vision_tools.specs(vt))
 
+        # The AAA lane: the look target and the asset budget. Registered unconditionally so the
+        # designer can author a target before a single asset exists, and so `assets_audit` costs
+        # nothing (no engine, no GPU seat) — an agent that can ask cheap, asks.
+        from .tools import art as art_tools
+        at = art_tools.ArtTools(cfg, jail, wd)
+        registry.extend(art_tools.specs(at))
+
+        # The open asset toolbox (50k+ open-licence models/sprites/materials/audio). Registered
+        # unconditionally like the vision lane: reachability is not a toolchain install, so a DNS blip
+        # must reach the model as a classified fault with the fix in the hint, not as
+        # `[unavailable] run gamebuilder init` — installing nothing fixes a network.
+        from .tools import library as library_tools
+        lib = library_tools.AssetLibraryTools(cfg, jail, journal)
+        registry.extend(library_tools.specs(lib))
+
         session = cls._open_session(cfg, resume, brief, engine)
         ctx = ContextManager(cfg, est, journal=journal, client=client)
         breaker = CircuitBreaker(journal=journal,
-                                 policy=Policy(max_turns=int(os.environ.get("GB_MAX_TURNS", 60))))
+                                 policy=Policy(max_turns=int(os.environ.get("GB_MAX_TURNS", "0") or 0)))
         agent = Agent(cfg, client, registry, caps, jail, guard, wd, journal, session, est, ctx,
                       breaker, engine=engine, detected=detected, mcp=mcp,
                       approve=approve, on_event=on_event)

@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gamebuilder.config import load_config                                    # noqa: E402
+from gamebuilder.core.autopilot import Autopilot
 from gamebuilder.core import factory as F                                     # noqa: E402
 from gamebuilder.core.agent import Agent, TurnResult                          # noqa: E402
 from gamebuilder.core.quality import Evidence, QualityBar, parse_metrics, parse_verdict  # noqa: E402
@@ -253,6 +254,35 @@ def make(tmp: Path, **kw):
 
 
 GOOD_QA = {"verify": "godot_cli_test: 12 passed, 0 failed", "verify_tool": "godot_cli_test"}
+
+
+class TurnCapTests(unittest.TestCase):
+    """The budget is time, not a turn count — and a cap exists only if somebody asked for one."""
+
+    def _ap(self, **over):
+        tmp = Path(tempfile.mkdtemp(prefix="gb-fac-cap-"))
+        cfg = load_config(workspace=tmp)
+        for k, v in over.items():
+            setattr(cfg.autopilot, k, v)
+        ledger = Roadmap(tmp / ".gamebuilder" / "roadmap.json", tmp / "docs" / "ROADMAP.md")
+        ledger.set_seed("neon snake")
+        return Autopilot(cfg, ledger, workspace=tmp, sleep=lambda s: None)
+
+    def test_nobody_asked_so_there_is_no_ceiling(self):
+        self.assertEqual(self._ap().turn_cap(0), 0)
+
+    def test_a_role_may_still_ask_for_one(self):
+        self.assertEqual(self._ap().turn_cap(12), 12)
+
+    def test_the_loop_budget_applies_when_it_is_set(self):
+        ap = self._ap(max_turns_per_feature=30)
+        self.assertEqual(ap.turn_cap(0), 30)
+        self.assertEqual(ap.turn_cap(12), 12, "the tighter of the two is the one that binds")
+
+    def test_the_shipped_roles_carry_no_cap(self):
+        self.assertEqual({r.name: r.turns for r in F.ROLES.values()},
+                         {r.name: 0 for r in F.ROLES.values()},
+                         "a role with a turn number in its definition is a hidden stop sign")
 
 
 class RoleScopeTests(unittest.TestCase):
@@ -911,12 +941,26 @@ class QualityBarTests(unittest.TestCase):
     # "Green" here means *measured*, and at the aaa bar that includes someone having looked at the
     # frame: `frame_reviewed` is the vision lane's claim (see tests/test_vision.py for the gate
     # itself), so this fixture carries it the way a real QA pass would after `vision_inspect`.
+    # The AAA baseline. `asset_audit_*` is part of it because the bar stopped being satisfiable by
+    # prose: since `core/assets.py` the budget has to have been *read off the files*, and a feature
+    # whose art budget was never measured is refused at the aaa bar whatever the tests say.
     GREEN = Evidence(verify_tool="godot_cli_test",
                      verdict="godot_cli_test: 12 passed, 0 failed", tests_passed=12,
                      tests_failed=0, changed_code=2,
                      frame_path=".gamebuilder/frames/last.png", frame_bytes=118_000,
                      frame_reviewed=True, frame_severity="ok",
+                     asset_audit_ran=True, asset_audit_ok=True, materials=3, pbr_materials=3,
+                     tris_total=42_000, tris_max=9_000, texture_mp_total=3.0,
                      diff_text="+++ b/scripts/player.gd\n+var score := 0")
+    # The lighting half of the AAA baseline: a `godot_cli_environment` read-back that ran during this
+    # feature and found the scene holds what the look target asked for. A scene with no
+    # WorldEnvironment is unlit whatever the screenshot looks like, so this is not optional at aaa.
+    LIT = dict(env_report_ran=True, env_ok=True, env_report_path=".gamebuilder/env/main.json",
+               env_summary="tonemap=ACES, glow=on, ssao=on, 3 light(s), key:fill 4.0:1")
+    # …and the feel half: an instrumented playtest that measured the contract and did not shrug.
+    PLAYTESTED = dict(playtest_ran=True, playtest_ok=True,
+                      playtest_path=".gamebuilder/playtest/main.json",
+                      playtest_summary="60 frames, hit-stop 66ms, shake peak 0.32, 1 sfx")
 
     def test_zero_tests_passing_is_not_green_at_any_bar(self):
         empty = replace(self.GREEN, tests_passed=0, tests_failed=0,
@@ -943,7 +987,8 @@ class QualityBarTests(unittest.TestCase):
         self.assertTrue(any("fps not measured" in b for b in sc.breaches), sc.breaches)
 
     def test_measured_perf_inside_budget_clears_the_aaa_bar(self):
-        ev = replace(self.GREEN, fps=60.0, frame_ms=16.0, draw_calls=1200.0)
+        ev = replace(self.GREEN, fps=60.0, frame_ms=16.0, draw_calls=1200.0, **self.LIT,
+                     **self.PLAYTESTED)
         sc = QualityBar("aaa", min_fps=55.0, max_frame_ms=20.0).assess(ev)
         self.assertTrue(sc.ok, sc.breaches)
         self.assertEqual(sc.score, sc.possible)
@@ -977,8 +1022,36 @@ class QualityBarTests(unittest.TestCase):
         no_frame = replace(self.GREEN, frame_path="", frame_bytes=0)
         sc = QualityBar("aaa").assess(no_frame, feature_visual=True)
         self.assertIn("visual feature with no captured frame", sc.breaches)
-        ok = replace(self.GREEN, frame_bytes=9000, fps=60.0, frame_ms=16.0, draw_calls=1000.0)
+        ok = replace(self.GREEN, frame_bytes=9000, fps=60.0, frame_ms=16.0, draw_calls=1000.0,
+                     **self.LIT, **self.PLAYTESTED)
         self.assertTrue(QualityBar("aaa").assess(ok, feature_visual=True).ok)
+
+    def test_an_unlit_scene_fails_the_aaa_bar_even_with_every_measurement_green(self):
+        """The gate this lane exists for: fps, frame time, draw calls, tests and a reviewed frame can
+        all be perfect while the scene has no lighting at all — which is what most generated games
+        actually look like. Absence of the read-back is the breach; a green exit code is not proof."""
+        sc = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
+                                             draw_calls=1000.0, **self.LIT, **self.PLAYTESTED))
+        self.assertTrue(sc.ok, sc.breaches)
+        never = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
+                                                draw_calls=1000.0, env_report_ran=False))
+        self.assertFalse(never.ok)
+        self.assertTrue(any("never read back from the engine" in b for b in never.breaches),
+                        never.breaches)
+        asked = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
+                                                draw_calls=1000.0,
+                                                **dict(self.LIT, env_ok=False,
+                                                       env_mismatches=["no fill light — the image "
+                                                                       "is single-source and will "
+                                                                       "read flat"])))
+        self.assertFalse(asked.ok)
+        self.assertTrue(any("does not hold the lighting" in b for b in asked.breaches),
+                        asked.breaches)
+        # …and at `slice` it is a named note, not a veto: the AAA promise is what buys you the gate
+        soft = QualityBar("slice").assess(replace(self.GREEN, env_report_ran=False),
+                                         feature_visual=True)
+        self.assertTrue(soft.ok, soft.breaches)
+        self.assertTrue(any("never read back" in n for n in soft.notes), soft.notes)
 
     def test_assets_without_provenance_are_a_breach(self):
         ev = replace(self.GREEN, assets_added=3, assets_with_provenance=1)

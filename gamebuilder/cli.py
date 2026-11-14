@@ -132,8 +132,16 @@ COUNTED = {n for n, tier in toolchain.TIERS.items() if tier in ("required", "rec
 
 
 def _hosts_needed(steps: list[toolchain.Step]) -> list[str]:
-    """Who has to be reachable for this plan to work — apt's mirrors count too."""
-    hosts = [urllib.parse.urlsplit(s.url).hostname or "" for s in steps if s.kind == "download" and s.url]
+    """Who has to be reachable for this plan to work — apt's mirrors count too.
+
+    `net` lanes (the open asset library) name their hosts explicitly, because the ones that matter
+    are two: the API and the CDN its file URLs live on. A plan that can search but cannot fetch is a
+    demo, and `--net-check` would have said `patch.gg ok` while the vendoring lane was dead.
+    """
+    hosts = [urllib.parse.urlsplit(s.url).hostname or ""
+             for s in steps if s.kind in ("download", "net") and s.url]
+    for s in steps:
+        hosts += [h for h in (s.hosts or []) if h]
     if any(s.kind == "apt" for s in steps):
         hosts += toolchain.apt_hosts()
     return list(dict.fromkeys(h for h in hosts if h))
@@ -440,7 +448,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     gm = GitManager(cfg, Caps(cfg, ws), jail, guard, None)
 
     def render(res) -> int:
-        if args.json:
+        if getattr(args, "json", False):
             print(json.dumps({"ok": bool(res.ok), "error": res.error, "kind": res.kind,
                               "hint": res.hint, "data": res.data,
                               "content": res.content}, indent=2, default=str))
@@ -522,6 +530,328 @@ def cmd_tools(args: argparse.Namespace) -> int:
     finally:
         h.shutdown()
     return 0
+
+
+def cmd_art(args: argparse.Namespace) -> int:
+    """`gamebuilder art` — read, seed and enforce the look target.
+
+    The AAA gates need something to refuse against, and a design-doc paragraph cannot be hashed or
+    validated. So the target is data (`.gamebuilder/art_bible.json`) with a rendered doc beside it;
+    this command is the human's way in, and the same lane the designer role uses.
+    """
+    from .core.art_direction import ArtBible, BibleError, BibleStore
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    store = BibleStore(ws)
+
+    if args.json:
+        try:
+            b = store.load()
+        except BibleError as exc:
+            print(json.dumps({"ok": False, "error": str(exc), "kind": exc.kind,
+                              "hint": exc.hint}), file=sys.stdout)
+            return 1
+        print(json.dumps({"ok": b is not None, "exists": b is not None,
+                          "path": str(store.path), "doc": str(store.doc_path),
+                          "problems": b.problems() if b else [],
+                          "bible": None if b is None else _bible_json(b)}, indent=2))
+        return 0 if b is not None and b.valid() else (0 if b is None else 1)
+
+    if args.reset:
+        if store.path.exists():
+            store.path.unlink()
+        print(f"  {t.yellow}look target cleared{t.reset} — the AAA look gates are closed until the "
+              f"designer authors one ({store.path})")
+        return 0
+
+    if args.seed:
+        b = store.load() or ArtBible(title=args.title or "", seed=args.seed)
+        if not b.title:
+            b.title = args.title or args.seed[:48]
+        b.seed = args.seed
+        try:
+            path = store.save(b, note="seeded from the CLI")
+        except BibleError as exc:
+            print(f"  {t.red}refused:{t.reset} {exc}", file=sys.stderr)
+            print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+            return 1
+        print(f"  {t.green}look target set{t.reset} {b.fingerprint()} — {b.title}")
+        print(f"  {t.muted}{path} · {store.doc_path}{t.reset}")
+        _print_bible(b, t)
+        return 0
+
+    if args.set:
+        try:
+            b = store.load() or ArtBible()
+        except BibleError as exc:
+            print(f"  {t.red}{exc}{t.reset}", file=sys.stderr)
+            print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+            return 1
+        fields: dict[str, Any] = {}
+        if args.title:
+            fields["title"] = args.title
+        for item in args.set:
+            if "=" not in item:
+                print(f"  {t.red}bad field{t.reset} {item!r} — write key=value", file=sys.stderr)
+                print(f"  {t.muted}next: gamebuilder art --set palette=#0b0f1a,#1b2b4a,#3fd6c9,"
+                      f"#ffd166{t.reset}", file=sys.stderr)
+                return 1
+            k, v = item.split("=", 1)
+            fields[k.strip()] = _bible_value(k.strip(), v)
+        try:
+            from .tools.art import ArtTools
+            res = ArtTools(load_config(workspace=ws), None, None).bible("set", fields, "operator")
+        except Exception as exc:                                # ToolError surfaces as a refusal
+            print(f"  {t.red}refused:{t.reset} {exc}", file=sys.stderr)
+            print(f"  {t.muted}next: name a palette in hex, a key_to_fill of at least 2, and a "
+                  f"frame target{t.reset}", file=sys.stderr)
+            return 1
+        if not res.ok:
+            print(f"  {t.red}{res.error}{t.reset}", file=sys.stderr)
+            return 1
+        print(f"  {t.green}{res.content.splitlines()[0]}{t.reset}")
+        for line in res.content.splitlines()[1:]:
+            print(f"  {t.muted}{line.strip()}{t.reset}")
+        return 0
+
+    try:
+        b = store.load()
+    except BibleError as exc:
+        print(f"  {t.red}{exc}{t.reset}", file=sys.stderr)
+        print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+        return 1
+    if b is None:
+        print(f"  {t.yellow}no look target{t.reset} — the AAA look gates are closed, so nothing "
+              f"about the frame has been judged")
+        print(f"  {t.muted}next: gamebuilder art --seed 'the idea' (or let the designer role "
+              f"author it with art_bible){t.reset}")
+        return 0
+    if args.doc:
+        print(f"  {store.render_doc(b)}")
+        return 0
+    _print_bible(b, t)
+    for p in b.problems():
+        print(f"  {t.yellow}·{t.reset} {p}")
+    return 0 if b.valid() else 1
+
+
+def _bible_json(b: ArtBible) -> dict[str, Any]:
+    from dataclasses import asdict
+    d = asdict(b)
+    d["fingerprint"] = b.fingerprint()
+    return d
+
+
+def _bible_value(key: str, raw: str) -> Any:
+    """CLI strings into the shapes the dataclass expects."""
+    if key in ("palette", "post", "references", "readability", "materials"):
+        return [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
+    if key in ("lighting", "camera", "feel", "perf", "assets"):
+        out: dict[str, Any] = {}
+        for pair in [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]:
+            if "=" not in pair:
+                continue
+            k, v = pair.split("=", 1)
+            v = v.strip()
+            try:
+                out[k.strip()] = int(v) if v.lstrip("-").isdigit() else float(v)
+            except ValueError:
+                out[k.strip()] = v
+        return out
+    return raw
+
+
+def _print_bible(b: ArtBible, t) -> None:
+    print(f"  {t.bold}look target{t.reset} {b.fingerprint()} · {b.title or '(untitled)'}")
+    print(f"  palette  {' '.join(b.palette[:8])}")
+    print(f"  lighting key:fill {b.lighting.get('key_to_fill')}:1 · post "
+          f"{', '.join(b.post[:4]) if b.post else '(none)'}")
+    print(f"  camera   fov {b.camera.get('fov')} · {str(b.camera.get('framing', ''))[:60]}")
+    print(f"  feel     " + ", ".join(f"{k}={v}" for k, v in list(b.feel.items())[:4]))
+    print(f"  frame    {b.perf.get('fps')} fps · p95 {b.perf.get('frame_ms_p95')}ms · "
+          f"{b.perf.get('draw_calls')} draws")
+
+
+def _library_lane(ws: Path):
+    """The library lane, built without a Harness.
+
+    `Harness.build` prepares an Agent, and an Agent prepares docs — a read-only `assets search` that
+    seeds a GDD into a folder it was only asked to look at is the bug rule 8 exists for, so this
+    command builds the one lane it needs and nothing else.
+    """
+    from .core.journal import Journal
+    from .safety.sandbox import WorkspaceJail
+    from .tools.library import AssetLibraryTools
+    cfg = load_config(workspace=ws)
+    jail = WorkspaceJail(cfg.paths.workspace, cfg.safety.deny_write_globs)
+    return cfg, AssetLibraryTools(cfg, jail, Journal(cfg, jail))
+
+
+def _cmd_assets_library(args: argparse.Namespace, action: str) -> int:
+    """`assets search|vendor|library` — the open toolbox, with the operator's judgement required."""
+    from .core.library import LibraryError
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg, lane = _library_lane(ws)
+    if action == "library":
+        if args.receipts:
+            return _cmd_assets_receipts(args, ws, cfg)
+        res = lane.status(action="licence" if args.licence_text else "status",
+                         license=args.licence_text or "")
+        print(f"  {t.green if res.ok else t.red}{res.content or res.error}{t.reset}")
+        if not res.ok and res.hint:
+            print(f"  {t.muted}next: {res.hint}{t.reset}")
+        return 0 if res.ok else 1
+    if action == "search":
+        query = args.query or " ".join(args.ids or []).strip()
+        res = lane.search(query=query, types=args.types, license=args.license,
+                         where=args.where, source=args.source, sort=args.sort, limit=args.limit)
+        if args.json:
+            print(json.dumps({"ok": res.ok, "content": res.content, "kind": res.kind,
+                              "hint": res.hint, "data": res.data}, indent=2))
+            return 0 if res.ok else 1
+        if not res.ok:
+            print(f"  {t.red}search refused{t.reset} [{res.kind}] {res.error}")
+            print(f"  {t.muted}next: {res.hint}{t.reset}")
+            return 1
+        print(f"  {t.bold}{res.content}{t.reset}")
+        return 0
+    # vendor: dry-run unless --apply. `init` set the precedent: a plan the operator can read is not
+    # an action, and an operator asking "what would this add" must not get files in their repo.
+    ids = [i for i in (args.ids or []) if i.strip()]
+    if args.apply:
+        res = lane.vendor(ids=ids, out_dir=args.out, variant=args.variant, license=args.license,
+                         max_mb=args.max_mb)
+        print(f"  {t.bold}{res.content}{t.reset}")
+        if not res.ok:
+            nxt = res.hint or ("pick other ids with `assets search`, or generate the prop with the "
+                               "blender lane")
+            print(f"  {t.muted}next: {nxt}{t.reset}")
+        return 0 if res.ok else 1
+    print(f"  {t.bold}plan (dry-run — nothing is written){t.reset}  {len(ids)} asset(s) → "
+          f"{args.out or cfg.library.vendor_dir}/")
+    from .core.library import choose_files
+    for one in ids:
+        try:
+            asset = lane.library.get(one)
+        except LibraryError as exc:
+            print(f"  {t.red}✗ {one}: {exc.line()}{t.reset}")
+            print(f"    {t.muted}↳ {exc.hint}{t.reset}")
+            continue
+        lic = asset.get("license") or {}
+        duties = ", ".join(lic.get("duties") or []) or "none"
+        # the plan must predict the action: show the one variant --apply would take, with every map in
+        # it. Listing the whole variant table instead shows the operator bytes that will never arrive.
+        cap = float(args.max_mb or getattr(cfg.library, "max_mb_per_asset", 40.0) or 0.0)
+        chosen = choose_files(asset, want_variant=args.variant or "auto",
+                              max_bytes=cap * (1 << 20) if cap else 0.0)
+        rows = (chosen or {}).get("files") or []
+        print(f"  {t.cyan}· {one}{t.reset}  {asset.get('title')!r} [{asset.get('type')}]  "
+              f"{lic.get('spdx') or '?'} ({duties})  variant {(chosen or {}).get('variant') or '-'!r}"
+              f"  {len(rows)} file(s)")
+        for f in rows[:6]:
+            print(f"    {(f.get('size') or 0) >> 10:>7} KiB  {f.get('name')}  "
+                  f"sha256:{str(f.get('sha256') or '')[:12]}")
+        if len(rows) > 6:
+            print(f"    … {len(rows) - 6} more")
+        if not rows:
+            reason = ("nothing in it is a file this engine can load" if chosen is None else
+                      f"no variant fits the {cap:g} MiB cap")
+            print(f"    {t.red}✗ {reason}{t.reset}")
+    print(f"  {t.muted}licence duties are checked, bytes are sha256- and magic-checked, and the "
+          f"catalogue's triangle count is re-measured from the file on --apply{t.reset}")
+    print(f"  run {t.cyan}gamebuilder assets vendor --apply {' '.join(ids)}{t.reset} to write them")
+    return 0
+
+
+def _cmd_assets_receipts(args: argparse.Namespace, ws: Path, cfg) -> int:
+    """`assets library --receipts` — what this project took, and whether it still proves itself.
+
+    The bar's own re-check, printed: a vendored file edited or deleted since the receipt, a licence off
+    the allowlist, a credit line removed. It exits 1 when the ledger does not hold — a diagnostic that
+    always says fine is wallpaper.
+    """
+    from .core.library import library_state
+    t = _theme(args)
+    st = library_state(ws, since=float(getattr(args, "since", 0.0) or 0.0),
+                       licenses=tuple(cfg.library.licenses or ()))
+    if not st["library_vendored"]:
+        print(f"  {t.muted}no library assets" + (" in this window" if args.since else "")
+              + " — `gamebuilder assets search -q …` first" + t.reset)
+        return 0
+    print(f"  {t.bold}{st['library_vendored']} asset(s) vendored{t.reset}  "
+          f"{len(st['library_files'])} file(s)  "
+          f"{st['library_bytes_total'] / (1 << 20):.1f} MiB  "
+          f"{st['library_tris_total']:,} tris")
+    bad = (st["library_unverified"] + st["library_licence_breaches"]
+           + st["library_claim_gaps"])
+    for line in bad:
+        print(f"  {t.red}✗ {line}{t.reset}")
+    if not bad:
+        print(f"  {t.green}✓ every receipt still hashes, every licence is on the allowlist, every "
+              f"credit line is in docs/CREDITS.md{t.reset}")
+    print(f"  {t.muted}next: same check the quality bar applies before a commit — fix it or "
+          f"re-vendor (`assets vendor --apply <id>`); do not edit a vendored file in place{t.reset}")
+    return 0 if st["library_ok"] else 1
+
+
+def cmd_assets(args: argparse.Namespace) -> int:
+    """`gamebuilder assets [audit|search|vendor|library]` — the budget, and the shelf it comes from.
+
+    The default (`audit`) is the art budget read out of the files: a `.glb` states its triangle count
+    in its accessor table and a PNG states its size in its IHDR, so the operator (and the CI job) can
+    ask what the art costs for the price of a directory walk. Exit codes: 0 inside budget, 1 breached,
+    2 could not look.
+    """
+    action = getattr(args, "action", "audit") or "audit"
+    if action in ("search", "vendor", "library"):
+        return _cmd_assets_library(args, action)
+    from .core.assets import AssetBudget, audit_assets
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    budget: dict[str, Any] = {}
+    for spec in args.budget or []:
+        if "=" not in spec:
+            print(f"  {t.red}bad budget{t.reset} {spec!r} — write key=N", file=sys.stderr)
+            return 2
+        k, v = spec.split("=", 1)
+        budget[k.strip()] = v
+    try:
+        bud = AssetBudget.from_dict(budget)
+    except (TypeError, ValueError) as exc:
+        print(f"  {t.red}bad budget:{t.reset} {exc}", file=sys.stderr)
+        print(f"  {t.muted}next: --budget max_tris_per_asset=200000 "
+              f"--budget max_texture_side=4096{t.reset}", file=sys.stderr)
+        return 2
+    audit = audit_assets(ws, only=args.only or None, budget=bud)
+    if args.json:
+        print(json.dumps(audit.summary(), indent=2))
+        return 0 if audit.ok else 1
+    s = audit.summary()
+    colour = t.green if audit.ok else t.red
+    print(f"  {colour}{'budget ok' if audit.ok else 'BUDGET BREACHED'}{t.reset} "
+          f"{s['meshes']} mesh · {s['images']} image · {s['tris_total']:,} tris "
+          f"(max {s['tris_max']:,}) · {s['texture_mp_total']} MP · "
+          f"{s['pbr_materials']}/{s['materials']} textured-PBR")
+    top = sorted((a for a in audit.assets if a.kind == "mesh"), key=lambda a: -a.tris)[:8]
+    if top:
+        print(f"  {t.muted}heaviest meshes{t.reset}")
+        for a in top:
+            print(f"    {a.tris:>9,} tris  {a.materials} mat  {a.width}x{a.height} emb  {a.path}")
+    if args.all:
+        for a in audit.images:
+            print(f"    {a.width:>5}x{a.height:<5} {a.megapixels:>6} MP  {a.path}")
+    for breach in audit.breaches:
+        print(f"  {t.red}✗{t.reset} {breach}")
+    for note in audit.notes:
+        print(f"  {t.muted}· {note}{t.reset}")
+    if not audit.ok:
+        # stdout first, then the hint: one writer per line, and a stderr hint that overtakes a
+        # buffered verdict prints *above* the thing it is advising on
+        sys.stdout.flush()
+        print(f"  {t.muted}next: decimate or LOD the named meshes, resize the named textures, "
+              f"author real materials — then run this again{t.reset}", file=sys.stderr)
+    return 0 if audit.ok else 1
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -612,6 +942,90 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_steer(args: argparse.Namespace) -> int:
+    """`gamebuilder steer "…"` — talk to the run that is already going.
+
+    The loop reads `.gamebuilder/steer.jsonl` at every seam (between agent turns, at each role
+    start, at each feature boundary). This command appends to that file from another process and
+    then *stops short of claiming anything*: it reports the queue, never "delivered", because
+    delivery is the loop's act and gets its own receipt. `--list` shows both sides.
+    """
+    from .core.steer import SteerError, SteerInbox
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cfg = load_config(workspace=ws)
+    inbox = SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),
+                       max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)))
+
+    if getattr(args, "clear", False):
+        n = inbox.clear()
+        print(f"  {t.yellow}dropped{t.reset} {n} unread input(s) — delivered ones stay receipted")
+        return 0
+
+    kind, text = "note", ""
+    if getattr(args, "feature", ""):
+        kind, text = "feature", args.feature
+    elif getattr(args, "skip", ""):
+        kind, text = "skip", args.skip
+    elif getattr(args, "extend", ""):
+        raw = str(args.extend).strip()
+        kind, text = "extend", (raw if any(ch.isdigit() for ch in raw) else raw)
+    elif getattr(args, "stop_", False):
+        kind, text = "stop", "wind down after this feature (operator request)"
+    elif getattr(args, "text", ""):
+        kind, text = "note", args.text
+
+    if getattr(args, "list", False) or not kind:
+        pend = inbox.pending()
+        state = inbox.queue_state()
+        if args.json:
+            print(json.dumps({"queue": state,
+                              "pending": [n.to_dict() for n in pend],
+                              "heard": len(inbox._load_delivered())}, indent=2))
+            return 0
+        if not pend:
+            print(f"  {t.muted}queue empty — nothing waiting for the loop{t.reset}")
+        else:
+            print(f"  {t.muted}     age  kind      to            from          text{t.reset}")
+            for n in pend[-30:]:
+                # the seq is a delivery key, not a thing to type: show enough of it to cross-check
+                # against --json, and spend the column on what the note actually says
+                print(f"  {t.muted}#{str(n.seq)[-5:]:<4}{t.reset}{n.age_s():>5.0f}s  {n.kind:<8}  "
+                      f"{n.to:<12}  {n.author:<12}  {truncate_to(n.text, 58)}")
+            print(f"  {t.muted}{len(pend)} waiting · heard so far: "
+                  f"{len(inbox._load_delivered())}{t.reset}")
+        for bad in state.get("unreadable", []):
+            print(f"  {t.yellow}!{t.reset} {inbox.path.name}: {bad} — that input was never queued")
+        if state.get("error"):
+            print(f"  {t.red}!{t.reset} {state['error']}")
+        return 0
+
+    try:
+        note = inbox.post(kind, text, to=args.to or "*",
+                          **({"target": args.skip} if kind == "skip" else {}))
+    except SteerError as exc:
+        print(f"  {t.red}refused{t.reset} {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"  {t.muted}next: {exc.hint}{t.reset}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"  {t.red}cannot write{t.reset} {inbox.path}: {exc}", file=sys.stderr)
+        print(f"  {t.muted}next: is {ws} writable? the queue is a file the loop reads.{t.reset}",
+              file=sys.stderr)
+        return 2
+    where = {"feature": "the ledger, ahead of agent work",
+             "skip": f"the ledger — {args.skip} blocked",
+             "stop": "the loop (finishes the feature in flight, then exits)",
+             "extend": f"{note.to if note.to != '*' else 'the capped role'}: turn credit at the cap",
+             }.get(kind) or (note.to if note.to != "*" else "whoever is next")
+    print(f"  {t.green}✓ posted{t.reset} {t.bold}{kind}{t.reset} → {where}  "
+          f"{t.muted}{truncate_to(note.text, 56)}{t.reset}")
+    print(f"  {t.muted}queue: {inbox.queue_state()['pending']} pending · delivery is the loop's "
+          f"act, not this command's — watch with: gamebuilder steer --list{t.reset}")
+    return 0
+
+
 def cmd_vision(args: argparse.Namespace) -> int:
     """`gamebuilder vision [frame]` — the same lane the agent calls, from the command line.
 
@@ -674,7 +1088,8 @@ def cmd_vision(args: argparse.Namespace) -> int:
 
 GODOT_VIEWS = {"project": "project", "scenes": "scenes", "tree": "scene", "scripts": "scripts",
                "settings": "settings", "input": "input", "refs": "refs"}
-GODOT_PASSES = ("audit", "validate", "test", "eval", "scene", "import", "status")
+GODOT_PASSES = ("audit", "validate", "test", "eval", "scene", "light", "playtest", "import",
+                "status")
 GODOT_WORDS = tuple(GODOT_VIEWS) + GODOT_PASSES
 
 
@@ -704,6 +1119,14 @@ def cmd_godot(args: argparse.Namespace) -> int:
                                    "path": args.target or ""}
         elif verb == "audit":
             name, call = "godot_cli_audit", {}
+        elif verb == "playtest":
+            name, call = "godot_cli_playtest", {
+                "scene": args.target or args.scene or "", "frames": int(args.frames or 240)
+                if args.frames else 240}
+        elif verb == "light":
+            name, call = "godot_cli_environment", {
+                "apply": bool(args.apply), "scene": args.target or args.scene or "",
+                "spec": args.spec or "", "from_bible": not bool(args.spec)}
         elif verb == "import":
             name, call = "godot_cli_import", {}
         elif verb == "status":
@@ -834,7 +1257,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = common(sub.add_parser("run", help="one autonomous pass, non-interactive"))
     sp.add_argument("brief", nargs="*", help="the game brief")
     sp.add_argument("--resume", default="")
-    sp.add_argument("--max-turns", type=int, default=int(os.environ.get("GB_MAX_TURNS", 60)))
+    sp.add_argument("--max-turns", type=int, default=int(os.environ.get("GB_MAX_TURNS", "0") or 0),
+                    help="hard ceiling on agent turns for one pass (0 = no cap: the wall clock and "
+                         "the circuit breaker are the budget)")
     sp.set_defaults(func=cmd_run)
 
     sp_doc = sub.add_parser("doctor", help="capability report")
@@ -861,6 +1286,57 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_status)
     sp = common(sub.add_parser("tools", help="list the agent's tools and their gates"))
     sp.set_defaults(func=cmd_tools)
+    sp = common(sub.add_parser("art",
+                               help="the look target the AAA gates enforce (read, seed, set)"))
+    sp.add_argument("--seed", metavar="IDEA", default="", help="write a default target for this idea")
+    sp.add_argument("--title", default="", help="name the project in the target")
+    sp.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="palette=#0b0f1a,#1b2b4a,… | lighting=key_to_fill=4 | "
+                         "perf=fps=60,frame_ms_p95=16.7 | materials=wet metal:0.9:0.25")
+    sp.add_argument("--reset", action="store_true", help="clear the target (closes the look gates)")
+    sp.add_argument("--doc", action="store_true", help="just re-render docs/ART_BIBLE.md")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_art)
+
+    sp = common(sub.add_parser("assets",
+                               help="the art budget, and the open asset library it can come from"))
+    sp.add_argument("action", nargs="?", default="audit",
+                    choices=["audit", "search", "vendor", "library"],
+                    help="audit (default) | search | vendor | library")
+    sp.add_argument("ids", nargs="*", default=[], metavar="ID",
+                    help="asset ids for 'vendor' (from 'assets search')")
+    sp.add_argument("--only", default="", help="subdirectory to audit (default: the project)")
+    sp.add_argument("--budget", action="append", default=[], metavar="KEY=N",
+                    help="max_tris_per_asset / max_tris_total / max_texture_side / "
+                         "max_texture_mp / max_texture_mp_total / require_pbr")
+    sp.add_argument("--all", action="store_true", help="list every texture, not just the meshes")
+    sp.add_argument("-q", "--query", default="", help="what to search for, e.g. 'sci-fi crate'")
+    sp.add_argument("--types", default="",
+                    help="model,sprite,material,hdri,audio,music (comma list)")
+    sp.add_argument("--license", dest="license", default="",
+                    help="SPDX ids to allow for this call (default: the project allowlist)")
+    sp.add_argument("--where", default="", action="append",
+                    help="facet filter: 'triangles<=2000' (repeatable)")
+    sp.add_argument("--source", default="", help="Kenney, Poly Haven, ambientCG, …")
+    sp.add_argument("--sort", default="best", choices=["best", "light", "triangles", "name"])
+    sp.add_argument("--limit", type=int, default=12, help="how many candidates to show")
+    sp.add_argument("--out", default="", help="project-relative folder to vendor into")
+    sp.add_argument("--variant", default="auto", help="a named variant, or 'auto'")
+    sp.add_argument("--max-mb", dest="max_mb", type=float, default=0.0,
+                    help="per-asset byte cap for this call")
+    sp.add_argument("--apply", action="store_true",
+                    help="vendor for real (without it, 'vendor' only prints the plan)")
+    sp.add_argument("--licence-text", dest="licence_text", default="",
+                    help="with 'library': print this licence's duties and full text")
+    sp.add_argument("--receipts", action="store_true",
+                    help="with 'library': re-check what this project took from the library "
+                         "(files, hashes, licences, credit lines) — the bar's own check, printed")
+    sp.add_argument("--since", type=float, default=0.0,
+                    help="with --receipts: only receipts newer than this epoch seconds "
+                         "(0 = the project's whole history)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_assets)
+
     sp = common(sub.add_parser("sessions",
                                help="the transcripts a run left behind (costs, then a transcript)"))
     sp.add_argument("--limit", type=int, default=20, help="how many sessions to list")
@@ -868,13 +1344,30 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tail", type=int, default=30, help="entries to print, newest last")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_sessions)
+    sp = common(sub.add_parser("steer",
+                               help="talk to a factory/autopilot that is already running"))
+    sp.add_argument("text", nargs="?", default="",
+                    help="guidance for whoever runs next (a plain sentence)")
+    sp.add_argument("--feature", default="", help="put a feature on the ledger, ahead of agent work")
+    sp.add_argument("--skip", default="", help="block a feature by id or title")
+    sp.add_argument("--extend", default="", metavar="N",
+                    help="turns to grant the capped session, e.g. 10")
+    sp.add_argument("--stop", dest="stop_", action="store_true",
+                    help="wind down: finish the feature in flight, then exit")
+    sp.add_argument("--to", default="", metavar="ROLE",
+                    help="address one role: designer|engineer|artist|qa|reviewer")
+    sp.add_argument("--clear", action="store_true", help="drop everything unread")
+    sp.add_argument("--list", action="store_true", help="show what is waiting to be heard")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_steer)
 
     sp = common(sub.add_parser(
         "godot", help="read or check the Godot project from the command line (no editor, no GPU "
                       "seat for the read views)"))
     sp.add_argument("verb", nargs="?", default="project", choices=list(GODOT_WORDS),
                     help="read: project · scenes · tree · scripts · settings · input · refs · audit "
-                         "(all offline); run: validate · test · eval · scene · import · status")
+                         "(all offline); run: validate · test · eval · scene · light · playtest · "
+                         "import · status")
     sp.add_argument("target", nargs="?", default="",
                     help="the scene/script/res-path the verb is about, or the GDScript for `eval`")
     sp.add_argument("--only", default="", help="with `test`: one test name (a narrowed run is "
@@ -889,6 +1382,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--op", default="list",
                     choices=("list", "create", "add", "set", "attach", "connect", "remove"),
                     help="with `scene`: what to do to the scene")
+    sp.add_argument("--apply", action="store_true",
+                    help="with `light`: write the art bible's lighting/post into the scene, then "
+                         "read it back from the engine (no flag = report only)")
+    sp.add_argument("--spec", default="",
+                    help="with `light`: JSON spec file inside the project to light from instead of "
+                         "the art bible")
     for flag, helptext in (("--type", "node class for create/add (e.g. Label, Sprite2D)"),
                            ("--name", "node name for create/add"),
                            ("--parent", "parent path for add (default: the root, '.')"),
@@ -982,7 +1481,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("seed", nargs="*", help="the game idea, in one or two sentences")
     sp.add_argument("--features", type=int, default=0)
     sp.add_argument("--minutes", type=float, default=0.0)
-    sp.add_argument("--turns", type=int, default=0)
+    sp.add_argument("--turns", type=int, default=0,
+                    help="hard ceiling on agent turns per feature (0 = no cap, the default: a "
+                         "session iterates until the model stops calling tools or the minutes run "
+                         "out)")
     sp.add_argument("--review-rounds", type=int, default=1,
                     help="how many times the reviewer may send the feature back for rework")
     sp.add_argument("--bar", default="", choices=["", "slice", "aaa"],
@@ -1090,9 +1592,20 @@ def _feed_hint(feed, t, *, quiet: bool = False) -> str:
         return (f"  {t.muted}--quiet: stamped ledger lines only, no live activity line{t.reset}")
     if not feed.enabled:
         return (f"  {t.muted}no TTY: plain stamped lines, no live repaint — correct for "
-                f"`| tee`, Ctrl-C finishes this feature then stops{t.reset}")
+                f"`| tee`, Ctrl-C finishes this feature then stops · steer it from another shell "
+                f"with: gamebuilder steer \"…\"{t.reset}")
     return (f"  {t.muted}stamped clock on every line; the live line names the role and the tool "
-            f"holding the box right now · Ctrl-C finishes this feature, then stops{t.reset}")
+            f"holding the box right now · Ctrl-C finishes this feature, then stops · "
+            f"steer it while it runs: {t.reset}gamebuilder steer \"…\" {t.muted}(--list to watch "
+            f"it get heard){t.reset}")
+
+
+def _steer_lane(ws: Path, cfg):
+    """The operator's input lane, shared by the loop and the screen that shows it."""
+    from .core.steer import SteerInbox
+    return SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),
+                      max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)),
+                      poll_s=float(getattr(cfg.autopilot, "steer_poll_s", 0.5)))
 
 
 def cmd_autopilot(args: argparse.Namespace) -> int:
@@ -1113,8 +1626,10 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         return 3
 
     feed = _make_feed(args, quiet=getattr(args, "quiet", False))
+    inbox = _steer_lane(parts["ws"], cfg)
     loop = Autopilot(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
-                     reporter=lambda m: feed.line(m), progress=feed)
+                     reporter=lambda m: feed.line(m), progress=feed, steer=inbox)
+    feed.watch_inbox(inbox)
 
     def on_sigint(signum, frame):                          # noqa: ANN001 - signal handler
         if loop.abort.is_set():
@@ -1187,10 +1702,12 @@ def cmd_factory(args: argparse.Namespace) -> int:
         return 3
 
     feed = _make_feed(args, quiet=getattr(args, "quiet", False))
+    inbox = _steer_lane(parts["ws"], cfg)
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
                      reporter=lambda m: feed.line(m), review_rounds=args.review_rounds,
-                     bar=getattr(args, "bar", "") or None, progress=feed,
+                     bar=getattr(args, "bar", "") or None, progress=feed, steer=inbox,
                      rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)))
+    feed.watch_inbox(inbox)
 
     if args.dry_run:
         nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
@@ -1316,9 +1833,9 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
-    known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "godot", "vision",
-             "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
-             "--version", "--help", "-h"}
+    known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "steer", "godot",
+             "vision", "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
+             "art", "assets", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

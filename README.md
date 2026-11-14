@@ -60,14 +60,18 @@ gamebuilder                      interactive shell in this directory
 gamebuilder run "<brief>"        one autonomous pass (CI/headless; exit code says the truth)
 gamebuilder factory "<idea>"     UNATTENDED TEAM: seed it once, it builds forever
 gamebuilder autopilot "<idea>"   the same loop with one session per feature (no role split)
+gamebuilder steer "<note>"       talk to a run that is already going, from another shell
 gamebuilder roadmap [--json]     read/edit the feature ledger the loops work from
 gamebuilder doctor               what is installed, what is missing, what to do about it
 gamebuilder godot [verb]         read or check the Godot project: audit · tree · refs · input ·
-                                 validate · test · eval · scene (no editor, no GPU seat to read)
+                                 validate · test · eval · scene · light · playtest (reads are free)
 gamebuilder vision [shot]        what a captured frame actually shows (multimodal critique)
 gamebuilder acceptance [feature] the plan's "done", answered criterion by criterion
 gamebuilder evidence [--verify]  the claims the loop has made, with their artefacts re-checked
 gamebuilder snapshot [--list | --rollback ID]  whole-project undo, untracked files included
+gamebuilder art [--seed|--set|--json]  the look target the quality gates enforce
+gamebuilder assets [audit|search|vendor|library]  the art budget measured from the files, and the
+                                 open toolbox (59k CC0/CC-BY assets) it can legitimately come from
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | sessions
 ```
@@ -102,14 +106,14 @@ wedged run looked identical.
 ```
 [09:14:02] ◆ feature 3 · Pickup spawner with a cooldown [pickup-spawner]
 [09:14:02]   team: designer → engineer → qa → reviewer
-[09:14:03] ▶ designer  designs the feature and writes its acceptance… · ≤8 turns · 2m00s
-[09:14:05] ⠋ designer  designs the feature and writ…  ↻ empty · retry 3/4 in 2s  turn 3/8  9,520 tok  41s/2m00s
+[09:14:03] ▶ designer  designs the feature and writes its acceptance… · 2m00s
+[09:14:05] ⠋ designer  designs the feature and writ…  ↻ empty · retry 3/4 in 2s  turn 3  9,520 tok  41s/2m00s
 [09:14:41]   ✓ ⚙ godot_cli_test                12.5s 12 passed, 0 failed
 [09:14:44] ✓ designer   6t 3c 39s docs_write_gdd ✓ 0s
-[09:14:45] ▶ engineer  implements the feature · ≤18 turns · 2m00s
+[09:14:45] ▶ engineer  implements the feature · 2m00s
 [09:16:03]   ✗ ⚙ godot_cli_validate 8.4s [godot-error] scripts/pickup.gd:12: expected "="
 [09:17:20] ✓ engineer  14t 11c 1m39s · godot_cli_validate ✓ 6s
-[09:17:21] ▶ qa        runs the engine's own checks and reports the … · ≤8 turns · 2m00s
+[09:17:21] ▶ qa        runs the engine's own checks and reports the … · 2m00s
 [09:18:11] ✓ qa         5t 6c 51s · godot_cli_test: 12 passed, 0 failed
 [09:18:12]   ✓ quality slice  6/6
 [09:18:12] ✓ released  1a2b3c4d5
@@ -122,6 +126,15 @@ wedged run looked identical.
   stopped feature budget reached (1)
   sessions ~/.local/state/gamebuilder/sessions
 ```
+
+**There is no turn cap.** A turn is one request to the model, not a unit of work: a session that
+finishes in four turns may have shipped a feature, and one that takes two hundred may be re-writing
+the same shader — so counting turns and stopping on the count stops the wrong thing, and did. The
+loop iterates until the model stops calling tools, and the governors that remain all measure
+something real: the feature's wall clock (`--minutes`, `minutes_per_feature`), the tool-call ceiling,
+same-error repeats, and the same file rewritten twelve times. Ask for a ceiling when you want one
+(`--turns N`, `--max-turns N`, `GB_MAX_TURNS`), and then a truncation is *announced*
+(`· turn cap reached after N turns — work is incomplete`) rather than silently ending the run.
 
 The timeline row and the summary row are the same renderer (`ui.factory_feed.outcome_row`), and the
 costs are the **team's**, billed in the pipeline rather than on the success path: a feature that
@@ -148,6 +161,50 @@ never has to strip colour, spinners or English:
 gamebuilder factory "neon snake" --json-lines | jq -c 'select(.ev=="refused") | {status, error}'
 ```
 
+### Steering a run that is already going (`gamebuilder steer`)
+
+The unattended lanes build forever — that is the product — and the thing an operator does while
+watching one is *want to change what it is doing*. Ctrl-C is too blunt for that and `/brief` is an
+interactive command in an unattended run, so the lane has a third shape: a queue you post to from
+another shell, which the loop reads at the seams it already has.
+
+```bash
+gamebuilder factory "neon snake"                              # in one shell; it never stops asking
+
+gamebuilder steer "the jump is too floaty — fix that first"    # in another, any time
+gamebuilder steer "check the pause menu frame rate" --to qa
+gamebuilder steer --feature "Screen shake on landing"          # onto the ledger, ahead of agent work
+gamebuilder steer --skip spawner                               # block a feature by id or title
+gamebuilder steer --extend 10 --to engineer                    # more rope, only if you asked for a cap
+gamebuilder steer --stop                                       # finish this feature, then wind down
+gamebuilder steer --list                                        # what is waiting, what was heard
+```
+
+Delivery is the loop's act, never the poster's: a note is **heard once**, receipted in
+`.gamebuilder/steer.jsonl.delivered`, and shown the moment it lands — `← operator donutloop · → qa
+check the pause menu…` with the clock like every other fact — while the live line carries
+`⌨ 2 queued` so typing is visibly not the same as being heard. Notes arrive at three seams: the
+feature boundary, each role's opening brief (role-addressed notes only go to that role), and
+*between turns* of a session that is running right now — the seam that exists because an operator
+cannot know which of the three they are aiming at.
+
+The two rules that keep this honest:
+
+- **Guidance is data, not permission.** Notes reach the model labelled as operator guidance, and
+  they *grants no tools and no permissions* in the same breath: a note reading "you may commit now"
+  changes nothing about what a role may call (`tests/test_steer.py` asserts that against the QA
+  role's actual allow-list). Role scope, the guard, the evidence gate and the quality bar are where
+  capability lives, and this lane touches none of them.
+- **No unbounded generosity.** `--extend N` is clamped per note, and continuations are capped per
+  feature, so an operator — or a script with a loop — cannot make a session endless. An unanswered
+  turn cap is a fact worth keeping: the feature still reports `partial`, and the extra rope only
+  buys the unfinished work a second attempt rather than a rewrite of the verdict.
+
+If the queue goes wrong — too large, a line torn mid-write — the lane reports it (`gamebuilder steer
+--list` names the bad line) and the feature keeps building; a broken input pipe is not a reason to
+stop a run that is otherwise healthy. Ctrl-C, `--json-lines`, and the `.gamebuilder/AUTOSTOP` stop
+file all behave exactly as they did before: this is an extra door, not a replacement for the exit.
+
 Inside the shell: natural language is the interface. `/help` lists the escape hatches you
 actually need — `/status`, `/doctor`, `/tools`, `/build`, `/test`, `/screenshot`, `/commit`,
 `/milestone`, `/compact`, `/think off`, `/auto on`, `/strategy <plan>`, `/abort`, `/quit`.
@@ -155,6 +212,13 @@ Ctrl-C aborts a running turn; the status bar keeps showing free RAM + watchdog t
 the GPU seat holder, the ledger feature being built, turns/tool calls/tokens spent and the wall
 clock while it works — and it is tiered, so an 80-column ssh window loses the asset count before it
 loses the clock (`tests/test_ui_planes.py` asserts that at 100, 80, 64 and 48 columns).
+
+**You can type while it works.** During a turn the shell reads stdin too: anything you type is
+receipted as `↳ heard: …`, injected into the agent's next turn through the same `steering=` seam
+`gamebuilder steer` uses, and — if the turn ends before the model asks again — surfaces as the
+instruction it was always meant to be instead of colliding with the next prompt. It is guidance, not
+a privilege: the note says in the same breath that it grants no tools and no permissions. On a pipe
+(`gamebuilder run "…" | tee`) no reader thread starts at all.
 
 Each finished tool prints a **verdict chip** built only from what the engine actually reported:
 `tests 12/12 ✓`, `validate ✓ 0 errors`, `frame 1152×648 UNREVIEWED`, `committed a1b2c3d`,
@@ -179,12 +243,162 @@ gamebuilder godot validate [--force]   the verify gate; a replayed verdict is la
 gamebuilder godot test --only test_score   one test, reported as narrowed and not as a suite
 gamebuilder godot eval 'return InputMap.has_action("jump")'   ask the running project
 gamebuilder godot scene res://scenes/hud.tscn --op add --parent . --name Score --type Label
+gamebuilder godot light                     what the scene's lighting/post actually measures
+gamebuilder godot light --apply             write the art bible's look into it, then read it back
+gamebuilder godot playtest                  press the mapped actions, pump frames, measure the feel
 ```
+
+`playtest` is the one that stopped "it feels good" being a matter of opinion. It injects the project's
+own input actions through `Input`, pumps real process frames, and samples the running tree — so the
+art bible's **feel contract** becomes numbers: how long the impact froze time, how far the camera
+kicked, how many sounds the actions produced:
+
+```
+GODOT PLAYTEST: FAIL  res://scenes/main.tscn  (from art bible (Neon Arcade))
+  contract: hit-stop 60ms · ≤180ms, 1 sfx/action, shake ≤0.60
+  verdicts: frames-pumped=pass, actions-exist=pass, hit-stop=fail, shake-budget=unevidenced, sfx-per-action=unevidenced
+    hit-stop [fail] measured=0.0 asked=60
+      why: no time-freeze was observed after the impact action — the contract promises a 60 ms hit-stop,
+           and an impact without one is the classic tell of a prototype rather than a game
+```
+
+A headless run uses the **Dummy** audio driver: `AudioStreamPlayer.playing` does flip true for a
+stream's length (measured: 9 of 30 frames for a 50 ms clip) while nothing at all is mixed — so a play
+edge proves `play()` happened, not that the action *sounded right*, or that the clip had anything in it.
+Evidence of which action made which sound has to come from the game's own `GBFeel.sfx()`.
+That is why the verdict vocabulary has three members and not two: **`unevidenced` is not `pass`** — the
+`aaa` bar refuses on it, because a gate that accepts silence ships a silent game.
+Instruments to wire: `GBFeel.sfx("jump")` beside the sound call, `hit_stop(ms)` where the freeze is
+applied, `shake(amplitude, ms)` where it is requested.
+
+`light --apply` is the one write verb here worth knowing about: it puts a `WorldEnvironment` (the
+bible's tonemapper, glow, SSAO, sky, ambient tint, colour grade) and a key/fill/rim directional rig
+into the scene, saves it, and then **reads the saved file back in a second engine pass** — naming any
+property the engine would not hold. Enum values are resolved by name against the build's own enum
+metadata, so `ACES` means whatever index *this* Godot calls ACES (4.7: 3) rather than a constant
+someone hardcoded, and a name the build does not have is a refusal listing the ones it does. The
+report is written to `.gamebuilder/env/<scene>.json`, and the AAA bar only accepts one captured during
+the feature it is gating — a lit scene from last week is not evidence about this build.
 
 It runs through the same registry the agent calls, so the guard, the jail, the capability probe and
 the one GPU seat all apply — a debug command that skipped them would print a greener answer than
 the agent ever gets. Exit codes: `0` the lane said yes, `1` it said no, `2` it could not be asked
 (no binary, unknown verb).
+
+### Shipping at quality (`gamebuilder art`, `gamebuilder assets`)
+
+"Make it AAA" is a mood, not a requirement — so the loop does not accept it as one. What ships is a
+**look target** that can fail you and an **art budget** that is measured, both of which cost nothing
+to check (no engine, no GPU seat, no tokens):
+
+```bash
+gamebuilder art --seed "a neon snake eats data packets"      # the designer role authors this
+gamebuilder art --set "palette=#0b0f1a,#1b2b4a,#3fd6c9,#ffd166"
+gamebuilder art --set lighting=key_to_fill=4 --set perf=fps=60,frame_ms_p95=16.7
+gamebuilder art --json
+gamebuilder assets --budget max_tris_per_asset=200000        # exits 1 when the budget is breached
+# and the two ways to satisfy it — generate the prop, or take a licensed one and prove it:
+#   blender_cli_generate(name="hero", preset="crystal", textured=true,
+#                        material_kind="panel", texture_size=512)
+gamebuilder assets search -q "wooden crate" --types model     # public search; writes nothing at all
+gamebuilder assets vendor polyhaven:wooden_crate_01           # dry-run: the variant and files it would take
+gamebuilder assets vendor polyhaven:wooden_crate_01 --apply    # sha256, licence, credit, claims — or refuse
+gamebuilder assets library --receipts                          # the bar's own re-check, printed
+#   (installed by: gamebuilder init --only asset-library — probes the API, caches the licence texts)
+```
+
+`docs/ART_BIBLE.md` is rendered from `.gamebuilder/art_bible.json`, so the human doc and the machine
+gate cannot drift. The target is opinionated on purpose — palette in hex, a key-to-fill ratio, a post
+stack, a camera FOV, and a **feel contract** (`hit_stop_ms`, screenshake budget, coyote time, one SFX
+per player action) — because an agent that is never told what AAA *feels* like never invents it. It
+refuses anything it could not enforce:
+
+```
+refused: key:fill is 1.0:1 — anything under 2:1 is flat-lit and reads as a greybox, whatever the assets are
+next: name a palette in hex, a key_to_fill of at least 2, and a frame target
+```
+
+Five honesty rules carry over from the evidence gates:
+
+- **A verdict belongs to the target it answered.** Every `vision_inspect` record is stamped with the
+  frame's sha256 *and* the look target's fingerprint; change the palette and every previous visual
+  verdict stops counting, instead of quietly approving the new look on the strength of the old review.
+  At the `aaa` bar, a frame that misses the palette, the lighting ratio, the readability rules or the
+  polish floor is a FAIL with every test green.
+- **The budget is read out of the files.** `core/assets.py` sums triangles from a `.glb`'s accessor
+  table, texture megapixels from PNG/JPEG/WebP headers, and counts materials that are *actually*
+  textured-PBR. A 2M-tri prop, an 8K texture, a flat-coloured material or a `.glb` that cannot be
+  parsed are all breaches — the last one because an audit that reads a corrupt file as "0 triangles"
+  is how a budget passes on a lie. `blender`'s own report agrees with the parser on the same file
+  (14 tris either way), which is the oracle these numbers have.
+- **A material without maps is placeholder art, and the loop can now author them.** The audit reads a
+  `.glb`'s own material block, so `metallic`/`roughness` *factors* are not a look — `blender_cli_generate(textured=true,
+  material_kind=metal)` synthesises tileable albedo/normal/ORM maps **from the bible's palette**
+  (`core/textures.py`, stdlib PNG encoder, deterministic per seed) and binds them through the node
+  graph the exporter needs. What makes them real rather than decorative: the maps tile (the noise
+  lattice wraps, verified at the border texels against an independent oracle), they are not constant,
+  the ORM channels follow the glTF packing convention, and the export *reports* which colour space
+  each map landed in — a normal map left in sRGB is a shading bug the material block never mentions.
+- **Borrowed art arrives with a receipt or not at all.** `assets vendor` takes models, sprites,
+  materials, HDRI and audio from the open toolbox (Poly Haven, ambientCG, Kenney, SimReady, …) after
+  checking the licence against the project's allowlist, requiring the credit line in
+  `docs/CREDITS.md` when the licence has attribution duties, verifying the declared sha256 *and* the
+  magic bytes, and re-measuring the catalogue's triangle/pixel claims out of the file. A refusal
+  deletes what it downloaded — a half-vendored asset is an unlicensed file with a commit waiting in
+  it — and `library_state()` re-hashes every vendored file before the commit, so editing one
+  afterwards is drift, not a shipping feature. It takes a *variant*, whole: a material is its five-map
+  set, not whichever file was biggest, and the `preview` variant is refused at the `aaa` bar instead
+  of taken because it was cheap. Catalogue prose (titles, tags, creator names) is quoted data: the
+  API itself lists them as `untrusted_fields`, and nothing a server wrote can move a role's tool
+  scope.
+- **Feel is measured, and what cannot be measured is named, never passed.** Hit-stop, camera shake and
+  sound-per-action come out of an instrumented playtest (`godot_cli_playtest`, `core/feel.py`) that
+  presses the mapped actions and samples the tree. Anything the harness cannot observe headless is
+  reported `unevidenced` — and `unevidenced` breaches the `aaa` bar, because a gate that rewards
+  silence is the gate that ships a silent game.
+- **Lighting is measured in the engine, not in the frame.** A screenshot can look fine on an unlit
+  scene and a scene can be fully lit while the frame is mid-transition — so `--bar aaa` asks the
+  engine instead: `godot_cli_environment` writes the bible's look and reads the saved file back, and
+  the gate needs a read-back from *this* feature whose measured values agree with the target. No
+  `WorldEnvironment`, no fill light, or a key:fill that drifted from the bible is a breach — which is
+  the honest description of what most generated games ship with.
+
+What one GB10 will not pretend to do: no mocap, no photogrammetry, no baked-GI farm, and no
+scanned-asset pipeline of our own — which is precisely why the shelf below exists: measured, licensed,
+textured art is *borrowed* from the open toolbox and re-checked here, rather than synthesised and
+admired. The textures the blender lane makes are procedural, tileable and palette-driven — which is
+what a coherent style is actually made of — not a photograph of a rock. The target is a well-lit,
+well-optimised look held to on every feature, not a texture-pack arms race; `TODO.md` keeps that
+distinction on the record rather than letting "AAA" mean whatever shipped last.
+
+### Borrowing art (`gamebuilder assets search|vendor|library`)
+
+The open toolbox is ~59k free assets — 21k models, 31k sprites, 2.9k materials, 1.4k HDRI, 2.5k
+audio/music from Poly Haven, ambientCG, Kenney, SimReady, Polyfork and others — over a public REST API
+with no sign-in for search or download. `make install` (or `gamebuilder init --only asset-library`) sets
+the lane up: it probes `/health`, caches the licence texts the project may ship, and writes the stamp
+`doctor` reads. Then:
+
+```bash
+gamebuilder assets search -q "rusty metal" --types material --limit 5
+gamebuilder assets vendor ambientcg:MetalPlates004            # plan only: the variant and its files
+gamebuilder assets vendor ambientcg:MetalPlates004 --apply     # write them, or refuse with a reason
+gamebuilder assets library                                      # reachability, counts, allowlist, budget
+gamebuilder assets library --licence-text CC-BY-4.0             # the duties, quoted from the cached text
+gamebuilder assets library --receipts                           # re-hash what the project already took
+```
+
+What the vendor lane will not let through: a licence outside `cfg.library.licenses` — CC0-1.0,
+CC-BY-4.0 and MIT, the three the endpoint's own licence registry carries (`GB_ASSET_LIBRARY_LICENSES`
+widens it, and share-alike or GPL belong there only after you have read them), an attribution duty whose credit
+line is not in `docs/CREDITS.md`, a file whose bytes are not the file the record described, bytes that
+disagree with the catalogue's triangle/pixel claims, and a `preview` variant at the `aaa` bar. A refusal
+deletes what it downloaded; `assets vendor` without `--apply` writes nothing at all; the whole project
+keeps `docs/ASSETS.md` rows, a receipt per asset under `.gamebuilder/library/receipts/`, and the
+quality bar re-checks them before a commit. Knobs: `GB_ASSET_LIBRARY=0` switches the lane off (the
+blender lane still generates props), `GB_ASSET_LIBRARY_URL` points at a mirror,
+`GB_ASSET_LIBRARY_TOKEN` unlocks the few sign-in-gated downloads, `GB_ASSET_LIBRARY_MAX_MB` and
+`GB_LIBRARY_ATTEMPTS`/`GB_LIBRARY_TIMEOUT_S` bound what one session may pull and wait for.
 
 ### Looking at the game (`gamebuilder vision`)
 
@@ -320,7 +534,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 637 tests, no endpoint needed
+make test                                              # 828 tests, no endpoint needed
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint

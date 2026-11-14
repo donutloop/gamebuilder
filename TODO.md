@@ -210,6 +210,162 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       Acceptance: `tests/test_ui_planes.py` asserts the row's fields, the tiering at 100/80/64/48
       columns, the chip semantics including the no-measurement case, and that the JSONL plane is
       parseable end-to-end from the shipped CLI; `tests/test_ui_lane.py` keeps the shell assertions.
+- [x] **M-STEER** **Talk to a run that is already running (P1).**
+      The unattended lanes were *stoppable* (Ctrl-C, `.gamebuilder/AUTOSTOP`, `Autopilot.stop()`) and
+      they were *watchable*, but nothing in between: once a seed was in, the only way to change the
+      course was to stop it and start another. The line that gave it away was
+      `· turn cap reached after 18 turns — work is incomplete` — the run knew exactly what it had not
+      finished, kept the evidence in a session file, and asked nobody. `Agent.run(steering=…)` existed
+      with no caller: the seam was there, nothing fed it.
+      *Now* (`core/steer.py`, `gamebuilder steer`, `tests/test_steer.py`):
+      * **The file is the interface** (`.gamebuilder/steer.jsonl`), because an unattended lane may be
+        in a pipe, under `cron`, or in another window, and a queue that survives all three is the one
+        that is actually usable. `gamebuilder steer "…"` posts; `--list` shows what waits and what was
+        heard; the exit code plus a `next:` line carries the refusal when a note is empty, oversized,
+        malformed, or an `extend` with no number in it.
+      * **Three seams**, because the operator cannot know which one they are aiming at: the feature
+        boundary, each role's opening brief (role-addressed notes reach only that role), and *between
+        turns* of the session running now. Delivery is the **loop's** act, receipted in
+        `.gamebuilder/steer.jsonl.delivered` — heard once, by one role, in posting order; two seams
+        draining one note means the model is told the same thing twice.
+      * **Guidance, not privilege.** Notes arrive in the brief labelled as operator guidance and say
+        in the same breath that they grant no tools and no permissions; QA's `allow_only` is asserted
+        unchanged against a note reading "you may commit now". Role scope, the guard, the evidence
+        gate and the quality bar are untouched by this lane.
+      * **Bounded.** Kinds are closed (`note|feature|skip|extend|stop`), notes are capped in length,
+        per-turn count and per-run guidance volume; `--extend` is clamped per note and continuations
+        are capped per feature, so no operator — and no `while true` — makes a session endless. A
+        capped feature still reports `partial`: the rope buys a second attempt, not a rewritten verdict.
+      * **Visible**: `← operator donutloop · → qa check the pause menu…` on its own stamped line, and
+        `⌨ 2 queued` on the live line, because typing is not the same as being heard.
+      * **Degrading**: a torn line is reported and never delivered; an oversized queue is refused
+        rather than read; an exception from the lane narrates and the feature keeps building. A broken
+        input pipe is not a reason to stop a healthy run.
+      * **The shell is steerable too, by just typing.** During a turn the REPL reads stdin as well,
+        receipts the line (`↳ heard: …`) and feeds it to the same `steering=` seam on the agent's next
+        turn; a note the turn never asked for surfaces as the next instruction rather than colliding
+        with the prompt as raw keystrokes (`test_ui_lane.LiveTypingTests`). On a pipe no reader starts,
+        because a thread eating stdin next to `gamebuilder run "…" | tee` is a bug, not a feature.
+      *Still open:* a mid-session interrupt that can *stop* a tool in flight rather than only advise
+      the next turn; per-role `--extend` credit in the feed so the operator can see who still has
+      rope; and an `autopilot`-mode equivalent of role-addressed notes that survives a mid-run
+      `--turns` change.
+      Acceptance: `tests/test_steer.py` — inbox ordering/exactly-once/receipts/refusals, loop effects
+      on real ledger + credit state, brief delivery per role, the turn seam's cap, the cap-extension
+      path and its bounds, the permission-by-prose attack, plus the feed line and the CLI exit codes;
+      `tests/test_ui_lane.py` for the shell's half.
+- [~] **M-AAA** **Ship at quality: a look target that can fail you, and an art budget that is measured (P1).**
+      "Make it AAA" is a mood; the technique AAA is built from is a set of numbers somebody has to
+      refuse on. Two artefacts now exist for that, both offline — no engine, no GPU seat, no tokens:
+      * **The look target** (`core/art_direction.py`, `.gamebuilder/art_bible.json` →
+        `docs/ART_BIBLE.md`, `gamebuilder art`, `art_bible`/`art_status` tools): palette in hex, a
+        key-to-fill ratio, a post stack, camera FOV, readability rules, a **feel contract**
+        (`hit_stop_ms`, screenshake budget, coyote time, one SFX per player action) and a frame
+        contract (`fps`, `frame_ms_p95`, `draw_calls`). The tool *refuses* a target it cannot enforce
+        — a 1:1 key:fill, a palette of words, a missing fps target — because an unmeasurable target
+        launders a taste verdict into a gate. The designer role authors it; every role's brief carries
+        the part it can act on; the doc is generated from the data so the two cannot drift.
+      * **The art budget** (`core/assets.py`, `assets_audit`, `gamebuilder assets`): triangles from a
+        `.glb`'s accessor table, megapixels from PNG/JPEG/WebP/BMP/TGA headers, materials counted as
+        textured-PBR or not, LOD coverage as advice. Breaches name the file and the number; an asset
+        that cannot be parsed is a breach, never a zero. Cross-checked against Blender's own report on
+        the same exported file (14 tris either way).
+      * **The gates** (`core/quality.py`, at `--bar aaa`): `asset-budget`, `asset-hygiene`, and four
+        `look-target-*` checks — all breach on *absence*, and the frame numbers come from the bible's
+        `perf` rather than a config default nobody chose. Visual verdicts are stamped with the frame's
+        sha256 **and** the target's fingerprint (`vision.target_stamp`), so editing the palette
+        invalidates every previous review instead of approving the new look on the old review's ticket.
+      *Verified*: `tests/test_assets.py` (17: byte order, the `BIN\0` chunk tag, OBJ fan triangulation,
+      embedded textures, unreadable-is-a-breach), `tests/test_art_direction.py` (14: enforceability,
+      doc/data agreement, per-role briefs), `tests/test_aaa_lane.py` (24: tools through the Harness
+      registry, jail refusals, chip honesty, factory evidence wiring, stale-target refusal, CLI exit
+      codes) — each with a mutation check behind it.
+      *Still open (and what one GB10 will not pretend to)*:
+      * **[done] Textures the agent can author.** The AAA bar was demanding textured PBR while the
+        asset lane could only set Principled *factors* — a gate nobody could pass is a bug wearing a
+        standard's clothes. `core/textures.py` now synthesises **tileable albedo / normal / ORM** maps
+        from the art bible's palette (pure stdlib: a hand-rolled PNG encoder, deterministic per seed),
+        and `blender_cli_generate(textured=true, material_kind=metal|panel|rust|stone|rock|circuit|
+        energy|cloth)` binds them through the graph the exporter needs — ORM via Separate Color
+        (G=roughness, B=metallic), data maps tagged Non-Color, albedo sRGB — so the exported `.glb`
+        carries `baseColorTexture` + `metallicRoughnessTexture` + `normalTexture` and the audit stops
+        calling it placeholder art. The claims that make them assets rather than decoration, each with
+        a test and a mutation behind it: the noise lattice wraps at its period (`_hash2` boundary
+        equality), the field is continuous across the seam (limit at 1⁻ equals the value at 0), the
+        normal map is the *wrapped* derivative checked at border texels against an oracle written
+        independently in the test (clamping survives interior checks), no map is constant, ORM keeps
+        the glTF channel convention, and the export **reports** the colour space each map landed in.
+        Verified against the real 4.0.2 arm64 binary, with an untextured control case that must still
+        breach — otherwise "the audit passed" only proves the audit is asleep.
+      * **[done] The post stack used to be prose.** `godot_cli_environment`
+        (`templates/godot/gb_env.gd`, `gamebuilder godot light [--apply]`) now writes the bible's
+        tonemapper/glow/SSAO/SSR/sky/ambient/grade and a key/fill/rim rig into the scene through the
+        engine, saves it, and **re-reads the saved file in a second pass** — so `asked` and `measured`
+        are compared rather than trusted, and a property the engine would not hold is a mismatch that
+        fails `--bar aaa` (`lighting-in-scene`). Enum values come from the build's own `hint_string`
+        (`ACES` = 3 because 4.7 says so, not because a Python file said so); an unknown name is a
+        refusal that lists the ones this build offers. `.gamebuilder/env/<scene>.json` is the artefact,
+        and a read-back from an earlier feature does not gate this one. Verified against real 4.7.2:
+        `tests/test_lighting_lane.py` (28) asserts the saved `.tscn` re-reads with the bible's numbers,
+        that an unlit scene is *reported* unlit, that a bad enum name is a named refusal, and that a
+        read-only scene cannot report a green lighting pass.
+      * **[done] Feel is verified.** `godot_cli_playtest` (`templates/godot/gb_playtest.gd` +
+        `gb_feel.gd`, judged by `core/feel.py`, `gamebuilder godot playtest`) presses the project's own
+        mapped actions through `Input`, pumps real process frames, and samples the tree —
+        `Engine.get_process_frames()/get_physics_frames()`, `Engine.time_scale`, `SceneTree.is_paused()`
+        and the camera's per-frame delta — so the bible's `feel` numbers are measured: a 60 ms hit-stop
+        promise that never freezes time is a **fail** naming the promise, a camera that kicks 3.1 units
+        in one frame breaches the shake budget, and a freeze longer than `hit_stop_ms_max` is called
+        what it is — a hang, not a beat. Verified on real 4.7.2 with two fixtures (one that implements
+        the contract, one that implements none) so the lane cannot go soft, and mutation-checked nine
+        ways: making a silent sound claim "pass", hardcoding the hit-stop verdict, or un-sampling the
+        camera/time_scale each turned the owning test red.
+        *What it deliberately cannot do, said out loud:* a headless run hears only shallowly. The audio
+        driver is **Dummy** — `AudioStreamPlayer.playing` flips true for a stream's length (measured:
+        9 of 30 frames for a 50 ms clip) while nothing is mixed, so it proves `play()` and not that the
+        action had the right sound. Which action made which sound comes from the game's own
+        `GBFeel.sfx("jump")`; where that call is missing the verdict is `unevidenced` and the `aaa` bar
+        refuses on it. A gate that rewarded silence would ship a silent game. Coyote time and input buffering are the same story — measurable only if the game
+        reports the forgiveness window (`GBFeel.event("coyote_granted")`), otherwise unevidenced.
+      * **[done] Borrowed art, with the receipt to prove it.** `core/library.py` +
+        `gamebuilder assets search|vendor|library` reach the open toolbox (59k assets: 21k models,
+        31k sprites, 2.9k materials, 1.4k HDRI, 2.5k audio/music — 54,681 counted ready when this was
+        written) over its public API, and the artist role searches it before synthesising a prop.
+        Borrowed art is where a loop can lie without noticing, so the lane is built out of refusals:
+        a licence off the allowlist, a CC-BY record whose credit line never reached `docs/CREDITS.md`,
+        bytes that are not the file they claim (an HTML landing page under a `.glb` name), a sha256
+        that does not match, a catalogue that overstates its triangles — each refuses **and deletes**,
+        and a receipt exists only for what passed. The unit is a *variant*, not a file: a material is
+        its whole map set (five JPEGs for ambientCG, filed under `baseColor`), and the `preview`
+        variant — a decimated mesh with postage-stamp maps — is refused at the `aaa` bar instead of
+        being quietly taken because it was the cheapest. The download cache keys on the URL, because
+        two materials both called `texture.png` are not each other's swapped mirror. Library prose
+        (titles, tags, creators: the API's own `untrusted_fields`) is quoted data and cannot move
+        `allow_only`. `library_state()` re-hashes every file before a commit
+        (`gamebuilder assets library --receipts` prints the same check), so a vendored asset edited
+        afterwards is drift rather than a shipping feature.
+        *Verified*: `tests/test_library_lane.py` (61) against `tests/fakes/patch_api.py`, a contract
+        mirror captured from the live endpoint and including the habits that hurt (403
+        `sign_in_required` rather than 404, an HTML page under a `.glb`, a catalogue that lies about
+        its triangle count), plus the install probe and the vendor path run against the real service
+        (`GB_LIVE_ASSET_LIBRARY=1`). Installed by `gamebuilder init --only asset-library` — a `net`
+        step: probe `/health`, cache the allowlist's licence texts — and reported by `doctor` from a
+        stamp that expires, not from hope.
+      * **Audio is still the open half (M-AUDIO).** No SFX generation, no mix bus, no loudness target.
+        The playtest can now *count* sounds and refuse a silent action; it cannot yet tell a good one
+        from a beep. The cheapest AAA tell left in this file.
+      * **Feel is specified, not verified.** The contract exists (`feel`), QA is told to fail on it, and
+        no measurement backs that yet — a headless input-driven playtest (`gb_harness.gd` already pumps
+        frames and reads monitors) that asserts "the jump did not eat input" and "impact produced
+        audible/SFX + shake events" is the missing half.
+      * **Audio lane absent** (M-AUDIO): SFX generation, one mix bus, a loudness target, and a check
+        that every player-visible action has a sound — the cheapest AAA tell there is, and the loop is
+        blind to it.
+      * **No mocap, no baked-GI farm, and no *scanned* assets.** The 4K PBR library part of this line
+        is paid for — `assets vendor` pulls measured, licensed, textured materials and models from the
+        open toolbox (Poly Haven, ambientCG, Kenney, SimReady) and the bar re-hashes them. What one
+        GB10 still will not do is mocap and a baked-GI farm: the target stays a coherent, well-lit,
+        well-optimised style held to on every feature.
 - [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
       Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
       (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**

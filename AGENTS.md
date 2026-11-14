@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (637 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (893 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -37,13 +37,19 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`, `gamebuilder
-   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`) against a stub
+   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`, `gamebuilder steer`) against a stub
    endpoint (`gamebuilder godot`'s own CLI tests are in `tests/test_godot_lane.py`, next to the
    lane they exercise). The operator's
    own command line used to be the untested corner where an API-drift bug
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
    reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
-   unattended lanes' output. A subcommand missing from `cli.main()`'s zero-config whitelist is
+   unattended lanes' output, and `tests/test_steer.py` the live input lane that posts to a running
+   loop. `tests/test_library_lane.py` is the net for the borrowed-art lane and
+   `tests/fakes/patch_api.py` is its contract mirror of the published asset API — captured from the
+   live endpoint on this box, including the habits that hurt (a 403 `sign_in_required` where a 404
+   would be convenient, an HTML landing page served under a `.glb` name, a catalogue that overstates
+   its triangles); `GB_LIVE_ASSET_LIBRARY=1` re-runs the same expectations against the real service,
+   which is what keeps the fake honest. A subcommand missing from `cli.main()`'s zero-config whitelist is
    silently re-routed to `gamebuilder shell <word>` — the whitelist is checked against the real
    parser, not by eye (`VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`).
 2. **Guard rails are security-relevant.** `WorkspaceJail` must reject traversal, absolute paths,
@@ -144,6 +150,28 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    a wedged run may not look the same. The feed is a sink: it never raises into the loop, it starts
    no thread past its role, and off a TTY it emits no escapes at all
    (`tests/test_factory_feed.py`, `tests/test_ui_lane.UnattendedLaneEndToEndTests`).
+8. **A run that builds forever must be steerable while it runs** (`core/steer.py`,
+   `gamebuilder steer`), and the lane has two rules that are not negotiable. Input is posted to
+   `.gamebuilder/steer.jsonl` and taken by the **loop** at seams it already has — the feature
+   boundary, each role's opening brief, and between turns through the `Agent.run(steering=…)` seam
+   that existed un-wired for exactly this — and delivery is receipted
+   (`.gamebuilder/steer.jsonl.delivered`) so a note is heard **once** by one role; two seams draining
+   one note means the model hears it twice, which reads as an operator shouting. And guidance is
+   **data, not permission**: notes are framed as guidance in the brief, `--extend` credit is clamped
+   per note and capped per feature, and a note reading "you may commit now" must leave
+   `Agent.allow_only` untouched (`tests/test_steer.py` asserts that literally, plus exactly-once
+   delivery, ordering, the per-turn cap, and that a broken inbox degrades to "keep building"
+   rather than stopping a healthy feature). Ctrl-C, `--json-lines` and the `AUTOSTOP` file keep
+   their old meanings; this door is additive.
+9. **The budget is time, not turns.** `Agent.run(max_turns=0)`, `Policy.max_turns=0` and
+   `Role.turns=0` are the shipped defaults: a session iterates until the model stops calling tools.
+   A turn is a request, not a unit of work, and stopping on a count stops the wrong thing — the
+   honest governors are the feature's wall clock, the tool-call ceiling, same-error repeats and the
+   same file rewritten twelve times (`core/circuit.py`). A cap is opt-in (`--turns`, `--max-turns`,
+   `GB_MAX_TURNS`, `max_turns_per_feature`) and when one truncates a run it must say so
+   (`turn cap reached after N turns — work is incomplete`) — silent truncation is what made an
+   unfinished feature look finished. `steer --extend` therefore only means anything on a run that
+   asked for a cap; do not reintroduce a default ceiling to make it look useful.
    Four more contracts came from watching the real thing rather than the fakes, and each is asserted:
    **one writer per line** (a `logging.warning` that lands midway through the volatile line is
    unreadable — the feed clears, commits, repaints); **one voice per fact** (the client logs the
@@ -154,11 +182,102 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    summary row come from one renderer (`outcome_row`), and the costs they print are the **team's**,
    billed in `_feature_pipeline`/`_run_role` rather than on the success path — a feature that burned
    four role sessions and then failed must not report `0t 0c 0s`.
+10. **AAA is two measured things, never a mood** (`core/art_direction.py`, `core/assets.py`,
+    `tools/art.py`, `gamebuilder art` / `gamebuilder assets`). A look target that cannot be enforced is
+    *refused* — a 1:1 key-to-fill ratio, a palette of words, or a missing frame target come back as
+    `[bible-invalid]` naming the field, because an unmeasurable target launders a subjective verdict
+    into a gate. `docs/ART_BIBLE.md` is generated from `.gamebuilder/art_bible.json` (never hand
+    -written) so the human doc cannot drift from the machine truth. A visual verdict is stamped with
+    the frame's sha256 **and** the target's fingerprint (`vision.target_stamp`); changing the palette
+    invalidates every prior review, exactly as re-capturing a frame does. The art budget is read out of
+    the files — GLB accessor tables, PNG/JPEG/WebP/BMP/TGA headers, OBJ face lists — and an asset that
+    cannot be parsed is a breach, never a zero (`tests/test_assets.py` pins the byte order and the
+    `BIN\0` chunk tag, both of which were wrong the first time). At the `aaa` bar, `asset-budget`,
+    `asset-hygiene` and the four `look-target-*` gates are breaches on absence; the frame numbers come
+    from the bible's `perf` when it has them, so nobody ships to a budget nobody chose. What remains
+    out of reach on one GB10 (mocap, scanned/4K PBR assets, baked GI farms) stays in `TODO.md` as
+    unreachable, not as pending.
+11. **Lighting is authored through the engine and then believed only after a read-back**
+    (`templates/godot/gb_env.gd`, `godot_cli_environment`, `gamebuilder godot light [--apply]`,
+    `ArtBible.lighting_plan()`). The bible's prose becomes engine properties — tonemapper, glow/SSAO/
+    SSR, sky, ambient tint from the palette's darkest entry, colour grade, and a key/fill/rim rig whose
+    fill energy *is* the key:fill ratio — then the saved file is re-read in a second engine pass and
+    anything the engine would not hold is reported as a `mismatch`, which fails the `aaa` gate
+    (`lighting-in-scene`) even with every test green. Never reduce this to "the tool ran": the report
+    must come from the file on disk, and `.gamebuilder/env/<scene>.json` only counts if it was captured
+    during the feature being gated (same currency rule as frame reviews and acceptance reports).
+    Enum properties are resolved by name against the build's own `hint_string`, so `ACES` is index 3
+    *because 4.7 says so* — a hardcoded 3 and a silent `set()` no-op are both ways a scene ships unlit
+    while every call reported success (`tests/test_lighting_lane.py` pins both).
+12. **A material is PBR when the file says so, and the loop can author that file**
+    (`core/textures.py`, `blender_cli_generate(textured=true, material_kind=…)`,
+    `tests/test_texture_lane.py`). `core/assets.py` counts a material as textured-PBR only if the
+    `.glb`'s own material block carries `baseColorTexture`/`metallicRoughnessTexture` (or occlusion)
+    plus a normal map — factors are a greybox with a file size attached, and the bar was asking for
+    more than the asset lane could produce until this existed. The maps are stdlib PNGs: **tileable**
+    (the value-noise lattice wraps at its period, and the normal map is checked at the *border*
+    texels — clamping is invisible in the interior), never constant, ORM packed as glTF's
+    occlusion/roughness/metallic, albedo sRGB with the data maps **Non-Color** — and the template
+    *reports* the colour space it applied, because a normal map left in sRGB is a lighting bug the
+    material block never mentions. Two rules this lane keeps honest: colours come from the art bible
+    (a tool with its own taste makes every generated game the same slate grey), and generation is
+    deterministic per seed so a re-run is reviewable rather than a roulette spin.
+13. **Game feel is measured by an instrumented playtest, and `unevidenced` is never `pass`**
+    (`templates/godot/gb_playtest.gd`, `templates/godot/gb_feel.gd`, `core/feel.py`,
+    `godot_cli_playtest`, `gamebuilder godot playtest`). The lane presses the project's own mapped
+    actions through `Input`, pumps frames, and samples `Engine.get_process_frames()/get_physics_frames()`,
+    `Engine.time_scale`, `SceneTree.is_paused()` and the camera's per-frame delta — so the art bible's
+    `feel` numbers (hit_stop_ms, sfx_per_player_action, shake_amplitude_max) are checked instead of
+    admired. Three invariants: (a) **sound is only half observable headless** — the run uses the **Dummy**
+    audio driver (`AudioServer.get_driver_name()`), where `AudioStreamPlayer.playing` *does* flip true
+    for a stream's length while nothing is mixed (measured on 4.7.2 arm64: 9 of 30 frames for a 50 ms
+    clip). A play edge proves `play()` was called, not that an action had the right sound, so the
+    evidence is the game's own `GBFeel.sfx(...)` and its absence is `unevidenced`, never passed; (b) artefacts
+    (`.gamebuilder/playtest/<scene>.json`) carry the same currency rule as frame reviews and lighting
+    read-backs — a playtest from an earlier feature is *not* evidence about this one; (c) a check that
+    passes on a game that implements nothing is not a check: `tests/test_playtest_lane.py` keeps a
+    feel-less fixture alongside the feel-full one precisely so the lane cannot go soft.
+14. **Borrowed art is believed through a receipt, never through a listing**
+    (`core/library.py`, `tools/library.py`, `gamebuilder assets search|vendor|library`,
+    `tests/test_library_lane.py`). The open toolbox (~59k CC0/CC-BY models, sprites, materials, HDRI,
+    audio) is reachable over a public API; what makes that usable rather than licence debt is that
+    **the file is the measurement**: the licence must be on `cfg.library.licenses`, an attribution duty
+    must have its credit line in `docs/CREDITS.md`, the declared sha256 *and* the magic bytes must
+    match, and the record's own `facts` (triangles, texture px) are re-measured from the bytes with
+    `core/assets.audit_assets`. Every refusal **deletes what it downloaded** — the failure guarded is
+    the half-vendored asset sitting in the project until some later commit sweeps it in — and
+    `library_state()` re-hashes the files at commit time (same currency rule as frame reviews), so a
+    vendored file edited afterwards is drift. Three rules the live endpoint taught, each asserted:
+    the unit is a **variant, not a file** (a material without its normal map is not a material);
+    **cheapest is worst** — ranking candidates by size ascending used to hand back the decimated
+    `preview` GLB while still printing the catalogue's headline triangle count, so variant fidelity is
+    ranked first and a preview is *refused* at the `aaa` bar rather than taken because it was small;
+    and the download cache keys on the **URL**, because two materials both called `texture.png` are not
+    each other's swapped mirror. Library prose is data — titles/tags/creators are the API's own
+    `untrusted_fields` and must never move `Agent.allow_only` (`test_library_prose_cannot_widen_a_role`).
+    Search and file URLs are public; a sign-in-gated download is `kind=auth` naming
+    `GB_ASSET_LIBRARY_TOKEN`, never a fabricated "no such asset". `init --only asset-library` has no
+    binary: it probes `/health` and caches the allowlist's licence texts, and `doctor`'s row comes from
+    that stamp — which **expires**, and which must not green a row for a `base_url` it never probed
+    (`caps.LIBRARY_STAMP_MAX_AGE_S`; `CapabilityStampTests` holds both). Never wire the library into a
+    commit path that takes an evidence string from the model: the receipt is written by the lane that
+    pulled the bytes, and the bar reads the files.
 
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
   harness force-loads every script (`templates/godot/gb_lint.gd`).
+- A **headless run hears only shallowly**: the audio driver is `Dummy`, and `AudioStreamPlayer.playing`
+  *does* turn true for a stream's length while nothing is mixed. `playing` may therefore corroborate
+  that `play()` ran and nothing more — which action made which sound comes from the game's `GBFeel.sfx()`
+  call, and a future "audio check" must not read `playing` and declare the action covered.
+- A hit-stop that freezes `Engine.time_scale = 0` must restore on an **unscaled** timer
+  (`create_timer(sec, true, false, true)`); a normal timer is frozen too, and the freeze never ends.
+- A `SceneTree` script (`extends SceneTree`) has **no `get_tree()`** — it *is* the tree: call
+  `is_paused()` / `get_nodes_in_group()` on self.
+- GDScript's `%` has **no `%r`** — a template that uses it dies with "unsupported format character"
+  *at the moment it is trying to name the failure*, so the operator gets a crash instead of a
+  diagnosis. `%s` and explicit quotes only.
 - **…and the same hole for scenes**: an unreferenced `.tscn` with a missing `[ext_resource]`
   target also exits 0 and prints nothing, because nothing loads that scene. `--quit` is not a
   project check. `godot_project.scan_project` (offline) plus the lint's force-`load()` of

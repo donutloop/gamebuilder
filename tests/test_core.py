@@ -380,6 +380,27 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIn("turn cap", res.stop_reason.lower())
         self.assertFalse(res.halted)
 
+    def test_no_turn_cap_by_default_the_loop_iterates(self):
+        """A turn is a request, not a unit of work. Counting them and stopping on the count stops
+        the wrong thing — a four-turn session can ship a feature and a two-hundred-turn one can be
+        re-writing the same shader — so the loop runs until the model stops calling tools, and the
+        budgets that remain are the ones that measure something (wall clock, tool calls, repeats).
+        """
+        self.h.registry.register(ToolSpec("fake_tick", "d", {},
+                                         lambda **kw: ToolResult(True, content="tick"),
+                                         tier=Tier.READ))
+        script = [{"tools": [("fake_tick", {"i": i})]} for i in range(75)]
+        self._with(script)
+        res = self.h.agent.run("keep going until you are done")
+        # one past the script: the model's own "done" turn. Past 60 is the point — that was the old
+        # default ceiling, and hitting it would mean the loop still stops on a number.
+        self.assertEqual(res.turns, len(script) + 1,
+                         "it stopped on a count instead of because the model had finished")
+        self.assertGreater(res.turns, 60)
+        self.assertEqual(res.stop_reason, "", "a cap that does not exist must not be reported")
+        self.assertFalse(res.halted, "the breaker's own turn halt must be off unless asked for")
+        self.assertEqual(self.h.breaker.policy.max_turns, 0)
+
     def test_transcript_records_the_turn(self):
         self._with([{"tools": [("fs_read", {"path": "project.godot"})]}, {"text": "ok"}])
         self.h.agent.run("read please")
