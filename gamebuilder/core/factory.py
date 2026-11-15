@@ -52,11 +52,29 @@ ASSET_EXTS = (".glb", ".gltf", ".fbx", ".png", ".jpg", ".jpeg", ".tga", ".ktx", 
 
 log = logging.getLogger("gamebuilder.factory")
 
+#: Which tool ids a piece of prose names. The lane prefixes are the whole vocabulary, so no
+#: registry is needed to ask "is this sentence ordering a call?" — which is what keeps a role's
+#: brief and its toolkit from drifting apart (see `Role.deny` and `tests/test_tool_scope.py`).
+_TOOL_RX = re.compile(r"\b((?:fs|docs|git|godot_cli|unity_cli|blender_cli|assets|art|vision"
+                      r"|roadmap|memory|shell)_[a-z0-9_]+)\b")
+
+
+def named_in(text: str) -> list[str]:
+    """Tool ids mentioned in `text`, deduplicated and sorted."""
+    return sorted(set(_TOOL_RX.findall(text or "")))
+
 OBSERVE = ("fs_ls", "fs_read", "fs_find", "fs_grep", "docs_read", "docs_status",
            "git_status", "git_diff", "git_log", "memory_status", "roadmap_status",
            # cheap and offline, so everyone may ask: the art budget is read out of the files, and the
            # look target is a read of one small JSON. Neither takes the GPU seat nor a completion.
            "assets_audit", "art_status")
+
+#: What a reviewer may read beyond the plain-text basics. `godot_cli_audit`/`godot_cli_inspect` are
+#: `Tier.READ`, offline — no engine boot, no GPU seat, no completion — and a review that cannot read
+#: a node tree or a signal connection is not a review of a scene claim, it is a review of a diff of
+#: a scene claim. Reading is not a licence to write: neither tool is on a write lane, and the
+#: reviewer still has nothing that can change a byte of the project.
+REVIEW = OBSERVE + ("godot_cli_audit", "godot_cli_inspect")
 
 
 @dataclass
@@ -68,6 +86,11 @@ class Role:
     needs: tuple[str, ...] = ()          # capabilities; the role is skipped (honestly) without them
     turns: int = 0        # 0 = no cap: iterate until the model is done (time is the budget)
     optional: bool = False
+    #: tools deliberately withheld from this role. Not advertised to the model — naming a tool a
+    #: role does not have is how it gets tried. It exists so brief and toolkit cannot drift apart
+    #: in silence: a role's prose may name a tool it lacks only if that tool is listed here, i.e.
+    #: only if somebody decided so (asserted in `tests/test_factory.py`).
+    deny: tuple[str, ...] = ()
 
 
 ROLES: dict[str, Role] = {
@@ -82,6 +105,7 @@ ROLES: dict[str, Role] = {
         "designing: palette in hex, key-to-fill ratio ≥2, a post stack, camera FOV, and the feel "
         "contract (hit-stop, screenshake budget, coyote time, one SFX per player action) — the "
         "visual gates are shut without it, and vague words are refused by the tool itself.",
+        deny=("fs_write", "fs_edit", "godot_cli_scene", "git_add"),
         ),
     "engineer": Role(
         "engineer", "implements the feature",
@@ -104,6 +128,7 @@ ROLES: dict[str, Role] = {
         "the first reported error at the reported line. Do NOT commit — QA and the reviewer go "
         "next, and the loop commits. If the design is not implementable as written, `roadmap_skip` "
         "with the reason instead of improvising scope.",
+        deny=("git_commit", "git_milestone", "git_push", "blender_cli_generate", "vision_inspect"),
         ),
     "artist": Role(
         "artist", "produces the meshes/materials the feature needs",
@@ -136,6 +161,7 @@ ROLES: dict[str, Role] = {
         "art bible names (metallic/roughness are numbers, not adjectives), stay inside the budget "
         "`assets_audit` reports, and check it again after the batch: an untextured material or a "
         "200k-tri prop is a breach the bar will refuse, whatever Blender's exit code said.",
+        deny=("fs_edit", "git_add", "git_commit", "godot_cli_validate", "godot_cli_test"),
         needs=("blender",), optional=True),
     "qa": Role(
         "qa", "runs the engine's own checks and reports the verdict",
@@ -176,10 +202,13 @@ ROLES: dict[str, Role] = {
         "Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
-        "FAIL and the command that decided it."),
+        "FAIL and the command that decided it.",
+        deny=("fs_write", "fs_edit", "fs_mkdir", "git_add", "git_commit", "git_milestone",
+              "roadmap_add", "assets_vendor", "blender_cli_generate"),
+        ),
     "reviewer": Role(
         "reviewer", "reviews the diff as someone who did not write it",
-        OBSERVE,
+        REVIEW,
         "You are a **staff engineer reviewing a PR you did not author** for {title!r}. Read "
         "`git_diff` and the surrounding files. Judge scope (does it match the design?), correctness, "
         "Godot-4 pitfalls (untyped `:=` ternaries, missing `@onready`, shaders returning in "
@@ -187,6 +216,8 @@ ROLES: dict[str, Role] = {
         "Do not edit anything. `godot_cli_inspect(target=\"scene\")` shows whether a scene claim "
         "is real; `godot_cli_inspect(target=\"refs\")` shows whether a deleted file was still "
         "needed. Say APPROVE or CHANGES with the single most important fix.",
+        deny=("fs_write", "fs_edit", "fs_mkdir", "git_add", "git_commit", "git_milestone",
+              "roadmap_add", "roadmap_skip", "godot_cli_scene"),
         ),
 }
 
@@ -588,6 +619,10 @@ class GameFactory:
             self._session_opened(role.name)
             run.session = str(harness.session.path)
             agent = harness.agent
+            # Order matters: the tool view is rebuilt when `allow_only` is assigned, and both the
+            # prompt's "your tools as <role>" heading and the wording of a refusal carry the role's
+            # name. Name the role first, then hand it its toolkit.
+            agent.role_name = role.name
             agent.allow_only = list(role.allow)
             # Notes addressed to this role by name arrive with it, whoever posted them and whenever.
             # `*` notes are the loop's to hand out; racing two seams for one note means delivering it
@@ -717,11 +752,20 @@ class GameFactory:
         return f"{run.verify_tool}: {text}"[:90]
 
     def _role_brief(self, role: Role, feature: Feature, seed: str) -> str:
+        # The brief may only order what the role can actually do. Every role used to be handed
+        # "Verify with: godot_cli_validate + godot_cli_test", including the designer and the
+        # reviewer, neither of which holds either tool — and a name in a brief is a call the model
+        # makes, a refusal it gets back, and a line the operator reads.
+        verify = feature.verify or "godot_cli_validate + godot_cli_test"
+        mine = [t for t in named_in(verify) if t in role.allow]
+        verify_line = (f"Verify with: {' + '.join(mine)}" if mine else
+                       "Verify with: the role that owns the engine passes runs them; say what "
+                       "their verdict says, never what you assume it found")
         ctx = [f"Game seed: {seed[:400]}",
                f"Feature: {feature.title}",
                f"Detail: {feature.detail or '(designer session defines this)'}",
                f"Acceptance: {feature.acceptance or '(see docs/GDD.md)'}",
-               f"Verify with: {feature.verify or 'godot_cli_validate + godot_cli_test'}",
+               verify_line,
                "",
                role.brief.format(title=feature.title),
                "",

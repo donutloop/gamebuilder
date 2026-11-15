@@ -217,6 +217,13 @@ class ToolRegistry:
         s = self._tools.get(name)
         return s.tier if s else Tier.RISK
 
+    def scope(self, only: list[str] | None = None, owner: str = "this") -> "ToolScope":
+        """A view of this registry restricted to `only` — one role's toolkit.
+
+        `None` is the whole table, which is what an interactive shell and the CLI lanes get.
+        """
+        return ToolScope(self, only=only, owner=owner)
+
     def note_failure(self, fp: str) -> int:
         self.consecutive_failures[fp] = self.consecutive_failures.get(fp, 0) + 1
         return self.consecutive_failures[fp]
@@ -287,6 +294,122 @@ class ToolRegistry:
         if len(self.calls) > 500:
             del self.calls[:100]
         return res
+
+
+class ToolScope:
+    """One role's own view of the toolkit: outside it, a tool is neither visible nor callable.
+
+    The factory's roles used to be *told* what they could not do and then handed the whole
+    registry's schemas anyway — and the system prompt advertised every registered tool under
+    "the only capabilities you have". So a reviewer reached for `godot_cli_inspect`, which it had
+    never been given, spent a turn on a `role-scope` refusal, and printed a 0.0s failure line for
+    the operator to read. A capability boundary written in prose is a request; this is the same
+    boundary as a data structure:
+
+    * `schemas()` / `names()` / `by_category()` — the model can only ever be **shown** its own tools,
+      so it never learns the names of the ones it is not allowed to want;
+    * `get()` / `call()` — it can only ever **run** them; an out-of-scope name resolves to nothing
+      here, so there is no path from a hallucinated call to somebody else's handler.
+
+    A *view*, not a copy: handlers, tiers, the call log and the failure counters stay shared with
+    the registry, so a scope cannot fork the circuit breaker's memory or drift from the live table.
+    """
+
+    def __init__(self, registry: "ToolRegistry", only: list[str] | None = None,
+                 owner: str = "this") -> None:
+        self._reg = registry
+        self.only: list[str] | None = None if only is None else [str(n) for n in only]
+        self.owner = owner or "this"
+
+    def __repr__(self) -> str:
+        return f"<ToolScope {self.owner} {'all' if self.only is None else len(self.only)}>"
+
+    @property
+    def registry(self) -> "ToolRegistry":
+        """The parent table. For operator diagnostics only — never on the model's path."""
+        return self._reg
+
+    # ------------------------------------------------------------ membership
+    def allows(self, name: str) -> bool:
+        return self.only is None or name in self.only
+
+    def names(self, include_hidden: bool = False) -> list[str]:
+        return [n for n in self._reg.names(include_hidden=include_hidden) if self.allows(n)]
+
+    def get(self, name: str) -> ToolSpec | None:
+        return self._reg.get(name) if self.allows(name) else None
+
+    def tier_of(self, name: str) -> Tier:
+        s = self.get(name)
+        return s.tier if s else Tier.RISK
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return self._reg.schemas(only=self.only)
+
+    def by_category(self) -> dict[str, list[ToolSpec]]:
+        out: dict[str, list[ToolSpec]] = {}
+        for cat, specs in self._reg.by_category().items():
+            keep = [s for s in specs if self.allows(s.name)]
+            if keep:
+                out[cat] = keep
+        return out
+
+    # --------------------------------------------------------------- refusal
+    def handoff_route(self) -> str:
+        """How this scope is allowed to say "not mine" — only routes it actually has.
+
+        Telling a reviewer to `roadmap_skip` (which it does not hold) sends a refusal into a second
+        refusal, which is the log spam this boundary is supposed to remove.
+        """
+        if self.allows("roadmap_skip") or self.allows("roadmap_add"):
+            offers = []
+            if self.allows("roadmap_add"):
+                offers.append("roadmap_add the feature")
+            if self.allows("roadmap_skip"):
+                offers.append("roadmap_skip it with the reason")
+            return " or ".join(offers) + ", and let the loop hand it over"
+        return "state it in your final message and let the loop hand the work over"
+
+    def refusal(self, name: str) -> ToolResult:
+        """The one phrasing of "not yours", shared by the prompt and the runtime.
+
+        The hint names the sanctioned route (hand the work over), because a refusal that only says
+        no is a refusal the model retries under another name.
+        """
+        mine = ", ".join(sorted(self.names())) or "(none)"
+        return ToolResult(
+            False,
+            error=f"{name} is outside the scope of the {self.owner} role",
+            kind="role-scope",
+            hint=f"your role's tools are: {mine}. Ask for the work to be handed to the role that "
+                 f"owns {name} ({self.handoff_route()}) instead of reaching across the team",
+            fingerprint=fingerprint(name, "outside role scope", "role-scope"))
+
+    # ----------------------------------------------------------------- call
+    def problem(self, name: str) -> ToolResult | None:
+        """Why this name cannot run here, or `None` when it can.
+
+        One phrasing shared by the view and by `Agent.execute_tool`, so a name that is not this
+        role's is answered *before* the guard, the approval gate or the evidence gate — a tool the
+        role does not have has no tier to approve and nothing to prove.
+        """
+        if not self.allows(name):
+            return self.refusal(name)
+        if self._reg.get(name) is None:
+            # The names on offer must be *this scope's*: telling a scoped role about the whole
+            # registry is how a refusal turns into a shopping list of tools it cannot use.
+            err = (f"unknown tool '{name}'. Your tools are: "
+                   f"{', '.join(sorted(self.names())) or '(none)'}")
+            return ToolResult(False, error=err, kind="unknown-tool",
+                              fingerprint=fingerprint(name, err, "unknown-tool"))
+        return None
+
+    def call(self, name: str, args: dict[str, Any], *, caps: Any = None,
+             on_progress: Callable[[str], None] | None = None) -> ToolResult:
+        bad = self.problem(name)
+        if bad is not None:
+            return bad
+        return self._reg.call(name, args, caps=caps, on_progress=on_progress)
 
 
 def _shrink(args: Any, n: int = 160) -> dict[str, Any]:

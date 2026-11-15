@@ -33,7 +33,7 @@ from ..llm.models import Message, StreamEvent, ToolCall
 from ..llm.tokens import TokenEstimator
 from ..safety.guard import Tier
 from ..safety.watchdog import MemoryWatchdog
-from ..tools.base import ToolRegistry, ToolResult
+from ..tools.base import ToolRegistry, ToolResult, ToolScope
 from .circuit import CircuitBreaker
 from .context import ContextManager
 from .journal import Journal
@@ -102,11 +102,20 @@ class Agent:
         self.on_event = on_event
         self.auto_approve = bool(cfg.safety.auto_approve)
         # Role scope (see gamebuilder.core.factory). `None` = the whole team's toolkit, which is what
-        # a single-role session and the REPL get. When set, it is a hard boundary: the model sees
-        # only these schemas, and calling anything else by name is refused as `role-scope` — because
-        # "QA may not edit the code it is judging" has to be a capability fact, not a polite request.
-        self.allow_only: list[str] | None = None
-        self.role_name: str = ""
+        # a single-role session and the REPL get. When set, it is a hard boundary held by
+        # `self.tools` — a ToolScope over the registry — because "QA may not edit the code it is
+        # judging" has to be a capability fact, not a polite request. The agent never goes to the
+        # registry directly for model-facing work: the schemas on the wire, the prompt's tool
+        # catalogue and every dispatch go through the scope, so a role cannot see, be told about, or
+        # call a tool that belongs to somebody else. `self.registry` stays the parent table for
+        # operator diagnostics (`gamebuilder tools`, the harness status rows).
+        parent = registry.registry if isinstance(registry, ToolScope) else registry
+        self.registry = parent
+        self._allow_only: list[str] | None = (list(registry.only)
+                                              if isinstance(registry, ToolScope) else None)
+        self._role_name = ""
+        self.tools: ToolScope = (registry if isinstance(registry, ToolScope)
+                                 else parent.scope(None, owner="this"))
         self.scope_refusals: list[str] = []
         self.system_prompt = ""
         self.last_verify_verdict: str = ""
@@ -121,9 +130,51 @@ class Agent:
                       "commits": 0, "refusals": 0}
 
     # ------------------------------------------------------------------ prep
+    def _render_system_prompt(self) -> str:
+        """The system prompt, rendered from *this agent's* tool view.
+
+        The catalogue is the model's map of what it can do. Rendering it from the full registry
+        while handing the model scoped schemas is the worst of both: the prompt advertised tools
+        the role could never call, so every feature paid a turn (and the operator a log line) for
+        the refusal.
+        """
+        return build_system_prompt(self.cfg, self.caps, self.tools, self.detected, self.engine)
+
+    def _rebind_tools(self) -> None:
+        """Rebuild the tool view from the current name list and role name, and repaint the prompt.
+
+        A fresh view rather than mutating the old one: a caller may hold the same scope for two
+        agents, and one of them getting a new name should not rename the other's door.
+        """
+        self.tools = self.registry.scope(self._allow_only, owner=self._role_name or "this")
+        if self.system_prompt:
+            # Already prepared (Harness.build does that for every command) → the map on the wall has
+            # to change with the door, not stay a picture of the whole building.
+            self.system_prompt = self._render_system_prompt()
+
+    @property
+    def allow_only(self) -> list[str] | None:
+        return self._allow_only
+
+    @allow_only.setter
+    def allow_only(self, names: list[str] | None) -> None:
+        self._allow_only = None if names is None else [str(n) for n in names]
+        self._rebind_tools()
+
+    @property
+    def role_name(self) -> str:
+        return self._role_name
+
+    @role_name.setter
+    def role_name(self, name: str) -> None:
+        # Either order works for a caller (`a.allow_only, a.role_name = …` is the common one), and
+        # both repaint: the prompt quotes the role back in its "your tools as <role>" heading, and a
+        # refusal names the role in the sentence the operator reads.
+        self._role_name = name or ""
+        self._rebind_tools()
+
     def prepare(self, brief: str = "") -> str:
-        self.system_prompt = build_system_prompt(
-            self.cfg, self.caps, self.registry, self.detected, self.engine)
+        self.system_prompt = self._render_system_prompt()
         if self.journal:
             # Seed the design doc only when somebody actually stated a brief. `Harness.build()`
             # prepares an Agent for *every* command — `gamebuilder status` and `tools` included —
@@ -145,7 +196,7 @@ class Agent:
         turn, so merging loses nothing.
         """
         base = self.system_prompt or self.prepare()
-        note = volatile_context(self.cfg, self.caps, self.wd, self.registry, self.session,
+        note = volatile_context(self.cfg, self.caps, self.wd, self.tools, self.session,
                                 self.current_milestone)
         if extra_note:
             note = note + "\n" + extra_note
@@ -162,20 +213,17 @@ class Agent:
 
     # ------------------------------------------------------------- dispatch
     def execute_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
-        if self.allow_only is not None and name not in self.allow_only:
-            self.stats["refusals"] += 1
-            if name not in self.scope_refusals:
-                self.scope_refusals.append(name)
-            owner = self.role_name or "this"
-            return ToolResult(
-                False,
-                error=f"{name} is outside the scope of the {owner} role",
-                kind="role-scope",
-                hint=f"your role's tools are: {', '.join(sorted(self.allow_only))}. "
-                     f"Ask for the work to be handed to the role that owns {name} "
-                     f"(roadmap_add a feature, or roadmap_skip with the reason) instead of "
-                     f"reaching across the team")
-        spec = self.registry.get(name)
+        # The scope answers first, before the guard, the approval gate and the evidence gate: a tool
+        # that is not this role's has no tier to approve and nothing to prove, and asking it to
+        # prove something is the log spam this boundary exists to remove.
+        blocked = self.tools.problem(name)
+        if blocked is not None:
+            if blocked.kind == "role-scope":
+                self.stats["refusals"] += 1
+                if name not in self.scope_refusals:
+                    self.scope_refusals.append(name)
+            return blocked
+        spec = self.tools.get(name)
         tier = spec.tier if spec else Tier.RISK
         if self._needs_approval(name, tier):
             if self.approve_fn is None:
@@ -220,7 +268,7 @@ class Agent:
             self.breaker.note_file_write(str(args.get("path") or args.get("key") or
                                              args.get("autoload") or "project.godot"))
 
-        res = self.registry.call(name, args, caps=self.caps)
+        res = self.tools.call(name, args, caps=self.caps)
 
         if name in VERIFY_TOOLS:
             if res.ok:
@@ -317,8 +365,7 @@ class Agent:
         out = TurnResult()
         if user_text:
             self.session.add_message(Message.user(user_text))
-        schemas = (self.registry.schemas(only=list(self.allow_only))
-                   if self.allow_only is not None else self.registry.schemas())
+        schemas = self.tools.schemas()
         t0 = time.time()
         compacted_once = False
 

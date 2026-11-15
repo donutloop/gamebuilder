@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (893 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (915 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -118,9 +118,22 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
 1. **Sessions are disposable and sequential.** One role session at a time, ever — asserted by
    `GameFactory.max_concurrent_sessions == 1`, because an engine pass and an inference stream
    already contend for the one GB10. Never wire concurrency into the team.
-2. **Roles are capability-scoped.** `Agent.allow_only` is enforced in `execute_tool`
-   (`kind=role-scope`), not just in the prompt: QA cannot edit what it judges, the artist has no
-   `fs_edit`, and **no role may commit or push** — asserted in `tests/test_factory.py`.
+2. **Roles are capability-scoped, and the scope is a data structure, not a paragraph.** A role is
+   handed a `ToolScope` over the registry (`Agent.allow_only`, enforced in `execute_tool` as
+   `kind=role-scope`): the schemas on the wire, the tool catalogue in the system prompt and every
+   dispatch go through it, so a role cannot see, be told about, or call another role's tools — QA
+   physically cannot edit what it judges, the artist has no `fs_edit`, and **no role may commit or
+   push** (`tests/test_factory.py`). The prose is held to the same rule as the schemas, because a
+   name in front of a model is an option in front of a model: briefing units that order a call the
+   role cannot make are dropped (`prompts.for_role`), a withheld tool's name is scrubbed even out of
+   another tool's own description (`prompts.scrub`), and `Role.deny` exists so a brief may name a
+   missing tool **only** where somebody decided to withhold it. The hole this closes: the reviewer's
+   brief told it to call `godot_cli_inspect`, the toolkit did not contain it, and every feature paid
+   a turn and a `✗ … [role-scope] 0.0s` log line for a call that could never work — while the shared
+   briefing ordered all five roles to run the verify pass, the test lane and `git_milestone`, none of
+   which any role holds (`tests/test_tool_scope.py` asserts all of it, against the whole shipped tool
+   table). A repeated identical refusal is one feed line, not ten (`factory_feed.REFUSAL_KINDS`);
+   the count still lands in the role's close line and every event stays on the JSON plane.
 3. **The commit is the factory's act.** Evidence is QA's machine-captured verdict, never the
    author's summary; the reviewer's `changes` (strict json_schema) stops a commit — and so does the
    reviewer's *silence*. A dead endpoint, an exception or prose instead of JSON must never read as

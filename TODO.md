@@ -136,11 +136,17 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       `gamebuilder factory "<idea>"` runs each feature as `designer → engineer → [artist] → QA → reviewer
       → commit`, one disposable session per role, **strictly sequential** (one GB10, 4 sequence slots —
       `max_concurrent_sessions == 1` is asserted, not promised). Author ≠ verifier is a capability, not a
-      policy: roles carry tool allow-lists and `Agent.execute_tool` refuses anything else as `role-scope`,
-      so QA has no write tools and the artist has no `fs_edit`. No role may commit or push — the factory
+      policy: each role is handed a `ToolScope` over the tool table — the schemas on the wire, the tool
+      catalogue in its system prompt and every dispatch go through it — so a role cannot see, be told
+      about, or call another role's tools: QA has no write tools and the artist has no `fs_edit`.
+      Briefing prose is held to the same rule (a rule a role cannot obey is dropped, a withheld tool's
+      name is scrubbed, and `Role.deny` is how a withholding is declared), because a name in front of a
+      model is an option in front of a model.
+      No role may commit or push — the factory
       does it, with QA's captured verdict as evidence and the reviewer's strict-JSON `approve|changes` in
       the path. Endless: an empty queue triggers a replan, not an exit.
-      → *verified*: `tests/test_factory.py` (39 tests) — scope refusals, role ordering, session disposal,
+      → *verified*: `tests/test_factory.py` (72 tests) and `tests/test_tool_scope.py` (20 tests) —
+      scope refusals, role ordering, session disposal,
       sequential execution, QA-without-verdict and review-blocked commits, the artist genuinely absent
       (not simulated) when Blender is missing, per-role crash isolation, push opt-in, plus the quality-bar
       battery in `core/quality.py`: zero tests passing is not green, unfinished markers block at both bars,

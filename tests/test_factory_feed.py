@@ -563,6 +563,34 @@ class ToolEndEventTests(unittest.TestCase):
         # the chained sink still fires: the REPL relies on chaining surviving a re-install
         self.assertTrue([e for e in events if e.kind == "tool_end"])
 
+    def test_twelve_refusals_of_one_tool_are_one_line_not_twelve(self):
+        """A refusal the model keeps re-issuing is one diagnosis, billed honestly.
+
+        A scoped role is no longer even shown the tools it may not call, so a `role-scope` line
+        means the model invented a call: useful the first time, wallpaper after that — and the
+        circuit breaker stops the session on the second one anyway. The count is not hidden (it is
+        in the role's own close line) and the machine plane keeps every event.
+        """
+        stream = io.StringIO()
+        machine = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed._emit_json = lambda rec: machine.write(json.dumps(rec) + "\n")
+        feed.role_start("qa", "runs the engine's own checks")
+        for _ in range(3):
+            feed.event(StreamEvent("tool_end", tool_name="git_commit", ok=False, dur=0.0,
+                                   reason="role-scope", text="git_commit is outside the scope"))
+        feed.event(StreamEvent("tool_end", tool_name="fs_write", ok=False, dur=0.0,
+                               reason="sandbox", text="outside the jail"))
+        feed.role_end("qa", turns=1, tool_calls=4)
+        out = strip(stream.getvalue())
+        self.assertEqual(out.count("[role-scope]"), 1,
+                         "a repeated refusal printed a line every time it was attempted")
+        self.assertIn("[sandbox]", out)                     # a different fault is still its own line
+        self.assertIn("git_commit×3", out)                  # ...and the repeats are still counted
+        recs = [json.loads(l) for l in machine.getvalue().splitlines() if l.strip()]
+        self.assertEqual(len([r for r in recs if r.get("ev") == "tool"]), 4,
+                         "the machine plane collapsed the record too")
+
 
 # ------------------------------------------------ the CLI lane that runs it ---
 class _Rep:
