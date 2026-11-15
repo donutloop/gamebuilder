@@ -231,6 +231,34 @@ def for_role(text: str, tools: ToolRegistry | ToolScope) -> str:
 #: truthful; the *name* goes, because a name in front of a model is an option in front of a model.
 NOT_YOURS = "a tool you do not have"
 
+#: The whole vocabulary of tool ids, by lane prefix. One place, because three places (a role's
+#: brief, the blackboard's shared block, the gate posture line) all have to answer the same
+#: question — "does this sentence order a call?" — and two vocabularies drift.
+TOOL_RX = re.compile(r"\b((?:fs|docs|git|godot_cli|unity_cli|blender_cli|assets|art|vision"
+                     r"|roadmap|memory|shell)_[a-z0-9_]+)\b")
+
+
+def named_in(text: str) -> list[str]:
+    """Tool ids mentioned in `text`, deduplicated and sorted."""
+    return sorted(set(TOOL_RX.findall(text or "")))
+
+
+def scrub_names(text: str, allow: set[str] | None) -> str:
+    """Replace every tool id in prose that `allow` does not grant with :data:`NOT_YOURS`.
+
+    For text the registry never saw — the blackboard's shared block, a lesson line — where
+    :func:`scrub` (which asks the live registry for its names) cannot run. `allow=None` means
+    "unscoped, hand it everything byte for byte", exactly as everywhere else in this file.
+    """
+    if allow is None:
+        return text
+    missing = [n for n in named_in(text) if n not in allow]
+    if not missing:
+        return text
+    rx = re.compile(r"\b(?:" + "|".join(sorted((re.escape(n) for n in missing),
+                                              key=len, reverse=True)) + r")\b")
+    return rx.sub(NOT_YOURS, text)
+
 
 def scrub(text: str, tools: ToolRegistry | ToolScope) -> str:
     """Last net: no tool name a role cannot call survives in its system prompt.

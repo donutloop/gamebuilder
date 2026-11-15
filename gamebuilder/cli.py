@@ -509,6 +509,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             ("tools", f"{s['tools']} registered"),
         ]
         rows.append(_evidence_row(Path(args.dir or os.getcwd()).expanduser().resolve()))
+        rows.append(("team", team_row(Path(args.dir or os.getcwd()).expanduser().resolve(), theme=t)))
         w = max(len(k) for k, _ in rows)
         for k, v in rows:
             print(f"  {t.muted}{k:<{w}}{t.reset}  {v}")
@@ -1503,6 +1504,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="revert a feature whose own verify pass exited non-zero, back to the "
                          "checkpoint taken before it started (the pre-revert state is itself "
                          "checkpointed, so this is undoable)")
+    sp.add_argument("--no-shared-brief", action="store_true",
+                    help="hand every role the project to read for itself again: the behaviour "
+                         "before the supervisor read it once per feature and handed the same bytes "
+                         "to all five (more calls, more tokens, the same facts)")
+    sp.add_argument("--no-precheck", action="store_true",
+                    help="skip the engine-free structural gate that runs before QA. It normally "
+                         "buys one named repair pass instead of paying for GPU passes to discover "
+                         "a missing res:// that a file read had already named")
+    sp.add_argument("--no-lessons", action="store_true",
+                    help="do not retrieve this project's earlier failures into role briefs")
+    sp.add_argument("--no-cost-ledger", action="store_true",
+                    help="do not write .gamebuilder/run_metrics.jsonl (who paid for each feature)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_factory)
 
@@ -1702,6 +1715,14 @@ def cmd_factory(args: argparse.Namespace) -> int:
         return 3
 
     feed = _make_feed(args, quiet=getattr(args, "quiet", False))
+    # The 2026-process governors are opt-out, not opt-in: each one removes sessions, engine passes or
+    # tokens from a feature, and none of them can remove a gate. An operator who does not trust one
+    # of them turns it off here rather than editing a config file.
+    cfg.autopilot.share_context = not getattr(args, "no_shared_brief", False)
+    cfg.autopilot.precheck_before_qa = not getattr(args, "no_precheck", False)
+    if getattr(args, "no_lessons", False):
+        cfg.autopilot.lessons_in_brief = 0
+    cfg.autopilot.record_costs = not getattr(args, "no_cost_ledger", False)
     inbox = _steer_lane(parts["ws"], cfg)
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
                      reporter=lambda m: feed.line(m), review_rounds=args.review_rounds,
@@ -1711,14 +1732,20 @@ def cmd_factory(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
-        print(f"{t.bold}team{t.reset}  " + " → ".join(gf.roles_for(nxt)))
-        for name in gf.roles_for(nxt):
+        roster = gf.roles_for(nxt)
+        print(f"{t.bold}team{t.reset}  " + " → ".join(roster))
+        for name, why in gf.role_skips(nxt).items():
+            # A role that is not on the roster is not missing: the reason is the fact that called it.
+            print(f"  {t.muted}{name:<9}not convened — {why}{t.reset}")
+        for name in roster:
             role = ROLES[name]
             print(f"  {t.cyan}{name:<9}{t.reset}{t.muted}{role.title}{t.reset}")
             print(f"           {t.muted}{len(role.allow)} scoped tools: "
                   f"{', '.join(role.allow[:6])}…{t.reset}")
         print()
-        print(gf._role_brief(ROLES["engineer"], nxt, seed or ledger.seed))
+        print(gf._role_brief(ROLES["engineer"], nxt, seed or ledger.seed,
+                             pack=gf._pack_for(nxt),
+                             lessons=gf._lessons_block(ROLES["engineer"], nxt)))
         return 0
 
     def on_sigint(signum, frame):                          # noqa: ANN001 - signal handler
@@ -1755,11 +1782,68 @@ def cmd_factory(args: argparse.Namespace) -> int:
         print()
         for line in summary_lines(rep, ledger, theme=t):
             print(line)
+        for line in cost_lines(gf, theme=t):
+            print(line)
     if args.json and not feed.machine:
         print(json.dumps({"seed": rep.seed, "stop_reason": rep.stop_reason,
                           "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
                           "outcomes": [o.__dict__ for o in rep.outcomes]}, indent=2))
     return rep.exit_code()
+
+
+def cost_lines(gf, theme=None) -> list[str]:
+    """What the team cost, read back out of the cost ledger the run wrote.
+
+    A run that cannot say who did the work, how many of those calls were spent *reading* the project
+    and which roles were deliberately not convened is not optimisable — it is only arguable. Printed
+    only when the ledger has something in it, and read-only: nothing here decides anything.
+    """
+    t = theme or make_theme()
+    try:
+        s = gf.metrics.summary()
+        lessons = gf.lessons.stats()
+    except Exception:                                       # noqa: BLE001 - a summary never fails a run
+        return []
+    if not s.get("features") and not s.get("sessions"):
+        return []
+    out = [f"  {t.bold}team cost{t.reset}{t.muted}  {s['sessions']} role sessions · "
+           f"{s['turns']} turns · {s['tool_calls']} tool calls "
+           f"({s['reads']} of them reading the project){t.reset}"]
+    for role, row in sorted(s.get("by_role", {}).items()):
+        out.append(f"    {t.cyan}{role:<9}{t.reset}{t.muted}{row['sessions']:>3} session(s) · "
+                   f"{row['turns']:>4}t{row['tool_calls']:>5}c{row['reads']:>5} reads{t.reset}")
+    if s.get("skips"):
+        for why, n in sorted(s["skips"].items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
+            out.append(f"    {t.yellow}not convened{t.reset}{t.muted}  {why} ×{n}{t.reset}")
+    out.append(f"    {t.muted}memory      {lessons.get('lessons', 0)} lesson(s), "
+               f"{lessons.get('repeats', 0)} of them repeats{t.reset}")
+    return out
+
+
+def team_row(workspace: Path, theme=None) -> str:
+    """The `status` row about the unattended team: what it recorded, or that it never ran.
+
+    A read of two files. It seeds nothing, creates nothing and does not claim a run happened — a
+    project nobody has built yet reads `no factory run recorded`, which is the fact.
+    """
+    t = theme or make_theme()
+    from .core.lessons import LESSONS_FILE, LessonStore
+    from .core.metrics import METRICS_FILE, RunMetrics
+    try:
+        m = RunMetrics(Path(workspace) / ".gamebuilder" / METRICS_FILE).summary()
+        l = LessonStore(Path(workspace) / ".gamebuilder" / LESSONS_FILE).stats()
+    except Exception:                                       # noqa: BLE001 - a diagnostic may not raise
+        return "no factory run recorded yet"
+    if not m.get("features") and not m.get("sessions"):
+        return "no factory run recorded yet — `gamebuilder factory \"<idea>\"`"
+    # A run that billed four role sessions and never closed a feature is an interrupted run, and
+    # "0/0 features shipped" reads like a healthy one that simply had nothing to do. Say which.
+    feats = (f"{m['done']}/{m['features']} features shipped" if m.get("features")
+             else "no feature finished — the last run stopped mid-feature")
+    plural = "" if m["sessions"] == 1 else "s"
+    return (f"{m['sessions']} role session{plural} · {m['turns']} turns · {m['tool_calls']} calls "
+            f"({m['reads']} reads) · {feats} · "
+            f"{l.get('lessons', 0)} lesson(s) remembered")
 
 
 def summary_lines(rep, ledger, theme=None) -> list[str]:

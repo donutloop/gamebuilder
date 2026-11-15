@@ -144,6 +144,32 @@ class GitManager:
             return ToolResult(False, error=err.strip()[:400] or f"git diff exit {rc}",
                               kind="git-error")
         lines = out.splitlines()
+        if not lines and not staged and not path:
+            # An empty `git diff` does **not** mean nothing happened. On the first feature of a new
+            # project every file is untracked, so the tracked diff is legitimately empty — and the
+            # reviewer, handed "(no changes)", concluded "no code changes were made" and blocked a
+            # feature that had just created the whole game. The change *is* the file list; say so, and
+            # say what the loop's own bookkeeping is so it is not mistaken for the author's work.
+            rc2, status, _ = self._git(["status", "--porcelain", "--untracked-files=all"],
+                                       check=False)
+            # `-uall`, not the default: porcelain collapses a new directory to `GodotProject/`, and the
+            # reviewer's first reaction to that was "insufficient to verify the implementation — I need
+            # to inspect the actual files", i.e. back to ls-ing the tree itself.
+            new = [ln[3:].strip('"') for ln in status.splitlines()
+                   if ln.startswith("?? ")
+                   and not ln[3:].startswith((".gamebuilder/", ".qabuilder/"))
+                   and "/.godot/" not in ln and not ln[3:].startswith(".godot/")]
+            if new:
+                shown = new[:60]
+                body = [f"(no tracked changes — the change is {len(new)} untracked file(s), "
+                        f"which is what a new project looks like before its first commit)"]
+                body += [f"  new: {p}" for p in shown]
+                if len(new) > len(shown):
+                    body.append(f"  … {len(new) - len(shown)} more")
+                body.append("Read the files themselves (`fs_read`, `godot_cli_inspect`) before "
+                            "judging them; an empty diff here is a new project, not an empty change.")
+                return ToolResult(True, content="\n".join(body),
+                                  data={"untracked_diff": len(new)})
         return ToolResult(True,
                           content="\n".join(lines[:max_lines]) +
                                   (f"\n… {len(lines) - max_lines} more lines"

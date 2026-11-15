@@ -171,6 +171,10 @@ class Scorecard:
     passed: list[str] = field(default_factory=list)
     breaches: list[str] = field(default_factory=list)     # blocking
     notes: list[str] = field(default_factory=list)        # non-blocking (aaa, assessment mode)
+    #: every gate that *applied*, in the order assess() reached them, `*` marking the craft-only
+    #: ones. Kept so a brief can publish the bar's demands without a second list of gate names
+    #: somewhere else to go stale (see QualityBar.demands).
+    gates: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -215,6 +219,7 @@ class QualityBar:
             if not applies:
                 return
             sc.possible += 1
+            sc.gates.append(name + ("*" if (aaa and self.bar != "aaa") else ""))
             if ok:
                 sc.score += 1
                 sc.passed.append(name)
@@ -366,6 +371,26 @@ class QualityBar:
                          "verified is not a budget"),
               aaa=aaa_only, applies=applies_lib)
         return sc
+
+    def demands(self, *, feature_visual: bool = False, criteria: int = 0,
+                assets_added: int = 0, library_vendored: int = 0,
+                target_expected: str = "") -> list[str]:
+        """The gates this feature will be scored on, for an author who did the work.
+
+        Computed by running :meth:`assess` on a *representative* evidence object rather than keeping
+        a second list of gate names next to the real one: a published contract that has drifted from
+        the bar is worse than no contract, because the author will have written code for it. The
+        bar's `assess` stays the only thing that decides anything — this is a briefing, and the
+        factory still refuses on the measured evidence.
+        """
+        probe = Evidence(verify_tool="probe", verdict="1 passed, 0 failed", tests_passed=1,
+                         changed_code=1, acceptance_expected=int(criteria or 0),
+                         frame_path="probe.png", frame_bytes=max(1, self.min_frame_bytes),
+                         frame_reviewed=True, asset_audit_ran=True, materials=1,
+                         assets_added=int(assets_added or 0),
+                         library_vendored=int(library_vendored or 0),
+                         target_expected=str(target_expected or ""))
+        return list(self.assess(probe, feature_visual=feature_visual).gates)
 
     @staticmethod
     def _markers(diff_text: str) -> list[str]:

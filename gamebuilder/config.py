@@ -258,6 +258,17 @@ class AutopilotConfig:
     push: bool = False                      # publish each verified feature commit (see safety.allow_push)
     push_remote: str = "origin"
     plan_from_transcript: bool = True       # let each session extend the backlog before it dies
+    # ---- the team is scheduled from data, not from a fixed pipeline (see core/factory.py).
+    # Every one of these is a *cost* governor: each removes sessions, engine passes or tokens from a
+    # feature, and none of them can remove a gate. A skipped role is a role that had nothing to
+    # measure, and the skip is recorded in the run metrics with a reason — never silently dropped.
+    share_context: bool = True             # one offline read per feature, handed to every role
+    skip_designer_when_spec_ready: bool = True   # spec already agreed + criteria + verify named
+    skip_reviewer_when_qa_failed: bool = True    # a reviewer can only block; QA already did
+    precheck_before_qa: bool = True        # engine-free structural gate before QA buys GPU time
+    repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
+    record_costs: bool = True              # .gamebuilder/run_metrics.jsonl (per role, per feature)
+    lessons_in_brief: int = 5              # past failures retrieved into a role's brief (0 = none)
 
 
 @dataclass
