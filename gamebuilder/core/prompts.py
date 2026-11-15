@@ -16,11 +16,12 @@ Two rules shape this file:
 from __future__ import annotations
 
 import platform
+import re
 import time
 from typing import Any
 
 from ..caps import Caps
-from ..tools.base import ToolRegistry
+from ..tools.base import ToolRegistry, ToolScope
 
 # Distilled from the operator's own prototype_omega/AGENTS.md — these are the traps that
 # cost real hours in Godot 4, so the model is told them up front rather than discovering
@@ -157,10 +158,107 @@ command, in one or two lines.
 """
 
 
-def tool_catalogue(registry: ToolRegistry, caps: Caps) -> str:
+def _only(tools: ToolRegistry | ToolScope) -> list[str] | None:
+    return getattr(tools, "only", None)
+
+
+def _allows(tools: ToolRegistry | ToolScope, name: str) -> bool:
+    """Can this view reach `name`? An unscoped table (a plain registry) reaches everything."""
+    only = _only(tools)
+    return True if only is None else name in only
+
+
+def _all_names(tools: ToolRegistry | ToolScope) -> list[str]:
+    """Every registered tool name, including hidden ones, via the scope's parent table."""
+    table = getattr(tools, "registry", None) or tools
+    return table.names(include_hidden=True)
+
+
+def _named_tools(text: str, names: list[str]) -> list[str]:
+    """Which registered tool names a line of prose mentions (`tool`, `tool(...)`, backticked…)."""
+    if not names:
+        return []
+    rx = re.compile(r"\b(" + "|".join(sorted((re.escape(n) for n in names),
+                                            key=len, reverse=True)) + r")\b")
+    return sorted({m.group(0) for m in rx.finditer(text)})
+
+
+def named_tools(text: str, tools: ToolRegistry | ToolScope) -> list[str]:
+    """Which registered tool names appear in a piece of prose.
+
+    Public for the tests: "no role's prompt may name a tool it cannot call" and "no role's brief
+    may order it to call one" are both machine-checkable, and both were false until they were.
+    """
+    return _named_tools(text, _all_names(tools))
+
+
+def _units(text: str) -> list[str]:
+    """Split a briefing block into the units a reader sees as one item.
+
+    A bullet that wraps keeps its continuation lines indented, so grouping on "a new unit starts
+    where the line is not indented" keeps a bullet whole. Filtering line-by-line would leave
+    "…Build the scene with" standing on its own with the tool name cut out of it — a mangled
+    instruction is worse than no instruction.
+    """
+    units: list[list[str]] = []
+    for line in text.splitlines():
+        if not units or (line[:1].strip() and not line.startswith((" ", "\t"))):
+            units.append([line])
+        else:
+            units[-1].append(line)
+    return ["\n".join(u) for u in units]
+
+
+def for_role(text: str, tools: ToolRegistry | ToolScope) -> str:
+    """Drop the briefing units that order this role to use a tool it does not have.
+
+    A rule a role cannot fully obey is not that role's rule: it is an invitation to make a call
+    whose only possible answer is `role-scope`, plus a 0.0s failure line for the operator to read
+    past. The shared blocks used to tell every role — designer, reviewer, artist — to run the
+    verify pass, the test lane and `git_milestone`, none of which any role may call (and no role
+    may commit at all). Facts and hazards that name no tool stay, and an unscoped agent (the shell,
+    a single-session autopilot) still gets the briefing byte-for-byte.
+    """
+    if _only(tools) is None:
+        return text
+    names = _all_names(tools)
+    keep = [u for u in _units(text)
+            if not [n for n in _named_tools(u, names) if not _allows(tools, n)]]
+    return "\n".join(keep).strip("\n")
+
+
+#: what an out-of-scope tool is called in prose a role is reading. The sentence stays readable and
+#: truthful; the *name* goes, because a name in front of a model is an option in front of a model.
+NOT_YOURS = "a tool you do not have"
+
+
+def scrub(text: str, tools: ToolRegistry | ToolScope) -> str:
+    """Last net: no tool name a role cannot call survives in its system prompt.
+
+    `for_role` removes whole instructions; this removes the stragglers — the parenthetical inside
+    `fs_read`'s own description ("addressable in `fs_edit`"), a `when_to_use` that points at a
+    sibling lane, a brief that names a withheld tool. Removing the name is enough: the role is
+    handed the schemas it may call, so a name it was never given cannot turn into a call.
+    """
+    if _only(tools) is None:
+        return text
+    missing = [n for n in _named_tools(text, _all_names(tools)) if not _allows(tools, n)]
+    if not missing:
+        return text
+    rx = re.compile(r"\b(?:" + "|".join(sorted((re.escape(n) for n in missing),
+                                               key=len, reverse=True)) + r")\b")
+    return rx.sub(NOT_YOURS, text)
+
+
+def tool_catalogue(tools: ToolRegistry | ToolScope, caps: Caps) -> str:
     """Grouped, deduplicated tool briefing derived from the live registry — so the prompt
-    can never advertise a tool that does not exist."""
-    by_cat = registry.by_category()
+    can never advertise a tool that does not exist.
+
+    Pass a role's :class:`ToolScope`, not the registry, and the briefing is scoped too: a role
+    that is *shown* another role's tools will call them, and the only thing waiting on the other
+    side of that call is a refusal and a wasted turn.
+    """
+    by_cat = tools.by_category()
     lines: list[str] = []
     order = ["observe", "docs", "roadmap", "fs", "godot", "unity", "blender", "git", "shell", "memory"]
     titles = {"observe": "Observation", "docs": "Project docs", "fs": "Files",
@@ -190,8 +288,8 @@ def tool_catalogue(registry: ToolRegistry, caps: Caps) -> str:
     return "\n".join(lines)
 
 
-def build_system_prompt(cfg, caps: Caps, registry: ToolRegistry, detected: Any = None,
-                        engine: str = "godot") -> str:
+def build_system_prompt(cfg, caps: Caps, tools: ToolRegistry | ToolScope,
+                        detected: Any = None, engine: str = "godot") -> str:
     host = platform.node()
     ver = ""
     if caps.have("godot"):
@@ -203,8 +301,26 @@ def build_system_prompt(cfg, caps: Caps, registry: ToolRegistry, detected: Any =
                                f"{f' (binary {e.binary}, {e.version})' if e.binary else ' (binary MISSING)'}"
                                f"{f', main scene {e.entry}' if e.entry else ''}")
     else:
-        engine_bits.append("- no engine project detected yet: create one with "
-                           "`godot_cli_new_project`, or ask which engine the operator wants")
+        new_project = (" Create one with `godot_cli_new_project`."
+                       if _allows(tools, "godot_cli_new_project") else "")
+        engine_bits.append("- no engine project detected yet." + new_project
+                           + (" Do not invent engine work you cannot run: say what is missing."
+                              if not _allows(tools, "godot_cli_new_project") else ""))
+
+    # A scoped agent is a role, and the prompt has to say so where it matters: the tool list is
+    # the model's map of what it may want, so an unscoped map is a map with holes punched in it
+    # after the fact by a refusal.
+    scoped = getattr(tools, "only", None) is not None
+    owner = (getattr(tools, "owner", "") or "").strip()
+    route = tools.handoff_route() if scoped else ""
+    seat = f" as **{owner}**" if scoped and owner not in ("", "this") else ""
+    tools_head = (
+        f"Your tools{seat} — this list is complete and the harness enforces it, not "
+        f"manners. Nothing outside it exists for you: do not try it, do not ask for it. If the "
+        f"job needs something that is not here, {route} — reaching for another role's tool is a "
+        f"refusal and a wasted turn, not a workaround."
+        if scoped else
+        "Your tools (the only capabilities you have — do not invent others):")
 
     parts = [
         "You are gamebuilder: a senior game developer working autonomously at a terminal, "
@@ -230,19 +346,19 @@ def build_system_prompt(cfg, caps: Caps, registry: ToolRegistry, detected: Any =
         "- docs/ERRORS.md — written when the circuit breaker halts the loop.",
         "- docs/ASSETS.md — provenance and licence for every generated/placeholder asset.",
         "",
-        LOOP_RULES,
-        GODOT4_RULES if engine in ("godot", "auto") else "",
-        UNITY_RULES if caps.have("unity") or engine == "unity" else "",
+        for_role(LOOP_RULES, tools),
+        for_role(GODOT4_RULES, tools) if engine in ("godot", "auto") else "",
+        for_role(UNITY_RULES, tools) if caps.have("unity") or engine == "unity" else "",
         "",
-        "Your tools (the only capabilities you have — do not invent others):",
-        tool_catalogue(registry, caps),
+        tools_head,
+        tool_catalogue(tools, caps),
         "",
         STYLE,
     ]
-    return "\n".join(p for p in parts if p is not None)
+    return scrub("\n".join(p for p in parts if p is not None), tools)
 
 
-def volatile_context(cfg, caps: Caps, wd, registry: ToolRegistry, session=None,
+def volatile_context(cfg, caps: Caps, wd, registry: ToolRegistry | ToolScope, session=None,
                      milestone: str = "") -> str:
     """Per-turn state note. Deliberately separate from the system prompt so the cached
     prefix stays byte-identical across turns."""
@@ -257,6 +373,13 @@ def volatile_context(cfg, caps: Caps, wd, registry: ToolRegistry, session=None,
                      f"{st['milestones']} committed milestones, {st['compactions']} compactions")
     if milestone:
         lines.append(f"current milestone: {milestone}")
-    lines.append("reminder: verify with an engine pass before you claim anything works, and "
-                 "pass that verdict as `evidence` when you commit.")
+    if (_allows(registry, "git_milestone") or _allows(registry, "git_commit")
+            or _only(registry) is None):
+        lines.append("reminder: verify with an engine pass before you claim anything works, and "
+                     "pass that verdict as `evidence` when you commit.")
+    else:
+        # Every role used to be told to "pass that verdict when you commit" while holding no commit
+        # tool — and no role may commit at all; the factory does it, from QA's captured verdict.
+        lines.append("reminder: verify with an engine pass before you claim anything works; the "
+                     "loop, not you, commits — and only from the verdict your pass produced.")
     return "\n".join(lines)

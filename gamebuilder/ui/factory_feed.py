@@ -36,6 +36,13 @@ log = logging.getLogger("gamebuilder.ui.factory")
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
 HEAVY_PREFIXES = ("godot_cli_", "unity_cli_", "blender_cli_", "shell_run", "vision_")
 
+#: Instant, deterministic refusals — the harness saying "that call could never work for you".
+#: A scoped role is no longer even *shown* the tools it may not use, so one of these lines means
+#: the model invented a name: the first is a diagnosis, the tenth is wallpaper, and the role's own
+#: close line still carries the true count (`godot_cli_audit×7 ✗7 0s`). The JSON plane keeps every
+#: event either way — collapsing a human line must never collapse the record.
+REFUSAL_KINDS = frozenset({"role-scope", "unknown-tool", "needs-approval", "declined"})
+
 # --------------------------------------------------------------------------- the grid
 #
 # One vertical axis, shared by every line the lane writes. A terminal is a column machine: if the
@@ -147,6 +154,7 @@ class FactoryFeed:
         self._wait_at = 0.0             # ...and when we were told: a retry reason expires
         self.wait_ttl_s = float(wait_ttl_s)
         self._said = ""                 # last refusal sentence: the outcome row must not echo it
+        self._refusals: dict[str, int] = {}   # per role: "tool|kind" → times already on screen
         self._painted = ""              # last volatile line, so an idle beat writes nothing
         self._handler: Any = None       # the logging handler that keeps warnings off the live line
         self._stats: dict[str, Any] = {}
@@ -241,6 +249,7 @@ class FactoryFeed:
             self._stats = stats if isinstance(stats, dict) else {}
             self._t0, self._tool, self._tool_t0, self._chars = now, "", 0.0, 0
             self._tools, self._last_beat = {}, now
+            self._refusals = {}
         t = self.t
         # the budget is metadata about the role, so it recedes and gets a separator: without one
         # a truncated task ran straight into "≤8 turns" and read as part of the task
@@ -327,7 +336,16 @@ class FactoryFeed:
                 row[2] += dur
                 self._tool = ""
                 heavy = ev.tool_name.startswith(HEAVY_PREFIXES)
-            if self.tool_lines and (not ok or dur >= self.slow_tool_s or heavy):
+            quiet = False
+            if not ok:
+                kind = str(getattr(ev, "reason", "") or "")
+                if kind in REFUSAL_KINDS:
+                    # one line per (tool, kind) per role, however many times it is attempted
+                    key = f"{ev.tool_name}|{kind}"
+                    with self._lock:
+                        self._refusals[key] = self._refusals.get(key, 0) + 1
+                        quiet = self._refusals[key] > 1
+            if self.tool_lines and not quiet and (not ok or dur >= self.slow_tool_s or heavy):
                 t = self.t
                 mark = f"{t.green}✓{t.reset}" if ok else f"{t.red}✗{t.reset}"
                 why = "" if ok else f" {t.red}[{getattr(ev, 'reason', '') or 'failed'}]{t.reset}"

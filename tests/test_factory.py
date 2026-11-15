@@ -213,7 +213,13 @@ class RoleHarness:
                                             tier=Tier.WRITE))
 
     def try_tool(self, name):
-        return self.registry.call(name, {})
+        """The role reaching for somebody else's tool — through the real boundary.
+
+        Going straight to `registry.call` would test the fake: the capability lives in the agent's
+        tool view, so this walks the same door a running role does.
+        """
+        only = getattr(self.agent, "allow_only", None)
+        return self.registry.scope(only, owner=self.role).call(name, {})
 
     def shutdown(self):
         self.shutdown_called = True
@@ -340,6 +346,7 @@ class RoleScopeTests(unittest.TestCase):
         self.assertNotIn("fs_edit", qa)
         self.assertNotIn("fs_edit", artist)
         self.assertNotIn("blender_cli_generate", set(F.ROLES["engineer"].allow))
+
 
 
 class _TeamCase(unittest.TestCase):
@@ -1105,3 +1112,21 @@ class QualityBarTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+class OverReachTests(_TeamCase):
+    """A role reaching across the team is stopped by the boundary, and the feature survives it."""
+
+    def test_a_role_that_reaches_for_somebody_else_s_tool_is_refused_without_cost(self):
+        team = TeamFactory(behaviour={"reviewer": {"scope_try": "git_commit"}, "qa": GOOD_QA},
+                           git=FakeGit({}), verdicts=["approve"])
+        _, gf = self._feat()
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        reviewer = next(h for h in team.built if h.role == "reviewer")
+        self.assertEqual(reviewer.agent.scope_refusals, ["git_commit"])
+        self.assertEqual(reviewer.registry.calls, [],
+                         "the refused call still reached a handler — the boundary is not in the "
+                         "dispatch path after all")
+        self.assertEqual(rep.done, 1,
+                         "a refusal is a detour for one role, not a failed feature: "
+                         + ", ".join(o.error or o.status for o in rep.outcomes))
+

@@ -85,9 +85,15 @@ captured verdict as `Verified-by:` evidence, never the author's summary — push
 `--push`, and throws every session away. State survives in git, `docs/STATE.md` and
 `./.gamebuilder/roadmap.json`; the model's context is not memory, it is scratch space.
 
-Why a team and not one agent: author ≠ verifier is enforced as *capability*, not prompt manners. QA
-has no write tools, the artist has no `fs_edit`, and no role can commit or push
-(`tests/test_factory.py` asserts all of it). Sessions run strictly one at a time, because this is
+Why a team and not one agent: author ≠ verifier is enforced as *capability*, not prompt manners. Each
+role is handed a scope over the tool table — the schemas on the wire, the tool catalogue in its own
+system prompt and every dispatch go through it — so QA has no write tools, the artist has no
+`fs_edit`, the reviewer can read a scene (`godot_cli_audit`/`godot_cli_inspect`) but not change one,
+and no role can commit or push. A role is never even *shown* a tool it may not call: briefing rules
+it cannot obey are dropped and withheld tool names are scrubbed from its prompt, which is what stops
+the wasted calls and the `0.0s [role-scope]` log lines that follow when prose outruns capability
+(`tests/test_factory.py` and `tests/test_tool_scope.py` assert all of it). Sessions run strictly one
+at a time, because this is
 one GB10 shared with the inference server — and inside a session, a Blender bake, an engine boot, a
 frame review and a live completion are sequenced onto the device by a single bounded seat
 (`gamebuilder status` will tell you who holds it). It never runs out of work — an empty queue triggers a
