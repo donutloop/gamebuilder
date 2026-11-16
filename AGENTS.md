@@ -29,7 +29,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
    exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (915 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   must be green (976 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
@@ -44,7 +44,9 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    (`Agent.run(on_event=…)`, a kwarg that never existed) and a `NameError` in the autopilot banner
    reached a human instead of CI. `tests/test_factory_feed.py` is the equivalent net for the
    unattended lanes' output, and `tests/test_steer.py` the live input lane that posts to a running
-   loop. `tests/test_library_lane.py` is the net for the borrowed-art lane and
+   loop. `tests/test_process_lane.py` is the net for the scheduling lane (shared brief, pre-QA gate,
+   role skips, lessons, cost ledger) and it drives a **real** fixture project rather than a stub, since
+   the offline scanner *is* that gate's oracle — stubbing it would test the stub. `tests/test_library_lane.py` is the net for the borrowed-art lane and
    `tests/fakes/patch_api.py` is its contract mirror of the published asset API — captured from the
    live endpoint on this box, including the habits that hurt (a 403 `sign_in_required` where a 404
    would be convenient, an HTML landing page served under a `.glb` name, a catalogue that overstates
@@ -66,7 +68,21 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    * the jail, watchdog admission and the evidence gate refuse regardless of any permission
      setting — those are refusals, not prompts.
 3. **A tool call must never crash the loop.** Raise `ToolError(kind=…, hint=…)`; the registry turns
-   it into a `ToolResult` the model can act on. Hints must name the fix — the model reads them.
+   it into a `ToolResult` the model can act on. Hints must name the fix — the model reads them. Two
+   ways this used to leak, both caught by running the real factory rather than the fakes, both now
+   asserted in `tests/test_core.py`:
+   * **A failure with no text is not a failure.** The engine lanes build their diagnostics into
+     `ToolResult.content` and leave `error` empty, but the message the model is handed is built from
+     `error` — so a red `godot_cli_validate` arrived as `[godot-validate] ` with an empty body. The
+     author called it again verbatim, and the circuit breaker halted the session for "the same error
+     twice" while both fingerprints had been computed from nothing at all. `ToolResult.failure` reads
+     `error` *or* `content` (`FailureVisibilityTests`), and the breaker fingerprints the same string,
+     so two different diagnoses are no longer one "same error".
+   * **A guard refusing is a decision, not a crash.** A `SafetyViolation` fell into the registry's
+     `except Exception`, so the operator's feed printed a Python traceback for the sandbox working
+     correctly and the model was told "internal tool failure; try a different approach" for a refusal
+     whose own sentence named the fix (`Godot passes must use --headless`). Refusals come back as
+     `kind=refused` with the reason as the instruction and no traceback in `meta`.
 4. **Whole-project rollback is reversible, never merely destructive** (`git_checkpoint` /
    `git_checkpoints` / `git_rollback`, `gamebuilder snapshot`). A checkpoint builds a commit object in a
    **scratch `GIT_INDEX_FILE`** (never the operator's index, never HEAD — both asserted against a real
@@ -275,6 +291,70 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     (`caps.LIBRARY_STAMP_MAX_AGE_S`; `CapabilityStampTests` holds both). Never wire the library into a
     commit path that takes an evidence string from the model: the receipt is written by the lane that
     pulled the bytes, and the bar reads the files.
+
+15. **The team reads the project once, is convened from data, and bills itself**
+    (`core/blackboard.py`, `core/lessons.py`, `core/metrics.py`, `tests/test_process_lane.py`). Five
+    disposable sessions per feature used to start with the same handful of tool calls — read
+    `docs/STATE.md`, read the git log, list the project, ask what the input map holds — because each
+    session was amnesiac and nothing handed the answers over. Three governors close that, and each is
+    a *cost* governor: they remove sessions, engine passes and tokens, and none of them can remove a
+    gate (all four are opt-out on the CLI: `--no-shared-brief`, `--no-precheck`, `--no-lessons`,
+    `--no-cost-ledger`).
+
+    * **One read, five roles.** `Blackboard.pack(feature)` reads the project offline
+      (`godot_project.scan_project` — no engine, no GPU seat, no tokens) plus `docs/STATE.md`, the
+      commit list read while the release lane is already open, the ledger, the last evidence record
+      and the gates `QualityBar.demands()` will score. It is byte-identical for every role in the
+      feature (cached on a content fingerprint, so the engineer's own edits move the key and a rework
+      round re-reads), and it is fenced as *data that grants nothing*. Any section it could not read
+      goes to `ContextPack.missing` **and** into the brief as "read this yourself" — a silently omitted
+      fact reads exactly like a false one. Tool names the reading role does not hold are scrubbed by
+      `prompts.scrub_names`, the same rule `core/prompts.py` holds every other piece of prose to.
+    * **The cheapest oracle goes first.** Before QA is allowed to take the device seat, the factory
+      runs the engine-free scan itself (`_precheck_before_qa`). A missing `[ext_resource]` target is
+      the case it exists for: a boot pass exits 0 on it (AGENTS.md), so paying five engine passes to
+      learn what a file read already knew was the most expensive way to be informed. Two rules keep it
+      inside the honesty discipline, and both are asserted: it may buy a **named repair pass** (the
+      engineer is handed the exact `file:line` + hint, bounded by
+      `autopilot.repair_passes_per_feature`) and it may **refuse a commit** (`_structural_blockers`
+      vetoes before the bar — the loop may not disbelieve its own instrument the way it may not
+      disbelieve a vanished log). It may do nothing else: it never makes a feature pass, QA still runs
+      in the same round, and with no `project.godot` to scan the gate does not exist, because "there
+      is no project yet" is not "the project is broken".
+    * **Nobody is convened for a session with nothing to measure.** `role_skips()` spares the
+      **designer** only when the spec is machine-complete (≥1 criterion, a verify command named,
+      real detail, and a look target on disk for anything visual — so the visual gates cannot be
+      stranded). The **reviewer** is spared only by `_review_is_wasted()`: QA's *captured* record
+      exited non-zero or holds failing tests, and a review can only ever add a refusal the bar is
+      already making. Prose never skips anybody (a red sentence over a green capture still convenes
+      it), and a QA that captured nothing cannot skip anyone either — that path would be a fail-open
+      wearing an optimisation's clothes. Every skip is announced on the feed, put in `out.flags`, and
+      written to the cost ledger with its reason.
+    * **The reviewer's diff includes the files nobody has committed yet.** Plain `git diff` compares
+      index with worktree, so a feature whose work is *new files* — every feature that adds a script,
+      and the first feature of a project outright — presented `(no changes)`, and the reviewer refused
+      the commit for having changed nothing while the engineer was holding the files that proved
+      otherwise (`git_diff` now expands untracked paths with `--untracked-files=all`, drops the loop's
+      own `.gamebuilder/`/`.qabuilder/` bookkeeping and the engine's `.godot/` cache, and says out loud
+      that an empty diff here means a new project, not an empty change — `tests/test_snapshots.py
+      DiffEvidenceTests`). The pack names the artefact paths QA's claim was hashed from and the path of
+      the last acceptance answer for the same reason: on a live run the reviewer spent eight tool calls
+      *looking for* files the supervisor could have pointed at.
+    * **Memory is data.** `.gamebuilder/lessons.json` records what the machine said — a captured
+      failing exit, a named quality breach, an acceptance defect, a scope refusal, a precheck error —
+      and `relevant()` ranks retrieval by *this role's tools*, role, kind, repeat count and recency.
+      Injected lines are fenced as observations and scrubbed of withheld tool names; a lesson must no
+      more move `Agent.allow_only` than a library listing does (`test_a_lesson_never_widens_a_role…`).
+      The store is bounded, aggregates repeats instead of appending, and a torn file is preserved as
+      `.corrupt` and restarted — a memory that can wedge a run is a new way to fail, not a memory.
+    * **The run bills itself.** `.gamebuilder/run_metrics.jsonl` gets one line per role (turns, tool
+      calls, how many of them were *reads* — the only number that says whether the shared brief
+      earned its keep) and one per feature (status, who ran, who was skipped and why, the captured
+      exit, the scorecard, the frame numbers). `gamebuilder status` prints a `team` row and
+      `gamebuilder factory` closes with a cost block, both read-only. It is instrumentation, never a
+      gate: a ledger that cannot be written is a debug line, and the perf trend (`.regression()`) is
+      a flag note rather than a breach because fps measured through llvmpipe has no characterised
+      noise floor yet — `TODO.md` keeps that honest instead of pretending it is measured.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

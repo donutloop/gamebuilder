@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..safety.guard import Tier
+from ..safety.sandbox import SafetyViolation
 
 log = logging.getLogger("gamebuilder.tools")
 
@@ -84,10 +85,24 @@ class ToolResult:
     fingerprint: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def failure(self) -> str:
+        """What a failed call actually says.
+
+        `error` is the short field, but the engine lanes build their diagnostics into `content` and
+        leave `error` empty — and then the model was handed `[godot-validate] ` with an empty body
+        (measured on a live bootstrap feature: QA repeated the identical call, the breaker counted two
+        "same errors" that had never been the same error, because both fingerprints were computed from
+        an empty string, and the feature died unanswered while the operator's own feed showed the parse
+        error the model never saw). Both fields, in that order: a refusal the model cannot read is not
+        a refusal, it is a retry.
+        """
+        return self.error or self.content
+
     def to_message(self) -> str:
         if self.ok:
             return self.content
-        parts = [f"[{self.kind or 'error'}] {self.error}"]
+        parts = [f"[{self.kind or 'error'}] {self.failure}"]
         if self.hint:
             parts.append(f"HINT: {self.hint}")
         return "\n".join(parts)
@@ -278,6 +293,20 @@ class ToolRegistry:
                              hint="Re-issue the call matching the declared JSON schema.",
                              duration_s=time.time() - t0)
             res.fingerprint = fingerprint(name, msg, "bad-arguments")
+            self.note_failure(res.fingerprint)
+        except SafetyViolation as exc:
+            # A guard refusing is a *decision*, not a bug. It used to fall into the crash branch, so
+            # the operator's feed printed a Python traceback for the sandbox working correctly (live
+            # run: a profile pass that could have opened a window), and the model was handed
+            # "Internal tool failure; try a different approach" for what was actually an instruction
+            # it could follow. Same shape as every other refusal: reason first, then the fix.
+            log.warning("tool %s refused by safety: %s", name, exc)
+            msg = f"{type(exc).__name__}: {exc}"
+            res = ToolResult(False, error=msg, kind="refused",
+                             hint="The guard's refusal is the answer — change the call, not the "
+                                  "guard. The reason above names what it wanted.",
+                             duration_s=time.time() - t0)
+            res.fingerprint = fingerprint(name, msg, "refused")
             self.note_failure(res.fingerprint)
         except Exception as exc:                        # noqa: BLE001 - keep the loop alive
             log.exception("tool %s crashed", name)

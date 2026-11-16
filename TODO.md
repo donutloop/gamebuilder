@@ -485,8 +485,12 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       The existing AGENTS.md says *"Always push the commit: `git push origin HEAD`"* and my guard blocks
       `push` outright. Decide: opt-in `safety.allow_push` (default off, per-project, audited) vs. push stays
       human. Also needed: `pull --rebase` handling for a diverged remote.
-- [ ] **M-MULTI** **Multi-agent roles (P2):** designer/gameplay/art/QA/engineer roles over the shared
-      journal, git-worktree isolation per worker, scheduled within the 4-slot ceiling.
+- [x] **M-MULTI** **Multi-agent roles (P2):** designer/engineer/artist/QA/reviewer roles exist and are
+      capability-scoped (`core/factory.py`, `tests/test_tool_scope.py`). **Parallel workers are
+      deliberately not on the roadmap:** one GB10, one device seat, `max_concurrent_sessions == 1` is an
+      asserted invariant, and the 4-slot ceiling is already saturated by a single engine pass plus the
+      resident server. What was worth having from this milestone was not fan-out but the opposite —
+      fewer sessions, cheaper ones, no rediscovery — see M-PROCESS.
 - [x] **M-GPU** **GPU admission control (P1):** RAM admission existed; GPU work (Blender Cycles bake
       + VLM frame critique + a running game) now **serialises** with inference instead of stacking on
       the GB10. `safety/gpu.py` tracks exactly two facts — completions in flight (the client reports
@@ -622,3 +626,76 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       `AptTests`, `MakefileBootstrapTests`), plus the cache-resume and truncation cases. Caught two
       of its own bugs while being written: the test fake's non-advancing `read()` looped and wrote
       1 TB of `.part` to disk, and `_looks_like_archive` was checking `….part`'s extension.
+
+- [x] **M-PROCESS** **The factory is scheduled, not just run: read once, remember, and bill (P0 — the
+      product is an unattended team, and it was paying five times for the same facts).**
+      A feature used to cost five amnesiac sessions, each spending its first calls re-asking the
+      filesystem the same questions (`docs/STATE.md`, `git log`, "what scenes exist", "what is in the
+      input map"), each willing to queue GPU passes for what a file read already knew, and each
+      forgetting the lesson the moment its transcript was deleted. Three lanes close that, and every
+      one is a *cost* governor — none of them can loosen a gate, and all four are opt-out on the CLI
+      (`--no-shared-brief`, `--no-precheck`, `--no-lessons`, `--no-cost-ledger`).
+      **Read once, brief five times** (`core/blackboard.py`): the supervisor reads the project
+      *offline* per feature — `godot_project.scan_project`, `docs/STATE.md`, the commit list read
+      while the release lane is already open, the ledger, the last evidence record, and the gates
+      `QualityBar.demands()` will score this feature on — and hands the **same bytes** to every role,
+      cache-keyed on a content fingerprint so the engineer's own edits move the key and a rework round
+      re-reads. What it could not read is named in `MISSING` (and the role is told to go read it): a
+      silently omitted fact reads exactly like a false one. The block is fenced as data that grants
+      nothing, and tool names the reading role does not hold are scrubbed out of it.
+      **Cheapest oracle first** (`_precheck_before_qa` + `_structural_blockers`): before QA may take
+      the device seat, the engine-free scan runs. A missing `[ext_resource]` target is the case it
+      exists for — `$GODOT --headless --quit` exits 0 on it — so paying five engine passes to learn
+      what a file read knew was the most expensive way to be informed. The gate may buy a **named
+      repair pass** (the engineer is handed the exact `file:line` and the hint, bounded by
+      `autopilot.repair_passes_per_feature`) and may **refuse a commit**; it may do nothing else. QA
+      still runs in the same round, and with no `project.godot` the gate does not fire, because "there
+      is no project yet" is not "the project is broken".
+      **Convene from data** (`role_skips`, `_review_is_wasted`): the designer stays out when the spec
+      is machine-complete (≥1 criterion, a verify command named, real detail, a look target on disk
+      for anything visual); the reviewer stays out only when QA's *captured* record exited non-zero or
+      holds failing tests, since a review can only add a refusal the bar is already making. Prose
+      never skips anybody — a red sentence over a green capture still convenes the review — and a QA
+      that captured nothing skips nobody, because that path is a fail-open in optimisation's clothes.
+      **Remember, and bill** (`core/lessons.py`, `core/metrics.py`): `.gamebuilder/lessons.json` keeps
+      what the *machine* said when a feature fell over (captured exits, named breaches, acceptance
+      defects, scope refusals), aggregates repeats, bounds itself, survives a torn file as `.corrupt`,
+      and retrieves the few lines relevant to one role's tools into that role's brief — fenced,
+      scrubbed, and unable to move `Agent.allow_only` any more than an asset listing can.
+      `.gamebuilder/run_metrics.jsonl` bills each role (turns, calls, and how many of them were
+      *reads* — the only number that says whether the shared brief earned its keep) and each feature
+      (who ran, who was skipped and why, the captured exit, the scorecard, the frame numbers);
+      `gamebuilder status` prints a `team` row and a run closes with a cost block, both read-only.
+      → *verified*: 41 new tests in `tests/test_process_lane.py` over a **real** fixture project (the
+      scanner is the gate's oracle, so it is not stubbed): the same bytes for two roles modulo a
+      withheld name, absence named rather than invented, a broken `.tscn` buying a named repair pass
+      instead of a GPU pass, the gate refusing a commit that a green-looking QA verdict would have
+      shipped, its repair budget bounded, its `--no-precheck` switch restoring the old behaviour, the
+      reviewer not convened on a captured exit 3 and *still* convened on a green capture and on no
+      capture at all, the designer spared on a complete spec with QA still made to answer every
+      criterion, lessons reaching the right role's brief without widening its toolkit, and an
+      unwritable cost ledger costing no feature. 976 tests green offline.
+      **Then it was run for real**, twice, against the local endpoint on this box (a neon-snake seed,
+      `--features 1`, the real 4.7.2 arm64 binary), and the live lane — which is the only place the
+      cost ledger's own numbers can be believed — reported the shape the fakes could not: 142 tool
+      calls of which 105 were *reads*, and a reviewer whose headline evidence was empty. Two defects
+      came out of that, each now asserted where it lives rather than in the new file:
+      (a) **a red verdict with no text is not a verdict** — `godot_cli_validate` put its diagnostics in
+      `content` and left `error` empty, so the model was handed `[godot-validate] ` and nothing else,
+      repeated the call verbatim, and the breaker halted QA for "the same error twice" where neither
+      fingerprint had any content; `ToolResult.failure` now reads `error` **or** `content`, and the
+      breaker hashes the same string, so two different diagnoses are not one "same error"
+      (`tests/test_core.py FailureVisibilityTests`); and (b) **`git diff` had never shown a new file**
+      — index vs worktree, so an all-untracked project read as "no code changes were made" and the
+      reviewer blocked a feature that had just created the whole game; it now lists untracked files
+      individually (`-uall`, minus the loop's own bookkeeping and the engine cache), which is what the
+      reviewer's own note asked for (`tests/test_snapshots.py DiffEvidenceTests`). A third, smaller
+      one: a `SafetyViolation` was landing in the registry's crash branch, printing a Python traceback
+      for the sandbox working correctly and telling the model to "try a different approach" — refusals
+      now come back `kind=refused` with the reason as the instruction.
+      *Still open, honestly:* the perf **trend** is a flag note rather than a gate — fps through
+      llvmpipe has no measured noise floor on this box, and a gate on an uncharacterised measurement
+      gets switched off after it refuses good work; the prefix-cache win from byte-stable briefs is
+      asserted structurally (identical bytes, stable key) but the endpoint's actual cache-hit rate is
+      not yet measured; and "how many sessions did scheduling actually save?" is answerable per run
+      from `run_metrics.jsonl`, not yet A/B'd across a long unattended build.

@@ -1,0 +1,191 @@
+"""Who paid for a feature, written down where a machine can read it back.
+
+An unattended team is a cost centre with no finance department: five sessions per feature, engine
+passes that hold the one GPU seat, an inference server that holds the box. Every optimisation in
+`core/factory.py` (skipping a role that had nothing to do, reading the project once instead of five
+times, refusing to buy a review for a feature the engine already failed) is a claim about cost, and
+a claim about cost that is not recorded is the same kind of fiction the evidence gate exists to
+reject. So the factory reports here, append-only, one line per role and one per feature:
+
+* **Per role** — turns, tool calls, how many of those calls were *reading* the project, wall time.
+  That last one is the number that tells you whether the shared brief in `core/blackboard.py` is
+  earning its keep or just taking up space in the prompt.
+* **Per feature** — status, who ran, who was skipped and *why*, the captured exit code, the scorecard,
+  the perf numbers, the sha.
+* **A perf baseline** — the frame numbers of the last feature that actually shipped. Not a gate:
+  fps measured through llvmpipe is noisy enough that a hard regression gate would refuse good work,
+  so the loop prints the trend and `TODO.md` keeps the gate honest about the noise floor it has not
+  measured yet.
+
+Like the evidence ledger, a torn line is skipped rather than fatal, and nothing in this file is ever
+proof of anything: it is instrumentation, and the gates stay where they are.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+log = logging.getLogger("gamebuilder.metrics")
+
+METRICS_FILE = "run_metrics.jsonl"
+
+#: read-only calls: a role spending its budget here is rediscovering what the brief already had
+OBSERVE_CALLS = frozenset({"fs_ls", "fs_read", "fs_find", "fs_grep", "docs_read", "docs_status",
+                           "git_status", "git_diff", "git_log", "memory_status", "roadmap_status",
+                           "assets_audit", "art_status", "godot_cli_inspect", "godot_cli_audit",
+                           "godot_cli_status", "blender_cli_inspect", "vision_status"})
+
+#: how much worse than the last shipped feature before the trend is worth a line on the screen
+REGRESSION_TOLERANCE = 0.25
+_PERF = (("fps", "min"), ("frame_ms", "max"), ("draw_calls", "max"))
+
+
+@dataclass
+class RunMetrics:
+    """The run's cost ledger. Cheap, append-only, and never able to stop a feature."""
+
+    path: Path
+    clock: Callable[[], float] = time.time
+    enabled: bool = True
+
+    def __post_init__(self) -> None:
+        self.path = Path(self.path)
+
+    # ---------------------------------------------------------------- write
+    def _append(self, record: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # A previous run may have died between a record and its newline; rejoin rather than
+            # glue, or the next two features' costs both become unreadable.
+            lead = self.path.is_file() and self.path.stat().st_size > 0 \
+                and self.path.read_bytes()[-1:] != b"\n"
+            with open(self.path, "a", encoding="utf-8") as fh:
+                if lead:
+                    fh.write("\n")
+                fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError as exc:                                # noqa: BLE001 - instrumentation never wins
+            log.debug("metrics append failed: %s", exc)
+
+    def role(self, *, feature: str = "", role: str = "", ok: bool = True, turns: int = 0,
+             tool_calls: int = 0, calls: list[str] | None = None, wall_s: float = 0.0,
+             note: str = "") -> dict[str, Any]:
+        """One role session's cost. `calls` are the tool ids it called, so reads are measurable."""
+        calls = list(calls or [])
+        reads = sum(1 for c in calls if c in OBSERVE_CALLS)
+        rec = {"ev": "role", "ts": round(self.clock(), 2), "feature": feature[:120],
+               "role": role, "ok": bool(ok), "turns": int(turns),
+               "tool_calls": int(tool_calls), "reads": reads,
+               "engine_passes": sum(1 for c in calls
+                                    if c.startswith(("godot_cli_", "unity_cli_", "blender_cli_"))),
+               "wall_s": round(float(wall_s), 2), "note": (note or "")[:200]}
+        self._append(rec)
+        return rec
+
+    def feature(self, *, feature: str = "", title: str = "", status: str = "",
+                roles: list[str] | None = None, skipped: dict[str, str] | None = None,
+                turns: int = 0, tool_calls: int = 0, wall_s: float = 0.0,
+                verify_exit: int | None = None, sha: str = "", bar: str = "",
+                score: int = 0, possible: int = 0, metrics: dict[str, float] | None = None,
+                precheck: str = "", review_skipped: str = "") -> dict[str, Any]:
+        """One feature, everything it cost, and who was deliberately not called in."""
+        rec = {"ev": "feature", "ts": round(self.clock(), 2), "feature": feature[:120],
+               "title": title[:120], "status": status, "roles": list(roles or []),
+               "skipped": {k: str(v)[:160] for k, v in (skipped or {}).items()},
+               "turns": int(turns), "tool_calls": int(tool_calls),
+               "wall_s": round(float(wall_s), 2), "verify_exit": verify_exit,
+               "sha": (sha or "")[:12], "bar": bar, "score": int(score),
+               "possible": int(possible), "precheck": (precheck or "")[:200],
+               "review_skipped": (review_skipped or "")[:200],
+               "perf": {k: float(v) for k, v in (metrics or {}).items()
+                        if isinstance(v, (int, float))}}
+        self._append(rec)
+        return rec
+
+    # ----------------------------------------------------------------- read
+    def events(self, limit: int = 0) -> list[dict[str, Any]]:
+        if not self.path.is_file():
+            return []
+        try:
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        out: list[dict[str, Any]] = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                log.warning("metrics: skipping unreadable cost record")
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+        return out[-limit:] if limit else out
+
+    def summary(self) -> dict[str, Any]:
+        """The whole recorded run in one dict: sessions by role, cost by role, skips by reason."""
+        feats = [r for r in self.events() if r.get("ev") == "feature"]
+        roles = [r for r in self.events() if r.get("ev") == "role"]
+        by_role: dict[str, dict[str, Any]] = {}
+        for r in roles:
+            row = by_role.setdefault(r.get("role") or "?",
+                                     {"sessions": 0, "turns": 0, "tool_calls": 0, "reads": 0,
+                                      "engine_passes": 0, "wall_s": 0.0})
+            row["sessions"] += 1
+            for k in ("turns", "tool_calls", "reads", "engine_passes"):
+                row[k] += int(r.get(k) or 0)
+            row["wall_s"] = round(row["wall_s"] + float(r.get("wall_s") or 0.0), 1)
+        skips: dict[str, int] = {}
+        for f in feats:
+            for role, why in (f.get("skipped") or {}).items():
+                skips[f"{role}: {why}"[:120]] = skips.get(f"{role}: {why}"[:120], 0) + 1
+        return {"features": len(feats),
+                "done": sum(1 for f in feats if f.get("status") == "done"),
+                "sessions": len(roles),
+                "turns": sum(int(r.get("turns") or 0) for r in roles),
+                "tool_calls": sum(int(r.get("tool_calls") or 0) for r in roles),
+                "reads": sum(int(r.get("reads") or 0) for r in roles),
+                "by_role": by_role, "skips": skips}
+
+    # ------------------------------------------------------------- perf trend
+    def baseline(self) -> dict[str, float]:
+        """The frame numbers of the most recent feature that actually shipped."""
+        for rec in reversed(self.events()):
+            if rec.get("ev") != "feature" or rec.get("status") != "done":
+                continue
+            m = rec.get("perf")
+            if isinstance(m, dict) and m:
+                return {k: float(v) for k, v in m.items() if isinstance(v, (int, float))}
+        return {}
+
+    def regression(self, current: dict[str, float] | None, *,
+                   baseline: dict[str, float] | None = None) -> str:
+        """A sentence about the trend, or "" when there is nothing measured to compare.
+
+        Deliberately a *note*, not a breach: fps on this box is measured through llvmpipe and moves
+        run to run for reasons no feature caused. A gate on an uncharacterised measurement refuses
+        good work and then gets switched off, which is worse than a line on the screen.
+        """
+        base = baseline if baseline is not None else self.baseline()
+        cur = {k: float(v) for k, v in (current or {}).items() if isinstance(v, (int, float))}
+        if not base or not cur:
+            return ""
+        worse: list[str] = []
+        for key, sense in _PERF:
+            if key not in cur or key not in base or not base[key]:
+                continue
+            b, c = base[key], cur[key]
+            if sense == "min" and c < b * (1.0 - REGRESSION_TOLERANCE):
+                worse.append(f"fps {c:.0f} (was {b:.0f})")
+            elif sense == "max" and c > b * (1.0 + REGRESSION_TOLERANCE):
+                worse.append(f"{key} {c:.1f} (was {b:.1f})")
+        return ("perf worse than the last shipped feature: " + ", ".join(worse)
+                if worse else "")

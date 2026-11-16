@@ -101,6 +101,47 @@ re-plan rather than an exit; stop it with `.gamebuilder/AUTOSTOP`, Ctrl-C, `--fe
 `--minutes N`. Quality is a measured bar, not a mood: `--bar aaa` adds fps/frame-time/draw-call and
 "someone actually looked at it" gates, and an unmeasured gate is a breach, not a pass.
 
+**The team is also scheduled, not just run** (`core/blackboard.py`, `core/lessons.py`,
+`core/metrics.py`). Five amnesiac sessions per feature used to spend their first calls re-asking the
+filesystem the same questions, to queue GPU passes for facts a file read already had, and to forget
+the whole lesson when the transcript was deleted. Four governors close that, and every one of them is
+about *cost* — none of them can loosen a gate:
+
+* **Read once, brief five times.** The supervisor reads the project *offline* per feature — the
+  structural scan, `docs/STATE.md`, the commit list, the ledger, the last evidence record, and the
+  gates the bar will score this feature on — and hands the same bytes to every role, fenced as data
+  that grants nothing. Anything it could not read is listed in `MISSING` and the role is told to go
+  read it. Tool names the reading role does not hold are scrubbed out of the block.
+* **Cheapest oracle first.** Before QA may take the device seat, the engine-free structural scan runs
+  and, if it names a missing `[ext_resource]`/script/autoload, the engineer is sent back with the
+  exact `file:line` and the hint — a named repair pass instead of five engine passes paying the GPU to
+  discover what a file read already knew. That gate may buy a repair and may **refuse** a commit (the
+  loop may not commit against its own measurement); it can never *pass* one, and QA still runs.
+  With no `project.godot` there is nothing to scan and the gate does not fire.
+* **Convene from data.** The designer stays out when the spec is already machine-complete — criteria
+  agreed, verify command named, real detail, look target on disk — and the reviewer stays out only
+  when QA's *captured* record already failed the feature, because a review can only add a refusal the
+  bar is already making. Prose never skips anybody, and a QA that measured nothing skips nobody.
+  Every skip is a feed line, a flag on the outcome and a field in the cost ledger.
+* **Remember, and bill.** `.gamebuilder/lessons.json` keeps what the machine said when a feature fell
+  over (captured exits, named breaches, acceptance defects, scope refusals) and retrieves the few most
+  relevant lines into the brief of the role whose tools they concern — data, fenced and scrubbed, that
+  cannot widen a role's toolkit. `.gamebuilder/run_metrics.jsonl` bills each role (turns, calls, how
+  many were reads) and each feature (who ran, who was skipped and why, the captured exit, the
+  scorecard, the frame numbers); `gamebuilder status` prints it as a `team` row and a run closes with
+  a cost block.
+
+Turn them off individually if you do not trust them — `--no-shared-brief`, `--no-precheck`,
+`--no-lessons`, `--no-cost-ledger` — and the run behaves the way it always did. The assertions live in
+`tests/test_process_lane.py`.
+
+The numbers are not decorative, and neither is the shape of the lane: it was written after two real
+runs on this box (one feature, 142 tool calls, **105 of them reads**), and those runs are what caught
+the two bugs the fakes could not — a red `godot_cli_validate` whose diagnostics never reached the
+model, and a `git diff` that had never once shown a file nobody had committed yet, which the reviewer
+was reading as "nothing was done". The `reads` column is the number that tells you whether the shared
+brief is earning its keep; if it stops falling, the supervisor is not reading enough.
+
 What you see while it runs — one line per event with the clock on it, and one volatile line that
 names the role and the **tool currently holding the box** (turns, tokens, elapsed vs budget). Free
 RAM appears on that line only when it drops near the watchdog floor; a healthy number redrawn every
@@ -131,6 +172,14 @@ wedged run looked identical.
   backlog 8 open · next Enemy patrol with a visible sight cone
   stopped feature budget reached (1)
   sessions ~/.local/state/gamebuilder/sessions
+
+  team cost  4 role sessions · 27 turns · 22 tool calls (7 of them reading the project)
+    designer   1 session(s) ·    6t    3c    2 reads
+    engineer   1 session(s) ·   14t   11c    3 reads
+    qa         1 session(s) ·    5t    6c    1 reads
+    reviewer   1 session(s) ·    2t    2c    1 reads
+    not convened  artist: needs blender on this box ×1
+    memory      1 lesson(s), 1 of them repeats
 ```
 
 **There is no turn cap.** A turn is one request to the model, not a unit of work: a session that

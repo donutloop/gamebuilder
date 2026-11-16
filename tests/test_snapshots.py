@@ -267,5 +267,76 @@ class SnapshotPermissionTests(unittest.TestCase):
         self.assertIn("overwrites the working tree", blob)
 
 
+class DiffEvidenceTests(unittest.TestCase):
+    """`git diff` is the reviewer's headline evidence, and it never showed new files at all.
+
+    Plain `git diff` compares the index with the worktree, so a feature whose work is *new files* —
+    every feature that adds a script, and the first feature of a project outright — presented an empty
+    diff, and the reviewer concluded "no code changes were made" and blocked the commit while the
+    engineer was holding the files that proved otherwise.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-diff-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        git(self.tmp, "init", "-q")
+        git(self.tmp, "config", "user.email", "gb@test")
+        git(self.tmp, "config", "user.name", "gb")
+        (self.tmp / "main.gd").write_text("extends Node3D\n", encoding="utf-8")
+        git(self.tmp, "add", "-A")
+        git(self.tmp, "commit", "-qm", "init")
+        self.gm = make_manager(self.tmp)
+
+    def test_new_files_are_reported_as_the_change_instead_of_no_changes(self):
+        (self.tmp / "pickup.gd").write_text("extends Node2D\n", encoding="utf-8")
+        (self.tmp / ".gamebuilder").mkdir()
+        (self.tmp / ".gamebuilder" / "roadmap.json").write_text("{}", encoding="utf-8")
+        res = self.gm.diff()
+        self.assertTrue(res.ok)
+        self.assertIn("pickup.gd", res.content)
+        self.assertIn("untracked", res.content)
+        self.assertNotIn("roadmap.json", res.content,
+                         "the loop's own bookkeeping is not the author's change")
+        self.assertNotIn("(no changes)", res.content)
+
+    def test_a_modified_file_still_comes_through_as_a_diff(self):
+        (self.tmp / "main.gd").write_text("extends Node3D\n# scored\n", encoding="utf-8")
+        res = self.gm.diff()
+        self.assertIn("+", res.content)
+        self.assertIn("main.gd", res.content)
+        self.assertNotIn("untracked file(s)", res.content)
+
+    def test_a_new_directory_expands_to_files_not_one_collapsed_name(self):
+        """`git status --porcelain` collapses a new tree to `GodotProject/`; the reviewer needs files.
+
+        The live reviewer's own words about the collapsed form: "insufficient to verify the feature
+        implementation; I need to inspect the actual files" — which is twenty tool calls of ls/read
+        that the supervisor could have handed over.
+        """
+        d = self.tmp / "GodotProject"
+        (d / ".godot").mkdir(parents=True)
+        (d / "scripts").mkdir()
+        (d / "scripts" / "main.gd").write_text("extends Node3D\n", encoding="utf-8")
+        (d / ".godot" / "cache.bin").write_text("x", encoding="utf-8")
+        res = self.gm.diff()
+        self.assertIn("GodotProject/scripts/main.gd", res.content)
+        self.assertNotIn(".godot", res.content, "the engine's cache is not the author's change")
+        self.assertIn("new project", res.content)
+
+    def test_the_loop_bookkeeping_never_reads_as_the_feature(self):
+        (self.tmp / ".gamebuilder").mkdir()
+        (self.tmp / ".gamebuilder" / "lessons.json").write_text("{}", encoding="utf-8")
+        (self.tmp / ".qabuilder").mkdir()
+        (self.tmp / ".qabuilder" / "frame.png").write_text("x", encoding="utf-8")
+        res = self.gm.diff()
+        self.assertNotIn("lessons.json", res.content)
+        self.assertNotIn("frame.png", res.content)
+
+    def test_a_truly_clean_tree_says_so(self):
+        res = self.gm.diff()
+        self.assertTrue(res.ok)
+        self.assertEqual(res.content, "(no changes)")
+
+
 if __name__ == "__main__":
     unittest.main()

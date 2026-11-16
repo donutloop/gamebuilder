@@ -82,7 +82,7 @@ class CircuitBreaker:
                 ) -> Halt:
         """Feed one tool outcome in; returns the current halt state."""
         self.tool_calls += 1
-        fp = result.fingerprint or fingerprint(tool, result.error, result.kind)
+        fp = result.fingerprint or fingerprint(tool, result.failure, result.kind)
         key = self._key(tool, fp, result.kind)
         self.history.append({"tool": tool, "ok": result.ok, "fp": fp, "ts": time.time()})
         if len(self.history) > 300:
@@ -102,7 +102,7 @@ class CircuitBreaker:
             return self.halt
 
         suggestion = self._suggest(tool, result)
-        detail = (result.error or "")[:4000]
+        detail = (result.failure or "")[:4000]
         errors_file = ""
         if self.journal is not None:
             try:

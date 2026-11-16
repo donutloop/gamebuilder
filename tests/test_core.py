@@ -207,6 +207,70 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(r.ok)
         self.assertEqual(r.kind, "unknown-tool")
 
+    def test_a_guard_refusal_is_a_refusal_not_a_crash(self):
+        """The sandbox deciding must not look like the tool breaking.
+
+        Measured on a live run: a profile pass that could have opened a window was refused by the
+        guard, the feed printed a Python traceback for it, and the model was told "Internal tool
+        failure; try a different approach" — for a refusal whose own sentence named the fix.
+        """
+        reg = ToolRegistry()
+
+        def windowed(**kw):
+            raise SafetyViolation("Godot passes must use --headless (no windows on this box); "
+                                  "the screenshot lane wraps itself in xvfb-run")
+
+        reg.register(ToolSpec("fake_win", "d", {}, windowed))
+        r = reg.call("fake_win", {})
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "refused", "the guard deciding is not the tool crashing")
+        self.assertNotIn("traceback", r.meta, "no stack trace for a policy working correctly")
+        msg = r.to_message()
+        self.assertIn("--headless", msg, "the reason is the instruction")
+        self.assertIn("not the guard", r.hint)
+        self.assertTrue(r.fingerprint, "and the breaker can still count it")
+
+
+class FailureVisibilityTests(unittest.TestCase):
+    """A refusal the model cannot read is not a refusal — it is a retry, and then a halt.
+
+    Found by running the real factory: `godot_cli_validate` built its diagnostics into `content` and
+    left `error` empty, so the model was handed `[godot-validate] ` with nothing in it, called it again
+    verbatim, and the breaker halted QA for "the same error twice" — where neither fingerprint had any
+    content at all. The operator's own feed was showing the parse error the model never saw.
+    """
+
+    def test_diagnostics_held_in_content_still_reach_the_model(self):
+        res = ToolResult(False,
+                         content='SCRIPT ERROR: Parse Error: Static function "expect_eq_approx()" '
+                                 'not found in base "GB"',
+                         kind="godot-validate", hint="Batch every remaining edit, then validate once.")
+        msg = res.to_message()
+        self.assertIn("expect_eq_approx", msg, "the model can only fix what it can see")
+        self.assertIn("HINT:", msg)
+        self.assertNotEqual(msg.strip(), "[godot-validate]",
+                            "an empty refusal reads as 'try again', not as 'fix this'")
+
+    def test_the_short_error_field_is_still_the_one_preferred(self):
+        res = ToolResult(False, error="no such path", content="a giant log dump", kind="not-found")
+        msg = res.to_message()
+        self.assertIn("no such path", msg)
+        self.assertNotIn("giant log dump", msg, "a lane that knows its short reason keeps it short")
+
+    def test_two_different_diagnoses_are_not_counted_as_the_same_error(self):
+        b = CircuitBreaker(policy=Policy(max_consecutive_identical=3))
+        bad = lambda text: ToolResult(False, content=text, kind="godot-validate")  # noqa: E731
+        b.observe("godot_cli_validate", bad("Parse Error: A"))
+        b.observe("godot_cli_validate", bad("Parse Error: B"))
+        fps = {h["fp"] for h in b.history}
+        self.assertEqual(len(fps), 2, f"two different failures, one fingerprint: {fps}")
+        self.assertFalse(b.halt.halted)
+        b.observe("godot_cli_validate", bad("Parse Error: B"))
+        self.assertFalse(b.halt.halted, "two of the same is not three")
+        b.observe("godot_cli_validate", bad("Parse Error: B"))
+        self.assertTrue(b.halt.halted, "a genuine repeat still halts the loop")
+        self.assertIn("Parse Error: B", b.halt.detail)
+
 
 class FakeClient:
     """Scripted model: each queue entry is one assistant turn."""

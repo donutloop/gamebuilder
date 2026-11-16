@@ -336,6 +336,32 @@ class SceneIntegrityTests(unittest.TestCase):
         self.assertFalse(r.ok, "the engine's own load() of the scene must fail the pass")
         self.assertIn("levels.tscn", r.content)
 
+    def test_a_red_validate_names_the_file_that_broke_in_the_message_the_model_reads(self):
+        """The message *is* the fix path, and for a while it was empty.
+
+        A live bootstrap feature wrote a test calling a `GB` helper that did not exist. The lint pass
+        found the parse error, `validate` put the diagnostics in `content` and left `error` empty, and
+        the model was handed `[godot-validate] ` with nothing in it — so it called the same thing again
+        and the circuit breaker halted the session for "the same error twice". The operator's own feed
+        was printing the parse error the whole time.
+        """
+        (self.proj / "scripts" / "hud.gd").write_text(
+            "extends Node\n\nfunc draw_score() -> void:\n\tprint(unknown_helper.value)\n",
+            encoding="utf-8")
+        r = self.cli.validate(verbose=False)
+        self.assertFalse(r.ok, r.content)
+        self.assertIn("hud.gd", r.to_message(),
+                      "the model can only fix the file it is actually told about")
+        self.assertNotEqual(r.to_message().strip(), "[godot-validate]",
+                            "an empty refusal is a retry, not an instruction")
+        # negative control, so the name cannot be coming from a file listing or a count: the same
+        # project with the same other faults stops mentioning hud.gd once the parse error is gone
+        (self.proj / "scripts" / "hud.gd").write_text(
+            "extends Node\n\nfunc draw_score() -> void:\n\tprint(42)\n", encoding="utf-8")
+        fixed = self.cli.validate(verbose=False, force=True)
+        self.assertNotIn("hud.gd", fixed.to_message(),
+                         "the name came from the parse error, not from the project being listed")
+
     def test_fixing_the_references_turns_the_gate_green(self):
         (self.proj / "scripts" / "ghost.gd").write_text(
             "extends Node2D\nfunc ready_it() -> void:\n\tpass\n", encoding="utf-8")
