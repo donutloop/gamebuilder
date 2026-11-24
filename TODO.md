@@ -752,12 +752,23 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       nothing** (`to_wire` now repairs for the wire while the tool call stays refused), and the
       refusal's hint — the one part naming the keys the model had been reaching for — was dropped
       before it reached the transcript.
-      *Still open, honestly:* **no oracle is wired to a real lane yet.** `Broker` takes an
-      `executors` map and every executor in the repo is a test double, so the 24/7 loop has never
-      driven a `godot` pass, a frame review or an authoring session end-to-end; `gamebuilder factory`
-      still runs the team pipeline, and there is deliberately **no shipped `--broker` entrypoint**
-      until each executor is written against its lane and its artefact rule. The 24-hour pace
-      (`Pace.behind`) is asserted with measured estimates but never validated against a real day; the
-      learning pass has not been fed by a live run (its `Facts` are constructed in tests); and the
-      `judge` / `vendor-decide` oracles are declared in the catalogue with no schema-bound call
-      behind them yet, so asking for them returns `unwired` rather than a verdict.
+      *Wired now (2026-11-24):* **four oracles meet their real lanes** —
+      `core/broker_lanes.py` + `gamebuilder gaps work --steps N [--oracle …]`: `offline-scan`
+      (`godot_project.scan_project`), `measure` (the same index `objective` prints), `asset-audit`
+      (`core/assets`, numbers out of the files) and `engine-verify` (a real
+      `godot_cli_validate`, taken through the harness registry so the guard, the capability probe,
+      the jail, the memory admission and the one GPU seat are the ones the agent gets). Each writes
+      its capture under its oracle's own artefact directory or answers `unknown`: a project with no
+      `project.godot` blocks the gap with a reason instead of graduating clean, and a broken scene
+      is worked into child claims rather than settled by the file read that found it. Asserted in
+      `tests/test_broker_executors.py`, engine included — the skipped-if-no-binary half re-hashes the
+      real 4.7.2 validate log as the evidence the ledger accepts.
+
+      *Still open, honestly:* the **session-class oracles stay unwired** — `author`, `judge`,
+      `vendor-decide`, `frame-review`, `lighting-readback`, `playtest`, `library-pull` have no
+      executor, and `gaps work --oracle judge` exits 2 naming the gap in `WIRED` rather than
+      pretending; wiring `author` means the role/tool-scope rules, not just a call. `gamebuilder
+      factory` remains the product and the team pipeline. The 24-hour pace (`Pace.behind`) is
+      asserted with measured estimates but never validated against a real day; the learning pass has
+      not been fed by a live run (its `Facts` are constructed in tests); and `judge` /
+      `vendor-decide` have no schema-bound call behind them yet.
