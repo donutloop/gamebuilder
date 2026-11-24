@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import random
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -354,6 +355,38 @@ class AgentLoopTests(unittest.TestCase):
         fed = [m for m in self.h.session.messages() if m.role == "tool"]
         self.assertTrue(fed and "valid JSON" in fed[-1].content)
 
+    def test_a_truncated_call_never_kills_the_session_on_replay(self):
+        """The failure this whole path exists for.
+
+        The broken payload is stored as the assistant's own turn and replayed on the *next* request,
+        where the endpoint answers `400 Unterminated string`. The session used to die there — having
+        written nothing, three retries later — so the stored turn has to be one the server will accept
+        while the tool still refuses to execute.
+        """
+        broken = '{"path": "scripts/main.gd", "content": "extends Node2D\nfunc _ready():'
+        fake = self._with([{"tools": [("fs_write", broken)]}, {"text": "understood"}])
+        res = self.h.agent.run("write a script")
+        self.assertEqual(res.tool_calls, 1)
+        self.assertEqual(res.events[0]["kind"], "bad-arguments")
+        # it was refused, not run: no bytes appeared
+        self.assertFalse((self.root / "scripts" / "main.gd").exists(),
+                         "a half-written payload reached the handler")
+        # the replay must be sendable JSON: this is the 400 that used to take the session down
+        self.assertGreaterEqual(len(fake.calls), 2, "the loop never asked the endpoint again")
+        sent = fake.calls[1]["messages"]
+        assistants = [m for m in sent if m["role"] == "assistant" and m.get("tool_calls")]
+        self.assertTrue(assistants)
+        for msg in assistants:
+            for tc in msg["tool_calls"]:
+                raw = tc["function"]["arguments"]
+                self.assertIsInstance(json.loads(raw), dict,
+                                      f"the endpoint would 400 on this replayed turn: {raw[:80]!r}")
+        # and the refusal has to say what the model was reaching for, not merely that it failed
+        fed = [m for m in self.h.session.messages() if m.role == "tool"]
+        self.assertIn("HINT", fed[-1].content, "the hint was dropped; the model got a bare no")
+        for key in ("path", "content"):
+            self.assertIn(key, fed[-1].content, f"the salvage did not name {key}")
+
     def test_milestone_commit_requires_verified_evidence(self):
         """The honesty gate: no commit without a captured verify verdict."""
         self._with([{"tools": [("git_milestone", {"title": "M1", "notes": "n"})]}, {"text": "x"}])
@@ -617,6 +650,44 @@ class WireShapeTests(unittest.TestCase):
         roles = [m["role"] for m in payload["messages"]]
         self.assertEqual(roles, ["system", "user"])
         self.assertEqual(payload["messages"][0]["content"], "A\n\nB")
+
+
+class GeneratedDocsIgnoredTests(unittest.TestCase):
+    """The loop's own `docs/*.md` are output, never source.
+
+    The failure guarded is the one a human pays for: a run in a project directory left
+    `docs/ROADMAP.md` untracked (it is regenerated from `.gamebuilder/roadmap.json` on every
+    write), `git add -A` swept it into the commit, and the operator then edited a file the ledger
+    overwrote on the next run — the same class of lie as a display line inventing its own
+    artefact (AGENTS.md rule 8). `.gitignore` is the only thing between a machine-generated file
+    and history, so the assertion runs the real `git` binary over the real `.gitignore`, with a
+    control file proving the probe would have caught an unignored path.
+    """
+
+    GENERATED = ("GDD.md", "STATE.md", "ERRORS.md", "ASSETS.md", "ROADMAP.md")
+
+    def test_generated_docs_are_invisible_to_git_add(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / ".gitignore").write_text((repo_root / ".gitignore").read_text(),
+                                           encoding="utf-8")
+            (ws / "docs").mkdir()
+            for name in self.GENERATED:
+                (ws / "docs" / name).write_text("written by the loop\n", encoding="utf-8")
+            (ws / "main.gd").write_text("extends Node\n", encoding="utf-8")
+            for cmd in (["init", "-q"], ["add", "-A"]):
+                res = subprocess.run(["git", *cmd], cwd=ws, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"git {' '.join(cmd)}: {res.stderr}")
+            staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=ws,
+                                    capture_output=True, text=True)
+            self.assertEqual(staged.returncode, 0, staged.stderr)
+            staged = staged.stdout.split()
+            for name in self.GENERATED:
+                self.assertNotIn(f"docs/{name}", staged,
+                                 f"docs/{name} is generated by the loop but staged for commit "
+                                 f"— .gitignore no longer covers it")
+            self.assertIn("main.gd", staged)   # control: the probe is not blind
 
 
 class JournalTests(unittest.TestCase):

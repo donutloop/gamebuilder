@@ -5,6 +5,8 @@ docs/GDD.md
 docs/STATE.md
 docs/ERRORS.md
 docs/ASSETS.md
+# generated from .gamebuilder/roadmap.json on every write — "edit the ledger, not this file"
+docs/ROADMAP.md
 
 # python
 __pycache__/

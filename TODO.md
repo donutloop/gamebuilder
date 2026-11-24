@@ -699,3 +699,65 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       asserted structurally (identical bytes, stable key) but the endpoint's actual cache-hit rate is
       not yet measured; and "how many sessions did scheduling actually save?" is answerable per run
       from `run_metrics.jsonl`, not yet A/B'd across a long unattended build.
+- [~] **M-SCHEDULER** **Scheduling by *claim* instead of by role (P1).** One shipped run settled the
+      question: five role sessions per feature is an expensive metaphor on a box whose GPU is 94 %
+      busy with resident weights — it spent **303 of 338 tool calls on reads** and shipped nothing,
+      because the reviewer and QA paid to rediscover facts the supervisor already held. Work is now
+      modelled as **gaps** — propositions about the game, each with exactly one oracle that can close
+      it and a cost to ask — and the scheduler's whole decision reduces to *settle the cheapest open
+      question the box can afford, and never ask an already-asked question*.
+      *`core/gaps.py`* — the ledger (`open/settle/block/retire`, an append-only receipts plane,
+      `refuse_repeat` backed by the receipt that says what the first ask learned).
+      *`core/objective.py`* — a measured `GameIndex` (every fact read out of artefacts already on
+      disk, absence staying **unknown** rather than becoming zero), the seven-rung `Spine` that is
+      the 24-hour definition of "there is a game", and the `ObjectiveBook` whose `raise_targets` is
+      the answer to "what happens when every target is met" — derive the next tier, refuse anything
+      no probe can measure with `[target-invalid]` naming the metric.
+      *`core/broker.py`* — the loop: prover first, ladder after, quarantine as a per-feature outcome
+      rather than a halt, bounded waits, and a park that is announced instead of an exit.
+      *`core/budget.py` / `core/learn.py` / `gamebuilder/host/`* — the token ration (read from the
+      box's own measured tok/s, or admitted as an assumption), the pass that derives new gaps from
+      what was just measured, and `SparkPlan`, which answers *may I start something* from
+      `nvidia-smi`/`/proc` at the moment of the decision and refuses in the name of the probe that
+      refused (`MemAvailable`, `PSI`, `temperature.gpu`, `seat`, `completions-inflight`).
+      Three read-only screens: `gamebuilder gaps`, `gamebuilder objective`, `gamebuilder host`.
+      → *verified*: **189 new tests** — 163 across `tests/test_gap_lane.py` (29),
+      `test_objective_lane.py` (34), `test_broker_lane.py` (29), `test_learn_lane.py` (20),
+      `test_budget_lane.py` (22), `test_host_lane.py` (29) — plus
+      `tests/test_llm.py` +12 and `tests/test_core.py` +2 (the truncated-payload pair, and the
+      generated-docs `git add -A` gate), `tests/test_ui_lane.py::SchedulerCliTests` +10 and `tests/test_install_audit.py` +2; **1165 green** offline. The tests were written to catch
+      the module, not to bless it, and they caught thirteen things: a free `offline-scan` **certifying
+      a gap whose prover was `engine-verify`** (now `wrong-oracle` — the cheap oracle may report and
+      emit work, never sign it); an oracle that reported **failure** still settling its own gap
+      because `settle` ignored `res.ok` (a `FAILED` godot pass leaves a log file, and the file's
+      existence is not the verdict); `retire` sitting *inside* the escalation ladder, so a feature was
+      quarantined as "investigated" while `author` and `engine-verify` had never been asked — the
+      endpoint being briefly down is not an investigation; an unwired oracle **blocking** the gap for
+      the rest of the night instead of being receipted and stepped past; **`--steps` not bounding a
+      parked or permanently-waiting run** (asserted: the first draft spun until the harness killed
+      it); `budget.spend(kind=…)` raising a `TypeError` into its own bare `except`, so the day's
+      inference ration **never moved** and every allowance was a story; `Ration.day_started` stamped
+      from wall-clock `time.time()`, which made the day-rollover branch unreachable under any
+      injected clock; `structural_errors` reading **0 when no scan had ever run** (a clean bill of
+      health from nobody), and the spine's "the player can play" rung measured by the *script count*,
+      so one `main.gd` and no `[input]` section climbed it — both are spine gates, i.e. both were a
+      way for a broken game to look finished, and `input_actions` now comes from the parsed
+      `[input]` section; `calibration()` taking a directory literally and then failing its own
+      `save()`, leaving a box permanently uncalibrated while every estimate quietly said *unknown*;
+      `HostProbe.state` raising out of a `/proc` read (a probe may be blind, it may not be fatal);
+      `pyproject`'s explicit package list omitting `gamebuilder.host`, i.e. an installed wheel
+      raising `ModuleNotFoundError` for a lane every checkout-side test had just passed; and the
+      truncated-tool-call pair — a cut-off payload stored as the assistant's own turn was **replayed
+      to the endpoint, which answered `400 Unterminated string` and killed the session having written
+      nothing** (`to_wire` now repairs for the wire while the tool call stays refused), and the
+      refusal's hint — the one part naming the keys the model had been reaching for — was dropped
+      before it reached the transcript.
+      *Still open, honestly:* **no oracle is wired to a real lane yet.** `Broker` takes an
+      `executors` map and every executor in the repo is a test double, so the 24/7 loop has never
+      driven a `godot` pass, a frame review or an authoring session end-to-end; `gamebuilder factory`
+      still runs the team pipeline, and there is deliberately **no shipped `--broker` entrypoint**
+      until each executor is written against its lane and its artefact rule. The 24-hour pace
+      (`Pace.behind`) is asserted with measured estimates but never validated against a real day; the
+      learning pass has not been fed by a live run (its `Facts` are constructed in tests); and the
+      `judge` / `vendor-decide` oracles are declared in the catalogue with no schema-bound call
+      behind them yet, so asking for them returns `unwired` rather than a verdict.

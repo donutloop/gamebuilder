@@ -430,17 +430,26 @@ class Agent:
                     out.aborted = True
                     break
                 args = call.args_dict()
-                if "__malformed_arguments__" in args:
-                    # Streaming truncation is routine for small local models. The fix is to
-                    # tell the model precisely what went wrong so the retry succeeds, not to
-                    # hand the handler a fake keyword argument and hope.
-                    trunc = str(args.get("__malformed_arguments__", ""))[:240]
+                if call.malformed:
+                    # Streaming truncation is routine for small local models. Two things have to be
+                    # true and only one of them used to be: tell the model precisely what went wrong
+                    # (naming the keys that survived, so the retry is a correction rather than a
+                    # re-guess), and keep the half-written payload out of the *replay*. The broken
+                    # call is stored as the assistant's own turn and sent back on the next request,
+                    # where the endpoint answers `400 Unterminated string` — which killed the session
+                    # outright, having written nothing (`ToolCall.to_wire` repairs it for the wire).
+                    trunc = (call.arguments or "")[:240]
+                    keys = call.salvaged()
+                    named = (f" Keys that survived: {', '.join(keys)}. Re-send those and complete the "
+                             f"rest." if keys else
+                             " No arguments survived at all — send the whole payload again.")
                     tool_res = ToolResult(
                         False,
                         error=f"{call.name} was called with truncated JSON arguments and could "
-                              f"not be parsed. Re-issue the call with complete, valid JSON.",
+                              f"not be parsed. It was NOT executed. Re-issue the call with "
+                              f"complete, valid JSON.",
                         kind="bad-arguments",
-                        hint=f"raw payload began: {trunc!r}",
+                        hint=f"raw payload began: {trunc!r}.{named}",
                         fingerprint=f"{call.name}:truncated-arguments")
                     self.stats["tool_calls"] += 1
                     out.tool_calls += 1
@@ -450,7 +459,7 @@ class Agent:
                     self._emit(StreamEvent("tool_end", tool_name=call.name, ok=False,
                                            dur=0.0, reason="bad-arguments",
                                            text=tool_res.error[:400]))
-                    self.session.add_message(Message.tool_result(call.id, tool_res.error,
+                    self.session.add_message(Message.tool_result(call.id, tool_res.to_message(),
                                                                  name=call.name))
                     continue
                 self._emit(StreamEvent("tool_start", tool_name=call.name))

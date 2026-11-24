@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 from gamebuilder.config import LLMConfig  # noqa: E402
 from gamebuilder.llm import LLMClient, LLMError  # noqa: E402
 from gamebuilder.llm.client import ContextOverflow  # noqa: E402
-from gamebuilder.llm.models import Message, StreamEvent  # noqa: E402
+from gamebuilder.llm.models import Message, StreamEvent, ToolCall, repair_arguments  # noqa: E402
 from gamebuilder.llm.tokens import TokenEstimator  # noqa: E402
 
 
@@ -251,6 +251,103 @@ class ToolCallReassemblyTest(unittest.TestCase):
         names = {e.tool_name for e in seen if e.kind == "tool_delta"}
         self.assertIn("unity_compile", names)
         self.assertIn("git_commit", names)
+
+
+TRUNCATED = [
+    '{"path": "scripts/main.gd", "content": "extends Node2D\\nfunc _ready():\\n  print("',   # cut in a string
+    '{"path": "a.gd", "content": "var x = {\\"nested\\": 1} and }", "overwrite": tr',      # braces inside the body
+    '{"path": "a.gd", "content": "tail\\',                                                   # dangling escape
+    '{"path": "a.gd", "limit":',                                                             # cut before the value
+    '{"path": "a.gd", "limit": 12,',                                                         # trailing comma
+    '{"only_key": "',
+    '{',
+    '{"a": "unbalanced { and [ left open',                                                  # openers with no closers
+    '',
+    'total garbage',
+    '[1, 2, 3',
+]
+
+
+class ToolArgumentRepairTest(unittest.TestCase):
+    """A cut-off tool payload must be refusably *and* replayably broken.
+
+    The payload is stored as the assistant's own turn and sent back to the endpoint on the next
+    request. An unterminated string there is a `400`, which kills the session outright — so the
+    harness has to keep a turn it can send while still refusing to execute the call.
+    """
+
+    def test_a_whole_payload_is_handed_back_untouched(self):
+        raw = '{"path": "a.gd", "mode": "tests"}'
+        out, repaired, keys = repair_arguments(raw)
+        self.assertEqual(out, raw)
+        self.assertFalse(repaired)
+        self.assertEqual(keys, ["mode", "path"])
+
+    def test_a_call_is_malformed_only_when_it_actually_is(self):
+        self.assertFalse(ToolCall(id="1", name="t", arguments='{"a": 1}').malformed)
+        self.assertFalse(ToolCall(id="1", name="t", arguments="").malformed)
+        self.assertTrue(ToolCall(id="1", name="t", arguments='{"a": 1').malformed)
+        self.assertTrue(ToolCall(id="1", name="t", arguments='{not json').malformed)
+
+    def test_every_truncated_shape_replays_as_json_the_server_will_accept(self):
+        for raw in TRUNCATED:
+            with self.subTest(raw=raw[:48]):
+                out, repaired, _keys = repair_arguments(raw)
+                self.assertIsInstance(json.loads(out), dict, "the endpoint 400s on anything else")
+                self.assertTrue(repaired)
+
+    def test_a_brace_inside_a_string_does_not_close_the_object(self):
+        # The naive closer pops on any `}`; the file body is full of them, so a payload that looks
+        # closed and is not would be executed half-written instead of refused.
+        raw = '{"path": "a.gd", "content": "print(1) } } and {", "overwrite": true}'
+        out, repaired, keys = repair_arguments(raw)
+        self.assertFalse(repaired, "the payload was complete; the braces were inside the string")
+        self.assertEqual(json.loads(out)["content"].count("}"), 2)
+        self.assertEqual(keys, ["content", "overwrite", "path"])
+
+    def test_a_dangling_escape_does_not_swallow_the_closing_quote(self):
+        out, _rep, _k = repair_arguments('{"path": "a.gd", "content": "ends with a backslash\\\\')
+        self.assertEqual(json.loads(out)["path"], "a.gd")
+
+    def test_a_key_cut_before_its_value_survives_as_null_rather_than_vanishing(self):
+        out, _rep, keys = repair_arguments('{"path": "a.gd", "overwrite":')
+        parsed = json.loads(out)
+        self.assertIn("overwrite", parsed)
+        self.assertIsNone(parsed["overwrite"])
+        self.assertIn("overwrite", keys, "the refusal has to name what the model meant to set")
+
+    def test_a_trailing_comma_is_closed_rather_than_left_illegal(self):
+        out, _rep, _k = repair_arguments('{"a": 1, "b": 2,')
+        self.assertEqual(json.loads(out), {"a": 1, "b": 2})
+
+    def test_nothing_at_all_and_rubbish_both_come_back_empty_and_admit_it(self):
+        for raw in ("", "   ", "total garbage", None):
+            out, repaired, keys = repair_arguments(raw)  # type: ignore[arg-type]
+            self.assertEqual(json.loads(out), {})
+            self.assertTrue(repaired)
+            self.assertEqual(keys, [])
+
+    def test_a_non_object_payload_is_still_sendable_json(self):
+        out, repaired, keys = repair_arguments('[1, 2, 3]')
+        self.assertEqual(json.loads(out), [1, 2, 3])
+        self.assertFalse(repaired)
+        self.assertEqual(keys, [])
+
+    def test_to_wire_repairs_and_only_to_wire(self):
+        call = ToolCall(id="call_1", name="fs_write", arguments='{"path": "a.gd", "content": "long')
+        wire = call.to_wire()
+        self.assertTrue(call.malformed)
+        self.assertEqual(json.loads(wire["function"]["arguments"])["path"], "a.gd")
+        self.assertEqual(call.arguments, '{"path": "a.gd", "content": "long',
+                         "the raw payload stays intact — the refusal quotes it back verbatim")
+
+    def test_a_healthy_call_is_never_rewritten_on_the_wire(self):
+        raw = '{"path": "project.godot"}'
+        self.assertEqual(ToolCall(id="c", name="fs_read", arguments=raw).to_wire()["function"]["arguments"], raw)
+
+    def test_salvaged_names_the_keys_the_model_was_reaching_for(self):
+        call = ToolCall(id="c", name="godot_cli_scene", arguments='{"op": "add", "scene": "scenes/main.tscn", "node":')
+        self.assertEqual(call.salvaged(), ["node", "op", "scene"])
 
 
 class FailurePathTest(unittest.TestCase):

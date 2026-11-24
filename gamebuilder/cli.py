@@ -1519,6 +1519,25 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_factory)
 
+    sp = common(sub.add_parser("gaps",
+                               help="the queue of unsettled claims, in the order the loop will take them"))
+    sp.add_argument("--limit", type=int, default=12, help="how many open gaps to show")
+    sp.add_argument("--receipts", type=int, default=24, help="how many attempt receipts to tail")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_gaps)
+
+    sp = common(sub.add_parser("objective",
+                               help="what \"better\" currently means: the spine, the targets, the measured index"))
+    sp.add_argument("--raise", dest="raise_targets", action="store_true",
+                    help="derive and put in force the next tier of targets")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_objective)
+
+    sp = common(sub.add_parser("host",
+                               help="what the Spark will afford right now, per kind of work"))
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_host)
+
     sp = common(sub.add_parser("roadmap", help="show/edit the feature ledger"))
     sp.add_argument("--add", default="", help="add a feature title")
     sp.add_argument("--unblock", default="", help="retry a blocked feature by id")
@@ -1526,6 +1545,202 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_roadmap)
     return p
+
+
+def cmd_gaps(args: argparse.Namespace) -> int:
+    """`gamebuilder gaps` — the queue the broker will work next, in the order it will take it.
+
+    Read-only and offline: no engine, no GPU seat, no tokens, and nothing written. A diagnostic that
+    manufactured the queue it reports on (the `status`/GDD mistake, AGENTS.md rule 8) would be worse
+    than no queue at all, so this only ever reads `.gamebuilder/gaps.json` and the receipts plane.
+    """
+    from .core.gaps import GapLedger
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    led = GapLedger(ws / ".gamebuilder")
+    loaded = led.load()
+    st = led.stats()
+    if args.json:
+        print(json.dumps({"stats": st, "open": [g.to_dict() for g in led.open_gaps(args.limit)],
+                         "blocked": [g.to_dict() for g in led.blocked()],
+                         "settled": [g.to_dict() for g in led.settled(args.limit)],
+                         "receipts": led.receipts(args.receipts), "loaded": loaded}, indent=1))
+        return 0
+    print(f"{t.bold}gap queue{t.reset} {t.muted}{ws / '.gamebuilder'}{t.reset}")
+    if not loaded and not led.gaps:
+        print(f"  {t.muted}nothing queued yet — the loop opens gaps from what it measures, "
+              "never from a wish{t.reset}")
+        return 0
+    print(f"  {t.muted}{st['open']} open · {st['blocked']} blocked · {st['settled']} settled · "
+          f"{st['retired']} retired · {st['total']} known to the ledger"
+          + (f" · {st['torn']} torn line(s)" if st["torn"] else "") + t.reset)
+    for line in led.render(args.limit):
+        print(f"  {line}")
+    blocked = [g for g in led.blocked()][:6]
+    if blocked:
+        print(f"  {t.yellow}blocked{t.reset}")
+        for g in blocked:
+            print(f"    {g.kind:<20} {g.subject[:40]:<40} {g.note[:70]}")
+    retired = [g for g in led.gaps.values() if g.status == "retired"][:6]
+    if retired:
+        print(f"  {t.red}given up on (each with a written reason){t.reset}")
+        for g in retired:
+            print(f"    {g.kind:<20} {g.subject[:40]:<40} {g.note[:70]}")
+    rec = led.receipts(args.receipts)[-8:]
+    if rec:
+        print(f"  {t.muted}last receipts{t.reset}")
+        for r in rec:
+            print(f"    {t.muted}{r.get('oracle', '?'):<18}{t.reset} "
+                  f"{'ok ' if r.get('ok') else 'no '}{str(r.get('note', ''))[:64]}")
+    return 0
+
+
+def _objective_state(ws: Path):
+    """Read the index, the book and the roadmap. Shared by the command and `status`.
+
+    The scan is the *offline* one (`godot_project.scan_project`) so this stays free: an instrument
+    panel that costs a completion or a GPU seat is a lie you pay for.
+    """
+    from .core.evidence import LEDGER_FILE, EvidenceLedger
+    from .core.gaps import GapLedger
+    from .core.objective import ObjectiveBook, measure
+    from .core.roadmap import Roadmap
+
+    artifacts = ws / ".gamebuilder"
+    records = []
+    try:
+        records = EvidenceLedger(artifacts / LEDGER_FILE).records()
+    except Exception:                                       # noqa: BLE001 - the panel never fails the run
+        log.debug("evidence ledger unreadable", exc_info=True)
+    scan = None
+    try:
+        from .tools.godot_project import scan_project
+        if (ws / "project.godot").is_file():
+            scan = scan_project(ws)
+    except Exception:                                       # noqa: BLE001 - "no project" is not "broken"
+        log.debug("offline scan failed", exc_info=True)
+    features = []
+    try:
+        rm = Roadmap(artifacts / "roadmap.json")
+        rm.load()
+        features = list(rm.features)
+    except Exception:                                       # noqa: BLE001
+        log.debug("roadmap unreadable", exc_info=True)
+    book = ObjectiveBook(artifacts)
+    book.load()
+    led = GapLedger(artifacts)
+    led.load()
+    idx = measure(artifacts, records=records, scan=scan, features=features,
+                  ledger_path=str(artifacts / LEDGER_FILE))
+    return idx, book, led, features
+
+
+def cmd_objective(args: argparse.Namespace) -> int:
+    """`gamebuilder objective` — what "better" currently means, in measured numbers.
+
+    The spine (is there a game yet?) then the targets in force. Unknown reads as `unmeasured`, never
+    as zero: the whole point of this screen is that a run cannot pass a gate because nobody looked.
+    """
+    from .core.objective import Spine
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    idx, book, _led, features = _objective_state(ws)
+    spine = Spine(idx)
+    if args.raise_targets:
+        n, refused = book.raise_targets(idx, feature=(features[-1].id if features else ""))
+        verb = "target raised" if n == 1 else "targets raised"
+        print(f"{t.green}{n} {verb}{t.reset} — the loop now owes these: "
+              f"{', '.join(sorted(x.id for x in book.targets.values()))}")
+        for r in refused:
+            print(f"  {t.yellow}{r}{t.reset}")
+        return 0
+    if args.json:
+        print(json.dumps({"spine": [{"key": s.key, "title": s.title, "holds": ok,
+                                     "metric": s.metric, "oracle": s.oracle}
+                                    for s, ok in spine.status()],
+                          "spine_score": spine.score,
+                          "index": {m: f.value for m, f in idx.facts.items()},
+                          "unmeasured": idx.unknown,
+                          "targets": [x.to_dict() for x in book.open_targets()],
+                          "scorecard": book.scorecard(idx)}, indent=1, default=str))
+        return 0
+    print(f"{t.bold}objective{t.reset} {t.muted}{ws}{t.reset}")
+    print(f"  {t.muted}index{t.reset}  {idx.summary()}")
+    if spine.complete:
+        print(f"  {t.green}spine 100% held{t.reset} — there is a playable ladder; polish is now legal work")
+    else:
+        print(f"  {t.yellow}spine {spine.score:.0%} held{t.reset} — nothing outranks this ladder:")
+    for line in spine.render():
+        print(line)
+    # The scorecard, not `book.render()`: that helper renders the spine too, and a screen that
+    # prints the same ladder twice teaches the operator to stop reading the screen.
+    sc = book.scorecard(idx)
+    print(f"  {t.muted}targets{t.reset}  {len(book.targets)} in force · {len(sc['met'])} met · "
+          f"{len(sc['missed'])} missed · {len(sc['unmeasured'])} unmeasured")
+    for line in sc["missed"][:6]:
+        print(f"    {t.red}✗{t.reset} {line}")
+    for line in sc["unmeasured"][:6]:
+        print(f"    {t.yellow}?{t.reset} {line}")
+    for line in sc["met"][:3]:
+        print(f"    {t.green}✓{t.reset} {line}")
+    if not book.targets:
+        print(f"  {t.muted}no targets in force: meeting nothing is not meeting everything "
+              f"(run `gamebuilder objective --raise`){t.reset}")
+    return 0
+
+
+def cmd_host(args: argparse.Namespace) -> int:
+    """`gamebuilder host` — what the box will afford right now, in the box's own numbers.
+
+    Every refusal is printed with the probe that produced it, because the operator and the model both
+    act on that word: `MemAvailable` means start nothing heavy, `completions-inflight` means wait for
+    a slot, `temperature.gpu` means leave it alone. `N/A` from the binary reads as unknown, not zero.
+    """
+    from .host.dgx import (KIND_ENGINE, KIND_OFFLINE, KIND_SESSION, MAX_CONCURRENT_COMPLETIONS,
+                           SparkPlan, calibration, probe)
+    from .safety.gpu import GATE, completions_inflight
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    cal = calibration(ws / ".gamebuilder")
+    hp = probe(inflight=completions_inflight, seat=GATE.holder)
+    plan = SparkPlan(hp, calibration=cal)
+    st = hp.state(force=True)
+    payload = {"board": st.board, "is_spark": st.is_spark, "arch": st.arch, "cores": st.cores,
+               "mem_total_gib": st.mem_total_gib, "mem_available_gib": st.mem_available_gib,
+               "psi_some_avg10": st.psi_some_avg10, "gpu_util_pct": st.gpu_util_pct,
+               "gpu_temp_c": st.gpu_temp_c, "inference_resident": st.inference_resident,
+               "inference_resident_gib": st.inference_resident_gib,
+               "completions_inflight": st.completions_inflight, "max_seqs": MAX_CONCURRENT_COMPLETIONS,
+               "seat_holder": st.seat_holder, "missing_probes": st.missing,
+               "decisions": {}, "calibration": {}}
+    for kind in (KIND_OFFLINE, KIND_ENGINE, KIND_SESSION):
+        d = plan.allow(kind)
+        payload["decisions"][kind] = {"allowed": bool(d.allowed), "reason": d.reason,
+                                      "probe": d.matched, "wait_s": plan.wait_s(kind)}
+    for kind in ("offline", "engine", "session", "boot", "inference_tokens_per_s"):
+        payload["calibration"][kind] = plan.estimate(kind)
+    if args.json:
+        print(json.dumps(payload, indent=1))
+        return 0
+    print(f"{t.bold}host{t.reset}  {plan.describe()}")
+    if st.missing:
+        print(f"  {t.yellow}unreadable{t.reset}: {', '.join(st.missing)} "
+              f"{t.muted}(unknown is not zero; the heavy kinds refuse on it){t.reset}")
+    for kind in (KIND_OFFLINE, KIND_ENGINE, KIND_SESSION):
+        d = payload["decisions"][kind]
+        glyph = f"{t.green}ok{t.reset}" if d["allowed"] else f"{t.yellow}no{t.reset}"
+        est = payload["calibration"].get(kind if kind != "session" else "session", -1.0)
+        timing = (f"{t.muted} · median {est:.1f}s{t.reset}" if est > 0 else
+                  f"{t.muted} · unmeasured{t.reset}")
+        print(f"  {glyph} {kind:<8} {d['reason'][:70]}"
+              + (f" {t.muted}[{d['probe']}]{t.reset}" if not d["allowed"] and d["probe"] else "")
+              + timing)
+    print(f"  {t.muted}seat{t.reset} {st.seat_holder or 'free'} · {st.completions_inflight}/"
+          f"{MAX_CONCURRENT_COMPLETIONS} streaming · free work is never gated")
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1919,7 +2134,7 @@ def main(argv: list[str] | None = None) -> int:
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
     known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "steer", "godot",
              "vision", "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
-             "art", "assets", "--version", "--help", "-h"}
+             "art", "assets", "gaps", "objective", "host", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

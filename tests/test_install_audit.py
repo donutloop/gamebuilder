@@ -181,3 +181,37 @@ class MakefileBootstrapTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class PackageListTests(unittest.TestCase):
+    """`pyproject` ships an explicit package list, so an unlisted subpackage is simply absent.
+
+    That is the shape of bug that passes CI on a checkout and breaks the installed wheel: the new
+    `gamebuilder/host` lane imported fine here and would have raised `ModuleNotFoundError` for
+    anyone who ran `make install`. The disk is the authority, so the disk is what gets compared.
+    """
+
+    def _on_disk(self) -> set[str]:
+        out = {"gamebuilder"}
+        for d in sorted((ROOT / "gamebuilder").iterdir()):
+            if d.is_dir() and (d / "__init__.py").is_file():
+                out.add(f"gamebuilder.{d.name}")
+        return out
+
+    def _declared(self) -> set[str]:
+        try:
+            import tomllib
+        except ImportError:                                # pragma: no cover — 3.11+ is the floor
+            self.skipTest("tomllib missing")
+        raw = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        return set(raw["tool"]["setuptools"]["packages"])
+
+    def test_every_subpackage_on_disk_is_declared_for_the_wheel(self):
+        missing = self._on_disk() - self._declared()
+        self.assertEqual(missing, set(),
+                         f"{sorted(missing)} exist(s) in the tree but are not in [tool.setuptools] "
+                         "packages — installed users get an ImportError the checkout never sees")
+
+    def test_no_packaging_entry_points_at_a_directory_that_is_gone(self):
+        stale = self._declared() - self._on_disk()
+        self.assertEqual(stale, set(), f"{sorted(stale)} listed but not on disk")
