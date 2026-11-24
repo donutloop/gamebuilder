@@ -97,6 +97,33 @@ def build_fixture(root: Path, with_failing_test: bool = True) -> Path:
     return proj
 
 
+#: One already-imported project per fixture shape, built the first time it is asked for and
+#: `copytree`d thereafter. Each test used to build a fresh project and pay a real `godot --import`
+#: (~2 s of engine start-up) for the right to run the pass it was actually testing — 40 identical
+#: imports a run. It is only honest because `GodotCLI._ensure_imported()` checks the *cache
+#: contents* against the declared `class_name`s, so a copy whose cache does not describe its
+#: scripts is re-imported by the lane rather than trusted by the test.
+_IMPORTED: dict[bool, Path] = {}
+_IMPORTED_ROOT: Path | None = None
+
+
+def imported_project(base: Path, *, with_failing_test: bool = False) -> Path:
+    """This test's own copy of the shared, already-imported fixture."""
+    global _IMPORTED_ROOT
+    if _IMPORTED_ROOT is None:
+        _IMPORTED_ROOT = Path(tempfile.mkdtemp(prefix="gb-imported-"))
+    if with_failing_test not in _IMPORTED:
+        home = _IMPORTED_ROOT / ("bad" if with_failing_test else "clean")
+        proj = build_fixture(home, with_failing_test=with_failing_test)
+        make_cli(home, proj).import_assets()
+        if not (proj / ".godot").is_dir():
+            raise RuntimeError(f"godot produced no .godot cache at {proj} — the fixture is not usable")
+        _IMPORTED[with_failing_test] = proj
+    dest = Path(base) / "project"
+    shutil.copytree(_IMPORTED[with_failing_test], dest)
+    return dest
+
+
 def make_cli(workspace: Path, project: Path | None = None) -> GodotCLI:
     cfg = load_config(workspace=workspace)
     cfg.godot.binary = GODOT
@@ -138,7 +165,7 @@ class ValidateGateTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-val-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_a_green_project_validates(self):
@@ -177,7 +204,7 @@ class ValidateGateTest(unittest.TestCase):
 class TestHarnessTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-test-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=True)
+        self.proj = imported_project(self.tmp, with_failing_test=True)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_a_detects_the_failing_assertion(self):
@@ -215,7 +242,7 @@ class TestHarnessTest(unittest.TestCase):
 class PerfAndCaptureTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-perf-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_profile_returns_monitors(self):
@@ -305,7 +332,7 @@ class SceneIntegrityTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-scene-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
         (self.proj / "scenes" / "levels.tscn").write_text(
             "[gd_scene load_steps=3 format=3]\n"
@@ -385,7 +412,7 @@ class TemplateParseTests(unittest.TestCase):
 
     def test_every_shipped_template_parses_with_the_real_engine(self):
         tmp = Path(tempfile.mkdtemp(prefix="gb-tpl-"))
-        proj = build_fixture(tmp, with_failing_test=False)
+        proj = imported_project(tmp, with_failing_test=False)
         cli = make_cli(tmp, proj)
         for name in ("gb_lint.gd", "gb_harness.gd", "gb_scene.gd"):
             rel = cli._ensure_script(name)
@@ -396,7 +423,7 @@ class TemplateParseTests(unittest.TestCase):
     def test_the_eval_template_parses_after_composition(self):
         from gamebuilder.tools import godot_project as gproj
         tmp = Path(tempfile.mkdtemp(prefix="gb-tpl2-"))
-        proj = build_fixture(tmp, with_failing_test=False)
+        proj = imported_project(tmp, with_failing_test=False)
         cli = make_cli(tmp, proj)
         (proj / "tools").mkdir(exist_ok=True)
         tmpl = (ROOT / "gamebuilder" / "templates" / "godot" / "gb_eval.gd").read_text()
@@ -415,7 +442,7 @@ class InspectTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-insp-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_no_engine_process_is_spawned(self):
@@ -465,7 +492,7 @@ class SceneAuthoringTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-auth-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_create_add_and_connect_round_trip(self):
@@ -526,7 +553,7 @@ class SceneAuthoringTests(unittest.TestCase):
 class EvalTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-eval-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_a_value_comes_back(self):
@@ -575,7 +602,7 @@ class ValidateCacheTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-cache-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
         self.assertTrue(self.cli.validate(verbose=False).ok)
 
@@ -633,7 +660,7 @@ class ValidateCacheTests(unittest.TestCase):
 class TestFilterAndProfileTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-tf-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=True)
+        self.proj = imported_project(self.tmp, with_failing_test=True)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_a_narrowed_run_is_reported_as_narrowed(self):
@@ -669,7 +696,7 @@ class TestFilterAndProfileTests(unittest.TestCase):
 class ProjectSettingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-set-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_a_binding_is_read_back_by_the_engine(self):
@@ -721,7 +748,7 @@ class ChipTests(unittest.TestCase):
         from gamebuilder.ui.chips import chip
         self.chip = chip
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-chip-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
         self.cli = make_cli(self.tmp, self.proj)
 
     def test_every_new_lane_has_a_measured_chip(self):
@@ -775,7 +802,7 @@ class GodotCliLaneTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-cli-"))
-        self.proj = build_fixture(self.tmp, with_failing_test=False)
+        self.proj = imported_project(self.tmp, with_failing_test=False)
 
     def _run(self, *argv: str, timeout: int = 240):
         import os

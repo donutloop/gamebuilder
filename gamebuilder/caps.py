@@ -13,6 +13,7 @@ never be the thing that wedges a turn.
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 import re
 import shutil
@@ -65,7 +66,69 @@ def _first_existing(cands: list[str]) -> str | None:
     return None
 
 
-def _version_of(argv: list[str], cwd: Path, timeout: float = 25.0) -> str:
+#: A version probe boots the binary. On this box `godot --headless --version` costs about a
+#: second of real engine start-up, and a fresh `Caps` per command (or per test) used to pay it
+#: every time — 58 godot boots to learn the same string. Memoised on the *binary's identity*
+#: (resolved path, size, mtime), not on elapsed time: reinstalling an engine changes the file, so
+#: the next probe is a fresh one, and a long-running factory loop never re-asks.
+_VERSION_MEMO: dict[tuple, str] = {}
+#: Failures are never memoised: "the binary did not answer" is a verdict worth re-checking after
+#: a blip, and freezing it would keep a healthy box looking broken until someone restarted it.
+_MEMO_MAX = 128
+
+
+def reset_probe_memo() -> None:
+    """Forget every memoised probe. The installer calls it after putting a new binary down, and
+    so do the tests that need to watch a probe actually run."""
+    _VERSION_MEMO.clear()
+
+
+#: How much of the binary gets hashed into its identity. The whole file would be honest and slow
+#: (godot is ~150 MB); the head is what differs between two builds of anything, and between a
+#: fake binary and the broken one a test writes over it in the same second.
+_IDENTITY_HEAD = 1 << 16
+
+
+def _env_key() -> str:
+    """A digest of the environment the probe would actually run under.
+
+    The answer a binary gives is a function of more than its bytes: the fake blender in
+    `tests/test_toolchain.py` answers the export probe green, and the same binary with
+    `GB_FAKE_BLENDER_NO_NUMPY=1` answers it red — an identity that ignored the environment replayed
+    the green verdict and the model was told the asset lane works. Within one process the
+    environment barely moves, so the memo still hits; when it does move, the memo is wrong not to.
+    """
+    blob = "\x1f".join(f"{k}={v}" for k, v in sorted(os.environ.items()))
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _probe_identity(argv: list[str], cwd: Path, share_across_workspaces: bool) -> tuple:
+    """Identity, not age: a memo keyed on time hides a changed binary, and a memo keyed on the
+    path alone hid a *replaced* one — a test wrote a failing blender over the passing one within
+    the same second at the same size, and the probe happily replayed the green answer.
+
+    So: real path, size, `st_mtime_ns` and a hash of the head of the file. A real install changes
+    all four; a re-run of the same binary changes none and costs one cached 64 KiB read."""
+    target = str(argv[0])
+    resolved = target if ("/" in target or os.path.isabs(target)) else (shutil.which(target) or target)
+    try:
+        st = os.stat(resolved)
+        head = b""
+        with open(resolved, "rb") as fh:
+            head = fh.read(_IDENTITY_HEAD)
+        ident = (str(os.path.realpath(resolved)), st.st_size, st.st_mtime_ns,
+                 hashlib.sha256(head).hexdigest()[:16])
+    except OSError:
+        ident = (resolved, "unstatable")
+    return (tuple(argv), ident, _env_key(), None if share_across_workspaces else str(Path(cwd)))
+
+
+def _version_of(argv: list[str], cwd: Path, timeout: float = 25.0, *,
+                share_across_workspaces: bool = False) -> str:
+    key = _probe_identity(argv, cwd, share_across_workspaces)
+    hit = _VERSION_MEMO.get(key)
+    if hit is not None:
+        return hit
     res = run_simple(argv, cwd=cwd, timeout_s=timeout, strip_display=True)
     if not res.ok and not res.stdout.strip():
         return ""
@@ -73,7 +136,11 @@ def _version_of(argv: list[str], cwd: Path, timeout: float = 25.0) -> str:
     for line in blob.splitlines():
         line = line.strip()
         if line:
-            return line[:120]
+            out = line[:120]
+            if len(_VERSION_MEMO) >= _MEMO_MAX:       # a bounded memo, not a leak
+                _VERSION_MEMO.pop(next(iter(_VERSION_MEMO)))
+            _VERSION_MEMO[key] = out
+            return out
     return ""
 
 
@@ -85,10 +152,21 @@ def export_lane(binary: str, workspace: Path, timeout: float = 40.0) -> tuple[bo
     The token in stdout is the evidence; the exit code is decoration.
     """
     from .toolchain import EXPORT_PROBE            # one definition, shared with the installer
+    # The expensive probe in the whole capability table: it boots blender to run the exporter.
+    # Memoised on the binary's identity for the same reason as `--version` — and only successes
+    # are memoised, so a blender that failed once (mid-package-upgrade) is asked again.
+    key = ("export-lane",) + _probe_identity([binary, "-b", "--python-expr", EXPORT_PROBE],
+                                             workspace, True)
+    hit = _VERSION_MEMO.get(key)
+    if hit is not None:
+        return True, hit
     res = run_simple([binary, "-b", "--python-expr", EXPORT_PROBE], cwd=workspace,
                      timeout_s=timeout, strip_display=True)
     blob = (res.stdout + "\n" + res.stderr)
     if "GB_EXPORT_LANE_OK" in blob:
+        if len(_VERSION_MEMO) >= _MEMO_MAX:
+            _VERSION_MEMO.pop(next(iter(_VERSION_MEMO)))
+        _VERSION_MEMO[key] = ""
         return True, ""
     for line in blob.splitlines():
         if "Error" in line or "error" in line:
@@ -106,11 +184,16 @@ class Caps:
     NAMES = ("godot", "godot-templates", "unity", "blender", "xvfb", "git", "git-lfs", "uv",
              "inference", "unity-mcp", "blender-mcp", "asset-library")
 
-    def __init__(self, cfg, workspace: Path | None = None):
+    def __init__(self, cfg, workspace: Path | None = None, *, spawn_probes: bool = True):
         self.cfg = cfg
         self.workspace = Path(workspace or cfg.paths.workspace)
         self._cache: dict[str, CapInfo] = {}
         self._ttl = 300.0
+        #: False = report what is *on disk* and say the version was not asked. Booting godot to
+        #: print a version costs a 30 s engine pass and leaves a log in the project; an operator
+        #: screen that refreshes every couple of seconds must not do that (AGENTS.md: the seat is
+        #: one, and a screen may not contend with the thing it reports on).
+        self.spawn_probes = spawn_probes
 
     # ------------------------------------------------------------------ api
     def have(self, name: str) -> bool:
@@ -130,7 +213,9 @@ class Caps:
         self._cache[name] = info
         return info
 
-    def refresh(self) -> "Caps":
+    def refresh(self, spawn: bool | None = None) -> "Caps":
+        if spawn is not None:
+            self.spawn_probes = spawn
         self._cache.clear()
         for name in self.NAMES:
             self.get(name)
@@ -144,6 +229,23 @@ class Caps:
         if info.install:
             return info.install
         return f"gamebuilder init --only {name}   (then `gamebuilder doctor` to re-check)"
+
+    def _version(self, argv: list[str], cwd: Path, timeout: float = 25.0, *,
+                 share: bool = False) -> str:
+        """Version probe that respects `spawn_probes`. Empty string means "we did not ask", and
+        every caller that could mistake that for "it did not answer" has to check.
+
+        `share=True` says the answer is a property of the binary rather than of the workspace it
+        was asked from — true for `--version`, false for anything that could read project state."""
+        if not self.spawn_probes:
+            return ""
+        return _version_of(argv, cwd, timeout, share_across_workspaces=share)
+
+    def unprobed(self) -> list[str]:
+        """Capabilities whose binary was found but not booted — the read-only pass's own honesty
+        list, so a screen can say which rows it did not measure."""
+        return [n for n, info in self._cache.items()
+                if info.present and not info.version and "not probed" in (info.detail or "")]
 
     def missing_for(self, required: list[str]) -> list[str]:
         return [r for r in required if not self.have(r)]
@@ -169,7 +271,15 @@ class Caps:
             info.note = ("download the official linux.arm64 build, or run "
                          "`gamebuilder init --only godot`; then `GB_GODOT_BIN=/path/to/Godot` is optional")
             return info
-        ver = _version_of([path, "--headless", "--version"], self.workspace, 30.0)
+        ver = self._version([path, "--headless", "--version"], self.workspace, 30.0,
+                             share=True)
+        if not ver and not self.spawn_probes:
+            # "not asked" is not "did not answer": the second one is a broken binary and the
+            # screen would be telling you a lie about the engine.
+            info.present, info.path = True, path
+            info.detail = f"found via {source} — version not probed (read-only pass)"
+            info.note = "run `gamebuilder doctor` to boot it and read the version"
+            return info
         if not ver:
             info.detail = f"binary at {path} did not answer --headless --version"
             info.note = "often a missing libX11/GLES bundle on arm64; check `ldd` on the binary"
@@ -216,7 +326,11 @@ class Caps:
                          "GB_UNITY_EDITOR. Nothing here verifies that lane — there is no Unity "
                          "fake in tests/fakes yet; the Godot lane is the one measured on this box.")
             return info
-        ver = _version_of([path, "-version"], self.workspace)
+        ver = self._version([path, "-version"], self.workspace, share=True)
+        if not ver and not self.spawn_probes:
+            info.present, info.path = True, path
+            info.detail = f"found at {path} — version not probed (read-only pass)"
+            return info
         if not ver:
             # A binary that exists but won't print a version is worse than absent:
             # usually a missing libc++/libgtk dependency on arm64, or a licensing hang.
@@ -243,7 +357,15 @@ class Caps:
                          "`blender` + `python3-numpy`; proven here by a real headless "
                          "`blender -b -P templates/blender/generate_mesh.py` GLB export")
             return info
-        ver = _version_of([path, "--version"], self.workspace)
+        ver = self._version([path, "--version"], self.workspace, share=True)
+        if not ver and not self.spawn_probes:
+            # Not just the version: the export-lane probe below boots blender with a bake. A
+            # read-only pass that claimed "asset lane ok" from that would be a guess priced as
+            # a measurement.
+            info.present, info.path = True, path
+            info.detail = "found; version and glTF export lane not probed (read-only pass)"
+            info.note = "`gamebuilder doctor` measures the export lane for real"
+            return info
         info.present, info.path, info.version = True, path, ver
         m = re.search(r"Blender\s+(\d+\.\d+)", ver)
         if m and int(m.group(1).split(".")[0]) < 3:
@@ -270,7 +392,9 @@ class Caps:
         info = CapInfo(name="git", present=bool(p), path=p or "",
                        install="gamebuilder init --only git")
         if p:
-            info.version = _version_of(["git", "--version"], self.workspace, 10.0)
+            info.version = self._version(["git", "--version"], self.workspace, 10.0, share=True)
+            if not info.version and not self.spawn_probes:
+                info.detail = "on PATH — version not asked (read-only pass)"
         return info
 
     def _probe_git_lfs(self) -> CapInfo:
@@ -281,7 +405,12 @@ class Caps:
             info.detail = ("git-lfs not installed — .fbx/.glb/.unitypackage blobs will be "
                            "committed into git history as raw binary and bloat the repo")
             return info
-        ver = _version_of(["git", "lfs", "version"], self.workspace, 15.0)
+        ver = self._version(["git", "lfs", "version"], self.workspace, 15.0, share=True)
+        if not ver and not self.spawn_probes:
+            # Blind, not wrong: PATH says it is installed; `git lfs version` was never asked. The
+            # read-only pass must not answer "absent" to a question it declined to ask.
+            info.present, info.detail = True, "on PATH — `git lfs version` not asked (read-only pass)"
+            return info
         ok = bool(ver) and "git-lfs" in ver
         info.present, info.version = ok, ver
         if ok and self.workspace:

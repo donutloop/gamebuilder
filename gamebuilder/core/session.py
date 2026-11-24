@@ -45,9 +45,10 @@ class Entry:
 
 
 class Session:
-    def __init__(self, path: Path, session_id: str = ""):
+    def __init__(self, path: Path, session_id: str = "", *, create: bool = True):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self.id = session_id or self.path.stem
         self.entries: list[Entry] = []
         self.current: str | None = None

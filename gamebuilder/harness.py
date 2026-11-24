@@ -75,10 +75,16 @@ class Harness:
               yes: bool = False, engine: str = "auto", mcp_enabled: bool = True,
               approve: Callable[[str, dict, Tier], bool] | None = None,
               on_event: Callable | None = None, theme: Theme | None = None,
-              roadmap: Roadmap | None = None) -> "Harness":
+              roadmap: Roadmap | None = None, read_only: bool = False) -> "Harness":
+        """`read_only=True` is the operator-screen build: no directories created, no documents
+        seeded, no engine booted to read a version, no session header written. A screen that
+        manufactures its own subject is the failure AGENTS.md rule 8 names, and a screen that
+        refreshes every two seconds must not be a stealth engine pass either — both are defaults
+        here rather than caller discipline, because the caller that forgets is the operator."""
         ws = Path(workspace or os.getcwd()).expanduser().resolve()
         cfg = load_config(workspace=ws, config_file=config_file)
-        cfg.ensure_dirs()
+        if not read_only:
+            cfg.ensure_dirs()
         if yes:
             cfg.safety.auto_approve = True
 
@@ -98,8 +104,8 @@ class Harness:
         wd = MemoryWatchdog.from_cfg(cfg.host, on_critical=_on_critical)
         wd.start()
 
-        caps = Caps(cfg, ws).refresh()
-        journal = Journal(cfg, jail)
+        caps = Caps(cfg, ws).refresh(spawn=not read_only)
+        journal = Journal(cfg, jail, create=not read_only)
         est = TokenEstimator(cfg.ctx.chars_per_token)
         client = LLMClient(cfg.llm, est, gate=wd)
 
@@ -121,7 +127,8 @@ class Harness:
         # to the supervisor that picked the session's feature in the first place.
         ledger = roadmap or Roadmap(cfg.paths.artifacts_dir / "roadmap.json",
                                    cfg.paths.docs_dir / "ROADMAP.md",
-                                   max_attempts=cfg.autopilot.max_feature_attempts)
+                                   max_attempts=cfg.autopilot.max_feature_attempts,
+                                   repair_on_corrupt=not read_only)
         registry.extend(roadmap_tools.specs(roadmap_tools.RoadmapTools(ledger, engine)))
 
         mcp: MCPManager | None = None
@@ -161,7 +168,7 @@ class Harness:
         lib = library_tools.AssetLibraryTools(cfg, jail, journal)
         registry.extend(library_tools.specs(lib))
 
-        session = cls._open_session(cfg, resume, brief, engine)
+        session = cls._open_session(cfg, resume, brief, engine, create=not read_only)
         ctx = ContextManager(cfg, est, journal=journal, client=client)
         breaker = CircuitBreaker(journal=journal,
                                  policy=Policy(max_turns=int(os.environ.get("GB_MAX_TURNS", "0") or 0)))
@@ -172,9 +179,10 @@ class Harness:
         # The agent writes its own receipts: the ledger is appended by the lane that ran the pass,
         # never by whoever later wants the commit (core/evidence.py).
         agent.ledger = EvidenceLedger(cfg.paths.artifacts_dir / LEDGER_FILE)
-        agent.prepare(brief)
-        if not session.entries:
-            session.header(brief[:80] or "gamebuilder session", cfg.llm.model, brief, engine)
+        if not read_only:                                 # a reader does not prepare a workspace
+            agent.prepare(brief)
+            if not session.entries:
+                session.header(brief[:80] or "gamebuilder session", cfg.llm.model, brief, engine)
 
         return cls(cfg=cfg, jail=jail, wd=wd, caps=caps, guard=guard, journal=journal,
                    registry=registry, session=session, client=client, est=est, ctx=ctx,
@@ -194,20 +202,23 @@ class Harness:
         return "godot" if caps.have("godot") else "auto"
 
     @staticmethod
-    def _open_session(cfg: AppConfig, resume: str | None, brief: str, engine: str) -> Session:
+    def _open_session(cfg: AppConfig, resume: str | None, brief: str, engine: str,
+                      *, create: bool = True) -> Session:
         d = cfg.paths.sessions_dir
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         if resume:
             cand = Path(resume) if str(resume).endswith(".jsonl") else d / f"{resume}.jsonl"
             if cand.is_file():
-                return Session(cand)
+                return Session(cand, create=create)
             if resume == "last":
                 files = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
                 if files:
-                    return Session(files[0])
+                    return Session(files[0], create=create)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         slug = "".join(c if c.isalnum() else "-" for c in (brief or "session")[:28]).strip("-")
-        return Session(d / f"{stamp}-{slug or 'session'}-{uuid.uuid4().hex[:4]}.jsonl")
+        return Session(d / f"{stamp}-{slug or 'session'}-{uuid.uuid4().hex[:4]}.jsonl",
+                       create=create)
 
     # ------------------------------------------------------------------ ops
     def connect_mcp(self) -> dict[str, str]:

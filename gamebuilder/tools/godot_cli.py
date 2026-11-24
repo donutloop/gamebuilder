@@ -180,6 +180,13 @@ class GodotCLI:
         if not (proj / ".godot").is_dir():
             self.import_assets()
             return
+        # The other half of the same failure: a cache that predates a *new asset* — a texture, a
+        # model, an audio clip — loads as `No loader found for resource`, and the author is told
+        # their file is broken when what is missing is an import pass. Offline check, so it is
+        # cheap enough to always do, exactly like the class_name check below.
+        if gp.importable_assets(proj, limit=200):
+            self.import_assets()
+            return
         cache = proj / ".godot" / "global_script_class_cache.cfg"
         known = cache.read_text(encoding="utf-8", errors="replace") if cache.is_file() else ""
         for f in proj.rglob("*.gd"):

@@ -93,6 +93,36 @@ class Problem:
 # --------------------------------------------------------------------------- #
 # project.godot
 # --------------------------------------------------------------------------- #
+#: Suffixes Godot's importer turns into `.godot/imported/*` artefacts. The list exists so that
+#: "this file has never been imported" is an *offline* fact: a missing `.import` sidecar next to
+#: one of these means the engine has never seen the file, and a pass that loads it will report
+#: `No loader found for resource` — a phantom error about a file that exists, in a project whose
+#: author just added it.
+IMPORTABLE_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".svg", ".tga", ".bmp", ".exr", ".hdr", ".gif",
+    ".ogg", ".wav", ".mp3", ".flac", ".glb", ".gltf", ".obj", ".fbx",
+    ".ttf", ".otf", ".woff", ".woff2", ".font", ".material", ".shadergraph"})
+
+
+def importable_assets(root: Path, *, limit: int = 5000) -> list[Path]:
+    """Files under `root` that Godot must import, and that have no `.import` sidecar yet.
+
+    Read-only and offline (no engine, no seat): the same cheap check `GodotCLI._ensure_imported()`
+    already does for `class_name`s, extended to assets — because a cache that predates a *new
+    texture* fails exactly the way a cache that predates a new class does, with the error landing
+    in a file that is not the problem.
+    """
+    out: list[Path] = []
+    root = Path(root)
+    for p in _iter_files(root, IMPORTABLE_SUFFIXES):     # skips .godot/.git/addons for us
+        if len(out) >= limit:
+            break
+        if (p.parent / (p.name + ".import")).is_file():
+            continue                                     # imported already; the sidecar says so
+        out.append(p)
+    return out
+
+
 def _attrs(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for m in ATTR_RE.finditer(text or ""):
