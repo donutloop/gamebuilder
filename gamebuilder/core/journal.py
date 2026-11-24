@@ -99,11 +99,15 @@ ASSETS_HEADER = """# Asset Provenance
 
 
 class Journal:
-    def __init__(self, cfg, jail: WorkspaceJail):
+    def __init__(self, cfg, jail: WorkspaceJail, *, create: bool = True):
+        """`create=False` is the reader's constructor: a diagnostic that reports on `docs/GDD.md`
+        must not be the thing that creates the project's document tree (AGENTS.md rule 8 — this is
+        where `status` used to invent a GDD and then print `GDD ok`)."""
         self.cfg = cfg
         self.jail = jail
         self.dir = cfg.paths.docs_dir
-        self.dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.dir.mkdir(parents=True, exist_ok=True)
         self.gdd = self.dir / "GDD.md"
         self.state = self.dir / "STATE.md"
         self.errors = self.dir / "ERRORS.md"

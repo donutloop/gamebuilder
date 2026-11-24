@@ -443,5 +443,54 @@ class EvalSourceTests(unittest.TestCase):
         self.assertIn("const GB_FRAMES := 12", src)
 
 
+class ImportableAssetTests(unittest.TestCase):
+    """The offline half of "why does the engine say `No loader found` about a file that exists".
+
+    A `.godot` cache that predates a new texture is the asset twin of the class_name staleness
+    this lane already checks for: the pass reports an error in a file that is not the problem, and
+    the author is sent to fix the wrong thing. The check is a file read, so it can run before
+    every pass — and it is asserted here without an engine, because the *rule* is offline.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "assets").mkdir()
+
+    def _touch(self, rel: str, *, sidecar: bool = False) -> Path:
+        f = self.root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"\x89PNG\r\n")
+        if sidecar:
+            (f.parent / (f.name + ".import")).write_text("[default]\n", encoding="utf-8")
+        return f
+
+    def test_a_new_asset_with_no_sidecar_is_named(self):
+        f = self._touch("assets/hero.png")
+        self.assertIn(f, gp.importable_assets(self.root))
+
+    def test_an_imported_asset_is_not_named(self):
+        self._touch("assets/hero.png", sidecar=True)
+        self.assertEqual(gp.importable_assets(self.root), [])
+
+    def test_the_engine_cache_directory_never_counts_as_material(self):
+        self._touch(".godot/imported/hero-1234.stex", sidecar=False)
+        self._touch(".godot/uid_cache.bin")
+        self.assertEqual(gp.importable_assets(self.root), [])
+
+    def test_source_files_are_not_import_targets(self):
+        for rel in ("scripts/main.gd", "scenes/main.tscn", "project.godot", "docs/notes.md"):
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text("x", encoding="utf-8")
+        self.assertEqual(gp.importable_assets(self.root), [])
+
+    def test_audio_and_models_are_targets_too(self):
+        for rel in ("assets/jump.ogg", "assets/robot.glb", "assets/UI.ttf"):
+            self._touch(rel)
+        named = {f.name for f in gp.importable_assets(self.root)}
+        self.assertEqual(named, {"jump.ogg", "robot.glb", "UI.ttf"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -28,16 +28,46 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 ## Non-negotiable engineering rules
 
 1. **Nothing is "done" until a machine checked it.** Every new capability needs a test that
-   exercises the real failure mode, not the happy path. `python3 -m unittest discover -s tests -t .`
-   must be green (976 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   exercises the real failure mode, not the happy path. `make test`
+   (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
+   (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
+   (1234 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
+   Measured on this box: **584s serial → 281s once the duplicated engine work was removed → 231s
+   with the pool**; the floor left is the serialised lane's ~180s, not the scheduler.
+   The parallel lane is not free speed: it has the same two limits as the product. A module is
+   `box` (one at a time) when it **acquires the device seat even once** (`SEAT_LIMIT = 1`),
+   **holds a completion** (`LIVE_LIMIT = 1`) or **boots 20+ real engines** (`ENGINE_LIMIT = 20`);
+   everything else fans out across workers. Those three numbers are the whole classifier, and each
+   was picked against a measurement rather than a hunch:
+   * `seat` is the invariant itself — `safety/gpu.py` promises one device pass at a time *inside a
+     process*, and the box lane is what keeps that promise across worker processes;
+   * `live` counts `POST /v1/chat/completions` **to the configured endpoint port**, not
+     connections. Every spawned CLI fires a `GET /v1/models` health probe, and counting connects
+     (or refused attempts) put every offline module in the serial lane for the wrong reason —
+     "parallel" became a story whenever the server was down. A test's own stub on a random port is
+     not the resident model either, and is not billed;
+   * `engine` is a *count*, so a `--version` probe or the fake blender in `tests/fakes` (1–4 spawns)
+     stays light while a lane booting the real binary twenty times does not. `tests/test_parallel_runner.py` holds the contract: the box lane never
+   overlaps, the light lane really fans out, a hung module is killed by process group and counted
+   as a failure, a module that dies before billing anything is not a skip, two workers never share
+   a `TMPDIR` — and that scratch root is never inside the repo, because an ignored `build/` broke the
+   git lane — and a `light` module that turns out to hold the seat, an engine or the endpoint fails
+   the run and says the table is stale. Re-run
+   `make calibrate` when a module starts touching the box (about 9 min, serial by construction).
+   If a test needs the seat, it goes in the box lane by measurement, not by a flag you can forget.
+   The scheduler lane is `tests/test_gap_lane.py` (the ledger's honesty), `test_objective_lane.py`
+   (measured-or-unknown, and the ratchet), `test_broker_lane.py` (ordering, no-repeat, bounded waits),
+   `test_learn_lane.py` (work derived from measurements only), `test_budget_lane.py`,
+   `test_host_lane.py`, and `tests/test_ui_lane.py::SchedulerCliTests` for the three new screens.
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
    binary — a template that does not parse fails there, not in production. Live-endpoint tests are gated behind
    `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
    that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`, `gamebuilder
-   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`, `gamebuilder steer`) against a stub
+   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`, `gamebuilder steer`, `gamebuilder
+   gaps`, `gamebuilder objective`, `gamebuilder host`) against a stub
    endpoint (`gamebuilder godot`'s own CLI tests are in `tests/test_godot_lane.py`, next to the
    lane they exercise). The operator's
    own command line used to be the untested corner where an API-drift bug
@@ -356,10 +386,110 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       a flag note rather than a breach because fps measured through llvmpipe has no characterised
       noise floor yet — `TODO.md` keeps that honest instead of pretending it is measured.
 
+## The scheduler lane (`gaps` / `objective` / `broker`) — invariants not to break
+
+The team pipeline schedules *people*; this lane schedules **claims** (`core/gaps.py`), because a role
+convenes whether or not anything new is knowable and pays a session to find out. A gap is a
+proposition about the game with exactly one oracle that can close it and a cost to ask; the broker's
+whole rule is *settle the cheapest open question the box can afford, and never ask an already-asked
+one*. That is only safe while these hold — each is asserted, most by catching the first draft doing
+the opposite:
+
+1. **Only the oracle that owns a claim closes it.** A free `offline-scan` may work an engine-proved
+   gap, emit children and have its report kept; it may not certify it (`GapLedger.settle(...,
+   by_oracle=…)` answers `wrong-oracle`). And **an oracle that reports failure settles nothing**:
+   a godot pass that prints `FAILED` still leaves a log on disk, and closing on the file's
+   existence — or on `res.ok` being ignored — is the fail-open this lane replaced (AGENTS.md rule 5).
+   `verify=None` is not a door either: the ledger refuses an evidence path it cannot see.
+2. **Absence is `unknown`, never zero.** `structural_errors` read `0` when no scan had ever run, and
+   the spine's "the player can play" rung was measured by the *script count*: a project with one
+   `main.gd` and no `[input]` section climbed it. Both were spine gates, i.e. both were a way for a
+   broken game to look finished. `input_actions` now comes from the parsed `[input]` section, and
+   "nobody measured it" must print as such in `gamebuilder objective`.
+3. **Escalation changes the question; quarantine is earned by receipts, not by the calendar.**
+   `retire` is not a ladder step — it is what follows every candidate having been *asked* (an
+   endpoint outage used to walk past the unaffordable oracles, reach `retire`, and write the feature
+   off as investigated). An unwired oracle is a receipt, not a `blocked`: it must not bench the gap
+   for the night.
+4. **Every bound is a bound.** `--steps`, minutes, waits and parks all terminate the run: the step
+   counter used to count only *work*, so a parked loop ignored it and spun until the harness killed
+   it (asserted). Waits are counted **consecutively** — a healthy day waits for the seat all day
+   between steps — and a stretch of waiting in which nothing at all runs ends with a named reason.
+5. **The two scarce currencies have to actually move.** A `budget.spend(kind=…)` typo raised
+   `TypeError` into its own bare `except` and the day's inference ration never moved, so every
+   allowance was a story told by a counter that never incremented; `Ration.day_started` stamped from
+   wall-clock `time.time()` made the rollover branch unreachable under any injected clock. A ration
+   refusal names its number (a bare "no" sends the loop to retry the same call), a refused session
+   never starts, and billed tokens are billed per oracle *and* per feature.
+6. **The box answers *may I start something* — never a threshold table.** `SparkPlan` reads
+   `nvidia-smi`/`/proc` at the moment of the decision, and each refusal names the probe that produced
+   it (`MemAvailable`, `PSI`, `temperature.gpu`, `seat`, `completions-inflight`) because the model
+   reads it as an instruction. `offline` is always afforded (that is why a contended box keeps
+   converging instead of looking dead); a `session` requires the weights *resident*; an `engine`
+   pass never overlaps the seat or a completion. `N/A` from the binary is unknown, not `0`, and
+   **a probe may be blind but may not be fatal** — `HostProbe.state` swallows a failed read and
+   refuses the heavy kinds.
+7. **The screens are read-only and may not manufacture what they report** (rule 8 applies here too):
+   `gamebuilder gaps|objective|host` write nothing — no `gaps.json`, no `objective.json`, no GDD —
+   and `objective --raise` is the only path that puts a target in force, because a target nobody can
+   measure is refused with `[target-invalid]` naming the metric, exactly like an unmeasurable look
+   target in `core/art_direction.py`.
+8. **An oracle is wired against its real lane or it is not wired at all.** `Broker` runs on an
+   injected `executors` map; the doubles in `test_broker_lane.py` prove the *rules* (ordering,
+   no-repeat, bounded waits) and prove nothing about the lanes. `core/broker_lanes.py` is where a
+   claim meets an instrument, and `gamebuilder gaps work` is the only door that runs them —
+   `offline-scan`, `measure`, `asset-audit`, `engine-verify`. Everything else (`author`, `judge`,
+   `vendor-decide`, `frame-review`, `lighting-readback`, `playtest`, `library-pull`) stays unwired,
+   and asking for one is a refusal that names it (`gaps work --oracle judge` exits 2), because a
+   no-op that exits 0 is how a capability gets invented. The lane rules, all asserted in
+   `tests/test_broker_executors.py` against real projects and, where the binary exists, the real
+   4.7.2 engine:
+   * **an artefact or it did not happen** — the executor writes its capture under the oracle's own
+     artefact directory and hands the ledger that path; `ok=True` with nothing on disk is refused
+     here, before the ledger has to catch it;
+   * **`unknown` is an answer** — no `project.godot` does not mean "no structural errors": the
+     scanner comes back `unknown=True`, the ledger blocks the gap *with a reason*, and the run may
+     not conclude anything from an instrument that could not read the project;
+   * **name the artefact the way the ledger resolves it** (relative to `.gamebuilder/` when it
+     lives under it) — `.gamebuilder/godot/logs/x.log` from the project root matches none of
+     `settle`'s three candidates, and a genuinely green engine pass came back as "names a file that
+     is not on disk";
+   * **the engine oracle goes through the registry** (`AuditedEngineLane` → `registry.call
+     ("godot_cli_validate")`), not a privately-built `GodotCLI`: the guard, the capability probe,
+     the jail, the memory admission and the one GPU seat live behind that call, and a scheduler
+     that skipped them would settle claims on a greener verdict than the agent is ever allowed —
+     the same rule `cmd_godot` follows;
+   * **the index the broker re-checks against must be the one the screens read**
+     (`cli._gaps_work.index()` passes the offline scan and the roadmap). With `scan=None` the
+     structural claim re-opened itself every loop and the run re-settled the same gap until the
+     step bound killed it — a verdict that disagrees with the instrument panel is a loop eating its
+     own tail;
+   * **and the run's billing has to actually move.** `metrics.role(..., reads=…, secs=…)` passed
+     kwargs `RunMetrics.role` never accepted: TypeError, swallowed by its own bare `except`, and
+     not one oracle step ever reached `run_metrics.jsonl` — the ration bug again, in the cost
+     ledger. The test reads the JSONL back and requires a billed `oracle:*` line with a read in it.
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
   harness force-loads every script (`templates/godot/gb_lint.gd`).
+- **A memoised capability probe is only safe if its key is the thing the answer depends on.**
+  `caps._version_of`/`export_lane` cache on the binary's *identity* — real path, size,
+  `st_mtime_ns` and a hash of the file's head — plus a digest of the environment, plus (for
+  per-project probes) the workspace. Each part is a bug that happened: path-only keys replayed a green
+  export lane after a test wrote a broken blender over the good one in the same second at the same
+  size; no env in the key replayed a green answer to `GB_FAKE_BLENDER_NO_NUMPY=1`. **Failures are
+  never memoised** (a blip must not freeze a healthy box), and `reset_probe_memo()` exists for the
+  installer. `Caps(cfg, spawn_probes=False)` is what a *reader* builds: it reports the binary it
+  found without booting it — `gamebuilder status` used to boot Godot per row.
+- **A shared, already-imported fixture is allowed only because the lane re-checks the cache.**
+  `tests/test_godot_lane.imported_project()` builds and imports one project per shape and `copytree`s
+  it per test (40 identical `godot --import` passes at ~2 s of engine start-up each was the price of
+  the old shape). That is honest only while `GodotCLI._ensure_imported()` compares the *cache
+  contents* — `global_script_class_cache.cfg` against declared `class_name`s, and
+  `godot_project.importable_assets()` against the `.import` sidecars actually on disk — so a copy
+  whose cache does not describe its own files is re-imported instead of trusted. A `.godot` cache
+  that is *valid but stale* is the nasty case: it looks like a missing loader, not like a stale cache.
 - A **headless run hears only shallowly**: the audio driver is `Dummy`, and `AudioStreamPlayer.playing`
   *does* turn true for a stream's length while nothing is mixed. `playing` may therefore corroborate
   that `play()` ran and nothing more — which action made which sound comes from the game's `GBFeel.sfx()`

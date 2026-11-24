@@ -74,6 +74,12 @@ gamebuilder assets [audit|search|vendor|library]  the art budget measured from t
                                  open toolbox (59k CC0/CC-BY assets) it can legitimately come from
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | sessions
+gamebuilder console [--once|--interval N|--json|--note "..."]
+                                 the operator's cockpit: spine, claims, host, cost ledger, and a
+                                 key that runs the commands below — read-only until you press a key
+gamebuilder gaps [--work]        the queue of unsettled claims (screen is free; --work schedules)
+gamebuilder objective [--raise]  what "better" currently means, measured off the artefacts
+gamebuilder host                 what the box will let you start right now, and why not
 ```
 
 ### The factory — one seed in, a team out
@@ -280,6 +286,36 @@ Each finished tool prints a **verdict chip** built only from what the engine act
 `vision ✗ blocking`. Nothing measured renders as `tests ?/0  (no tally — that is not green)`;
 a tidy 0/0 would be an invention, and an operator who cannot tell "no tests" from "zero tests" has
 no reason to believe the rest of the line.
+
+### Watching and steering a run (`gamebuilder console`)
+
+`gamebuilder console` is the operator's seat for a loop that is already going. It prints the same
+facts the single-shot commands print — the spine ("is there a game yet?"), the unsettled claims, what
+the box will let you start, what the team cost so far, the steer inbox — and then waits for a key:
+
+```
+gamebuilder console                     # refresh every 2s, keys at the bottom
+gamebuilder console --once --json       # one snapshot, machine-readable, for a dashboard or CI log
+gamebuilder console --interval 10       # a slower poll while an engine pass is doing its thing
+gamebuilder console --note "the jump feels floaty"   # queue guidance without leaving the screen
+```
+
+Two properties, both asserted in `tests/test_ui_console.py`, because a second control plane is exactly
+what this project cannot afford:
+
+* **it is a reader.** Opening the console writes zero bytes into the project: no `docs/STATE.md`, no
+  session log, no `roadmap.json`, no engine booted to read a version string. Whatever it could not
+  read is shown as `unknown`/`missing`, never as a zero that flatters the run (the `status` command
+  used to seed a GDD and then report `GDD ok` about the file it had just invented).
+* **every action is a command you could have typed.** A key press builds an argv list and hands it to
+  `cli.main()`, so the guard, the workspace jail, the memory admission and the one device seat are on
+  the path — the parity test drives the action and the command and requires the same exit code, the
+  same stdout and the same on-disk result. Keys for whole-project rollback and pushing are refused at
+  parse time, not hidden: an unattended-loop operator cannot reach a RISK-tier tool from a cockpit,
+  and neither can the model.
+
+Off a TTY (CI, a pipe, a script) it prints the snapshot and exits instead of blocking, so the same
+command that drives a terminal is safe to call from automation.
 
 ### Reading the project (`gamebuilder godot`)
 
@@ -589,11 +625,23 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 828 tests, no endpoint needed
+make test                                              # 1234 tests, no endpoint needed, ~4 min
+make test-serial                                       # the same suite in one process, ~5 min
+make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
 GAMERBUILDER_LIVE=1 python3 -m unittest tests.test_live_endpoint
 ```
+
+`make test` runs the suite in a process pool, but it is not a free-for-all: a module that *measurably*
+takes the GPU seat, boots twenty real engines or holds an inference completion runs alone in a serial
+`box` lane, because one GB10 has one device seat and the endpoint has four slots and neither promise
+holds across worker processes. Which modules those are comes from `scripts/lane_probe.py` counting
+spawns, handshakes and `GpuGate.acquire`s into `tests/lanes.json` — not from grepping test sources for
+the word "godot". The runner's own contract (the box lane never overlaps, a hung module is killed by
+process group and counted, nothing is silently dropped, a stale lane table fails the run) is asserted
+in `tests/test_parallel_runner.py`. If `tests/lanes.json` has an entry missing for a module you added,
+`make test` refuses to guess and runs it serially; run `make calibrate`.
 
 ## Config (all optional)
 

@@ -131,10 +131,14 @@ class Roadmap:
     """Append-mostly feature ledger with an atomic JSON store and a markdown mirror."""
 
     def __init__(self, path: Path | str, mirror: Path | str | None = None,
-                 max_attempts: int = 3):
+                 max_attempts: int = 3, *, repair_on_corrupt: bool = True):
+        """`repair_on_corrupt=False` is the reader's mode: a torn ledger is *reported* and left
+        where it is. The rename-to-`.corrupt` is the loop's recovery move, and a screen that
+        performs it is destroying the evidence it came to describe (AGENTS.md rule 8)."""
         self.path = Path(path)
         self.mirror = Path(mirror) if mirror else None
         self.max_attempts = max(1, int(max_attempts))
+        self.repair_on_corrupt = repair_on_corrupt
         self.features: list[Feature] = []
         self.seed: str = ""
         self.title: str = ""
@@ -151,6 +155,11 @@ class Roadmap:
         except (json.JSONDecodeError, OSError) as exc:
             # Never trust a ledger we cannot read, and never silently wipe it: keep the bad
             # bytes and start clean so the loop can still run.
+            if not self.repair_on_corrupt:
+                log.warning("roadmap unreadable (%s); left untouched — a read does not quarantine",
+                            exc)
+                self.features, self._seq = [], 0
+                return False
             bad = self.path.with_suffix(".corrupt")
             try:
                 self.path.replace(bad)

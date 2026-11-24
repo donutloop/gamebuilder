@@ -30,7 +30,7 @@ UV    := $(shell command -v uv 2>/dev/null)
 PIP_WHEEL :=
 
 .DEFAULT_GOAL := help
-.PHONY: help venv install install-dev uninstall update test live doctor compile clean dist \
+.PHONY: help venv install install-dev uninstall update test test-serial calibrate live doctor compile clean dist \
         check-link verify test-installed bootstrap toolchain
 
 help:
@@ -43,7 +43,9 @@ help:
 	@echo "  update        re-install from the current checkout (after git pull)"
 	@echo "  uninstall     remove the PATH entry point and both venvs"
 	@echo "  verify        audit the installed tree (isolation, modules, shipped harnesses)"
-	@echo "  test          run the offline test suite (no model endpoint needed)"
+	@echo "  test          run the offline suite concurrently (fast lane, no model endpoint)"
+	@echo "  test-serial   the authoritative one-at-a-time pass (what 'green' means)"
+	@echo "  calibrate     re-measure tests/lanes.json (which modules may run in parallel)"
 	@echo "  test-installed  drive the installed console script through a real shell turn"
 	@echo "  live          run the endpoint tests against the real local model"
 	@echo "  doctor        capability report for this machine (engine, blender, memory, model)"
@@ -182,7 +184,16 @@ verify: $(EXE)
 TESTPY := $(shell test -x $(BIN)/python && echo $(BIN)/python || echo $(PY))
 
 test:
+	@cd $(ROOT) && $(TESTPY) scripts/parallel_tests.py
+
+# The authoritative pass, one module at a time. `make test` is the fast lane, and it has to bill
+# the same number of tests this one does: the runner checks its own total against the serial
+# loader, and tests/test_parallel_runner.py is the net under that claim.
+test-serial:
 	@cd $(ROOT) && $(TESTPY) -m unittest discover -s tests -t . -p "test_*.py" 2>&1 | tail -5
+
+calibrate:
+	@cd $(ROOT) && $(TESTPY) scripts/parallel_tests.py --calibrate
 
 # The install is a *copy*, so the copy needs its own proof: this drives the console script that is
 # on PATH through the real `gamebuilder shell` against a stub endpoint. Catches "fixed in the

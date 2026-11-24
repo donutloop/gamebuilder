@@ -836,6 +836,18 @@ class EvidenceStatusRowTests(unittest.TestCase):
         self._record(sha="")
         self.assertIn("unbound", self._row())
 
+    def test_a_long_artefact_path_may_not_eat_the_diagnosis(self):
+        """The row clipped at 60 characters, and `core/evidence.py` puts the reason at the *end* of
+        `verify-log <path> never existed` — so with a long temp root the screen said a claim had one
+        problem and not what it was. The path is the half that may be shortened."""
+        from gamebuilder.cli import _brief_problem
+        deep = "/home/operator/.cache/gb-worker-tests.test_ui_lane-abcdef/project/" \
+               ".gamebuilder/logs/validate-20261124-112130.out.log"
+        brief = _brief_problem(f"verify-log {deep} never existed")
+        self.assertIn("never existed", brief)
+        self.assertIn("validate-20261124-112130.out.log", brief, "the file must still be nameable")
+        self.assertLess(len(brief), 100)
+
     def test_a_claim_missing_its_artefact_shows_the_problem_on_the_screen(self):
         from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
         led = EvidenceLedger(self.root / ".gamebuilder" / "evidence.jsonl")
@@ -1047,6 +1059,167 @@ class BriefDisplayTests(unittest.TestCase):
         self.assertIn("brief set", out)
         self.assertIn("bytes", out)
         self.assertTrue((self.root / "docs" / "GDD.md").is_file())
+
+
+class SchedulerCliTests(unittest.TestCase):
+    """`gamebuilder gaps|objective|host` — the scheduler's instruments, on the operator's own line.
+
+    Three claims, all of them the kind that only fails in front of a human:
+
+    * a **read-only command may not manufacture the thing it reports on** (AGENTS.md rule 8). `status`
+      used to write a GDD and then print `GDD ok` about it, so these three are asserted to leave the
+      project byte-identical — no queue file, no objective file, no docs;
+    * **an unmeasured number is printed as unmeasured.** `objective` on a fresh project must not show
+      `structural_errors=0`, which is the difference between "clean" and "nobody looked";
+    * **the host screen refuses in sentences.** A `no` has to carry the probe that produced it, or the
+      operator reads "the box said no" and retries the same thing.
+
+    They are spawned as real processes, because that is how they get used, and with an endpoint that
+    is not listening, because none of them is allowed to need one.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.art = self.root / ".gamebuilder"
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, **LANE_HEADROOM)
+        env.update({"NO_COLOR": "1", "COLUMNS": "140",
+                    "GB_BASE_URL": "http://127.0.0.1:1/v1",      # nothing is listening on purpose
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state")})
+        env.pop("GB_WORKSPACE", None)
+        env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run([sys.executable, "-m", "gamebuilder", *argv, "--dir", str(self.root)],
+                              capture_output=True, text=True, timeout=180, env=env,
+                              cwd=str(self.root))
+
+    def _snapshot_tree(self) -> dict:
+        return {str(p.relative_to(self.root)): p.stat().st_mtime_ns
+                for p in sorted(self.root.rglob("*")) if p.is_file()}
+
+    # ------------------------------------------------------------------ gaps
+    def test_gaps_on_a_fresh_project_reports_nothing_and_writes_nothing(self):
+        before = self._snapshot_tree()
+        r = self._run("gaps")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertIn("nothing queued yet", r.stdout)
+        self.assertFalse((self.art / "gaps.json").exists(),
+                         "the diagnostic invented the queue it was asked to report on")
+        self.assertFalse((self.root / "docs" / "GDD.md").exists())
+        self.assertEqual(self._snapshot_tree(), before, "a read-only command touched the project")
+
+    def test_gaps_prints_the_queue_cheapest_first(self):
+        from gamebuilder.core.gaps import Attempt, GapLedger
+
+        led = GapLedger(self.art)
+        led.open("feature", "player-movement", oracle="author", priority=1)
+        g = led.open("structural", "scenes/levels.tscn missing res://hero.png", oracle="offline-scan")
+        led.record(g.id, Attempt(oracle="offline-scan", note="named it"))
+        led.retire(led.open("asset", "pbr", oracle="asset-audit").id, "no blender on this box")
+        r = self._run("gaps")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        queue = [ln for ln in lines if ln.strip().startswith("[")]
+        self.assertTrue(queue, r.stdout)
+        self.assertIn("offline", queue[0], "free work must be the next thing the loop can do")
+        self.assertIn("no blender", r.stdout, "a quarantined feature has to say why it was given up on")
+        self.assertIn("named it", r.stdout, "the receipts plane is what makes 'we tried that' checkable")
+
+    def test_gaps_json_is_machine_readable(self):
+        from gamebuilder.core.gaps import GapLedger
+
+        GapLedger(self.art).open("verify", "boot-is-green", oracle="engine-verify", feature="f1")
+        r = self._run("gaps", "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["stats"]["open"], 1)
+        self.assertEqual(data["open"][0]["oracle"], "engine-verify")
+
+    # ------------------------------------------------------------ objective
+    def test_objective_reports_the_ladder_without_inventing_numbers(self):
+        before = self._snapshot_tree()
+        r = self._run("objective")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertIn("spine", r.stdout)
+        self.assertIn("boots", r.stdout)
+        self.assertIn("unmeasured", r.stdout,
+                      "an absent measurement was printed as a number — that is how a broken game looks done")
+        self.assertFalse((self.art / "objective.json").exists(),
+                         "showing the targets may not create targets")
+        self.assertEqual(self._snapshot_tree(), before)
+
+    def test_a_project_that_was_never_scanned_is_not_a_project_with_nothing_wrong(self):
+        """`structural_errors=0` means two different things, and the screen must not confuse them.
+
+        With a `project.godot` present the offline scan runs (free, no engine) and a 0 is a result.
+        With nothing to parse, 0 would be a verdict handed out by nobody — the exact reading that
+        lets a run polish a tree it has never looked at.
+        """
+        bare = Path(self._tmp.name) / "bare"
+        bare.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, **LANE_HEADROOM)
+        env.update({"NO_COLOR": "1", "GB_BASE_URL": "http://127.0.0.1:1/v1",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state")})
+        env.pop("GB_WORKSPACE", None)
+        env["PYTHONPATH"] = str(ROOT)
+        r = subprocess.run([sys.executable, "-m", "gamebuilder", "objective", "--json",
+                            "--dir", str(bare)], capture_output=True, text=True,
+                           timeout=180, env=env, cwd=str(bare))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIsNone(data["index"]["structural_errors"],
+                          "no scan ran, so nothing may claim the tree is clean")
+        self.assertIn("structural_errors", data["unmeasured"])
+        self.assertEqual(data["spine"][0]["holds"], None,
+                         "the ladder starts unheld, not 'passed because nobody looked'")
+
+    def test_objective_raise_puts_the_next_tier_in_force_and_names_it(self):
+        r = self._run("objective", "--raise")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("target", r.stdout)
+        self.assertTrue((self.art / "objective.json").is_file(),
+                        "a raised target that is not on disk is a target the next run never sees")
+        again = self._run("objective")
+        self.assertIn("in force", again.stdout)
+        self.assertIn("verify_exit", again.stdout, "while the spine is open, the spine owns the target list")
+
+    def test_objective_json_carries_the_spine_and_the_scorecard_apart(self):
+        r = self._run("objective", "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["spine"][0]["key"], "boots")
+        self.assertIn("unmeasured", data["scorecard"])
+        self.assertIsInstance(data["unmeasured"], list)
+
+    # ----------------------------------------------------------------- host
+    def test_host_answers_with_no_endpoint_and_no_engine(self):
+        r = self._run("host")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertIn("free work is never gated", r.stdout)
+
+    def test_host_json_states_every_decision_and_names_the_probe_behind_a_refusal(self):
+        r = self._run("host", "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(set(data["decisions"]), {"offline", "engine", "session"})
+        self.assertTrue(data["decisions"]["offline"]["allowed"],
+                        "free work is the property that keeps a busy box converging")
+        for kind, d in data["decisions"].items():
+            self.assertTrue(d["reason"], f"{kind} decided without saying why")
+            if not d["allowed"]:
+                self.assertTrue(d["probe"], f"{kind} refused without naming the measurement")
+        self.assertGreaterEqual(data["max_seqs"], 1)
+
+    def test_host_does_not_wait_for_a_seat_it_cannot_get(self):
+        started = time.time()
+        self._run("host", "--json")
+        self.assertLess(time.time() - started, 60.0,
+                        "the diagnostics screen must never block on the device it is describing")
 
 
 class LiveTypingTests(unittest.TestCase):

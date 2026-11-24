@@ -1,0 +1,329 @@
+{
+ "host": "spark-453b",
+ "measured_utc": "2026-11-24T14:00:10+00:00",
+ "modules": {
+  "tests.test_aaa_lane": {
+   "engine": 3,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 3,
+   "seconds": 2.92,
+   "tests": 25
+  },
+  "tests.test_acceptance": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.09,
+   "tests": 28
+  },
+  "tests.test_art_direction": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.05,
+   "tests": 14
+  },
+  "tests.test_asset_lane": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.08,
+   "tests": 4
+  },
+  "tests.test_assets": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.06,
+   "tests": 17
+  },
+  "tests.test_autopilot": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.55,
+   "tests": 70
+  },
+  "tests.test_broker_executors": {
+   "engine": 10,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 7,
+   "seconds": 6.83,
+   "tests": 13
+  },
+  "tests.test_broker_lane": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.07,
+   "tests": 29
+  },
+  "tests.test_budget_lane": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.06,
+   "tests": 22
+  },
+  "tests.test_caps_probe": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.07,
+   "tests": 11
+  },
+  "tests.test_config_surface": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.4,
+   "tests": 4
+  },
+  "tests.test_core": {
+   "engine": 10,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 4,
+   "seconds": 9.83,
+   "tests": 56
+  },
+  "tests.test_evidence": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.1,
+   "tests": 15
+  },
+  "tests.test_factory": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.27,
+   "tests": 72
+  },
+  "tests.test_factory_feed": {
+   "engine": 3,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 1.01,
+   "tests": 34
+  },
+  "tests.test_gap_lane": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.06,
+   "tests": 29
+  },
+  "tests.test_godot_lane": {
+   "engine": 93,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 84,
+   "seconds": 107.9,
+   "tests": 71
+  },
+  "tests.test_godot_project": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.06,
+   "tests": 52
+  },
+  "tests.test_gpu": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 21,
+   "seconds": 1.47,
+   "tests": 14
+  },
+  "tests.test_host_lane": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.07,
+   "tests": 29
+  },
+  "tests.test_install_audit": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.1,
+   "tests": 14
+  },
+  "tests.test_learn_lane": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.09,
+   "tests": 20
+  },
+  "tests.test_library_lane": {
+   "engine": 3,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 48.69,
+   "tests": 65
+  },
+  "tests.test_lighting_lane": {
+   "engine": 10,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 7,
+   "seconds": 3.29,
+   "tests": 28
+  },
+  "tests.test_live_endpoint": {
+   "engine": 0,
+   "live": 11,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 1,
+   "seconds": 28.03,
+   "tests": 10
+  },
+  "tests.test_llm": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 11.17,
+   "tests": 33
+  },
+  "tests.test_mcp": {
+   "engine": 12,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 8.45,
+   "tests": 21
+  },
+  "tests.test_objective_lane": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.07,
+   "tests": 34
+  },
+  "tests.test_parallel_runner": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 9.4,
+   "tests": 20
+  },
+  "tests.test_playtest_lane": {
+   "engine": 13,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 10,
+   "seconds": 21.89,
+   "tests": 32
+  },
+  "tests.test_process_lane": {
+   "engine": 2,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 1.54,
+   "tests": 51
+  },
+  "tests.test_snapshots": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.86,
+   "tests": 22
+  },
+  "tests.test_steer": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.42,
+   "tests": 32
+  },
+  "tests.test_texture_lane": {
+   "engine": 6,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 6,
+   "seconds": 7.44,
+   "tests": 26
+  },
+  "tests.test_tool_scope": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.25,
+   "tests": 20
+  },
+  "tests.test_toolchain": {
+   "engine": 4,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 0.56,
+   "tests": 47
+  },
+  "tests.test_ui_console": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 1.69,
+   "tests": 19
+  },
+  "tests.test_ui_lane": {
+   "engine": 4,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 0,
+   "seconds": 30.0,
+   "tests": 67
+  },
+  "tests.test_ui_planes": {
+   "engine": 3,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 2,
+   "seconds": 27.11,
+   "tests": 30
+  },
+  "tests.test_vision": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-24T14:00:10+00:00",
+   "seat": 11,
+   "seconds": 7.48,
+   "tests": 34
+  }
+ },
+ "python": "3.12.3",
+ "schema": 1,
+ "why": "measured lanes for scripts/parallel_tests.py \u2014 'engine'/'live'/'seat' are counts taken by scripts/lane_probe.py inside a solo run of the module. Anything nonzero means the module competes for the one GB10 seat or the one endpoint, so it runs in the serialised `box` lane. Absent from this table = box (safe default)."
+}

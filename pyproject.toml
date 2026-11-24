@@ -31,6 +31,7 @@ packages = [
     "gamebuilder.mcp",
     "gamebuilder.core",
     "gamebuilder.safety",
+    "gamebuilder.host",
     "gamebuilder.tools",
     "gamebuilder.ui",
 ]

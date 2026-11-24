@@ -17,12 +17,104 @@ ROLE_ASSISTANT = "assistant"
 ROLE_TOOL = "tool"
 
 
+def _balance(raw: str) -> str:
+    """Close an unterminated JSON document the way a human typing faster than the network would.
+
+    Tracks strings and escapes properly, so a `}` *inside* a string does not pop the object, and a
+    trailing backslash inside a cut string does not swallow the quote that closes it.
+    """
+    stack: list[str] = []
+    in_str = esc = False
+    for ch in raw:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+    out = raw[:-1] if esc else raw               # dangling escape would eat our closing quote
+    if in_str:
+        out += '"'
+    tail = out.rstrip()
+    if tail.endswith(":"):
+        out = tail + " null"                     # {"a": → {"a": null
+    elif tail.endswith(","):
+        out = tail[:-1]                          # {"a": 1, → {"a": 1
+    return out + "".join("}" if c == "{" else "]" for c in reversed(stack))
+
+
+def repair_arguments(raw: str) -> tuple[str, bool, list[str]]:
+    """Make a truncated tool payload *parseable* — and say that you had to.
+
+    Returns `(json_for_the_wire, was_repaired, keys_whose_value_finished)`. This never makes a
+    half-written file legal: the caller still refuses to execute a malformed call. What it fixes
+    is a nastier failure that was only ever visible in production transcripts — the broken payload
+    is stored in the session as the assistant's own turn, replayed to the endpoint on the *next*
+    request, and the endpoint answers `400 Unterminated string`. The session dies, having written
+    nothing, and the loop pays another three attempts to find out. A stored turn must be one the
+    server will accept; the refusal belongs in the tool result, which is where the model reads it.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        # Nothing arrived. That is a repair, not a whole call: `{}` means "the model called this
+        # with no arguments", which is a different claim from "the payload never made it".
+        return "{}", True, []
+    if not isinstance(raw, str):
+        raw = json.dumps(raw)
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return raw, False, sorted(parsed.keys())
+        if parsed is None:
+            # A payload that is literally `null` is not "a call with no arguments" the way `{}` is:
+            # the handler would be handed `{"__value__": None}`, a type it never accepts. Empty is the
+            # honest reading, and it is admitted as a repair rather than passed off as whole.
+            return "{}", True, []
+        return json.dumps(parsed), False, []
+    except json.JSONDecodeError:
+        pass
+    # First try to close what is there. If that is still not valid JSON, walk back to the last
+    # complete top-level pair and drop what trailed it — a partial call we can *describe* beats
+    # an unparsable blob we can only truncate.
+    for candidate in [_balance(raw)] + [
+            _balance(raw[:raw.rfind(b, 0, cut)]) for b in (",",)
+            for cut in range(len(raw), max(0, len(raw) - 4000), -1)][:400]:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return json.dumps(parsed), True, sorted(parsed.keys())
+    return "{}", True, []
+
+
 @dataclass
 class ToolCall:
     id: str
     name: str
     arguments: str = "{}"          # raw JSON string exactly as streamed
     call_id: str = ""
+
+    @property
+    def malformed(self) -> bool:
+        """True when the streamed payload was cut off mid-JSON — never execute it, always replay it safely."""
+        try:
+            json.loads(self.arguments or "{}")
+        except json.JSONDecodeError:
+            return True
+        return False
+
+    def salvaged(self) -> list[str]:
+        """Keys whose values survived a truncation, so a refusal can name what the model meant."""
+        return repair_arguments(self.arguments)[2]
 
     def args_dict(self) -> dict[str, Any]:
         try:
@@ -34,8 +126,10 @@ class ToolCall:
         return val if isinstance(val, dict) else {"__value__": val}
 
     def to_wire(self) -> dict[str, Any]:
+        # Never the raw payload when the raw payload is unparsable: the endpoint 400s on the
+        # replay and the whole session dies for a mistake the harness already knows about.
         return {"id": self.id, "type": "function",
-                "function": {"name": self.name, "arguments": self.arguments}}
+                "function": {"name": self.name, "arguments": repair_arguments(self.arguments)[0]}}
 
 
 @dataclass
