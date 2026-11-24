@@ -75,13 +75,20 @@ class RunMetrics:
 
     def role(self, *, feature: str = "", role: str = "", ok: bool = True, turns: int = 0,
              tool_calls: int = 0, calls: list[str] | None = None, wall_s: float = 0.0,
+             tokens: int = 0, reads: int | None = None,
              note: str = "") -> dict[str, Any]:
-        """One role session's cost. `calls` are the tool ids it called, so reads are measurable."""
+        """One session's cost. `calls` are the tool ids it called, so reads are measurable.
+
+        `reads` may be stated outright: an oracle step is one instrument reading the project, and
+        counting its call ids against `OBSERVE_CALLS` would answer 0 for something that is nothing
+        but a read. Left None, it is derived, which is what a role session wants.
+        """
         calls = list(calls or [])
-        reads = sum(1 for c in calls if c in OBSERVE_CALLS)
+        if reads is None:
+            reads = sum(1 for c in calls if c in OBSERVE_CALLS)
         rec = {"ev": "role", "ts": round(self.clock(), 2), "feature": feature[:120],
-               "role": role, "ok": bool(ok), "turns": int(turns),
-               "tool_calls": int(tool_calls), "reads": reads,
+               "role": role, "ok": bool(ok), "turns": int(turns), "tokens": int(tokens),
+               "tool_calls": int(tool_calls), "reads": int(reads),
                "engine_passes": sum(1 for c in calls
                                     if c.startswith(("godot_cli_", "unity_cli_", "blender_cli_"))),
                "wall_s": round(float(wall_s), 2), "note": (note or "")[:200]}

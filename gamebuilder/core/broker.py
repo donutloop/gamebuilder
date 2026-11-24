@@ -381,10 +381,15 @@ class Broker:
                 log.warning("budget spend failed", exc_info=True)
         if self.metrics is not None:
             try:
+                # The kwargs here are the contract: this call used to pass `reads=`/`secs=` to a
+                # method that accepted neither, raised TypeError, and was swallowed by the bare
+                # `except` below — so the run's own cost ledger never held one oracle step, which is
+                # exactly the "counter that never incremented" failure AGENTS.md names for the
+                # ration. `tests/test_broker_executors.py` now reads the JSONL back.
                 self.metrics.role(feature=gap.feature, role=f"oracle:{oracle}",
                                   ok=bool(settle and settle.ok),
                                   tool_calls=1, reads=0 if act.cost == COST_SESSION else 1,
-                                  turns=0, tokens=res.tokens, secs=secs)
+                                  turns=0, tokens=res.tokens, wall_s=secs)
             except Exception:                               # noqa: BLE001 - the ledger is instrumentation
                 log.debug("metric line failed", exc_info=True)
         if settle is None:

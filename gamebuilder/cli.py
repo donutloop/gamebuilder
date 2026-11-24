@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import platform
 import sys
@@ -28,6 +29,8 @@ from pathlib import Path
 from . import __version__
 from . import toolchain
 from .caps import Caps
+
+log = logging.getLogger("gamebuilder.cli")
 from .config import load_config
 from .detect import detect
 from .harness import Harness
@@ -316,11 +319,32 @@ def _evidence_row(ws: Path) -> tuple[str, str]:
     if rec is None:
         return "evidence", "none recorded (nothing has been verified and committed)"
     problems = rec.reasons()
-    state = (f"{len(problems)} problem(s): {problems[0][:60]}" if problems else "provable"
-             if rec.green else "not provable")
+    state = (f"{len(problems)} problem(s): {_brief_problem(problems[0])}" if problems
+             else "provable" if rec.green else "not provable")
     return "evidence", (f"{rec.id} {rec.tool}".ljust(34)
                         + f"{rec.sha[:8] or 'unbound':<10} {state}"
                         + "  (gamebuilder evidence --verify to re-hash)")
+
+
+def _brief_problem(text: str, limit: int = 96) -> str:
+    """One evidence problem, clipped where clipping is cheap.
+
+    `core/evidence.py` writes `{kind} {path} never existed`, and the reason sits at the *end* of
+    that sentence: a naive `[:60]` kept the path and cut the diagnosis, so `status` printed
+    `1 problem(s): verify-log /home/…/build/testt` — a row that says a claim is wrong and cannot
+    say how. The path is the least useful half, so it collapses to its basename when the line
+    would not fit, and the reason is what gets read.
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    words = text.split(" ")
+    paths = [w for w in words if "/" in w]
+    plain = " ".join(w for w in words if "/" not in w)
+    if not paths:
+        return plain[:limit - 1] + "…"
+    short = f"{plain} ({', '.join(w.rstrip('),.') .split('/')[-1] for w in paths)})"
+    return short if len(short) <= limit else short[:limit - 1] + "…"
 
 
 def cmd_acceptance(args: argparse.Namespace) -> int:
@@ -1520,10 +1544,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_factory)
 
     sp = common(sub.add_parser("gaps",
-                               help="the queue of unsettled claims, in the order the loop will take them"))
+                               help="the queue of unsettled claims, in the order the loop will take "
+                                    "them (screen is read-only; --work runs the scheduler)"))
     sp.add_argument("--limit", type=int, default=12, help="how many open gaps to show")
     sp.add_argument("--receipts", type=int, default=24, help="how many attempt receipts to tail")
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--work", action="store_true",
+                    help="run the scheduler against the wired lanes (offline-scan, measure, "
+                         "asset-audit, engine-verify); this is the one that takes the GPU seat")
+    sp.add_argument("--steps", type=int, default=4,
+                    help="--work: stop after this many loop rounds including rounds that start "
+                         "nothing — a bound that only counts work is not a bound")
+    sp.add_argument("--minutes", type=float, default=0.0, help="--work: wall-clock bound")
+    sp.add_argument("--oracle", action="append", default=[], metavar="NAME",
+                    help="--work: restrict to these oracles (repeatable); an unwired name is a "
+                         "refusal that names it")
     sp.set_defaults(func=cmd_gaps)
 
     sp = common(sub.add_parser("objective",
@@ -1544,6 +1579,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--replan", action="store_true", help="ask the planner for more features")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_roadmap)
+
+    # v2.0: the same controls as every subcommand above, in a key loop. `--once` is the plane the
+    # tests and a pipe use — off a tty the console is a printout, never a blocked read.
+    sp = common(sub.add_parser("console",
+                               help="supervise a run from the keyboard (same commands, no new powers)"))
+    sp.add_argument("--once", action="store_true",
+                    help="print the board and exit (what a pipe or a screenshot gets)")
+    sp.add_argument("--interval", type=float, default=3.0,
+                    help="seconds between repaints when no key is pressed")
+    sp.add_argument("--json", action="store_true", help="the board as data on stdout")
+    sp.add_argument("--note", default="", help="the steer note to leave for the next key press")
+    sp.set_defaults(func=cmd_console)
     return p
 
 
@@ -1558,6 +1605,8 @@ def cmd_gaps(args: argparse.Namespace) -> int:
 
     t = _theme(args)
     ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    if getattr(args, "work", False):
+        return _gaps_work(args, ws, t)
     led = GapLedger(ws / ".gamebuilder")
     loaded = led.load()
     st = led.stats()
@@ -1596,30 +1645,61 @@ def cmd_gaps(args: argparse.Namespace) -> int:
     return 0
 
 
+def _objective_records(ws: Path) -> list:
+    """The project's committed evidence records, or nothing at all.
+
+    Three readers take this one answer — `objective`, the operator console and the broker's
+    `measure` oracle — because a fact the screens disagree about is two facts. An unreadable ledger
+    is "no evidence", which renders as *unknown*; reading it may never create it.
+    """
+    from .core.evidence import LEDGER_FILE
+
+    try:
+        return EvidenceLedger(ws / ".gamebuilder" / LEDGER_FILE).records()
+    except Exception:                                       # noqa: BLE001 - the panel never fails the run
+        log.debug("evidence ledger unreadable", exc_info=True)
+        return []
+
+
+def _offline_scan(ws: Path):
+    """The engine-free structural read, or None when there is nothing to read.
+
+    None must stay None: the scanner over a directory with no `project.godot` would report "no
+    problems", which the spine would read as a clean project. Absence is unknown (AGENTS.md).
+    """
+    from .tools.godot_project import scan_project
+
+    try:
+        if (ws / "project.godot").is_file():
+            return scan_project(ws)
+    except Exception:                                       # noqa: BLE001 - "no project" is not "broken"
+        log.debug("offline scan failed", exc_info=True)
+    return None
+
+
+def _roadmap_feature_dicts(rm) -> list:
+    try:
+        rm.load()
+        return list(rm.features)
+    except Exception:                                       # noqa: BLE001 - an unreadable plan is no plan
+        log.debug("roadmap unreadable", exc_info=True)
+        return []
+
+
 def _objective_state(ws: Path):
     """Read the index, the book and the roadmap. Shared by the command and `status`.
 
     The scan is the *offline* one (`godot_project.scan_project`) so this stays free: an instrument
     panel that costs a completion or a GPU seat is a lie you pay for.
     """
-    from .core.evidence import LEDGER_FILE, EvidenceLedger
+    from .core.evidence import LEDGER_FILE
     from .core.gaps import GapLedger
     from .core.objective import ObjectiveBook, measure
     from .core.roadmap import Roadmap
 
     artifacts = ws / ".gamebuilder"
-    records = []
-    try:
-        records = EvidenceLedger(artifacts / LEDGER_FILE).records()
-    except Exception:                                       # noqa: BLE001 - the panel never fails the run
-        log.debug("evidence ledger unreadable", exc_info=True)
-    scan = None
-    try:
-        from .tools.godot_project import scan_project
-        if (ws / "project.godot").is_file():
-            scan = scan_project(ws)
-    except Exception:                                       # noqa: BLE001 - "no project" is not "broken"
-        log.debug("offline scan failed", exc_info=True)
+    records = _objective_records(ws)
+    scan = _offline_scan(ws)
     features = []
     try:
         rm = Roadmap(artifacts / "roadmap.json")
@@ -1634,6 +1714,166 @@ def _objective_state(ws: Path):
     idx = measure(artifacts, records=records, scan=scan, features=features,
                   ledger_path=str(artifacts / LEDGER_FILE))
     return idx, book, led, features
+
+
+class AuditedEngineLane:
+    """The engine oracle's one door: `godot_cli_validate` through the harness registry.
+
+    `core/broker_lanes.py` could build a `GodotCLI` itself, and that is the failure: the guard, the
+    capability probe, the jail, the memory admission and the single GPU seat live behind
+    `registry.call`, so a scheduler that called the engine directly would print — and settle — a
+    greener verdict than the agent is ever allowed. Same reason `gamebuilder godot validate` goes
+    this way (see `cmd_godot`).
+    """
+
+    def __init__(self, harness) -> None:
+        self._h = harness
+
+    @property
+    def available(self) -> bool:
+        """Is the lane *wired* — not "will it pass".
+
+        Deliberately not `caps.have("godot")`: a capability guess that says "no binary" would put
+        the engine oracle into `unknown` before it had asked anything, and the answer to "can this
+        project boot" belongs to the engine pass itself. `registry.call` answers `no-binary` when
+        there is no binary, and the executor turns that verdict into `unknown` with the lane's own
+        words — the same reason `cmd_godot` distinguishes "lane not registered" from "the lane
+        said no".
+        """
+        try:
+            return self._h.registry.get("godot_cli_validate") is not None
+        except Exception:                                    # noqa: BLE001 - unknown, not broken
+            return False
+
+    def validate(self, *, force: bool = True):
+        return self._h.registry.call("godot_cli_validate",
+                                     {"force": bool(force), "verbose": False})
+
+    def close(self) -> None:
+        try:
+            self._h.shutdown()
+        except Exception:                                    # noqa: BLE001 - closing must not out-shout
+            log.debug("engine lane shutdown failed", exc_info=True)
+
+
+def _engine_lane(ws: Path):
+    """The audited engine lane for a project, or None — which the engine oracle reads as `unknown`.
+
+    Building the harness is the whole cost; a missing binary is reported by `available`, not by an
+    exception, because "no Godot on this box" is a fact the ledger should record, not a crash.
+    """
+    try:
+        lane = AuditedEngineLane(Harness.build(workspace=ws, mcp_enabled=False, engine="godot"))
+    except Exception:                                        # noqa: BLE001 - "no lane" is a real answer
+        log.debug("engine lane unavailable for %s", ws, exc_info=True)
+        return None
+    if not lane.available:
+        log.debug("engine lane registered nothing for %s", ws)
+        lane.close()
+        return None
+    return lane
+
+
+def _gaps_work(args: argparse.Namespace, ws: Path, t) -> int:
+    """`gamebuilder gaps work`: the scheduler, run against the lanes this build really has.
+
+    `core/broker.py` is tested with doubles — right, for ordering, no-repeat and bounded waits —
+    and this is the door where a claim meets the instrument that closes it. Two rules this command
+    deliberately does **not** re-implement: only a gap's declared prover may settle it, and an
+    oracle with no executor here is a receipt rather than a capability claim (`core/gaps.py`,
+    asserted end-to-end in `tests/test_broker_executors.py`).
+    """
+    from .core.broker import Broker
+    from .core.broker_lanes import WIRED, build_executors
+    from .core.budget import Ration
+    from .core.gaps import GapLedger
+    from .core.metrics import RunMetrics
+    from .core.objective import ObjectiveBook, Spine, measure
+    from .core.roadmap import Roadmap
+    from .host.dgx import SparkPlan, calibration, probe
+    from .safety.gpu import GATE, completions_inflight
+
+    art = ws / ".gamebuilder"
+    wanted = {str(o).strip() for o in (args.oracle or []) if str(o).strip()}
+    unwired = sorted(wanted - set(WIRED))
+    if unwired:
+        print(f"  {t.muted}refused: not wired on this build: {', '.join(unwired)}{t.reset}\n"
+              f"    wired: {', '.join(WIRED)} — an unwired oracle is a refusal that names it, "
+              f"not a capability claim{t.reset}")
+        return 2
+
+    led = GapLedger(art)
+    led.load()
+    book = ObjectiveBook(art)
+    book.load()
+    host_probe = probe(inflight=completions_inflight, seat=GATE.holder)
+    plan = SparkPlan(host_probe, calibration=calibration(art))
+    lane = _engine_lane(ws) if not wanted or "engine-verify" in wanted else None
+    executors = {k: v for k, v in build_executors(ws, godot=lane).items()
+                 if not wanted or k in wanted}
+    if not executors:
+        print(f"  {t.muted}refused: nothing to run: none of {sorted(wanted)} has an executor here"
+              f"{t.reset}")
+        return 2
+
+    def index():
+        """The same measurement `objective` prints, from the same readers.
+
+        Passing `scan=None` here used to reopen the structural claim every loop: the broker
+        re-checks a settled gap against the index, and an index that never looked at the tree
+        says "still broken" — so the run settled the same gap over and over and billed itself
+        for each re-settle.
+        """
+        return measure(art, records=_objective_records(ws), scan=_offline_scan(ws),
+                       features=_roadmap_feature_dicts(Roadmap(art)),
+                       ledger_path=str(art / "evidence.jsonl"))
+
+    def refill(idx) -> int:
+        """Where work comes from: every spine rung no artefact has earned yet.
+
+        `holds()` is None when nobody has measured a rung, and None opens a gap just as False does:
+        "nobody looked" is a claim to settle, not a rung to skip (AGENTS.md: absence is unknown,
+        never zero). The ledger's no-repeat rule is what keeps a refill from spinning.
+        """
+        opened = 0
+        try:
+            for stage in Spine(idx).stages:
+                if stage.holds(idx) is True:
+                    continue
+                before = len(led.gaps)
+                led.open("spine", stage.key, oracle=stage.oracle, detail=stage.title,
+                         origin="spine")
+                opened += max(0, len(led.gaps) - before)
+        except Exception:                                    # noqa: BLE001 - refill is a convenience
+            log.debug("spine refill failed", exc_info=True)
+        return opened
+
+    quiet = bool(getattr(args, "json", False))
+    feed = (lambda s: None) if quiet else (lambda s: print(f"    {t.muted}{s}{t.reset}"))
+    broker = Broker(ledger=led, book=book, plan=plan, executors=executors, index=index,
+                    budget=Ration(), metrics=RunMetrics(art / "run_metrics.jsonl"), reporter=feed,
+                    max_steps=int(getattr(args, "steps", 0) or 4),
+                    max_minutes=float(getattr(args, "minutes", 0) or 0),
+                    max_waits=2, max_total_waits=6)
+    try:
+        rep = broker.run(refill=refill)
+    finally:
+        if lane is not None:
+            lane.close()
+    if quiet:
+        print(json.dumps({"steps": rep.steps, "loops": rep.loops, "settled": rep.settled,
+                          "emitted": rep.emitted, "refused": rep.refused, "waited": rep.waited,
+                          "parked": rep.parked, "stopped": rep.stopped, "tokens": rep.tokens,
+                          "spine_score": rep.spine_score, "spine_open": rep.spine_open},
+                         sort_keys=True))
+        return 0
+    print(f"{t.bold}scheduler run{t.reset} {t.muted}{ws}{t.reset}")
+    print(f"  {rep.loops} loops · {rep.settled} settled · {rep.emitted} opened · "
+          f"{rep.waited} wait(s) · {rep.tokens:,} tokens")
+    print(f"  stopped: {rep.stopped or 'step budget spent'}")
+    print(f"  spine: {rep.spine_score:.0%}"
+          + (f" · {rep.spine_open} still open" if rep.spine_open else " · complete"))
+    return 0
 
 
 def cmd_objective(args: argparse.Namespace) -> int:
@@ -1741,6 +1981,29 @@ def cmd_host(args: argparse.Namespace) -> int:
     print(f"  {t.muted}seat{t.reset} {st.seat_holder or 'free'} · {st.completions_inflight}/"
           f"{MAX_CONCURRENT_COMPLETIONS} streaming · free work is never gated")
     return 0
+
+
+def cmd_console(args: argparse.Namespace) -> int:
+    """`gamebuilder console` — the operator's board, running the same commands the CLI runs.
+
+    Read-only by default. Panels come from `ui/viewmodel.py` (built with `read_only=True`, so the
+    screen never creates a document, a ledger or an engine log that it then reports on — AGENTS.md
+    rule 8), and every key is one existing subcommand dispatched through `cli.main()`, so the
+    guard, the jail, the watchdog and the seat all still sit in front of it. Off a tty it is a
+    printout: a piped `gamebuilder console` that blocked on a keystroke would be a hung job, not a
+    UI.
+    """
+    from .ui.console import Console
+
+    t = _theme(args)
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    c = Console(ws, theme=t)
+    if getattr(args, "note", ""):
+        c.note = args.note
+    if (getattr(args, "once", False) or getattr(args, "json", False)
+            or not (hasattr(sys.stdin, "isatty") and sys.stdin.isatty())):
+        return c.once(as_json=bool(getattr(args, "json", False)))
+    return c.loop(interval=float(getattr(args, "interval", 3.0) or 3.0))
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -2134,7 +2397,7 @@ def main(argv: list[str] | None = None) -> int:
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
     known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "steer", "godot",
              "vision", "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
-             "art", "assets", "gaps", "objective", "host", "--version", "--help", "-h"}
+             "art", "assets", "gaps", "objective", "host", "console", "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

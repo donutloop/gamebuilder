@@ -836,6 +836,18 @@ class EvidenceStatusRowTests(unittest.TestCase):
         self._record(sha="")
         self.assertIn("unbound", self._row())
 
+    def test_a_long_artefact_path_may_not_eat_the_diagnosis(self):
+        """The row clipped at 60 characters, and `core/evidence.py` puts the reason at the *end* of
+        `verify-log <path> never existed` — so with a long temp root the screen said a claim had one
+        problem and not what it was. The path is the half that may be shortened."""
+        from gamebuilder.cli import _brief_problem
+        deep = "/home/operator/.cache/gb-worker-tests.test_ui_lane-abcdef/project/" \
+               ".gamebuilder/logs/validate-20261124-112130.out.log"
+        brief = _brief_problem(f"verify-log {deep} never existed")
+        self.assertIn("never existed", brief)
+        self.assertIn("validate-20261124-112130.out.log", brief, "the file must still be nameable")
+        self.assertLess(len(brief), 100)
+
     def test_a_claim_missing_its_artefact_shows_the_problem_on_the_screen(self):
         from gamebuilder.core.evidence import Artefact, EvidenceLedger, Record
         led = EvidenceLedger(self.root / ".gamebuilder" / "evidence.jsonl")

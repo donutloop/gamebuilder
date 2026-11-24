@@ -44,6 +44,29 @@ _UNITY_IGNORE = ["/Library/", "/Temp/", "/Obj/", "/Logs/", "/UserSettings/", "/M
 _GODOT_IGNORE = ["/.godot/", "/.import/", "*.import", "/export/", "/build/", "/.cache/"]
 
 
+def checkpoint_rows(artifacts_dir: Path | str, last: int = 0) -> list[dict[str, Any]]:
+    """Read the checkpoint registry. Module-level because two callers read it and only one of
+    them owns the tool: `git_checkpoints` (through `GitManager`) and the operator's screens
+    (`ui/viewmodel.py`), and a rollback list rendered by a second parser is a rollback list that
+    can disagree with the one that writes it. A torn line is skipped, never rewritten."""
+    p = Path(artifacts_dir) / "checkpoints.jsonl"
+    if not p.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            log.info("checkpoint registry: skipping unreadable line")
+            continue
+        if isinstance(row, dict) and row.get("sha"):
+            rows.append(row)
+    return rows[-int(last):] if last else rows
+
+
 class GitManager:
     def __init__(self, cfg, caps: Caps, jail: WorkspaceJail, guard: Guard, journal=None):
         self.cfg = cfg
@@ -286,22 +309,7 @@ class GitManager:
         return self.cfg.paths.artifacts_dir / self.CHECKPOINT_LOG
 
     def _checkpoint_rows(self) -> list[dict[str, Any]]:
-        p = self._checkpoint_log()
-        if not p.is_file():
-            return []
-        rows: list[dict[str, Any]] = []
-        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                log.info("checkpoint registry: skipping unreadable line")
-                continue
-            if isinstance(row, dict) and row.get("sha"):
-                rows.append(row)
-        return rows
+        return checkpoint_rows(self.cfg.paths.artifacts_dir)
 
     def checkpoint(self, label: str = "") -> ToolResult:
         """Freeze the *whole project* — tracked, staged, modified and untracked — as one commit.
