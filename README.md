@@ -140,8 +140,8 @@ about *cost* — none of them can loosen a gate:
   a cost block.
 
 Turn them off individually if you do not trust them — `--no-shared-brief`, `--no-precheck`,
-`--no-lessons`, `--no-cost-ledger` — and the run behaves the way it always did. The assertions live in
-`tests/test_process_lane.py`.
+`--no-lessons`, `--no-cost-ledger`, `--no-shots` — and the run behaves the way it always did. The
+assertions live in `tests/test_process_lane.py` (and `tests/test_progress_shots.py` for the camera).
 
 The numbers are not decorative, and neither is the shape of the lane: it was written after two real
 runs on this box (one feature, 142 tool calls, **105 of them reads**), and those runs are what caught
@@ -361,11 +361,21 @@ could drift, and neither view keeps its own optimistic copy of the numbers.
 
 | panel | the question |
 | --- | --- |
+| **right now** | not "building a feature" — *the engineer changing `script/player.gd`*, *the tester playing `main.tscn` with machine presses*, *validate ✗ 3 errors*, with the seconds each step has been running. Read from the journal the run itself writes (`.gamebuilder/live/`), checked against `/proc`: a loop that stopped answering is drawn as *went quiet*, and an idle panel does not animate at all. |
 | **the ladder** | 0→100: the seven rungs, each *lit*, *red* or **hollow-and-dashed**. Hollow means nobody measured it, and it counts as neither held nor failed — an unmeasured game and a bad game must not look alike. |
 | **the box** | who holds the one GB10 device seat and for how long, and how many of the model's four slots are busy. A quiet panel with the seat held is a 90-second engine pass; a quiet panel with the seat free is a loop that stopped. Those must not look alike either. |
 | **screens so far** | captured frames, each labelled *looked at* only when vision reviewed **those bytes** (sha + mtime) — a PNG on disk is not proof anyone saw it. |
 | **what it cost** | tokens, reads and wall-clock per feature, attributed the way the ledger earns them: role rows are billed while a feature runs, so the panel sums them into the feature row that follows. Reading `feature.tokens` would print 0 forever. |
 | **claims / evidence / steer / checkpoints** | the queues and the receipts, each with the file it was read from, clickable into the drawer (⌘K opens anything). |
+
+**The loop photographs the game.** Watching tool names is not seeing the game, so the factory takes a
+picture of the build itself — once per feature, at the seam where QA has just measured it
+(`--no-shots`, `--shots-per-run`, `--shot-gap` to change your mind). It asks the *tool registry* for
+`godot_cli_screenshot` rather than booting an engine of its own, so the guard, the capability probe,
+the jail, the memory admission and the one device seat all stay in front of it; dimensions come from
+the PNG's own header; a file that turned out not to be a picture is recorded as a failed shot with its
+reason, and an empty strip always says why. It is scenery on purpose: no gate, ledger or scope reads
+the manifest, and a camera that throws costs a feature nothing.
 
 Four properties, all asserted in `tests/test_ui_web.py` and `tests/test_ui_console.py`:
 

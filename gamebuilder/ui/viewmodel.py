@@ -37,7 +37,7 @@ UNKNOWN = "not measured"
 
 #: Sections in the order the console renders them. `status` first: "what is this box running at"
 #: is the first question an operator asks, and the answer is already on `gamebuilder status`.
-SECTIONS = ("status", "host", "roadmap", "gaps", "objective", "evidence", "checkpoints",
+SECTIONS = ("live", "status", "host", "roadmap", "gaps", "objective", "evidence", "checkpoints",
             "steer", "team")
 
 
@@ -84,6 +84,7 @@ class RunModel:
         model = cls(workspace=ws, built_at=time.time())
         art = ws / ".gamebuilder"
         builders: dict[str, Callable[[], Section]] = {
+            "live": lambda: _live(ws),
             "status": lambda: _status(ws, harness),
             "host": lambda: _host(host),
             "roadmap": lambda: _roadmap(art / "roadmap.json"),
@@ -120,6 +121,47 @@ def _read_json(path: Path) -> tuple[dict | None, str]:
     except (OSError, ValueError) as exc:
         return None, f"{path.name} is unreadable ({exc}); the loop quarantines it, this screen " \
                      f"only reports it"
+
+
+def _live(ws: Path) -> Section:
+    """What the loop is doing this second, from the journal the loop itself wrote.
+
+    Read-only and seat-free: it opens two small files and the offline index. A run that has never
+    happened is reported as *nothing is running*, never as a spinner or a confident zero, and the
+    terminal board and the cockpit show the same sentence because they call the same function.
+    """
+    from .live import live_view
+
+    art = ws / ".gamebuilder" / "live"
+    sec = Section("live", source=str(art / "beat.json"))
+    view = live_view(ws, limit=14)
+    if not view["available"]:
+        sec.ok, sec.missing = False, view["why"] or "nothing is running and nothing has been recorded"
+        return sec
+    sec.row("state", view["phase"])
+    sec.row("right now", view["headline"])
+    if view["subline"]:
+        sec.row("on", view["subline"])
+    if view["role"]:
+        sec.row("held for", f"{view['role_age_s']:.0f}s this role"
+                + (f", {view['tool_age_s']:.0f}s on the step" if view["tool"] else ""))
+    if view["waiting"]:
+        sec.row("waiting on", f"{view['waiting']['reason']}"
+                              f" ({view['waiting']['age_s']:.0f}s ago)"
+                              + (" — that reason has expired" if view["waiting"]["stale"] else ""))
+    for row in view["tail"][:5]:
+        sec.row(row["at"], row["say"] + (f" ({row['dur_s']:.1f}s)" if row["dur_s"] else ""))
+    # the same sentence the cockpit draws as a picture, in the two screens' shared words
+    if view.get("shot_count"):
+        newest = view["shots"][0]
+        sec.row("pictures", f"{view['shot_count']} taken — newest: {newest['caption']}"
+                           + (" · looked at" if newest["looked"] else " · nobody has looked yet"))
+    elif view.get("shot_reason"):
+        sec.row("pictures", view["shot_reason"])
+    if view["torn"]:
+        sec.row("torn lines", view["torn"])
+    sec.note_unknown(*(["right now"] if view["phase"] == "idle" else []))
+    return sec
 
 
 def _status(ws: Path, harness: Any) -> Section:

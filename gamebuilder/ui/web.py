@@ -93,15 +93,23 @@ class Cockpit:
 
     def __init__(self, workspace: Path | str, *, runner: Callable[[list[str]], int] | None = None,
                  model_factory: Callable[[Path], Any] | None = None,
-                 seat: Callable[[], dict[str, Any]] | None = None) -> None:
+                 seat: Callable[[], dict[str, Any]] | None = None,
+                 live_reader: Callable[[Path], dict[str, Any]] | None = None) -> None:
         self.ws = Path(workspace).expanduser().resolve()
         self.console = Console(self.ws, runner=runner, model_factory=model_factory)
         self._seat = seat
+        self._live_reader = live_reader
         self._lock = threading.Lock()
         self._busy: str = ""
         self.last_action: dict[str, Any] = {}
         #: per-launch secret, printed once by `gamebuilder console --serve`
         self.token = secrets.token_urlsafe(16)
+        #: the offline index is re-read at most this often, because `/api/live` polls at ~1 Hz and
+        #: measuring a whole project every second would contend with the run it is watching
+        self._index_ttl = 3.0
+        self._index_at = 0.0
+        self._index: Any = None
+        self._records: list[Any] = []
 
     # ------------------------------------------------------------------ state
     def state(self) -> dict[str, Any]:
@@ -112,6 +120,7 @@ class Cockpit:
             "built_at": model.built_at,
             "sections": {name: sec.to_dict() for name, sec in model.sections.items()},
             "studio": self._studio(),
+            "live": self.live(),
             "next": self._next_action(),
             "showcase": self._showcase(),
             "momentum": self._momentum(),
@@ -261,6 +270,58 @@ class Cockpit:
                 "tokens_recent": avg(per_feat[-3:]), "tokens_earlier": avg(per_feat[-6:-3]),
                 "skipped": sum(1 for f in feats for _ in (f.get("skipped") or {})),
                 "last_sha": (done[-1].get("sha") or "")[:9] if done else ""}
+
+    # ------------------------------------------------------------------ the live band
+    def _measured_index(self) -> Any:
+        """The offline index, re-read at most every `_index_ttl` seconds.
+
+        Same reader as the ladder (`_measure` → `core/objective.measure`), on purpose: the live band's
+        "you can test this" strip and the developer fold's ladder must never disagree about whether
+        the build boots, and two callers of one probe at different cadences is how that happens.
+        """
+        now = time.time()
+        if self._index is not None and (now - self._index_at) < self._index_ttl:
+            return self._index
+        try:
+            idx = _measure(self.ws)
+        except Exception:                                    # noqa: BLE001 - blind, never fatal
+            return self._index
+        self._index, self._index_at = idx, now
+        return idx
+
+    def _evidence_records(self) -> list[Any]:
+        from ..core.evidence import LEDGER_FILE, EvidenceLedger
+
+        now = time.time()
+        if self._index is not None and (now - self._index_at) < self._index_ttl and self._records:
+            return self._records
+        try:
+            self._records = EvidenceLedger(self.ws / ".gamebuilder" / LEDGER_FILE).records()
+        except Exception:                                     # noqa: BLE001 - absence, not zero
+            self._records = []
+        return self._records
+
+    def live(self) -> dict[str, Any]:
+        """What the running loop is doing, in one sentence and a tail of them.
+
+        The payload is built by `ui/live.py` from the journal the lane itself wrote
+        (`core/activity.py`); this method only supplies the two things the sentences are measured
+        against — the offline index and the captured evidence — and never invents a third. Reading
+        it opens two small files: no engine, no device seat, no completion, no write.
+        """
+        if self._live_reader is not None:
+            return self._live_reader(self.ws)
+        from .live import live_view
+
+        try:
+            return live_view(self.ws, index=self._measured_index(),
+                             records=self._evidence_records())
+        except Exception as exc:                              # noqa: BLE001 - a blind band, not a dead panel
+            return {"available": False, "phase": "unknown", "animate": False,
+                    "headline": "the live record could not be read", "subline": "",
+                    "why": f"{type(exc).__name__}: {exc}", "tail": [], "team": [],
+                    "counters": {}, "testable": {"reached": False, "commands": [],
+                                                 "level": "unknown"}, "sources": []}
 
     # ------------------------------------------------------------------ the guided flow
     def _measured(self) -> dict[str, Any]:
@@ -663,6 +724,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._html(_PAGE.replace("__TITLE__", self.cockpit.ws.name))
         if path == "/api/state":
             return self._json(200, self.cockpit.state())
+        if path == "/api/live":
+            # the fast lane: one sentence + a tail, read from the journal the run writes for it
+            return self._json(200, {"built_at": time.time(), "live": self.cockpit.live()})
         if path == "/api/artefacts":
             return self._json(200, {"artefacts": self.cockpit.artefact_index()})
         if path == "/api/artefact":
@@ -792,8 +856,13 @@ def serve(workspace: Path | str, *, port: int = DEFAULT_PORT, host: str = LOOPBA
 
 
 # --------------------------------------------------------------------------- the page
-# One document, no dependencies: no CDN, no font download, no build step — which is what
-# lets a builder on a headless Spark behind SSH open it and have it work offline.
+# The document is assembled from three files that sit next to this one: the markup below, the
+# stylesheet in `panel.css` and the front end in `panel.js`. They are read once, at import, and
+# shipped inside the one response — still no CDN, no font download, no build step, so a builder on a
+# headless Spark behind SSH opens it and it works with no internet. Keeping the front end in real
+# files (rather than a string inside a string) is what makes it reviewable; keeping it dependency-
+# free is what keeps it honest about where its numbers come from — see the contract at the top of
+# `panel.js`.
 #
 # It opens like a game rather than like a dashboard — the project's name, one question, one big button —
 # and the whole flow it walks is served (`guide.JOURNEY`): the client holds no steps, no labels and no
@@ -833,129 +902,18 @@ def _step_argv(n: int, text: str, ws: Path) -> list[str]:
 # the file each number came from — sits in the developer fold on `d`, which the same state fills.
 
 # ─── the page ───────────────────────────────────────────────────────────────────────────────────
-# One self-contained document: no CDN, no font download, no build step — so it works over SSH on a
-# Spark with no internet. It opens like a game does — the name of the thing, one question, one big
-# button — and every technical panel (the ladder, the queue, the evidence and cost records, the seat,
-# the file each number came from) lives behind `developer view`, filled from the same state.
+# The document is assembled from three files that sit next to this one: the markup below, the
+# stylesheet in `panel.css` and the front end in `panel.js`. They are read once, at import, and
+# shipped inside the one response — still no CDN, no font download, no build step, so a builder on a
+# headless Spark behind SSH opens it and it works with no internet. Keeping the front end in real
+# files (rather than a string inside a string) is what makes it reviewable; keeping it dependency-
+# free is what keeps it honest about where its numbers come from — the contract is at the top of
+# `panel.js`.
 
-_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+_TEMPLATE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__</title>
-<style>
-:root{color-scheme:dark;
- --bg:#07080b;--panel:#0d1016;--raise:#141922;--line:#1d232e;--line2:#2b3441;
- --ink:#e9edf4;--ink2:#9aa8ba;--ink3:#5d6a7c;
- --go:#3ee08f;--cool:#6aa5ff;--violet:#b389ff;--dim:#f2b03a;--miss:#ff5c70;
- --sans:system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif;
- --mono:ui-monospace,SFMono-Regular,"JetBrains Mono",Menlo,Consolas,monospace;--r:20px}
-@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f6f7f9;--panel:#fff;--raise:#eff2f6;
- --line:#e3e7ed;--line2:#cfd6e0;--ink:#0b1018;--ink2:#4b5a6d;--ink3:#8592a4}}
-*{box-sizing:border-box}html,body{margin:0;min-height:100%}
-body{background:var(--bg);color:var(--ink);font:15px/1.55 var(--sans);padding:18px;
- -webkit-font-smoothing:antialiased}
-body::before{content:"";position:fixed;inset:-45% -12% auto;height:80%;pointer-events:none;z-index:-1;
- background:radial-gradient(58% 60% at 16% 0%,rgba(106,165,255,.17),transparent 70%),
-  radial-gradient(50% 55% at 84% 2%,rgba(179,137,255,.15),transparent 70%),
-  radial-gradient(42% 50% at 48% 0%,rgba(62,224,143,.09),transparent 70%)}
-.wrap{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
-header{display:flex;align-items:center;gap:10px}
-.mark{width:24px;height:24px;border-radius:8px;position:relative;flex:0 0 24px;
- background:conic-gradient(from 140deg,var(--go),var(--cool),var(--violet),var(--go))}
-.mark::after{content:"";position:absolute;inset:4px;border-radius:5px;background:var(--bg)}
-.b{font:650 13px/1 var(--sans)}
-.dir{font:11px/1 var(--mono);color:var(--ink3);max-width:44ch;overflow:hidden;
- text-overflow:ellipsis;white-space:nowrap}
-.live{margin-left:auto;display:flex;align-items:center;gap:9px;font:11px/1 var(--mono);color:var(--ink3)}
-button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
-.tb{padding:5px 11px;border-radius:9px;border:1px solid var(--line2);background:var(--raise);
- font:600 11px/1.6 var(--sans);color:var(--ink2)}
-.tb[aria-pressed=true]{color:var(--cool);border-color:var(--cool)}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--ink3)}
-.dot.on{background:var(--go);box-shadow:0 0 10px 1px rgba(62,224,143,.5)}
-.dot.hot{background:var(--dim);box-shadow:0 0 10px 1px rgba(242,176,58,.55)}
-.card{background:linear-gradient(180deg,var(--panel),rgba(13,16,22,.55));border:1px solid var(--line);
- border-radius:var(--r);padding:18px;box-shadow:0 26px 60px -40px #000}
-h3{margin:0 0 10px;font:600 10px/1.6 var(--sans);letter-spacing:.16em;text-transform:uppercase;color:var(--ink3)}
-.hero{text-align:center;padding:44px 22px 30px;position:relative;overflow:hidden}
-.eyebrow{font:600 11px/1 var(--mono);letter-spacing:.22em;text-transform:uppercase;color:var(--ink3)}
-h1{margin:10px 0 4px;font:800 clamp(30px,5.4vw,54px)/1.05 var(--sans);letter-spacing:-1.1px}
-.ask{font:600 clamp(17px,2.4vw,22px)/1.3 var(--sans);margin:16px 0 14px}
-.askbox{display:flex;gap:10px;justify-content:center;align-items:stretch;flex-wrap:wrap}
-.askbox input{width:min(560px,92%);padding:15px 17px;border-radius:14px;background:var(--raise);
- color:var(--ink);border:1px solid var(--line2);font:16px/1.4 var(--sans)}
-.askbox input:focus{outline:none;border-color:var(--cool);box-shadow:0 0 0 4px rgba(106,165,255,.14)}
-.big{padding:15px 26px;border-radius:14px;font:700 16px/1 var(--sans);color:#04120b;white-space:nowrap;
- background:linear-gradient(120deg,var(--go),var(--cool));transition:transform .14s,filter .14s,opacity .2s}
-.big:hover{transform:translateY(-1px);filter:brightness(1.1)}
-.big:disabled{opacity:.45;cursor:progress;transform:none}
-.why{margin:12px auto 0;max-width:68ch;font:13px/1.55 var(--sans);color:var(--ink2)}
-.status{min-height:22px;margin-top:14px;font:600 13px/1.4 var(--sans)}
-.status em{font:11px/1.4 var(--mono);color:var(--ink3);font-style:normal;margin-left:8px}
-.steps{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:20px}
-.stp{display:flex;gap:8px;align-items:center;padding:6px 12px;border-radius:99px;border:1px solid var(--line);
- background:var(--raise);font:600 12px/1 var(--sans);color:var(--ink2)}
-.stp .m{width:16px;height:16px;border-radius:50%;display:grid;place-items:center;font:700 9px/1 var(--mono);
- border:1px solid var(--line2);color:var(--ink3)}
-.stp[data-d=1]{color:var(--ink);border-color:rgba(62,224,143,.45)}
-.stp[data-d=1] .m{background:rgba(62,224,143,.16);border-color:var(--go);color:var(--go)}
-.stp[data-d=now]{border-color:var(--cool);color:var(--ink);box-shadow:0 0 0 3px rgba(106,165,255,.12)}
-.stp[data-d=unk] .m{border-style:dashed;color:var(--dim)}
-.stp[data-d=0]{opacity:.72}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(266px,1fr));gap:14px}
-.rows{display:flex;flex-direction:column;gap:7px}
-.row{display:grid;grid-template-columns:minmax(84px,38%) 1fr;gap:10px;align-items:baseline}
-.row dt{font:11px/1.5 var(--mono);color:var(--ink3)}
-.row dd{margin:0;font:13px/1.5 var(--sans)}
-.chip{display:inline-block;padding:1px 9px;border-radius:99px;border:1px solid var(--line2);
- background:var(--raise);font:10px/1.8 var(--mono);color:var(--ink2)}
-.chip.unk{color:var(--dim);border-style:dashed;border-color:rgba(242,176,58,.5)}
-.chip.ok{color:var(--go);border-color:rgba(62,224,143,.45)}
-.chip.bad{color:var(--miss);border-color:rgba(255,92,112,.5)}
-.chip.seen{color:var(--cool);border-color:rgba(106,165,255,.5)}
-.meter{height:8px;border-radius:99px;background:var(--raise);border:1px solid var(--line);overflow:hidden}
-.meter i{display:block;height:100%;background:linear-gradient(90deg,var(--cool),var(--go));
- transition:width .7s cubic-bezier(.2,.7,.2,1)}
-.pips{display:flex;gap:5px;margin:10px 0 8px}
-.pips i{flex:1;height:7px;border-radius:4px;background:var(--raise);border:1px solid var(--line2)}
-.pips i.held{background:var(--go);border-color:var(--go)}
-.pips i.missed{background:var(--miss);border-color:var(--miss)}
-.pips i.unknown{border-style:dashed;border-color:var(--dim);
- background:repeating-linear-gradient(45deg,var(--raise) 0 4px,transparent 4px 8px)}
-.strip{display:flex;gap:10px;overflow-x:auto}
-.shot{flex:0 0 auto;width:190px;border-radius:12px;overflow:hidden;border:1px solid var(--line2);
- background:var(--raise);cursor:pointer;padding:0;text-align:left}
-.shot img{display:block;width:100%;height:108px;object-fit:cover;background:#04060a}
-.shot .c{padding:6px 8px;font:10px/1.4 var(--mono);color:var(--ink3);display:flex;justify-content:space-between;gap:6px}
-.devg{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-th{text-align:left;font:600 9.5px/1.8 var(--mono);color:var(--ink3);letter-spacing:.06em;
- text-transform:uppercase;border-bottom:1px solid var(--line);padding:4px 6px}
-td{font:12px/1.5 var(--mono);padding:5px 6px;border-bottom:1px dashed var(--line)}
-tr:last-child td{border-bottom:0}td.r{text-align:right}
-.src{font:10px/1.6 var(--mono);color:var(--ink3);margin-top:9px;word-break:break-all}
-.src a{color:var(--cool);text-decoration:none;border-bottom:1px dotted var(--line2);cursor:pointer}
-pre{margin:0;max-height:210px;overflow:auto;background:var(--raise);border:1px solid var(--line);
- border-radius:12px;padding:11px;font:11px/1.55 var(--mono);color:var(--ink2);white-space:pre-wrap}
-.keys{display:flex;flex-wrap:wrap;gap:7px}
-kbd{font:600 11px/1.8 var(--mono);border:1px solid var(--line2);border-bottom-width:2px;border-radius:7px;
- padding:0 8px;background:var(--raise);color:var(--ink2);cursor:pointer}
-kbd i{font-style:normal;font-weight:400;color:var(--ink3);font-family:var(--sans);font-size:11px;margin-left:6px}
-.overlay{position:fixed;inset:0;background:rgba(4,6,9,.84);display:none;place-items:center;padding:20px;
- z-index:9;backdrop-filter:blur(3px)}
-.overlay.open{display:grid}
-.sheet{width:min(760px,100%);max-height:90vh;overflow:auto;background:var(--panel);
- border:1px solid var(--line2);border-radius:var(--r);padding:24px}
-.sheet h2{margin:0 0 8px;font:800 clamp(22px,3.4vw,32px)/1.1 var(--sans);letter-spacing:-.6px}
-.sheet p{margin:0 0 12px;color:var(--ink2);font:14px/1.6 var(--sans)}
-.toast{position:fixed;right:18px;bottom:18px;max-width:440px;background:var(--raise);
- border:1px solid var(--line2);border-left:3px solid var(--cool);border-radius:12px;padding:12px 14px;
- font:13px/1.5 var(--sans);opacity:0;transform:translateY(8px);transition:.25s;pointer-events:none;z-index:11}
-.toast.show{opacity:1;transform:none}.toast.bad{border-left-color:var(--miss)}
-.hint{margin-top:12px;text-align:center;font:11px/1.5 var(--mono);color:var(--ink3)}
-.dev{display:none;flex-direction:column;gap:14px}
-body.dev .dev{display:flex}
-@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-</style></head><body>
+<style>__CSS__</style></head><body>
 <div class="wrap">
  <header><span class="mark"></span><span class="b">gamebuilder</span>
   <span class="dir" id="ws">connecting…</span>
@@ -975,6 +933,34 @@ body.dev .dev{display:flex}
   <div class="steps" id="steps"></div>
   <div class="hint">Enter whenever · <b>d</b> developer view · <b>⌘K</b> everything else · <b>?</b> help</div>
  </section>
+
+ <gb-band class="card lv" id="livecard" data-phase="idle">
+  <div class="drive">
+   <span class="lamp" id="lvlamp" aria-hidden="true"></span>
+   <span class="phase" id="lvphase">idle</span>
+   <span class="who" id="lvwho"></span>
+   <span class="when"><gb-clock id="lvrun" data-run="0"></gb-clock></span>
+  </div>
+  <div class="now" id="lvnow">Reading what the loop is doing…</div>
+  <div class="sub" id="lvsub"></div>
+  <div class="stops" id="lvstops"></div>
+  <div class="roster" id="lvroster"></div>
+  <div class="bar" aria-hidden="true"><i></i></div>
+  <gb-tail>
+   <ul class="tail" id="lvtail" tabindex="0" aria-label="what the loop has done so far"></ul>
+   <div class="newpill" id="lvnew" hidden></div>
+  </gb-tail>
+  <gb-shots class="shots" id="lvshots" hidden></gb-shots>
+  <div class="need" id="lvneed" hidden></div>
+  <gb-check class="chk" id="lvcheck" hidden></gb-check>
+  <div class="nav">
+   <input id="lvnav" autocomplete="off" aria-label="tell the team something"
+     placeholder="steer it — “make the dash feel heavier”, “the enemy telegraphs too late”">
+   <button class="tb" onclick="navSay()">tell the team</button>
+   <span class="navstate" id="lvnavstate"></span>
+  </div>
+  <div class="src devonly" id="lvcite"></div>
+ </gb-band>
 
  <section class="cards" id="cards"></section>
  <section class="card"><h3>Screens so far</h3><div class="strip" id="shots"></div></section>
@@ -1010,185 +996,27 @@ body.dev .dev{display:flex}
 <div class="overlay" id="drawer"><div class="sheet"><h3 id="dpath"></h3><pre id="dtext"></pre></div></div>
 <div class="toast" id="toast"></div>
 
-<script>
-const TOK=new URLSearchParams(location.search).get("token")||"";
-const HDR={"Content-Type":"application/json","X-GB-Token":TOK};
-const el=id=>document.getElementById(id);
-const esc=s=>String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
-const num=n=>Number(n||0).toLocaleString("en-US");
-let S={},STEP=0,BUSY=false,PLAIN={},ACT=[];
+<script>__JS__</script></body></html>"""
 
-/* one state, two vocabularies: the same rows, relabelled for whoever is looking */
-function plain(t){let o=String(t??"");for(const k in PLAIN)
- o=o.split(new RegExp(k,"gi")).join(PLAIN[k]);return o}
-async function get(p){const r=await fetch(p,{headers:HDR});const j=await r.json();
- if(!r.ok)throw new Error(plain(j.refused||("http "+r.status)));return j}
-async function post(b){const r=await fetch("/api/action",{method:"POST",headers:HDR,
- body:JSON.stringify(b)});const j=await r.json();
- if(!r.ok)throw new Error(plain(j.refused||("http "+r.status)));return j}
-function toast(m,bad){const t=el("toast");t.textContent=m;t.className="toast show"+(bad?" bad":"");
- clearTimeout(toast._);toast._=setTimeout(()=>t.className="toast",6000)}
-function say(txt,meta){el("status").innerHTML=esc(txt)+(meta?`<em>${esc(meta)}</em>`:"")}
-function toggleDev(){const on=document.body.classList.toggle("dev");
- el("devbtn").setAttribute("aria-pressed",on?"true":"false");
- localStorage.setItem("gb-dev",on?"1":"0")}
+_PANEL_DIR = Path(__file__).resolve().parent
 
-/* ── the guided flow: the first unfinished step is the only thing the hero asks ──────────────── */
-function currentStep(){const j=S.journey||[];
- const open=i=>j.findIndex(s=>(i==="false"?s.done===false:s.done===null)&&!s.optional);
- const a=open("false");if(a>=0)return a;const b=open("null");return b>=0?b:Math.max(0,j.length-1)}
-function showStep(i){
- STEP=i;const st=(S.journey||[])[i]||{};
- el("ask").textContent=st.ask||"";
- el("answer").style.display=st.needs_text?"":"none";
- if(st.needs_text)el("answer").placeholder=st.hint||"type it…";
- el("go").textContent=BUSY?"Building…":(st.button||"Nothing left to press");
- el("go").disabled=BUSY||!st.has_button;
- el("why").textContent=st.has_button?(st.why||""):(st.manual||st.why||"");
- el("steps").innerHTML=(S.journey||[]).map((x,k)=>`<button class="stp" data-d="${
-   x.done===true?1:(x.done===null?"unk":(k===STEP?"now":"0"))}" onclick="showStep(${k})">
-   <span class="m">${x.done===true?"✓":x.done===null?"?":(k===STEP?"▸":k+1)}</span>${esc(x.ask)}</button>`).join("")}
-function drawHero(){
- showStep(currentStep());
- el("title").textContent=(S.studio&&S.studio.title)||String(S.workspace||"").split("/").pop()||"your game";
- const m=S.momentum||{};
- el("eyebrow").textContent=m.available?`making a game · ${m.shipped||0} things shipped`:"making a game"}
-async function press(){
- const st=(S.journey||[])[STEP]||{};if(!st.has_button||BUSY)return;
- BUSY=true;showStep(STEP);
- say(st.button+" …","a real build takes a few minutes on this box — you can come back");
- try{const r=await post({step:STEP,text:st.needs_text?el("answer").value:""});
-  say(r.exit===0?"done — the panels below changed":("that did not work: "+r.status),
-      "exit "+r.exit+" · "+r.secs+"s");
-  toast(r.exit===0?plain(r.status):r.status,r.exit!==0)}
- catch(e){say(plain(e.message));toast(plain(e.message),true)}
- finally{BUSY=false;refresh()}}
 
-/* ── the four things a person reads, in their words ─────────────────────────────────────────── */
-function card(title,body,foot){return `<section class="card"><h3>${esc(title)}</h3>${
- body||'<span class="chip unk">nobody has looked at this yet</span>'}${foot||""}</section>`}
-function row(k,v){return `<div class="row"><dt>${esc(plain(k))}</dt><dd>${esc(v)}</dd></div>`}
-function rowsOf(name){const s=(S.sections||{})[name];if(!s||!s.ok)return "";
- return Object.entries(s.rows||{}).slice(0,6).map(([k,v])=>row(k,v)).join("")}
-function ladder(){const a=S.ascent||{},r=a.rungs||[];if(!r.length)return "";
- const unk=r.filter(x=>x.state==="unknown").length;
- return `<div class="pips">${r.map(x=>`<i class="${x.state}" title="${esc(plain(x.title))}"></i>`).join("")}</div>
-  <div class="meter"><i style="width:${Math.round((a.score||0)*100)}%"></i></div>
-  <div style="font:11px/1.7 var(--mono);color:var(--ink3);margin-top:6px">${
-   Math.round((a.score||0)*100)} of 100 · ${esc(plain(a.next||"nothing left to climb"))}
-   · ${unk} not measured</div>`}
-function drawCards(){
- const H=S.human||{},b=S.bill||{},m=S.momentum||{};
- el("cards").innerHTML=[
-  card(H.objective||"What it can do",rowsOf("objective")||ladder()),
-  card(H.gaps||"What still needs doing",rowsOf("gaps")),
-  card(H.evidence||"What we actually know",rowsOf("evidence")),
-  card(H.team||"What it cost",b.available
-    ?row("shipped",num(m.shipped||0)+" things")+row("last build",num(m.tokens_recent||0)+" tokens")
-      +row("in a row",num(m.streak||0)+" features")
-    :`<span class="chip unk">${esc(plain(b.why||"nothing has run yet"))}</span>`)
- ].join("")}
-function drawShots(){
- const f=(S.showcase||{}).frames||[];
- el("shots").innerHTML=f.length?f.map(x=>`<button class="shot" onclick="openArt('${esc(x.path)}')">
-   <img src="/api/artefact/img?path=${encodeURIComponent(x.path)}&token=${encodeURIComponent(TOK)}"
-    alt="a screen from your game" loading="lazy">
-   <div class="c"><span>${(x.bytes/1024).toFixed(0)} KiB</span>
-    <span class="chip ${x.looked?"seen":"unk"}">${x.looked?"looked at"+(x.verdict?" · "+esc(x.verdict):"")
-     :"nobody has looked yet"}</span></div></button>`).join("")
-  :`<span class="chip unk">no screens yet — they appear here while the team builds</span>`}
+def _panel_asset(name: str) -> str:
+    """The stylesheet and the front end, read once at import and inlined into the one document.
 
-/* ── the developer fold: everything technical, from the very same numbers ────────────────────── */
-function drawDev(){
- const sec=S.sections||{},seat=S.seat||{},b=S.bill||{};
- el("box").innerHTML=`<div class="rows">
-  ${row("who is using the GPU",seat.holder?`<span class="chip bad">${esc(seat.holder)}</span> ${
-    Math.round(seat.held_s||0)}s`:`<span class="chip ok">free</span>`)}
-  ${row("model slots",(seat.slots||0)+" of 4 busy")}${seat.note?row("the box",seat.note):""}
-  ${(sec.host&&sec.host.ok)?Object.entries(sec.host.rows||{}).slice(0,4).map(([k,v])=>row(k,v)).join(""):""}
-  </div>`;
- el("panels").innerHTML=Object.keys(sec)
-  .filter(k=>!["objective","gaps","evidence","team","host"].includes(k))
-  .map(name=>{const s=sec[name];
-   const body=s.ok?Object.entries(s.rows||{}).slice(0,9).map(([k,v])=>row(k,v)).join("")
-    :`<span class="chip unk">${esc(s.missing||"nothing here yet")}</span>`;
-   const src=String(s.source||""),link=/\.(json|jsonl|log|png|jpg|md)$/.test(src)
-    ?` · <a onclick="openArt('${esc(src)}')">open</a>`:"";
-   return `<section class="card"><h3>${esc(name)}${s.ok?"":" · absent"}</h3>
-    <div class="rows">${body}</div><div class="src">from ${esc(src||"?")}${link}</div></section>`}).join("")||
-  `<span class="chip unk">nothing to show yet</span>`;
- if(b.available){const max=Math.max(1,...(b.features||[]).map(f=>f.tokens||0));
-  el("bill").innerHTML=`<table><thead><tr><th>feature</th><th>state</th><th class="r">tokens</th>
-   <th class="r">reads</th><th class="r">wall</th><th class="r">skipped</th></tr></thead><tbody>`
-   +(b.features||[]).map(f=>`<tr><td>${esc(((f.sha||"")+" "+(f.feature||"")).trim()).slice(0,30)}</td>
-    <td><span class="chip ${f.status==="done"?"ok":f.status?"bad":"unk"}">${esc(f.status||"?")}</span></td>
-    <td class="r">${num(f.tokens)}<div style="height:3px;border-radius:2px;margin-top:3px;width:${
-     Math.round(100*(f.tokens||0)/max)}%;background:linear-gradient(90deg,var(--violet),var(--cool))"></div></td>
-    <td class="r">${num(f.reads)}</td><td class="r">${(f.secs||0).toFixed(1)}s</td>
-    <td class="r">${(f.skipped||[]).join(", ")||"—"}</td></tr>`).join("")+"</tbody></table>";
- } else el("bill").innerHTML=`<span class="chip unk">${esc(plain(b.why||"nothing has run yet"))}</span>`;
- const L=S.last_action||{};
- el("lastmeta").textContent=Object.keys(L).length
-  ?`${L.key} · ${(L.argv||[]).join(" ")} → exit ${L.exit} · ${L.secs}s`:"";
- el("out").textContent=(L.tail||L.status||"").trim()||"nothing yet.";
- el("keys").innerHTML=(S.actions||[]).map(a=>`<kbd onclick="runKey('${a.key}')" title="${
-   esc((a.argv||[]).join(" "))}">${a.key}<i>${esc(a.label)}</i></kbd>`).join("")
-  +`<kbd onclick="openMenu()">⌘K<i>everything else</i></kbd>`}
+    Separate files so the front end is reviewable as source; inlined so the page stays one
+    self-contained response with no `<script src>`, no CDN and no build step — the tested property
+    that keeps the panel usable over SSH on a box with no internet. A missing asset is a loud,
+    empty panel and a warning, never a 500: a screen that cannot draw is a degraded screen.
+    """
+    try:
+        return (_PANEL_DIR / name).read_text(encoding="utf-8")
+    except OSError as exc:
+        log.warning("cockpit: %s could not be read (%s)", name, exc)
+        return ""
 
-async function refresh(){if(BUSY)return;
- try{S=await get("/api/state");PLAIN=S.plain||{};
-  el("ws").textContent=S.workspace||"";
-  el("clock").textContent="live · "+new Date().toLocaleTimeString();
-  el("dot").className="dot "+(BUSY?"hot":((S.seat&&S.seat.holder)||"")?"on":"");
-  drawHero();drawCards();drawShots();drawDev()}
- catch(e){el("clock").textContent="offline";el("dot").className="dot";toast(plain(e.message),true)}}
 
-async function runKey(key){if(BUSY)return;BUSY=true;say("running…","key "+key);
- try{const r=await post({key,note:el("answer").value});
-  say(plain(r.status),"exit "+r.exit+" · "+r.secs+"s");toast(r.status,r.exit>1)}
- catch(e){toast(plain(e.message),true)}finally{BUSY=false;refresh()}}
-
-/* ⌘K: everything the harness offers, without needing the words for it */
-function openMenu(){el("menu").classList.add("open");menu(el("menuq").value);setTimeout(()=>el("menuq").focus(),30)}
-function closeMenu(){el("menu").classList.remove("open")}
-function menu(q){
- const n=(q||"").toLowerCase();ACT.length=0;const items=[];
- (S.journey||[]).forEach((st,i)=>items.push({t:(st.button?"▶ ":"· ")+st.ask,
-   d:st.why||st.manual||"",on:()=>{closeMenu();showStep(i);if(st.has_button)press()}}));
- (S.actions||[]).forEach(a=>items.push({t:a.label,d:(a.argv||[]).join(" "),
-   on:()=>{closeMenu();runKey(a.key)}}));
- (S.artefacts||[]).slice(0,40).forEach(x=>items.push({t:x.path,d:"the file the loop saved",
-   on:()=>{closeMenu();openArt(x.path)}}));
- ACT.push(...items.map(i=>i.on));
- el("menu-list").innerHTML=items.map((i,k)=>({i,k})).filter(({i})=>
-   !n||i.t.toLowerCase().includes(n)||i.d.toLowerCase().includes(n))
-  .map(({i,k})=>`<button class="stp" style="justify-content:flex-start;text-align:left" onclick="ACT[${k}]()">
-   <span class="m">▸</span><span>${esc(i.t)}<i style="display:block;font:10px/1.4 var(--mono);
-   color:var(--ink3);font-style:normal">${esc(i.d)}</i></span></button>`).join("")
-  ||`<span class="chip unk">nothing matches that</span>`}
-
-async function openArt(p){try{const a=await get("/api/artefact?path="+encodeURIComponent(p));
- el("dpath").textContent=a.path;el("dtext").textContent=a.text;el("drawer").classList.add("open")}
- catch(e){toast(plain(e.message),true)}}
-function closeWelcome(){el("welcome").classList.remove("open");localStorage.setItem("gb-hello","1")}
-
-addEventListener("keydown",e=>{
- if(el("welcome").classList.contains("open")){closeWelcome();return}
- const typing=/^(INPUT|TEXTAREA)$/.test((document.activeElement||{}).tagName||"");
- if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();openMenu();return}
- if(e.key==="Escape"){closeMenu();document.querySelectorAll(".overlay.open").forEach(o=>o.classList.remove("open"));return}
- if(e.key==="Enter"&&typing){e.preventDefault();press();return}
- if(typing)return;
- if(e.key==="d"){toggleDev();return}
- if(e.key==="?"){el("welcome").classList.add("open");return}
- const a=(S.actions||[]).find(x=>x.key===e.key);if(a){e.preventDefault();runKey(a.key)}});
-el("menuq").addEventListener("input",e=>menu(e.target.value));
-["menu","drawer"].forEach(id=>el(id).onclick=e=>{if(e.target.id===id){closeMenu();
- if(id==="drawer")e.target.classList.remove("open")}});
-el("welcome").onclick=e=>{if(e.target.id==="welcome")closeWelcome()};
-if(localStorage.getItem("gb-dev")==="1"){document.body.classList.add("dev");
- el("devbtn").setAttribute("aria-pressed","true")}
-if(localStorage.getItem("gb-hello")!=="1")el("welcome").classList.add("open");
-refresh();setInterval(refresh,2000);
-</script></body></html>"""
+_PAGE = (_TEMPLATE
+         .replace("__CSS__", _panel_asset("panel.css"))
+         .replace("__JS__", _panel_asset("panel.js")))
 

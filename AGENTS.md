@@ -31,10 +31,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1234 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1367 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **584s serial → 281s once the duplicated engine work was removed → 231s
-   with the pool**; the floor left is the serialised lane's ~180s, not the scheduler.
+   Measured on this box: **584s serial → 281s once the duplicated engine work was removed → 291s
+   serial now (1367 tests) and 230s with the pool**; the floor left is the serialised lane's ~180s,
+   not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
    `box` (one at a time) when it **acquires the device seat even once** (`SEAT_LIMIT = 1`),
    **holds a completion** (`LIVE_LIMIT = 1`) or **boots 20+ real engines** (`ENGINE_LIMIT = 20`);
@@ -385,6 +386,64 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       gate: a ledger that cannot be written is a debug line, and the perf trend (`.regression()`) is
       a flag note rather than a breach because fps measured through llvmpipe has no characterised
       noise floor yet — `TODO.md` keeps that honest instead of pretending it is measured.
+
+16. **The run tells the truth about what it is doing, and the screen only reads it**
+    (`core/activity.py`, `ui/live.py`, `ui/factory_feed.py`, `GET /api/live`). The cockpit could say
+    *who holds the box* but not *what the team is doing*, which is the difference between a live view
+    and a spinner with a clock.
+
+    * **The lane writes, the screen reads.** `ActivityJournal` is opened by `cli._live_run_opened` and
+      closed by `_live_run_closed` on **every** exit path — a beat left claiming "the engineer is
+      checking the scripts" after the process died is the lie this lane exists to remove, and an
+      exception is exactly when somebody is watching. `<project>/.gamebuilder/live/` holds
+      `events.jsonl` (bounded, newest kept, torn lines dropped and *counted*) and `beat.json`
+      (atomically replaced, `os.replace`, so a poller never reads half a claim).
+    * **A beat is a claim, not a fact**: the reader checks the pid in `/proc` and the age against
+      `STALE_S`, and refuses a beat whose `dir` names another project. A run that was killed reads as
+      *went quiet*, not as *working*; `tests/test_ui_live.py` pins both, and pins that an idle panel
+      has `animate False` — the CSS may only breathe under `[data-phase=running]`, because a panel
+      that pulses while nothing runs is decoration about liveness.
+    * **Facts are stored, sentences are rendered.** The journal keeps tool/args/timing; `ui/live.py`
+      renders present and past tense on read, so the wording can change without corrupting a log.
+      Every tool in the shipped registry has a plain form in `TOOL_SAY` — asserted against the live
+      registry *and* each tool's own JSON schema, because a `{preset}` the tool never receives is a
+      sentence that can never be filled, and an unmapped tool stays `technical` and says its own name
+      instead of passing at being friendly. Nothing the tail says may contain a word from
+      `ui/guide.JARGON`, and the one exception is the tool name in the developer fold.
+    * **`brief_args` is the only thing the loop takes from that module** (a pure pruning helper: the
+      screen wants `script/player.gd`, not the 4 KB of GDScript being written into it — whitelisted
+      keys, scalars only, length-capped, payload keys dropped by name *and* by size).
+    * **"You can test it" is measured or it is not said** (`testable_verdict`): the script/scene/key
+      counts come from the offline scan, the exit code and test tally from the **captured evidence
+      record**, never from the model's summary; an unprobed metric is reported as unknown, and the
+      commands it hands over are parsed by the real `build_parser()` in the suite, because a flag
+      argparse has never heard of is how "run the tests" becomes an exit-2 shrug. Engine passes stay
+      **typed lines** (`godot`, `snapshot`, push, rollback are `CLI_ONLY`) — the panel has no button
+      that boots an engine.
+    * **It is instrumentation, never a gate.** No module that decides anything imports the journal or
+      the camera (asserted by source scan), a fabricated journal changes no scorecard and no
+      `Agent.allow_only`, and polling `/api/live` changes zero bytes in the tree and takes no seat.
+      The panel's own steering box posts guidance to the existing `steer` key — data, never permission.
+
+17. **The loop photographs the game, and a photograph is not a verdict** (`core/shots.py`,
+    `gamebuilder factory --no-shots`). The dashboard only had pictures on the days the model felt
+    artistic; a builder watching a five-minute feature could not tell what the game now looks like.
+
+    * **The camera is a caller.** It asks the registry for `godot_cli_screenshot` — the guard, the
+      capability probe, the jail, the memory admission and the one GPU seat all live behind that
+      call — and it writes into `.gamebuilder/frames/`, the only folder the panel's `<img>` route will
+      serve. A `GodotCLI(` in that module fails a test.
+    * **Every bound is a bound**: one picture per feature, a minimum gap, a per-run ceiling, and
+      `reset()` per run. Each one is real because a screenshot is a full engine boot under a GL
+      context — the most expensive thing the box does besides the model — so `--no-shots`,
+      `--shots-per-run` and `--shot-gap` exist, and the camera declines to fire at all when heavy
+      passes need a human's approval (it does not answer an approval question on somebody's behalf).
+    * **Believed through its bytes.** Dimensions come from the PNG header and never from what the
+      tool was asked for, a file whose magic is wrong or whose bytes were deleted afterwards is
+      recorded as a *failed* shot with its reason, and the panel labels a picture *looked at* only
+      when `core/vision.review_is_current` matches those exact bytes.
+    * **It can never decide anything**: no gate, ledger or scope reads the manifest; a camera that
+      raises costs a feature nothing, and an empty strip always says why.
 
 ## The scheduler lane (`gaps` / `objective` / `broker`) — invariants not to break
 

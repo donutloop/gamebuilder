@@ -32,6 +32,7 @@ HUMAN = {
     "checkpoints": "Backups you can go back to",
     "steer": "Tell the team something",
     "team": "What it cost",
+    "live": "Right now",
 }
 
 #: Developer words, and what the operator's screen says instead. The right column is the only place a

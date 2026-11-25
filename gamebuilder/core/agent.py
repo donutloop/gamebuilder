@@ -34,6 +34,7 @@ from ..llm.tokens import TokenEstimator
 from ..safety.guard import Tier
 from ..safety.watchdog import MemoryWatchdog
 from ..tools.base import ToolRegistry, ToolResult, ToolScope
+from .activity import brief_args
 from .circuit import CircuitBreaker
 from .context import ContextManager
 from .journal import Journal
@@ -462,7 +463,10 @@ class Agent:
                     self.session.add_message(Message.tool_result(call.id, tool_res.to_message(),
                                                                  name=call.name))
                     continue
-                self._emit(StreamEvent("tool_start", tool_name=call.name))
+                # the arguments ride along, pruned to what identifies the call (a path, a scene,
+                # a name) — never the payload, so a live tail can name the file being written
+                self._emit(StreamEvent("tool_start", tool_name=call.name,
+                                       args=brief_args(args)))
                 tool_res = self.execute_tool(call.name, args)
                 self.stats["tool_calls"] += 1
                 out.tool_calls += 1

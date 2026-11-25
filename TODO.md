@@ -219,13 +219,33 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       *Still open:* unified diffs for tool arguments instead of truncated dumps; a spinner that names
       the *argv* of the running subprocess (the feed names the tool and its elapsed time, not the
       command line); per-feature budget in the shell row (the factory feed has elapsed-vs-budget, the
-      shell does not); a live tail of the running loop in the cockpit (it can show the seat holder, not
-      what the role is doing); `rich`-path parity checks (the ANSI fallback is currently the only path).
+      shell does not); `rich`-path parity checks (the ANSI fallback is currently the only path).
       *Colour truth:* `rich` stays optional; `NO_COLOR`/`TERM=dumb`/not-a-tty degrade to plain lines
       without losing a field — asserted, not assumed.
       Acceptance: `tests/test_ui_planes.py` asserts the row's fields, the tiering at 100/80/64/48
       columns, the chip semantics including the no-measurement case, and that the JSONL plane is
       parseable end-to-end from the shipped CLI; `tests/test_ui_lane.py` keeps the shell assertions.
+- [x] **M-LIVE** **What the loop is doing this second, and what the game looks like (P1).**
+      The cockpit could name the seat holder but not the work: `building a feature` is not a sentence
+      a game developer can act on, and the frame strip only had pictures on the days the model decided
+      to look at its own art. Both are now the loop's own act, written by the lane that runs and read
+      by the screens.
+      *The live journal* (`core/activity.py`, `ui/live.py`, `GET /api/live`, `tests/test_ui_live.py`):
+      `events.jsonl` + an atomically-replaced `beat.json` under `.gamebuilder/live/`, opened and closed
+      by the run (never by the panel), bounded, torn-line tolerant, and read back through `/proc` — a
+      killed run reads as *went quiet*, an idle panel does not animate. Sentences come from
+      `TOOL_SAY`, which is checked against the live registry **and** each tool's own schema (a
+      placeholder the tool never receives is a sentence that can never be filled), and an unmapped
+      tool stays technical instead of passing at being friendly. "You can test it" is read from the
+      offline scan plus the captured evidence record — never from prose — and the commands it prints
+      are parsed by the real `build_parser()`; engine passes stay typed lines.
+      *The camera* (`core/shots.py`, `gamebuilder factory --no-shots/--shots-per-run/--shot-gap`,
+      `tests/test_progress_shots.py`): one picture per feature at the seam where QA has just measured
+      the build, taken **through the registry** so the guard, capability probe, jail, memory admission
+      and the one GPU seat stay in front of the engine boot. Bounded three ways, believed through its
+      bytes (dimensions from the PNG header, deleted or non-PNG files recorded as failed shots with
+      their reasons), labelled *looked at* only when vision reviewed those exact bytes, and read by no
+      gate anywhere — a photograph is for the human.
 - [x] **M-STEER** **Talk to a run that is already running (P1).**
       The unattended lanes were *stoppable* (Ctrl-C, `.gamebuilder/AUTOSTOP`, `Autopilot.stop()`) and
       they were *watchable*, but nothing in between: once a seed was in, the only way to change the

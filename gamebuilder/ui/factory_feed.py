@@ -119,7 +119,8 @@ class FactoryFeed:
                  tool_lines: bool = True, width: int | None = None,
                  machine: bool = False,
                  ram_warn_gib: float = RAM_WARN_GIB, wait_ttl_s: float = 5.0,
-                 mem_probe: Callable[[], float] = _mem_available_gib):
+                 mem_probe: Callable[[], float] = _mem_available_gib,
+                 workspace: Any = None, journal: Any = None):
         self.stream = stream if stream is not None else sys.stdout
         self.enabled = is_tty(self.stream) if enabled is None else bool(enabled)
         self.t = theme or make_theme(self.enabled)
@@ -134,6 +135,17 @@ class FactoryFeed:
         # The agent plane (M-UI-2026): one JSON object per event on stdout, no colour, no CR, so
         # another process can supervise the factory without parsing a human screen.
         self.machine = bool(machine)
+        # The live plane (`core/activity.py`): the same events, appended to the project so a *second*
+        # process — the cockpit, which may not write what it reports on — can answer "what is it doing
+        # right now". Off by passing `journal=False`; a broken journal never reaches this feed's
+        # `_fail()`, because narration degradation and a lost panel are not the same outage.
+        self.journal = journal
+        if journal is None and workspace is not None:
+            try:
+                from ..core.activity import ActivityJournal
+                self.journal = ActivityJournal(workspace, clock=clock)
+            except Exception:                                   # noqa: BLE001 - a panel, not a fault line
+                self.journal = None
         # ---- volatile state: the beat thread and the agent thread both write, hence _lock
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -156,6 +168,10 @@ class FactoryFeed:
         self._said = ""                 # last refusal sentence: the outcome row must not echo it
         self._refusals: dict[str, int] = {}   # per role: "tool|kind" → times already on screen
         self._painted = ""              # last volatile line, so an idle beat writes nothing
+        self._tool_args: dict[str, Any] = {}   # the in-flight call's own arguments, kept between
+                                                # the two events: `tool_end` carries no args, and a
+                                                # completion row that lost its file name says less
+                                                # than the row that announced it
         self._handler: Any = None       # the logging handler that keeps warnings off the live line
         self._stats: dict[str, Any] = {}
         self._stats_src: Any = None       # callable -> the agent's live stats, pulled per repaint
@@ -163,11 +179,31 @@ class FactoryFeed:
         self._tools: dict[str, list] = {}
         self._last_beat = 0.0
 
+    # ---------------------------------------------------------------- live journal
+    def _tool_args_captured(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._tool_args or {})
+
+    def _jr(self, name: str, **kw: Any) -> None:
+        """Tell the live journal, if there is one. A panel is never allowed to be a fault line.
+
+        Deliberately not `@_fenced`: that decorator calls `_fail()`, which would take the terminal
+        narration down with it. The journal swallows its own errors; this is the second belt.
+        """
+        journal = self.journal
+        if journal is None:
+            return
+        try:
+            getattr(journal, name)(**kw)
+        except Exception:                                       # noqa: BLE001
+            log.debug("live journal dropped an update", exc_info=True)
+
     # ------------------------------------------------------------- entry points
     @_fenced
     def line(self, text: str) -> None:
         """Plain chatter with a stamp — usable directly as the loop's `reporter`."""
         self._commit(text)
+        self._jr("note", text=text)
 
     def sink(self, outer: Callable[[Any], None] | None = None) -> Callable[[Any], None]:
         """An `on_event` handler for the role's agent: render here, then chain whatever was there.
@@ -193,11 +229,19 @@ class FactoryFeed:
         """A new feature starts: say which, and who is on it."""
         self.stop_role()
         t = self.t
-        fid = getattr(feature, "id", "") or "?"
-        self._emit_json({"ev": "feature", "seq": seq, "feature": fid, "title": feature.title,
+        # The journal goes first and reads defensively: the panel's whole idea of what is running
+        # comes from this record, so a malformed feature object may not cost the durable line while
+        # it costs the coloured one. (`title` on something that is not a Feature used to raise here,
+        # take the JSON plane and the journal down with it, and leave the cockpit mid-sentence.)
+        fid = str(getattr(feature, "id", "") or (feature.get("id") if isinstance(feature, dict)
+                                                 else "") or "?")
+        title = str(getattr(feature, "title", "")
+                    or (feature.get("title") if isinstance(feature, dict) else "") or "?")
+        self._jr("feature", seq=seq, feature_id=fid, title=title, team=list(roles))
+        self._emit_json({"ev": "feature", "seq": seq, "feature": fid, "title": title,
                          "team": list(roles)})
         self._commit(f"{self.MARK_FEATURE} {t.bold}feature {seq}{t.reset} {t.muted}·{t.reset} "
-                     f"{truncate_to(feature.title, 56)} {t.muted}[{fid}]{t.reset}")
+                     f"{truncate_to(title, 56)} {t.muted}[{fid}]{t.reset}")
         self._commit(f"{CHILD}{t.muted}team: {' → '.join(roles)}{t.reset}")
 
     @_fenced
@@ -232,7 +276,6 @@ class FactoryFeed:
             self._wait = " ".join((reason or "").split())[:64]
             self._wait_at = self.clock()
         self._paint()
-
     @_fenced
     def role_start(self, role: str, title: str = "", *, turns: int = 0, limit_s: float = 0.0,
                    stats: dict[str, Any] | None = None) -> None:
@@ -241,6 +284,7 @@ class FactoryFeed:
         now = self.clock()
         with self._lock:
             self._role, self._title = role, title
+            self._tool_args = {}
             self._turn_cap, self._limit_s = int(turns), float(limit_s)
             # A dict taken at role start is a fact about the moment *before* the role started, drawn
             # as the present — which is how a role that had run eleven turns kept reading `turn 0/18`.
@@ -258,6 +302,7 @@ class FactoryFeed:
             budget += f" {t.muted}·{t.reset} {human_dur(limit_s)}"
         self._emit_json({"ev": "role_start", "role": role, "title": title, "turns": int(turns),
                         "budget_s": round(float(limit_s), 1)})
+        self._jr("role_started", role=role, title=title, turns=int(turns), limit_s=float(limit_s))
         # the role column is fixed on all three of its lines (open / live / close), so following one
         # role through a feature is a vertical scan, not a search
         self._commit(f"{self.MARK_ROLE} {t.bold}{pad(role, ROLE_W)}{t.reset}"
@@ -288,6 +333,8 @@ class FactoryFeed:
         self._emit_json({"ev": "role_end", "role": role, "ok": bool(ok), "turns": int(turns),
                         "tool_calls": int(tool_calls), "wall_s": round(float(elapsed), 2),
                         "verify": verify[:200], "note": note[:200]})
+        self._jr("role_closed", role=role, ok=bool(ok), turns=int(turns),
+                 tool_calls=int(tool_calls), wall_s=float(elapsed), note=note, verify=verify)
         with self._lock:
             self._role, self._tool, self._stats = "", "", {}
             self._stats_src = None
@@ -297,6 +344,7 @@ class FactoryFeed:
         t = self.t
         self._commit(f"{t.muted}{self.MARK_NOTE} {pad(role, ROLE_W)}"
                      f"{truncate_to(reason, 90)}{t.reset}")
+        self._jr("role_skipped", role=role, reason=reason)
 
     @_fenced
     def event(self, ev) -> None:
@@ -307,8 +355,12 @@ class FactoryFeed:
         if kind == "tool_start":
             with self._lock:
                 self._tool, self._tool_t0 = ev.tool_name, self.clock()
+                self._tool_args = getattr(ev, "args", None) or {}
             self._paint()
-            if self.tool_lines and not self.enabled and ev.tool_name.startswith(HEAVY_PREFIXES):
+            heavy = ev.tool_name.startswith(HEAVY_PREFIXES)
+            self._jr("tool_started", tool=ev.tool_name, args=getattr(ev, "args", None) or {},
+                     heavy=heavy)
+            if self.tool_lines and not self.enabled and heavy:
                 # An engine pass is minutes long: on a pipe it says so the moment it starts, rather
                 # than waiting for the heartbeat to notice. Cheap tools stay silent.
                 self._commit(f"{CHILD}{self.MARK_TOOL} {self.t.blue}starting "
@@ -323,12 +375,15 @@ class FactoryFeed:
                 _, _, tail = head.partition(":")
                 if tail.strip():
                     head = tail.strip()
+            chip_text = chips.chip(ev.tool_name, ok=ok, kind=getattr(ev, "reason", "") or "",
+                                   head=head, data=getattr(ev, "data", None) or {})
             self._emit_json({"ev": "tool", "role": self._role, "tool": ev.tool_name, "ok": ok,
                             "kind": getattr(ev, "reason", "") or "", "dur_s": round(dur, 3),
                             "head": head,
-                            "chip": chips.chip(ev.tool_name, ok=ok,
-                                                kind=getattr(ev, "reason", "") or "",
-                                                head=head, data=getattr(ev, "data", None) or {})})
+                            "chip": chip_text})
+            self._jr("tool_finished", tool=ev.tool_name, ok=ok, dur_s=dur,
+                     kind=str(getattr(ev, "reason", "") or ""), head=head, chip=chip_text,
+                     args=self._tool_args_captured())
             with self._lock:
                 row = self._tools.setdefault(ev.tool_name, [0, 0, 0.0])
                 row[0] += 1
@@ -373,6 +428,11 @@ class FactoryFeed:
                         "breaches": list(getattr(score, "breaches", []) or []),
                         "notes": list(getattr(score, "notes", []) or []),
                         "ok": bool(getattr(score, "ok", True))})
+        self._jr("quality", bar=str(getattr(score, "bar", "")),
+                 score=int(getattr(score, "score", 0) or 0),
+                 possible=int(getattr(score, "possible", 0) or 0),
+                 breaches=list(getattr(score, "breaches", []) or []),
+                 ok=bool(getattr(score, "ok", True)))
         t = self.t
         breaches = list(getattr(score, "breaches", []) or [])
         ok = bool(getattr(score, "ok", True))
@@ -402,6 +462,8 @@ class FactoryFeed:
         self._emit_json({"ev": "result", "seq": out.seq, "ok": bool(out.ok),
                         "status": out.status, "sha": out.sha, "title": out.title,
                         "error": out.error, "wall_s": round(float(out.wall_s), 1)})
+        self._jr("result", ok=bool(out.ok), status=out.status, sha=out.sha, title=out.title,
+                 error=out.error)
         self._commit(outcome_row(out, t))
         # "done" is not a reason. The detail line explains a feature that did not ship; on a
         # released one only the flags (skipped roles, unmet AAA gates) are worth the row.
@@ -422,6 +484,7 @@ class FactoryFeed:
     def released(self, sha: str, pushed: str = "") -> None:
         t = self.t
         self._emit_json({"ev": "released", "sha": sha, "pushed": pushed})
+        self._jr("released", sha=sha, pushed=pushed)
         self._commit(f"{t.green}✓{t.reset} {t.bold}released{t.reset} "
                      f"{t.muted}{(sha or '')[:9]}{t.reset}" + (f" → {pushed}" if pushed else ""))
 
@@ -430,6 +493,8 @@ class FactoryFeed:
         t = self.t
         self._emit_json({"ev": "refused", "status": status or "unverified",
                         "error": " ".join((error or "").split())[:300]})
+        self._jr("note", text=f"{status or 'unverified'} — "
+                              f"{' '.join((error or '').split())[:180]}", kind="refused")
         self._said = " ".join((error or "").split()).lower()
         self._commit(f"{t.red}✗{t.reset} {t.bold}{status or 'unverified'}{t.reset} "
                      f"{t.muted}{truncate_to(' '.join((error or '').split()), 96)}{t.reset}")
@@ -446,6 +511,7 @@ class FactoryFeed:
         t = self.t
         self._emit_json({"ev": "steer", "kind": kind, "text": (text or "")[:240],
                         "to": to, "author": author, "via": via})
+        self._jr("steered", kind=kind, text=text, to=to)
         label = {"note": "operator", "feature": "new feature", "skip": "skip",
                  "extend": "turn credit", "stop": "wind down"}.get(kind, kind)
         who = f"{author} · " if author else ""
@@ -456,6 +522,7 @@ class FactoryFeed:
     @_fenced
     def stopped(self, reason: str) -> None:
         self._emit_json({"ev": "stopped", "reason": reason})
+        self._jr("stopped", reason=reason)
         self._commit(f"{self.t.yellow}{self.MARK_STOP} {reason}{self.t.reset}")
 
     @_fenced
@@ -468,6 +535,7 @@ class FactoryFeed:
         line is not a style rule, it is the reason the line is readable.
         """
         self._commit(f"{self.MARK_WARN} {self.t.yellow}{truncate_to(text, 100)}{self.t.reset}")
+        self._jr("note", text=text, kind="warning")
 
     # ------------------------------------------------- the other writers on this terminal
     def attach(self, name: str = "gamebuilder", level: int = logging.WARNING) -> None:
@@ -583,6 +651,20 @@ class FactoryFeed:
         """One repaint (TTY) or one throttled proof-of-life line (pipe). Split out so tests can
         drive the timing instead of sleeping on a wall clock."""
         now = self.clock() if now is None else float(now)
+        with self._lock:
+            stats = self._stats_now_locked()
+            wait, wait_at, chars, role = self._wait, self._wait_at, self._chars, self._role
+        # The live journal beats on both planes — a factory run under `| tee` in the background is
+        # exactly the case where somebody is watching the cockpit instead of the terminal, and a
+        # beat that only exists on a TTY would leave that panel claiming the loop went quiet.
+        if role:
+            self._jr("stats",
+                     turns=int(stats.get("turns", 0) or 0),
+                     tokens=int(stats.get("prompt_tokens", 0) or 0)
+                     + int(stats.get("completion_tokens", 0) or 0),
+                     chars=int(chars), queued=self._queued_notes(),
+                     waiting=wait if (now - wait_at) <= self.wait_ttl_s else "",
+                     wait_at=wait_at)
         with self._lock:
             if not self._live or self._broken:
                 return

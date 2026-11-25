@@ -269,6 +269,17 @@ class AutopilotConfig:
     repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
     record_costs: bool = True              # .gamebuilder/run_metrics.jsonl (per role, per feature)
     lessons_in_brief: int = 5              # past failures retrieved into a role's brief (0 = none)
+    # ---- the loop's own camera (core/shots.py). The pictures go to the panel and to nothing else:
+    # a photograph is for the human, and no gate reads it. Each bound is real because a screenshot is
+    # a full engine boot under a GL context — the most expensive thing this box does besides the
+    # model — so the camera is occasional by construction rather than by taste.
+    take_screenshots: bool = True
+    screenshots_per_feature: int = 1       # one picture of the thing QA just measured
+    screenshot_min_gap_s: float = 240.0    # ...and never two pictures of the same moment
+    screenshots_per_run: int = 8           # the whole-run ceiling (0 = none, which is not the default)
+    screenshot_width: int = 960
+    screenshot_height: int = 540
+    screenshot_frames: int = 30            # frames to pump before grabbing one (lets the scene load)
 
 
 @dataclass

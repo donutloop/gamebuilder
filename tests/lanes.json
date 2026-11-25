@@ -1,6 +1,6 @@
 {
  "host": "spark-453b",
- "measured_utc": "2026-11-25T08:15:20+00:00",
+ "measured_utc": "2026-11-25T13:31:26+00:00",
  "modules": {
   "tests.test_aaa_lane": {
    "engine": 3,
@@ -250,6 +250,14 @@
    "seconds": 1.12,
    "tests": 51
   },
+  "tests.test_progress_shots": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-25T13:31:26+00:00",
+   "seat": 0,
+   "seconds": 0.16,
+   "tests": 20
+  },
   "tests.test_snapshots": {
    "engine": 0,
    "live": 0,
@@ -305,6 +313,14 @@
    "seat": 0,
    "seconds": 26.38,
    "tests": 67
+  },
+  "tests.test_ui_live": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-25T13:31:26+00:00",
+   "seat": 0,
+   "seconds": 1.64,
+   "tests": 45
   },
   "tests.test_ui_planes": {
    "engine": 3,

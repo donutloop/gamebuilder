@@ -301,7 +301,8 @@ class GameFactory:
                  rollback_on_fail: bool = False,
                  blackboard: Any = None,
                  lessons: Any = None,
-                 metrics: Any = None):
+                 metrics: Any = None,
+                 shots: Any = None):
         self.cfg = cfg
         self.roadmap = roadmap
         self.harness_factory = harness_factory
@@ -342,6 +343,10 @@ class GameFactory:
         self._board = blackboard
         self._lessons = lessons
         self._metrics = metrics
+        # The loop's own camera (`core/shots.py`). Injectable for the same reason the ledger is, and
+        # built lazily because a stub config in a unit test must not make the loop unconstructable.
+        # It is instrumentation: nothing here reads it back to decide anything.
+        self._camera = shots
         # Per-feature working state, reset by the pipeline. `skips` is the audit trail of every role
         # that was deliberately not called in — a team that quietly shrinks is a team that stopped
         # checking things, so each skip costs a line on the feed and a field in the cost ledger.
@@ -353,6 +358,53 @@ class GameFactory:
         self._refusals: list[tuple[str, list[str]]] = []
         self._last_metrics: dict[str, float] = {}
         self._last_capture: Any = None
+
+    @property
+    def camera(self):
+        """`.gamebuilder/frames/progress-*.png` — occasional pictures of the game for the panel.
+
+        A camera, not a gate: it photographs the build at a seam the pipeline already had, and no
+        decision in the loop reads the result. Bounds (per feature, per gap, per run) live in the
+        lane; what lives here is the wiring, and the wiring goes through the registry so the guard,
+        the capability probe, the jail, the memory admission and the one device seat stay in front of
+        an engine boot — the same rule `core/broker_lanes.py` holds for the scheduler.
+        """
+        if self._camera is None:
+            from .shots import ProgressShots
+            ap = getattr(self.cfg, "autopilot", None)
+            self._camera = ProgressShots(
+                self.cfg, workspace=self.workspace, call=self._tool_call,
+                enabled=bool(getattr(ap, "take_screenshots", True)),
+                per_feature=int(getattr(ap, "screenshots_per_feature", 1) or 0),
+                min_gap_s=float(getattr(ap, "screenshot_min_gap_s", 240.0) or 0.0),
+                max_per_run=int(getattr(ap, "screenshots_per_run", 8) or 0),
+                width=int(getattr(ap, "screenshot_width", 960) or 0),
+                height=int(getattr(ap, "screenshot_height", 540) or 0),
+                frames=int(getattr(ap, "screenshot_frames", 30) or 30),
+                reporter=self.progress.line)
+        return self._camera
+
+    def _tool_call(self, name: str, args: dict[str, Any]):
+        """Call a tool the way a role would — through the registry, on the release lane's harness."""
+        if self._git_lane() is None or self._release_harness is None:
+            raise RuntimeError(self._release_error or "no tool lane is available")
+        registry = getattr(self._release_harness, "registry", None)
+        if registry is None or not hasattr(registry, "call"):
+            raise RuntimeError("the tool lane has no registry to call")
+        return registry.call(name, args)
+
+    def _shoot(self, feature: Feature, *, role: str, moment: str) -> str:
+        """Take one picture if the camera's own bounds allow it. Returns a sentence on failure.
+
+        Never fatal, never a verdict: the worst a camera may do to a feature is mention it in the
+        flags, and the worst it may do to the box is one bounded engine boot.
+        """
+        try:
+            self.camera.shoot(feature=feature.title, role=role, moment=moment)
+        except Exception as exc:                            # noqa: BLE001 - scenery never stops a feature
+            log.debug("picture failed", exc_info=True)
+            return f"no picture of this feature: {type(exc).__name__}: {exc}"
+        return ""
 
     # ------------------------------------------------------- read / remember / bill
     @property
@@ -429,6 +481,10 @@ class GameFactory:
                        progress=self.progress, steer=self.steer)
         ap.pipeline = self._feature_pipeline
         self.autopilot = ap
+        try:
+            self.camera.reset()                             # a second run gets a fresh budget
+        except Exception:                                   # noqa: BLE001 - scenery never stops a run
+            log.debug("camera could not reset", exc_info=True)
         return ap.run(seed, max_features=max_features, max_minutes=max_minutes, push=push)
 
     def roles_for(self, feature: Feature) -> list[str]:
@@ -512,6 +568,7 @@ class GameFactory:
         self._precheck_note = ""
         self._last_metrics = {}
         self._last_capture = None
+        self._shoot_note = ""
         out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
         try:
             taken = self._checkpoint(f"before {feature.id}: {feature.title}")
@@ -748,6 +805,14 @@ class GameFactory:
             out.flags.append("declined by " + ", ".join(declined_by[:1]))
             self.progress.refused(out.status, " ".join(out.flags[-1:]))
             return out
+        # ---- the loop takes a picture of what QA just looked at ----
+        # One photograph per feature, at the seam where a build exists and has just been measured, so
+        # the operator can see the game change instead of guessing from tool names. Bounded inside the
+        # lane (gap, per-feature, per-run), and a failure here is a sentence in a manifest: a missing
+        # picture is never a reason to stop a feature, and a picture is never a reason to pass one.
+        self._shoot_note = self._shoot(feature, role="qa", moment="what the check saw")
+        if self._shoot_note:
+            out.flags.append(self._shoot_note[:200])
         if qa is None or not qa.verify_tool:
             out.status, out.error = "unverified", "QA produced no machine-captured verdict"
             self.progress.refused(out.status, out.error)

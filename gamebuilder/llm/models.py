@@ -268,3 +268,7 @@ class StreamEvent:
     data: dict[str, Any] = field(default_factory=dict)
     dur: float = 0.0
     reason: str = ""             # ToolResult.kind when the tool failed
+    # A bounded, whitelisted slice of the call's *arguments* (see core.activity.brief_args). A live
+    # view that knows only the tool name can say "running fs_edit"; the builder wants "changing
+    # script/player.gd", and the file it is holding is the difference between a log and a tail.
+    args: dict[str, Any] = field(default_factory=dict)

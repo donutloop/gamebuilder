@@ -1562,6 +1562,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="do not retrieve this project's earlier failures into role briefs")
     sp.add_argument("--no-cost-ledger", action="store_true",
                     help="do not write .gamebuilder/run_metrics.jsonl (who paid for each feature)")
+    sp.add_argument("--no-shots", action="store_true",
+                    help="do not photograph the game while it builds. The loop takes one picture per "
+                         "feature, after the check, so the panel can show the game changing; each one "
+                         "is a real engine boot under a GL context, which is why it is bounded")
+    sp.add_argument("--shots-per-run", type=int, default=None,
+                    help="ceiling on those pictures for the whole run (0 = none)")
+    sp.add_argument("--shot-gap", type=float, default=None,
+                    help="minimum seconds between two pictures (default 240)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_factory)
 
@@ -2110,21 +2118,69 @@ def _machine_plane(args: argparse.Namespace) -> bool:
         in ("json", "jsonl")
 
 
-def _make_feed(args: argparse.Namespace, *, quiet: bool = False):
+def _make_feed(args: argparse.Namespace, *, quiet: bool = False, workspace=None):
     """The narration object the unattended lanes render through.
 
     `--quiet` keeps every committed line (stamped, so a `tee` log is still a timeline) and drops
     only the volatile ones: the repaint, the heartbeat and the per-tool lines. That is the
     difference between "I can read what it did" and "I can tell it is alive", so it is a flag and
     not a rewrite. `--json-lines`/`GB_OUTPUT=json` replaces the human plane with the machine one.
+
+    With a `workspace`, the same events are also appended to that project's live journal
+    (`core/activity.py`) so the cockpit can say what the loop is doing from another process — the
+    panel is a reader and may not write what it reports on, so the lane that runs is the writer.
+    `GB_LIVE_TAIL=0` turns the journal off; the terminal narration is unaffected either way.
     """
     from .ui.factory_feed import FactoryFeed
 
     machine = _machine_plane(args)
+    journal = None if os.environ.get("GB_LIVE_TAIL", "").lower() in ("0", "false", "no") else True
     if quiet:
         return FactoryFeed(theme=_theme(args), enabled=False, quiet_s=0.0, tool_lines=False,
-                           machine=machine)
-    return FactoryFeed(theme=_theme(args), machine=machine)
+                           machine=machine, workspace=workspace, journal=journal)
+    return FactoryFeed(theme=_theme(args), machine=machine, workspace=workspace, journal=journal)
+
+
+def _live_run_opened(feed, mode: str, seed: str, ws, *, features: int = 0) -> None:
+    """Open the live journal for a run the panel will watch (`core/activity.py`).
+
+    The run must open and close it, not the screen: a beat left behind by a lane that exited quietly
+    would keep a cockpit claiming "the engineer is checking the scripts" for the rest of the day.
+    """
+    journal = getattr(feed, "journal", None)
+    if journal is None:
+        return
+    try:
+        journal.run_opened(mode=mode, seed=seed, workspace=ws, features=int(features or 0))
+    except Exception:                                       # noqa: BLE001 - a panel is never a fault line
+        pass
+
+
+class _DeadRun:
+    """Stand-in for a report a lane never got to return, so the journal still says how it ended.
+
+    A run that raised is precisely the run somebody is watching the panel for; leaving the last beat
+    claiming "the engineer is checking the scripts" would be a confident statement about a moment
+    that has passed.
+    """
+
+    stop_reason = "the run raised before it could report"
+    done = 0
+    failed = 0
+
+
+def _live_run_closed(feed, rep) -> None:
+    """Close the live journal: the last beat must describe the end, not the middle of the run."""
+    journal = getattr(feed, "journal", None)
+    if journal is None:
+        return
+    try:
+        journal.run_closed(reason=getattr(rep, "stop_reason", "") or "",
+                           done=int(getattr(rep, "done", 0) or 0),
+                           failed=int(getattr(rep, "failed", 0) or 0),
+                           stop_reason=getattr(rep, "stop_reason", "") or "")
+    except Exception:                                       # noqa: BLE001
+        pass
 
 
 def _feed_hint(feed, t, *, quiet: bool = False) -> str:
@@ -2168,7 +2224,7 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
               f"or set GB_BASE_URL.{t.reset}", file=sys.stderr)
         return 3
 
-    feed = _make_feed(args, quiet=getattr(args, "quiet", False))
+    feed = _make_feed(args, quiet=getattr(args, "quiet", False), workspace=parts["ws"])
     inbox = _steer_lane(parts["ws"], cfg)
     loop = Autopilot(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
                      reporter=lambda m: feed.line(m), progress=feed, steer=inbox)
@@ -2204,12 +2260,18 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
               f"one feature per session · stop file {cfg.autopilot.stop_file}{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
     feed.attach()
+    _live_run_opened(feed, "autopilot", seed, parts["ws"], features=int(args.features or 0))
+    rep = None
     try:
         rep = loop.run(seed, max_features=args.features, max_minutes=args.minutes,
                        push=True if args.push else None)
     finally:
         feed.detach()
         feed.stop_role()
+        # closed on every exit path, including the one that raised: a beat left claiming "the
+        # engineer is checking the scripts" after the process died is the lie this lane exists to
+        # remove, and an exception is exactly when somebody is watching the panel
+        _live_run_closed(feed, rep if rep is not None else _DeadRun())
     if feed.machine:
         # one closing record, same plane as every line above it
         feed._emit_json({"ev": "report", "seed": rep.seed, "stop_reason": rep.stop_reason,
@@ -2312,7 +2374,7 @@ def cmd_factory(args: argparse.Namespace) -> int:
         print(f"{t.red}endpoint not usable:{t.reset} {parts['endpoint_msg']}", file=sys.stderr)
         return 3
 
-    feed = _make_feed(args, quiet=getattr(args, "quiet", False))
+    feed = _make_feed(args, quiet=getattr(args, "quiet", False), workspace=parts["ws"])
     # The 2026-process governors are opt-out, not opt-in: each one removes sessions, engine passes or
     # tokens from a feature, and none of them can remove a gate. An operator who does not trust one
     # of them turns it off here rather than editing a config file.
@@ -2321,6 +2383,11 @@ def cmd_factory(args: argparse.Namespace) -> int:
     if getattr(args, "no_lessons", False):
         cfg.autopilot.lessons_in_brief = 0
     cfg.autopilot.record_costs = not getattr(args, "no_cost_ledger", False)
+    cfg.autopilot.take_screenshots = not getattr(args, "no_shots", False)
+    if getattr(args, "shots_per_run", None) is not None:
+        cfg.autopilot.screenshots_per_run = max(0, int(args.shots_per_run))
+    if getattr(args, "shot_gap", None) is not None:
+        cfg.autopilot.screenshot_min_gap_s = max(0.0, float(args.shot_gap))
     inbox = _steer_lane(parts["ws"], cfg)
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=parts["ws"],
                      reporter=lambda m: feed.line(m), review_rounds=args.review_rounds,
@@ -2365,12 +2432,15 @@ def cmd_factory(args: argparse.Namespace) -> int:
               f"design → engineer → [artist] → QA → reviewer → commit{t.reset}")
     feed.banner(_feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))))
     feed.attach()
+    _live_run_opened(feed, "factory", seed, parts["ws"], features=int(args.features or 0))
+    rep = None
     try:
         rep = gf.run(seed, max_features=args.features, max_minutes=args.minutes,
                      push=True if args.push else None)
     finally:
         feed.detach()
         feed.stop_role()
+        _live_run_closed(feed, rep if rep is not None else _DeadRun())
     if feed.machine:
         feed._emit_json({"ev": "report", "seed": rep.seed, "stop_reason": rep.stop_reason,
                         "wall_s": round(rep.wall_s, 1), "done": rep.done, "failed": rep.failed,
