@@ -2206,6 +2206,28 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
     return rep.exit_code()
 
 
+def _continuation_seed(ledger: Any) -> str:
+    """The brief an already-planned project can be continued from, or "" when there is none.
+
+    Only the recorded seed and the plan's own open work count. Inventing a seed would be the panel
+    manufacturing its own subject (AGENTS.md rule 8) one level down: a run whose brief nobody wrote
+    is a fiction with a sha on it.
+    """
+    seed = str(getattr(ledger, "seed", "") or "").strip()
+    if seed:
+        return seed
+    try:
+        feats = list(getattr(ledger, "features", []) or [])
+    except Exception:                                       # noqa: BLE001 - an unreadable ledger is "no plan"
+        return ""
+    for f in feats:
+        if getattr(f, "status", "") in ("planned", "active", "failed"):
+            title = str(getattr(f, "title", "") or "").strip()
+            if title:
+                return title
+    return ""
+
+
 def cmd_factory(args: argparse.Namespace) -> int:
     """`gamebuilder factory "<idea>"` — the team version of the loop."""
     import signal
@@ -2216,8 +2238,16 @@ def cmd_factory(args: argparse.Namespace) -> int:
     parts = _autopilot_setup(args, t)
     seed, cfg, ledger = parts["seed"], parts["cfg"], parts["ledger"]
     if not seed and not args.dry_run:
-        print('usage: gamebuilder factory "<game idea>"', file=sys.stderr)
-        return 2
+        # Continuing a plan is not the same act as starting one. The ledger already carries the brief
+        # it was planned from (`roadmap.json`'s own `seed`), and demanding it be retyped made "build
+        # the next feature" inexpressible on the command line at all — which is how the cockpit's ▶
+        # button came to name a command that could only ever exit 2. A project with nothing planned
+        # still refuses, and names the line to type instead of printing a usage block.
+        seed = _continuation_seed(ledger)
+        if not seed:
+            print(f'nothing is planned yet — start one deliberately:\n'
+                  f'  gamebuilder factory "<your game idea>" --dir {parts["ws"]}', file=sys.stderr)
+            return 2
     if not parts["endpoint_ok"] and not args.dry_run:
         print(f"{t.red}endpoint not usable:{t.reset} {parts['endpoint_msg']}", file=sys.stderr)
         return 3

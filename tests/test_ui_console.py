@@ -15,6 +15,7 @@ Asserted here, in this order of nastiness:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import os
@@ -163,6 +164,63 @@ class ActionTableTests(unittest.TestCase):
         for a in ACTIONS:
             self.assertIn(a.argv[0], choices,
                           f"key '{a.key}' names {a.argv[0]}, which is not a command")
+
+    def test_every_key_parses_under_the_real_parser(self):
+        """The whole argv, flags included, against the parser the operator types into.
+
+        `test_every_key_is_one_existing_subcommand` only checks `argv[0]`, and the parity tests hand
+        the argv to an injected runner — so a key could (and did) ship a flag that does not exist:
+        `factory --max-features 1` and `steer --note …` both reached a real terminal and came back
+        `unrecognized arguments`, because argparse exits 2 and `run_action` reports that politely
+        instead of crashing. A key the CLI refuses is not a minor cosmetic bug: the operator pressed
+        the one obvious button on the cockpit and the loop did not start. Names in front of a table
+        are options in front of an operator, so the table gets checked against the parser, not by eye.
+        """
+        from gamebuilder.cli import build_parser
+
+        parser = build_parser()
+        for a in ACTIONS:
+            argv = [p.replace("{dir}", str(self.root)).replace("{note}", "make it feel weighty")
+                    for p in a.argv]
+            try:
+                ns = parser.parse_args(argv)
+            except SystemExit as exc:                   # argparse's own refusal
+                self.fail(f"key '{a.key}' runs {argv}, which the CLI rejects (exit {exc.code})")
+            self.assertEqual(getattr(ns, "func", None).__name__, f"cmd_{a.argv[0]}",
+                             f"key '{a.key}' parsed into the wrong command")
+
+    def test_the_keys_mean_what_they_claim_to_mean(self):
+        """Parseable is not enough: the button that says `one feature` must ask for exactly one."""
+        from gamebuilder.cli import build_parser
+
+        parser = build_parser()
+        one = next(a for a in ACTIONS if a.key == "1")
+        ns = parser.parse_args([p.replace("{dir}", str(self.root)) for p in one.argv])
+        self.assertEqual(ns.features, 1, "the 'one feature' key did not bound the run to one feature")
+        two = next(a for a in ACTIONS if a.key == "2")
+        ns = parser.parse_args([p.replace("{dir}", str(self.root)).replace("{note}", "jump higher")
+                                for p in two.argv])
+        self.assertEqual(ns.text, "jump higher",
+                         "the steer key lost the operator's sentence instead of posting it")
+
+    def test_the_read_only_keys_actually_run_through_the_real_cli(self):
+        """No injected runner: the real `cli.main`, the real parser, the real command functions.
+
+        The parity tests deliberately stub the runner to compare two paths, which means an argv that
+        only *looks* right passes them both. This test drives the shipped keys the way the operator
+        does — the console's own command line was historically the untested corner where API drift
+        reached a human — and it covers the cheap read-only keys, since `factory` and `steer` need a
+        resident endpoint and would fail for a reason this file is not about.
+        """
+        from gamebuilder.cli import main as cli_main
+
+        _write_project(self.root)
+        c = Console(self.root, runner=cli_main)
+        for key in ("r", "3", "4", "5", "6", "7"):
+            with contextlib.redirect_stdout(io.StringIO()):    # the real commands print; the suite may not
+                rc, msg = c.run_action(key)
+            self.assertEqual(rc, 0, f"key '{key}' failed on the real CLI: {msg}")
+            self.assertNotIn("unrecognized", msg.lower())
 
     def test_an_unknown_key_is_refused_with_the_fix_in_the_message(self):
         c = Console(self.root, runner=lambda argv: 0)

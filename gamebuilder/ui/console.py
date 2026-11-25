@@ -48,9 +48,9 @@ class Action:
 ACTIONS: tuple[Action, ...] = (
     Action("r", "refresh the whole board", ("status", "--dir", "{dir}", "--json"), "status"),
     Action("1", "run one feature through the team",
-           ("factory", "--dir", "{dir}", "--max-features", "1"), "roadmap"),
+           ("factory", "--dir", "{dir}", "--features", "1"), "roadmap"),
     Action("2", "steer the running loop (post guidance)",
-           ("steer", "--dir", "{dir}", "--note", "{note}"), "steer"),
+           ("steer", "--dir", "{dir}", "{note}"), "steer"),
     Action("3", "what the queue will settle next", ("gaps", "--dir", "{dir}"), "gaps"),
     Action("4", "what 'better' currently means", ("objective", "--dir", "{dir}"), "objective"),
     Action("5", "what the box will afford right now", ("host", "--dir", "{dir}"), "host"),
@@ -76,7 +76,7 @@ CLI_ONLY: dict[str, str] = {
     "sessions": "transcript browsing is a pager's job",
     "roadmap": "hand-editing the plan is the same deliberate act as writing the brief",
     "autopilot": "an unattended loop that never stops is started on purpose, from a shell",
-    "steer": "reachable for guidance only (--note); --extend/--command stay typed",
+    "steer": "reachable for guidance only (its positional sentence); --extend/--stop/--skip stay typed",
     "console": "itself",
 }
 

@@ -264,13 +264,19 @@ class ActionTests(_Served):
                          "the web key ran a different command than the terminal key")
 
     def test_the_body_may_carry_a_key_and_a_note_and_nothing_else(self):
-        """No route takes a command line. A browser-supplied argv would be a shell with a theme."""
+        """No route takes a command line. A browser-supplied argv would be a shell with a theme.
+
+        Asserted by *equality with the table*, not by scanning for scary substrings: the workspace
+        path is a random temp directory, and a substring check over it is a test that fails at
+        random (one run tripped on a tempdir whose name happened to contain "rm").
+        """
+        action = next(a for a in ACTIONS if a.key == "6")
         status, res = self.post("/api/action", {"key": "6", "argv": ["rm", "-rf", "/"],
                                                 "command": "git push --force"})
         self.assertEqual(status, 200)
-        self.assertTrue(all("rm" not in c for call in self.calls for c in call),
-                        "the panel executed something the table did not name")
-        self.assertTrue(all("push" not in c for call in self.calls for c in call))
+        self.assertEqual(len(self.calls), 1, "the panel ran more than the one command the table names")
+        self.assertEqual(self.calls[0], [p.replace("{dir}", str(self.ws)) for p in action.argv],
+                         "what ran was not the table's argv — the request shaped the command")
 
     def test_an_unknown_key_is_refused_naming_the_keys_that_exist(self):
         status, res = self.post("/api/action", {"key": "p"})
@@ -376,6 +382,29 @@ class PageTests(_Served):
                          [a.key for a in ACTIONS if a.key != "r"])
         self.assertTrue(all(a["argv"][0] for a in state["actions"]))
 
+    def test_the_served_argv_parses_under_the_real_parser(self):
+        """The panel prints commands the operator can press, so every flag it contains has to exist.
+
+        This is the failure the operator found first: the ▶ button on the hero posted key `1`, which
+        carried `factory --max-features 1`, and argparse answered in the terminal with
+        `unrecognized arguments` while the panel sat there looking idle. The action table is the one
+        vocabulary shared by both screens, and it is checked here against the real parser rather than
+        read by eye.
+        """
+        from gamebuilder.cli import build_parser
+
+        parser = build_parser()
+        _st, state = self.get_json("/api/state")
+        self.assertTrue(state["actions"], "the panel served no keys at all")
+        for a in state["actions"]:
+            argv = [p.replace("{dir}", str(self.ws)).replace("{note}", "n") for p in a["argv"]]
+            try:
+                ns = parser.parse_args(argv)
+            except SystemExit as exc:
+                self.fail(f"the served key {a['key']!r} runs {argv}, which the CLI rejects "
+                          f"(exit {exc.code})")
+            self.assertEqual(getattr(ns, "func", None).__name__, f"cmd_{argv[0]}")
+
     def test_the_panel_shows_the_next_move_and_the_key_that_performs_it(self):
         _st, state = self.get_json("/api/state")
         self.assertIn("label", state["next"])
@@ -457,6 +486,83 @@ class CliDoorTests(unittest.TestCase):
         console_parser = p._subparsers._group_actions[0].choices["console"]          # noqa: SLF001
         self.assertFalse(any(a.dest == "host" for a in console_parser._actions),      # noqa: SLF001
                          "a --host flag would make the loopback rule a suggestion")
+
+
+class NextMoveTests(unittest.TestCase):
+    """The ▶ button: it must name the work the loop would actually run, or offer nothing at all."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.ws = _project(Path(self._tmp.name), built=True)
+
+    def _roadmap(self, features: list[dict], seed: str = "a newsroom sim on a dying relay") -> None:
+        (self.ws / ".gamebuilder").mkdir(exist_ok=True)
+        (self.ws / ".gamebuilder" / "roadmap.json").write_text(
+            json.dumps({"seed": seed, "title": "newswire", "created": 1.0, "features": features}),
+            encoding="utf-8")
+
+    def test_the_button_offers_the_feature_the_loop_will_run(self):
+        """The panel and the factory must not point at different pieces of work."""
+        from gamebuilder.core.roadmap import Roadmap
+
+        self._roadmap([{"id": "boot", "title": "the newsroom boots", "status": "done"},
+                       {"id": "typewriter", "title": "the reporter types with weight", "status": "planned"},
+                       {"id": "deadline", "title": "the deadline closes the story", "status": "planned"}])
+        expected = Roadmap(self.ws / ".gamebuilder" / "roadmap.json", repair_on_corrupt=False).next()
+        nxt = _cockpit(self.ws).state()["next"]
+        self.assertIsNotNone(expected)
+        self.assertEqual(nxt["label"], expected.title)
+        self.assertEqual(nxt["feature"], expected.id)
+        self.assertEqual(nxt["key"], "1", "a planned feature offered no way to run it")
+
+    def test_an_unplanned_project_gets_no_button(self):
+        """A control that cannot succeed is not a control; starting the first brief is typed."""
+        nxt = _cockpit(self.ws).state()["next"]
+        self.assertEqual(nxt["key"], "")
+        self.assertIn("gamebuilder factory", nxt["command"])
+        self.assertIn(str(self.ws), nxt["command"], "the panel did not name the project to start")
+
+    def test_a_finished_plan_says_so_rather_than_offering_work(self):
+        self._roadmap([{"id": "boot", "title": "the newsroom boots", "status": "done"}])
+        nxt = _cockpit(self.ws).state()["next"]
+        self.assertEqual((nxt["key"], nxt["done"]), ("", True))
+
+    def test_a_torn_plan_says_it_could_not_read_it(self):
+        """The bug this test exists for: the first draft guessed at an API, swallowed the
+        AttributeError, and told every planned project it had nothing queued."""
+        (self.ws / ".gamebuilder").mkdir(exist_ok=True)
+        (self.ws / ".gamebuilder" / "roadmap.json").write_text("{not json at all", encoding="utf-8")
+        nxt = _cockpit(self.ws).state()["next"]
+        self.assertEqual(nxt["key"], "", "the panel offered to build from a plan it could not read")
+        self.assertIn("roadmap", nxt["command"].lower())
+
+    def test_the_factory_continues_a_plan_without_retyping_the_seed(self):
+        """"Build the next feature" has to be expressible, or the panel cannot offer it."""
+        from gamebuilder import cli
+
+        self._roadmap([{"id": "typewriter", "title": "the reporter types with weight",
+                        "status": "planned"}])
+        ns = cli.build_parser().parse_args(["factory", "--dir", str(self.ws), "--features", "1"])
+        self.assertEqual(ns.seed, [])
+        self.assertEqual(cli._continuation_seed(
+            __import__("gamebuilder.core.roadmap", fromlist=["Roadmap"]).Roadmap(
+                self.ws / ".gamebuilder" / "roadmap.json", repair_on_corrupt=False)),
+            "a newsroom sim on a dying relay")
+
+    def test_an_unplanned_factory_run_refuses_naming_the_line_to_type(self):
+        import io
+
+        from gamebuilder import cli
+
+        empty = _project(Path(self._tmp.name) / "fresh")
+        err = io.StringIO()
+        import contextlib
+        with contextlib.redirect_stderr(err):
+            rc = cli.main(["factory", "--dir", str(empty)])
+        self.assertEqual(rc, 2, "an empty project accepted a run with nothing to build")
+        self.assertIn("gamebuilder factory", err.getvalue())
+        self.assertIn(str(empty), err.getvalue(), "the refusal did not name the project")
 
 
 if __name__ == "__main__":

@@ -144,28 +144,48 @@ class Cockpit:
     def _next_action(self) -> dict[str, Any]:
         """One next move, in the builder's language, with the key that performs it.
 
-        Taken from the roadmap's own first open feature and the spine's own first open rung — the
-        same two objects `gamebuilder factory` and `gamebuilder objective` read — so the panel can
-        suggest but never invent a piece of work the plan does not contain.
-        """
-        try:
-            from ..core.roadmap import Roadmap
+        Read through the object the loop itself consults — `Roadmap.next()` — so the button and the
+        factory can never point at different pieces of work. And never by guessing at an API: the
+        first draft called `Roadmap.load_or_default()`, which does not exist, swallowed its own
+        `AttributeError`, and the panel then told every planned project it had nothing queued. A
+        screen that fails quietly into "nothing here" is worse than one that says it could not read.
 
-            feats = Roadmap(self.ws / ".gamebuilder").load_or_default().features
-        except Exception:
-            feats = []
-        doing = [f for f in feats if f.status == "active"]
-        open_feats = [f for f in feats if f.status in ("planned", "failed")]
-        pick = (doing or open_feats)[0] if (doing or open_feats) else None
+        An empty `key` means no button. A control that is guaranteed to fail is not a control.
+        """
+        from ..core.roadmap import Roadmap
+
+        path = self.ws / ".gamebuilder" / "roadmap.json"
+        try:
+            ledger = Roadmap(path, repair_on_corrupt=False)        # reader mode: a torn file stays put
+            pick = ledger.next()
+            planned = bool(ledger.features)
+            # A file that is there and yielded nothing is *torn*, not empty — and "the plan is torn"
+            # must never render as "nothing is planned", which is the same lie as a zero for a metric
+            # nobody probed. The reader never quarantines; it says what it could not read.
+            if path.is_file() and not planned and not (getattr(ledger, "seed", "") or "").strip():
+                return {"label": "the plan could not be read",
+                        "detail": ".gamebuilder/roadmap.json exists but yielded no features — "
+                                  "it is torn, not empty",
+                        "command": f"gamebuilder roadmap --dir {self.ws}", "key": "", "done": False}
+        except Exception as exc:                                  # noqa: BLE001 - report, never guess
+            return {"label": "the plan could not be read", "detail": f"{type(exc).__name__}: {exc}",
+                    "command": f"gamebuilder roadmap --dir {self.ws}", "key": "", "done": False}
         if pick is None:
-            return {"label": "write the next brief" if not feats else "the plan is empty",
-                    "detail": "`gamebuilder autopilot \"<idea>\"` plans and builds a game from one line",
-                    "key": "", "done": bool(feats) and not open_feats}
+            if planned:
+                return {"label": "the plan is built",
+                        "detail": "every feature on the ledger is settled; the next brief is a "
+                                  "decision, not a button",
+                        "command": "", "key": "", "done": True}
+            return {"label": "the first brief",
+                    "detail": "nothing is planned yet — type the idea yourself",
+                    "command": f'gamebuilder factory "<your game idea>" --dir {self.ws}',
+                    "key": "", "done": False}
         return {"label": str(getattr(pick, "title", "") or "the next feature"),
                 "detail": str(getattr(pick, "detail", "") or "")[:220],
-                "key": "1", "done": False,
+                "command": "", "key": "1", "done": False,
+                "feature": str(getattr(pick, "id", "") or ""),
                 "status": str(getattr(pick, "status", "planned")),
-                "criteria": len(getattr(pick, "acceptance", "") or "")}
+                "criteria": len(str(getattr(pick, "acceptance", "") or ""))}
 
     def _showcase(self) -> dict[str, Any]:
         """What the game now looks like and what shipped — the two things that keep a builder here.
@@ -814,10 +834,12 @@ function drawHero(s){
  el("can").innerHTML=held.length
   ?held.map(r=>`<span class="chip held">${esc(r.title)}</span>`).join("")
   :`<span class="chip unknown">nothing measured yet — run the first feature, or press 4</span>`;
- const nx=s.next||{};NEXTKEY=nx.key||"1";
- el("golab").textContent=nx.done?"plan is done":"run next feature";
- el("nextlab").textContent=nx.done?"the plan is built":nx.label||"start building";
- el("nextdet").textContent=nx.detail||nx.status||"";
+ const nx=s.next||{};NEXTKEY=nx.key||"";      // no key, no button: see Cockpit._next_action
+ el("golab").textContent=nx.done?"plan is built":(NEXTKEY?"run next feature":"start from a terminal");
+ el("nextlab").textContent=nx.done?"the plan is built":(nx.label||"start building");
+ el("nextdet").innerHTML=nx.command
+   ?`nothing to run yet — type it yourself: <code>${esc(nx.command)}</code>`
+   :esc(nx.detail||nx.status||"");
  el("go").disabled=!!BUSY||!NEXTKEY;
  el("ascr").textContent=`${Math.round((s.ascent?.score||0)*100)} / 100`;
  const m=s.momentum||{},d=m.tokens_recent-(m.tokens_earlier||0);
