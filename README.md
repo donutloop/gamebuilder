@@ -74,7 +74,7 @@ gamebuilder assets [audit|search|vendor|library]  the art budget measured from t
                                  open toolbox (59k CC0/CC-BY assets) it can legitimately come from
 gamebuilder init [--apply]       plan (then install) the missing toolchain
 gamebuilder status | tools | sessions
-gamebuilder console [--once|--interval N|--json|--note "..."]
+gamebuilder console [--once|--interval N|--json|--note "..."] [--serve|--port N]
                                  the operator's cockpit: spine, claims, host, cost ledger, and a
                                  key that runs the commands below — read-only until you press a key
 gamebuilder gaps [--work]        the queue of unsettled claims (screen is free; --work schedules)
@@ -316,6 +316,48 @@ what this project cannot afford:
 
 Off a TTY (CI, a pipe, a script) it prints the snapshot and exits instead of blocking, so the same
 command that drives a terminal is safe to call from automation.
+
+### The cockpit (`gamebuilder console --serve`)
+
+The console is the keyboard seat; the cockpit is the same facts drawn as an instrument panel in your
+own browser, for the hours when the loop is running and you are not in that terminal:
+
+```
+gamebuilder console --serve                 # prints http://127.0.0.1:8765/?token=… — open it locally
+gamebuilder console --serve --port 0        # pick a free port (an occupied one names the fix)
+ssh -L 8765:127.0.0.1:8765 spark-453b       # from your laptop: tunnel, then open that URL
+```
+
+The box opens no window and needs no display: it serves bytes, your browser draws them, and the page
+ships as one self-contained document — no CDN, no font download, no build step — so it still works
+over SSH on a Spark with no internet.
+
+What it is built to answer, in the box's own units:
+
+| panel | the question |
+| --- | --- |
+| **the ascent** | 0→100: the seven spine rungs, each *lit*, *red* or **hollow-and-dashed**. Hollow means nobody measured it, and it counts as neither held nor failed — an unmeasured game and a bad game must not look alike. |
+| **the box** | who holds the one GB10 device seat and for how long, and how many of the model's four slots are busy. A quiet panel with the seat held is a 90-second engine pass; a quiet panel with the seat free is a loop that stopped. Those must not look alike either. |
+| **the game so far** | captured frames, each labelled *looked at* only when vision reviewed **those bytes** (sha + mtime) — a PNG on disk is not proof anyone saw it. |
+| **the bill** | tokens, reads and wall-clock per feature, attributed the way the ledger earns them: role rows are billed while a feature runs, so the panel sums them into the feature row that follows. Reading `feature.tokens` would print 0 forever. |
+| **claims / evidence / steer / checkpoints** | the queues and the receipts, each with the file it was read from, clickable into the drawer. |
+
+The same two properties, extended and asserted in `tests/test_ui_web.py`:
+
+* **it is a caller.** The browser may ask for exactly one thing — a key from the table the console
+  answers — and that key becomes the same argv list handed to `cli.main()`. There is no route that
+  takes a command, an argv or a path from the page, no key for push/rollback/reset/clean/the shell
+  lane, and the HTML contains no command vocabulary of its own. Actions are serialised: two tabs
+  cannot run two engine passes at once, which is the factory's one-session rule refusing to be
+  laundered through a second front end.
+* **it stays on the box and inside the project.** Loopback bind only (`--host` does not exist, and a
+  non-loopback bind is refused by name); a per-launch token on every request, so a page you happen to
+  have open cannot drive a harness that can spend a GPU-day; artefact reads go through the project
+  jail, so `../`, absolute paths and a symlink inside the tree that resolves outside it are all the
+  same refusal. A missing artefact answers 404 with a reason, never an empty 200.
+
+`⌘K` (or `/`) runs anything from the table, `t` folds the dense readout away, `?` prints the key map
+— all of it rendered from the one action table, so the screen cannot drift from the CLI.
 
 ### Reading the project (`gamebuilder godot`)
 

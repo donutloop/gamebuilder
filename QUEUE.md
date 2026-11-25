@@ -21,48 +21,7 @@ _(nothing in flight)_
 
 ## queued
 
-1. **v2.0 — the harness is driven from a UI as well as from the CLI** *(epic, operator-requested)*.
-   Today every control surface is a command line (`shell`, `factory`, `autopilot`, `steer`,
-   `gaps`, `objective`, `host`, …). The next major version gives the operator a UI for the same
-   controls, and the CLI keeps every one of its meanings — the UI is another caller of the
-   existing commands, never a second implementation of them.
-   Two rules decide the shape, both already in AGENTS.md: the box is **strictly headless** and
-   "do not add a GUI" (so no editor windows, no viewports, nothing that needs a display on
-   `spark-453b`), and a read-only screen **may not manufacture what it reports** (rule 8). The
-   compliant reading: a control/read plane the operator views out-of-band (a terminal UI or a
-   localhost page in the operator's own browser), whose rows come from the same objects the CLI
-   prints, and whose every action maps onto an already-audited command — no UI-only path to a
-   commit, a push, a rollback or a device pass.
-   *Decision needed from the operator:* terminal TUI or browser-served console. Slice 1 below is
-   the same in both answers, so it goes first regardless.
-   → *closes*: new M-UI. *Acceptance*: a UI action cannot widen `Agent.allow_only`, cannot bypass
-   `last_verify_verdict`, and the screens pass the same "may not invent its artefact" test the CLI
-   screens pass (`tests/test_ui_lane.py`).
-
-   - **S1 — one read model, one contract.** *(done: `ui/viewmodel.py` — `run_model()` returns the
-    facts with an explicit `unknown`/`missing` for anything nobody measured; the test copies the
-    project tree before/after and asserts the console wrote zero bytes, and that no capability probe
-    spawned a process.)* `core/viewmodel.py` (or `ui/model.py`) exposing the
-     run's facts — status, roadmap, gaps, objective/spine, host probe, evidence ledger,
-     checkpoints, steer inbox, cost ledger — as plain data with an explicit *unknown* for anything
-     nobody measured, plus a JSON schema fixture. Both front ends and the CLI print from it, so a
-     fact exists in exactly one place. Tests: absence renders unknown, never zero; a screen that
-     asks about a missing artefact gets `missing`, not a created file.
-   - **S2 — the control plane.** *(doing: `ui/console.py` + `gamebuilder console` — actions are
-     argv lists handed to `cli.main()`; `_ACTIONS` declares each one and the parity test walks
-     the shared table asserting the console and the CLI give the same exit code, the same
-     stdout and the same on-disk result; RISK tools have no console binding at all.)* Every UI
-     action is one existing command invocation through
-     `cli.main()` with the same guard/watchdog/seat path, audited in the same journal. Tests: an
-     action produces the same side effects and the same log line as typing the command; a refused
-     action returns the refusal, not a traceback.
-   - **S3 — the front end** (TUI or localhost console, per the decision), fed by S1/S2 only.
-   - **S4 — parity gate in CI**: a list-driven test that walks the CLI parser and asserts every
-     subcommand is reachable from the UI or is explicitly CLI-only with a reason (the pattern
-     `VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief` already
-     uses against the parser).
-
-2. **Wire the session-class oracles** (`author`, `judge`, `vendor-decide`, `frame-review`,
+1. **Wire the session-class oracles** (`author`, `judge`, `vendor-decide`, `frame-review`,
    `lighting-readback`, `playtest`, `library-pull`). The four *instrument* oracles are wired
    (`core/broker_lanes.py`, `gamebuilder gaps work`); these need more than an executor — `author`
    means a role session with its `ToolScope`, and a judge means a schema-bound call whose artefact
@@ -71,17 +30,76 @@ _(nothing in flight)_
    → *Acceptance*: one oracle wired end-to-end with its artefact asserted in
    `tests/test_broker_executors.py`, and the refusal path kept for the rest.
 
-3. **Calibrate the estimates the scheduler only asserts today.** `Pace.behind`, the token ration's
+2. **Calibrate the estimates the scheduler only asserts today.** `Pace.behind`, the token ration's
    tok/s and `core/learn.py`'s `Facts` are exercised with constructed numbers. Feed them from one
    real unattended run's `run_metrics.jsonl` and report the drift; a number nobody measured is a
    breach, not a pass. → *Acceptance*: a fixture capture of a live run drives the pace/ration tests.
 
-4. **Give `judge` and `vendor-decide` a schema-bound call.** Both are declared in the oracle
+3. **Give `judge` and `vendor-decide` a schema-bound call.** Both are declared in the oracle
    catalogue and answer `unwired`; asking must either return a strict-json verdict with an
    artefact, or keep refusing — with a test that the refusal is what the ledger records as a
    receipt, not a settle.
 
+4. **Give the cockpit a live tail of the loop.** The panel can show who holds the seat and how long,
+   but it cannot yet show *what the running role is doing* — that lives in
+   `ui/factory_feed.FactoryFeed`, which the cockpit does not read. The seat dial is the current proxy,
+   and it is a guess about liveness rather than a fact about work. → *Acceptance*: the panel names the
+   role and tool the feed last committed, with its elapsed seconds, and an idle panel is inert rather
+   than animated.
+
+5. **One panel, one project today.** Watching three candidate projects means three ports and three
+   tabs. Decide whether that is the shape (a launcher that prints N URLs) or whether the panel gains a
+   project switcher — and keep the token-per-launch rule either way.
+
 ## done
+
+- **v2.0 — the harness is driven from a UI as well as from the CLI** *(epic, operator-requested)*.
+  Today every control surface was a command line (`shell`, `factory`, `autopilot`, `steer`, `gaps`,
+  `objective`, `host`, …). The operator now has a UI for the same controls, and the CLI keeps every
+  one of its meanings — the UI is another caller of the existing commands, never a second
+  implementation of them. Two rules decided the shape, both already in AGENTS.md: the box is
+  **strictly headless** ("do not add a GUI" — no editor windows, no viewports, nothing needing a
+  display on `spark-453b`), and a read-only screen **may not manufacture what it reports** (rule 8).
+  *Decision taken:* **both**, in one architecture — the terminal console stays the keyboard seat, and
+  `gamebuilder console --serve` adds a localhost cockpit in the operator's own browser. Neither is a
+  second harness: both render `ui/viewmodel.py`, and both execute only the shared `ACTIONS` table
+  through `cli.main()`, so the guard, the jail, the memory admission, the one device seat and the
+  journal stay in front of every action. The box stays headless: no window, no display, and the page
+  is one self-contained document with no CDN and no font download — which is also what makes it work
+  over SSH on a Spark with no internet.
+  → *closes*: new M-UI. *Acceptance*: a UI action cannot widen `Agent.allow_only`, cannot bypass
+  `last_verify_verdict`, and the screens pass the same "may not invent its artefact" test the CLI
+  screens pass.
+
+  - **S1 — one read model, one contract.** *(done: `ui/viewmodel.py` — one `RunModel` for both front
+    ends and the CLI, with an explicit `unknown`/`missing` for anything nobody measured; asserting
+    tests copy the project tree before/after and require zero bytes written, and no capability probe
+    spawned.)*
+  - **S2 — the control plane.** *(done: `ui/console.py` + `gamebuilder console` — actions are argv
+    lists handed to `cli.main()`; `ACTIONS` declares each one and `ParityTests` walks the real parser
+    asserting every subcommand is reachable or CLI-only **with a reason**; RISK tools have no binding
+    at all — `ActionTableTests.test_no_key_reaches_a_risk_tier_operation`.)*
+  - **S3 — the front end.** *(done: `ui/web.py` + `gamebuilder console --serve --port N`, asserted in
+    `tests/test_ui_web.py`: polling the panel changes zero bytes on a whole-tree hash; the only
+    writable route is a key; the body may not carry an argv/command; two tabs get a 409 rather than
+    two engine passes; loopback bind enforced by name with no `--host` flag; the token gates every
+    route including `/`; the artefact drawer refuses traversal, absolute paths and a symlink that
+    resolves outside the project; the `<img>` route is confined to `.gamebuilder/frames`; a frame is
+    labelled **looked at** only when `review_is_current` passes on those bytes; role tokens are
+    attributed to the feature row that spent them; the page ships no remote asset and no command
+    vocabulary of its own.)* What it shows: the ascent (seven rungs, hollow = *nobody measured*, and
+    never counted as held or failed), the seat (who holds the GB10, for how long, how many of the four
+    slots are busy), the game so far (frames with their review state), the bill, and the queues — each
+    panel naming the file it read, clickable into the drawer.
+  - **S4 — parity gate in CI.** *(done: `ParityTests.test_every_subcommand_is_reachable_or_explained`
+    walks the parser against `ACTIONS` + `CLI_ONLY`, and `test_the_console_subcommand_is_reachable_-
+    without_becoming_a_shell_brief` holds the zero-config whitelist; the cockpit adds
+    `test_the_state_offers_the_same_keys_the_console_answers` so neither front end can invent a verb.)*
+
+  → *verified*: `make test` and `make test-serial` green on `spark-453b` (see the commit line), with
+  `tests/test_ui_web.py` (31 tests), `tests/test_ui_console.py`, `tests/test_ui_lane.py` and
+  `tests/test_ui_planes.py` all in the run. The honest gaps stay in `QUEUE.md` rather than becoming
+  features claimed: no live tail of the running loop, and one project per panel.
 
 - **Make the test suite fast enough to run constantly** — `make test` runs the suite in a process
   pool (`scripts/parallel_tests.py`, `scripts/lane_probe.py`, `scripts/lane_worker.py`,
@@ -90,9 +108,11 @@ _(nothing in flight)_
   box lane holds one module at a time so the one-GB10 seat invariant survives worker processes; a
   hung worker is killed by process group and counted; the run must bill the same test count as the
   serial loader or it fails. `tests/test_parallel_runner.py` asserts all of it.
+
 - **Wire the broker's instrument oracles to their real lanes** (`offline-scan`, `measure`,
   `asset-audit`, `engine-verify`), with artefact-or-unknown on every path and the engine pass going
   through the harness registry. `tests/test_broker_executors.py`.
+
 - **Land the scheduler lane** (`gaps`/`objective`/`broker`/`learn`/`budget`/`host`, three read-only
   screens, the truncated-tool-call pair, and `gamebuilder.host` in the wheel's package list).
   → *verified*: `python3 -m unittest discover -s tests -t .` green, 1165 offline tests, plus

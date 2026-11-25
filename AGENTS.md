@@ -469,6 +469,51 @@ the opposite:
      not one oracle step ever reached `run_metrics.jsonl` — the ration bug again, in the cost
      ledger. The test reads the JSONL back and requires a billed `oracle:*` line with a read in it.
 
+## The operator lanes (`console` / `console --serve`) — invariants not to break
+
+v2.0 gave the harness a face. It is the part of the system most likely to become a second
+implementation of the harness, so the rules are the same ones the evidence gate enforces, applied to
+screens. `tests/test_ui_console.py` holds the keyboard seat; `tests/test_ui_web.py` holds the cockpit.
+
+1. **A screen is a caller, never a control plane.** Every key and every button is one argv list from
+   the single `ui/console.ACTIONS` table, handed to `cli.main()` — so the guard, the jail, the memory
+   admission, the one GPU seat and the journal stay in front of it. The cockpit has exactly one
+   writable route (`POST /api/action`, a key), no route that accepts an argv, a command or a path from
+   the page, and no key for push/rollback/reset/clean/the shell lane; the page itself is asserted free
+   of any command vocabulary of its own, so the JS cannot drift from the parser. A browser-supplied
+   `{"argv": ["rm","-rf","/"]}` is inert, and an unknown key is a 400 that lists the keys it does
+   answer. Parity is by construction and asserted: the web key and the typed command produce the same
+   argv.
+2. **A read may not manufacture its subject** (rule 8 again, one level up). Polling the panel changes
+   zero bytes: no `docs/STATE.md`, no `roadmap.json`, no session log, no engine booted to read a
+   version string — asserted by a whole-tree hash before and after. Absence renders as `not measured`
+   with the named reason, never as a flattering `0`, and a rung nobody probed is *hollow*, not red:
+   the 0→100 meter only counts what was measured, on both sides.
+3. **A frame is seen only when vision saw those bytes.** The strip labels a capture *looked at* only
+   when `core/vision.review_is_current` passes (sha256 **and** mtime); a PNG sitting in
+   `.gamebuilder/frames` earns no badge. Same discipline as the evidence ledger: a file existing is
+   not a claim being true.
+4. **Numbers come from the lane that earned them.** A feature row in `run_metrics.jsonl` has no
+   `tokens` field — roles are billed *while* the feature runs and the row is appended when it ends —
+   so the panel attributes role tokens to the following feature row. Reading `feature.tokens` printed
+   `0` for every feature ever built, which is precisely the confident zero this project refuses.
+5. **It stays on the box, and inside the project.** Loopback bind, checked at construction, with no
+   `--host` flag to ask otherwise; a per-launch token compared with `compare_digest` on every request
+   including `/` (the index prints the absolute workspace path); artefact reads resolved then checked
+   against the project root, so traversal, absolute paths and a symlink inside the tree that resolves
+   to `/etc/passwd` are all refusals; the `<img>` route is confined to `.gamebuilder/frames`, because
+   an image tag that could name any file survives the token check in a URL. A missing artefact is a
+   404 with a reason, never an empty 200.
+6. **One action at a time, and a refusal that names the fix.** Actions are serialised under a lock and
+   the second tab gets a 409 — `max_concurrent_sessions == 1` is a product invariant and a second
+   front end may not launder it away. An occupied port prints the number and the next number; a
+   refused bind prints the rule. The panel never raises into a 500 with a traceback: the handler's own
+   crash was once a socket closing without a response.
+7. **Still headless.** The box opens no window, needs no display, and serves one self-contained
+   document: no CDN, no remote font, no build step (asserted — `http://` appears in the page only as
+   `127.0.0.1`). Rendering the panel takes no device seat and no completion; it draws fine with the
+   endpoint down, which is what keeps it out of the box lane.
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint

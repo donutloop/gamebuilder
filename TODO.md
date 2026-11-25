@@ -207,10 +207,20 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         colour or English. `report.exit_code` is asserted equal to the process exit code.
       *Reasoning is folded, deltas stream incrementally, and a HEAVY pass announces itself on a pipe
       the moment it starts.*
+      * **The operator's own screens** (`ui/viewmodel.py`, `ui/console.py`, `ui/web.py`): the terminal
+        console is the keyboard seat, and `gamebuilder console --serve` draws the same read model as a
+        localhost cockpit in the operator's browser — the ascent (0→100 with *hollow* rungs for what
+        nobody measured), the seat (who holds the GB10, for how long, how many of the four model slots
+        are busy), the game so far (frames labelled **looked at** only once vision reviewed those
+        bytes), and the team's bill. Neither screen owns a control path: one shared `ACTIONS` table,
+        every action an argv through `cli.main()`, no key for push/rollback/reset/clean/shell, loopback
+        bind with a per-launch token, artefact reads inside the jail. `tests/test_ui_console.py` and
+        `tests/test_ui_web.py`.
       *Still open:* unified diffs for tool arguments instead of truncated dumps; a spinner that names
       the *argv* of the running subprocess (the feed names the tool and its elapsed time, not the
       command line); per-feature budget in the shell row (the factory feed has elapsed-vs-budget, the
-      shell does not); `rich`-path parity checks (the ANSI fallback is currently the only path).
+      shell does not); a live tail of the running loop in the cockpit (it can show the seat holder, not
+      what the role is doing); `rich`-path parity checks (the ANSI fallback is currently the only path).
       *Colour truth:* `rich` stays optional; `NO_COLOR`/`TERM=dumb`/not-a-tty degrade to plain lines
       without losing a field — asserted, not assumed.
       Acceptance: `tests/test_ui_planes.py` asserts the row's fields, the tiering at 100/80/64/48
