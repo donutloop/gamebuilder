@@ -57,6 +57,8 @@ model. It is **context management, toolchain integration and verification**. So:
 
 ```
 gamebuilder                      interactive shell in this directory
+gamebuilder new "<idea>"         START HERE: one sentence in, plans it and builds the first thing
+                                 you can actually do (`--dry-run` shows what it would run)
 gamebuilder run "<brief>"        one autonomous pass (CI/headless; exit code says the truth)
 gamebuilder factory "<idea>"     UNATTENDED TEAM: seed it once, it builds forever
 gamebuilder autopilot "<idea>"   the same loop with one session per feature (no role split)
@@ -319,10 +321,11 @@ command that drives a terminal is safe to call from automation.
 
 ### The cockpit (`gamebuilder console --serve`)
 
-The console is the keyboard seat; the cockpit is the same facts drawn as an instrument panel in your
-own browser, for the hours when the loop is running and you are not in that terminal:
+The console is the keyboard seat; the cockpit is the same facts drawn in your own browser, for the
+hours when the loop is running and you are not in that terminal:
 
 ```
+gamebuilder new "a newsroom sim where the story must ship before the deadline"   # the front door
 gamebuilder console --serve                 # prints http://127.0.0.1:8765/?token=… — open it locally
 gamebuilder console --serve --port 0        # pick a free port (an occupied one names the fix)
 ssh -L 8765:127.0.0.1:8765 spark-453b       # from your laptop: tunnel, then open that URL
@@ -332,57 +335,68 @@ The box opens no window and needs no display: it serves bytes, your browser draw
 ships as one self-contained document — no CDN, no font download, no build step — so it still works
 over SSH on a Spark with no internet.
 
-**It opens on the controller**, because that is how a game answers "what do I do here" — one screen,
-the pad, every button labelled. First visit gets the Controls screen and *press any key to start*;
-after that the pad stays pinned at the top of the panel, and the keys work from the keyboard too:
+**It opens like a game does**: the name of your project, one question, one big button.
 
-| control | what it does | keyboard |
-| --- | --- | --- |
-| **A** | run the next feature | `1` / `Enter` |
-| **B** | refresh the board | `r` |
-| **X** | what the queue settles next (claims) | `3` |
-| **Y** | what "better" currently means (spine, targets) | `4` |
-| **L1** | what the box will afford right now | `5` |
-| **R1** | the team's own bill | `7` |
-| **L2** | the evidence behind the last claim | `6` |
-| **R2** | talk to the running loop (posts guidance) | `2` |
-| **◀ ▶ ▲ ▼** | move around the board | arrows |
-| **SELECT** | fold the dense readout away | `t` |
-| **START** | the menu — run anything, open any artefact | `⌘K` / `/` |
+```
+   making a game · 3 things shipped
+   NEWSROOM SIM
+   What do you want to build?
+   [ a newsroom sim where the story must ship before the deadline ]  [ Start building ]
+   ✓ What do you want to build?   → Build the next bit   · See what you made · Play it · Put it online
+```
 
-Three rules make the picture more than decoration, all asserted in `tests/test_ui_web.py`: **every
-control drawn does something** (a control with no behaviour behind it is not drawn at all), **every
-action the harness offers has a control** (a key nobody can reach is a feature nobody uses), and
-**the page owns no vocabulary** — the bindings *and their coordinates* come from one server-side
-table, so there is nothing in the browser to drift from the CLI. The pad's script is checked against
-a real JavaScript engine in the suite too, when one is installed.
+That is a guided flow, not a wizard that ticks itself. It is six steps (`ui/guide.py`) and the screen
+puts the first *unfinished* one in front of you; the rest are small rows underneath, and optional ones
+never hold the line. Each step carries the one command its button runs and the artefact that proves it
+happened — a step is done when the file exists, **never** because you pressed its button. A step with no
+safe command (publishing is the operator's own typed act) has no button, and says what to type instead.
 
-What the rest of the panel answers, in the box's own units:
+**Two vocabularies, one set of facts.** The front of the page is what a person who has never opened a
+terminal reads: *What it can do · What still needs doing · What we actually saw · What it cost*, with
+"the ladder of 'is it a game yet?'", "the check that answers it", "free memory". Press `d` — or *developer
+view* — and the same state fills the technical panels: spine, claims queue, evidence and cost records,
+the device seat, the model's slots, and the file each number came from. `ui/guide.py` owns both wordlists
+and the step table; the terminal console and the browser import them, so neither screen owns a copy that
+could drift, and neither view keeps its own optimistic copy of the numbers.
 
 | panel | the question |
 | --- | --- |
-| **the ascent** | 0→100: the seven spine rungs, each *lit*, *red* or **hollow-and-dashed**. Hollow means nobody measured it, and it counts as neither held nor failed — an unmeasured game and a bad game must not look alike. |
+| **the ladder** | 0→100: the seven rungs, each *lit*, *red* or **hollow-and-dashed**. Hollow means nobody measured it, and it counts as neither held nor failed — an unmeasured game and a bad game must not look alike. |
 | **the box** | who holds the one GB10 device seat and for how long, and how many of the model's four slots are busy. A quiet panel with the seat held is a 90-second engine pass; a quiet panel with the seat free is a loop that stopped. Those must not look alike either. |
-| **the game so far** | captured frames, each labelled *looked at* only when vision reviewed **those bytes** (sha + mtime) — a PNG on disk is not proof anyone saw it. |
-| **the bill** | tokens, reads and wall-clock per feature, attributed the way the ledger earns them: role rows are billed while a feature runs, so the panel sums them into the feature row that follows. Reading `feature.tokens` would print 0 forever. |
-| **claims / evidence / steer / checkpoints** | the queues and the receipts, each with the file it was read from, clickable into the drawer. |
+| **screens so far** | captured frames, each labelled *looked at* only when vision reviewed **those bytes** (sha + mtime) — a PNG on disk is not proof anyone saw it. |
+| **what it cost** | tokens, reads and wall-clock per feature, attributed the way the ledger earns them: role rows are billed while a feature runs, so the panel sums them into the feature row that follows. Reading `feature.tokens` would print 0 forever. |
+| **claims / evidence / steer / checkpoints** | the queues and the receipts, each with the file it was read from, clickable into the drawer (⌘K opens anything). |
 
-The same two properties, extended and asserted in `tests/test_ui_web.py`:
+Four properties, all asserted in `tests/test_ui_web.py` and `tests/test_ui_console.py`:
 
-* **it is a caller.** The browser may ask for exactly one thing — a key from the table the console
-  answers — and that key becomes the same argv list handed to `cli.main()`. There is no route that
-  takes a command, an argv or a path from the page, no key for push/rollback/reset/clean/the shell
-  lane, and the HTML contains no command vocabulary of its own. Actions are serialised: two tabs
-  cannot run two engine passes at once, which is the factory's one-session rule refusing to be
+* **the front page does not speak developer.** A test walks the jargon list (`oracle`, `spine`, `rung`,
+  `ledger`, `ration`, `claim`, `broker`, `artefact`, `gate`, `verify`, `precheck`, `sha256`, `psi`,
+  `MemAvailable`) through the pre-fold markup, and the terminal board too. Where a word must stay — a
+  filename in a source line — the *sentence* around it is written plainly by the read model itself; the
+  translation table is applied to labels only, because a table that rewrites prose turns honest sentences
+  into word soup.
+* **completion is measured, not remembered.** `tests/test_ui_web.py` presses step 0's button with a runner
+  that runs nothing and asserts the step stays unfinished, then writes the plan file and asserts it ticks.
+  A wizard that congratulates you for clicking is how a broken game starts looking finished.
+* **it is a caller.** The browser may ask for exactly two things — a key from the table the console answers,
+  or a step number plus the sentence a step asked for. That becomes the same argv list handed to
+  `cli.main()`. A body containing `argv`, `command` or `cmd` is refused with 400; there is no key for
+  push/rollback/reset/clean/the shell lane; an answer that reads like a shell command (`; rm -rf /`,
+  `sudo …`, `… && git push --force`) is refused as an answer, not sanitised. Actions are serialised: two
+  tabs cannot run two engine passes at once, which is the factory's one-session rule refusing to be
   laundered through a second front end.
 * **it stays on the box and inside the project.** Loopback bind only (`--host` does not exist, and a
   non-loopback bind is refused by name); a per-launch token on every request, so a page you happen to
   have open cannot drive a harness that can spend a GPU-day; artefact reads go through the project
-  jail, so `../`, absolute paths and a symlink inside the tree that resolves outside it are all the
-  same refusal. A missing artefact answers 404 with a reason, never an empty 200.
+  jail, so `?`, absolute paths and a symlink inside the tree that resolves outside it are all the same
+  refusal. A missing artefact answers 404 with a reason, never an empty 200.
 
-`?` (or `h`) brings the Controls screen back at any time. Everything on it is rendered from the one
-action table, so the screen cannot drift from the CLI.
+The keyboard still works for the people who want it: `n` new game, `1` next feature, `2` steer, `3`
+claims, `4` objective, `5` the box, `6` evidence, `7` the team's bill, `r` refresh, `d` developer view,
+`⌘K` anything, `?` the explanation. The terminal console answers the same flow with `↵` on the step it is
+asking about. The page's own script is checked against a real JavaScript engine in the suite when one is
+installed, and every key the panel prints is parsed by the real CLI parser first — that is how
+`--max-features`, a flag that never existed, got caught here instead of in an operator's terminal.
 
 ### Reading the project (`gamebuilder godot`)
 

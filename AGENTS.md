@@ -475,15 +475,20 @@ v2.0 gave the harness a face. It is the part of the system most likely to become
 implementation of the harness, so the rules are the same ones the evidence gate enforces, applied to
 screens. `tests/test_ui_console.py` holds the keyboard seat; `tests/test_ui_web.py` holds the cockpit.
 
-1. **A screen is a caller, never a control plane.** Every key and every button is one argv list from
-   the single `ui/console.ACTIONS` table, handed to `cli.main()` — so the guard, the jail, the memory
-   admission, the one GPU seat and the journal stay in front of it. The cockpit has exactly one
-   writable route (`POST /api/action`, a key), no route that accepts an argv, a command or a path from
-   the page, and no key for push/rollback/reset/clean/the shell lane; the page itself is asserted free
-   of any command vocabulary of its own, so the JS cannot drift from the parser. A browser-supplied
-   `{"argv": ["rm","-rf","/"]}` is inert, and an unknown key is a 400 that lists the keys it does
-   answer. Parity is by construction and asserted: the web key and the typed command produce the same
-   argv.
+1. **A screen is a caller, never a control plane.** Every key and every guided button is one argv list
+   from a table the server owns (`ui/console.ACTIONS`, `ui/guide.JOURNEY`), handed to `cli.main()`
+   through one door (`Console.run_argv`) — so the guard, the jail, the memory admission, the one GPU
+   seat and the journal stay in front of it. The cockpit has exactly one writable route
+   (`POST /api/action`) which accepts a **key**, or a **step number plus the sentence that step asked
+   for**; a body carrying `argv`, `command` or `cmd` is a 400, there is no route that takes a path from
+   the page, and there is no key for push/rollback/reset/clean/the shell lane. The page itself is
+   asserted free of any command vocabulary of its own, so the JS cannot drift from the parser, and the
+   answer a step asks for is **data**: `("new", "{idea}", …)` receives the sentence, and an answer that
+   reads like a shell (`; rm -rf /`, `sudo …`, `… && git push --force`) is refused as an answer rather
+   than sanitised — the idea never reaches a place where it could be interpreted. Parity is by
+   construction and asserted: the web key, the guided step and the typed command produce the same argv,
+   and every argv the tables ship is parsed by the real `build_parser()` in the suite (that is how a
+   flag that never existed — `--max-features` — was caught here rather than in an operator's terminal).
 2. **A read may not manufacture its subject** (rule 8 again, one level up). Polling the panel changes
    zero bytes: no `docs/STATE.md`, no `roadmap.json`, no session log, no engine booted to read a
    version string — asserted by a whole-tree hash before and after. Absence renders as `not measured`
@@ -509,16 +514,33 @@ screens. `tests/test_ui_console.py` holds the keyboard seat; `tests/test_ui_web.
    front end may not launder it away. An occupied port prints the number and the next number; a
    refused bind prints the rule. The panel never raises into a 500 with a traceback: the handler's own
    crash was once a socket closing without a response.
-7. **The pad is the control surface, and a drawn control that does nothing is a lie.** `ui/web.PAD`
-   is the single table of bindings *and coordinates*: the browser draws what the server places and
-   has no geometry, no key list and no command vocabulary of its own. Both directions are asserted —
-   a binding that names a key outside `ACTIONS` fails, and an `ACTIONS` key with no control fails —
-   as are placement (nothing overlapping, nothing off-pad), that Enter fires whatever A is bound to
-   rather than a literal `1`, and that the live keys are the table's keys. The Controls screen opens
-   first, like a game's, and `?` brings it back; that a first-time operator meets the controller
-   before hunting for it is a tested property, not a style choice. The page's own script is handed to
-   a JavaScript engine (`node --check`) when one exists on the box, because "it looks right" is not a
-   check.
+7. **The front door is one sentence, and the wizard measures instead of congratulating.**
+   `gamebuilder new "<idea>"` is the way this is meant to be started, and the cockpit opens the same
+   way: the project's name, one question, one big button. The flow itself is `ui/guide.JOURNEY` — six
+   steps from an idea to something played — and **both screens import it**; the terminal offers the
+   current step on `↵`, the browser puts it in the hero. Neither keeps a copy, asserted by identity
+   (`web.JOURNEY is guide.JOURNEY`), because two wizards means two truths about whether you have a game.
+   Three rules, each asserted:
+
+   * **a step is done when its artefact exists, never because its button was pressed.** Completion comes
+     from `_measured()` reading `roadmap.json`, `art_bible.json`, a *green* evidence record, a frame whose
+     review matches those bytes, a playtest report — and a press with a runner that runs nothing must
+     leave the step unfinished. `None` (nobody measured) is a third state and the screen says why;
+     absence is never a tick and never a zero.
+   * **a step with no safe command has no button, and says what to type.** Publishing is the operator's
+     own act (`safety.allow_push`), so that step carries the sentence and the command, not a button —
+     a greyed control that "means push" is how a UI ends up shipping what a human was supposed to decide.
+   * **two vocabularies, one set of facts.** `ui/guide.HUMAN` / `JARGON` / `PLAIN` are the operator's
+     words (`oracle`→"the check that answers it", `spine`→"how playable it is", `MemAvailable`→"free
+     memory") and a test walks the jargon list through the pre-fold page and the terminal board. The
+     table is applied to **labels**; the read model writes its own sentences plainly in
+     `ui/viewmodel.py`, because a table that rewrites prose turns honest text into word soup ("no
+     evidence ledger" → "no what we actually saw record" is what the first draft did, and the test for
+     it now asserts the sentence *and* the filename). The developer fold is not a stub: `d` shows the
+     spine, the claims queue, the cost record, the seat and the file each number came from — from the
+     same state, not a second fetch. `S.sections` appears in both renderers and `get("/api/state")`
+     appears once.
+
 8. **Still headless.** The box opens no window, needs no display, and serves one self-contained
    document: no CDN, no remote font, no build step (asserted — `http://` appears in the page only as
    `127.0.0.1` and the SVG namespace literal). Rendering the panel takes no device seat and no completion; it draws fine with the

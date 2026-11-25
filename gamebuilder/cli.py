@@ -1500,6 +1500,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="machine-readable run report")
     sp.set_defaults(func=cmd_autopilot)
 
+    # `new` is the front door. `factory` is the engine room: correct, complete, and not the thing a
+    # first-time builder should have to read. Everything `new` does is delegate to that same audited
+    # command with the defaults a first run wants — one feature, and a hint telling the operator where
+    # to watch. No second implementation: it builds its argv and goes back through `main()`.
+    sp = common(sub.add_parser(
+        "new", help="START HERE: type your game idea and the team plans it, then builds and commits "
+                    "the first feature"))
+    sp.add_argument("seed", nargs="*", metavar="IDEA",
+                    help='the game, in one or two sentences — e.g. "a newsroom sim where the story '
+                         'must ship before the deadline"')
+    sp.add_argument("--features", type=int, default=1,
+                    help="how many features to build now (default 1 — watch one land, then ask for more)")
+    sp.add_argument("--bar", default="", choices=["", "slice", "aaa"],
+                    help="quality bar: slice = honest gates, aaa = also gates fps/frame-time/draw calls")
+    sp.add_argument("--minutes", type=float, default=0.0,
+                    help="wall-clock budget for the whole build (0 = no ceiling)")
+    sp.add_argument("--quiet", action="store_true", help="no live line; stamped ledger lines only")
+    sp.add_argument("--json-lines", action="store_true", help="agent plane: JSON events on stdout")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="just show the plan, the team roster and the brief — build nothing")
+    sp.set_defaults(func=cmd_new)
+
     sp = common(sub.add_parser(
         "factory", help="unattended build TEAM: design → engineer → artist → QA → reviewer → commit, "
                         "one verified feature per set of disposable role sessions"))
@@ -2228,6 +2250,44 @@ def _continuation_seed(ledger: Any) -> str:
     return ""
 
 
+def cmd_new(args: argparse.Namespace) -> int:
+    """`gamebuilder new "<your game idea>"` — the one command that starts a game.
+
+    A first run should not require knowing that the team is called `factory`, that it wants
+    `--features`, or that a cockpit exists to watch it in. This says the idea, gets one verified
+    feature built, and tells the operator where to look while it happens. It delegates by building a
+    `factory` argv and re-entering `main()`, so the guard, the jail, the memory admission, the one
+    device seat, the evidence gate and the journal are exactly the ones the typed command would meet —
+    there is no easier path to a commit here than there is on the command line.
+    """
+    seed = " ".join(getattr(args, "seed", []) or []).strip()
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    if not seed:
+        print("what should the game be? Tell me in a sentence and I will plan it and build the first "
+              "feature, e.g.\n"
+              '  gamebuilder new "a newsroom sim where the story must ship before the deadline" '
+              f"--dir {ws}", file=sys.stderr)
+        return 2
+    if not (getattr(args, "dry_run", False) or getattr(args, "json_lines", False)):
+        print(f"{ws.name}  ·  {seed[:72]}{'…' if len(seed) > 72 else ''}")
+        print("  1  the team plans the idea into features (designer)")
+        print("  2  one feature is built, verified and committed (engineer → artist → QA → reviewer)")
+        print(f"  3  watch it live:  gamebuilder console --serve --dir {ws}")
+    argv = ["factory", "--dir", str(ws), "--features", str(max(1, int(args.features or 1)))]
+    if getattr(args, "bar", ""):
+        argv += ["--bar", args.bar]
+    if getattr(args, "minutes", 0):
+        argv += ["--minutes", str(float(args.minutes))]
+    if getattr(args, "quiet", False):
+        argv.append("--quiet")
+    if getattr(args, "json_lines", False):
+        argv.append("--json-lines")
+    if getattr(args, "dry_run", False):
+        argv.append("--dry-run")
+    argv.append(seed)                                        # the positional may follow the flags
+    return main(argv)
+
+
 def cmd_factory(args: argparse.Namespace) -> int:
     """`gamebuilder factory "<idea>"` — the team version of the loop."""
     import signal
@@ -2457,7 +2517,8 @@ def main(argv: list[str] | None = None) -> int:
     # Zero-config default: no subcommand ⇒ interactive shell in cwd.
     known = {"shell", "run", "doctor", "init", "status", "tools", "sessions", "steer", "godot",
              "vision", "evidence", "acceptance", "snapshot", "autopilot", "factory", "roadmap",
-             "art", "assets", "gaps", "objective", "host", "console", "--version", "--help", "-h"}
+             "art", "assets", "gaps", "objective", "host", "console", "new",
+             "--version", "--help", "-h"}
     if not argv or (argv[0] not in known and not argv[0].startswith("-")):
         argv = ["shell", *argv]
     parser = build_parser()

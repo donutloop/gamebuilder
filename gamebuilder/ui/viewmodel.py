@@ -207,7 +207,7 @@ def _gaps(path: Path) -> Section:
     if raw is None:
         # Absence here is not "no open questions" — it means no run has ever opened one. The
         # difference is the whole content of the screen.
-        sec.ok, sec.missing = False, why or "no gap ledger"
+        sec.ok, sec.missing = False, why or "nothing is queued up to find out yet"
         return sec
     led = GapLedger(path.parent)
     led.load()
@@ -217,7 +217,7 @@ def _gaps(path: Path) -> Section:
     if st.get("torn"):
         sec.row("torn lines", st["torn"])
     head = led.open_gaps(3)
-    sec.row("next claim", f"{head[0].kind} · {head[0].subject}" if head else "nothing open")
+    sec.row("next question", f"{head[0].kind} · {head[0].subject}" if head else "nothing open")
     return sec
 
 
@@ -257,8 +257,8 @@ def _objective(ws: Path) -> Section:
     book.load()
     sc = book.scorecard(idx)
     sec.row("index", idx.summary())
-    sec.row("spine", f"{spine.score:.0%} held · next rung: "
-                    + (spine.first_open.title if spine.first_open else "none — the ladder holds"))
+    sec.row("how playable", f"{spine.score:.0%} of the ladder held · next: "
+                    + (spine.first_open.title if spine.first_open else "nothing left to climb"))
     sec.row("targets", f"{len(book.targets)} in force · {len(sc['met'])} met · "
                        f"{len(sc['missed'])} missed · {len(sc['unmeasured'])} unmeasured")
     if not book.targets:
@@ -273,8 +273,8 @@ def _evidence(path: Path) -> Section:
 
     sec = Section("evidence", source=str(path))
     if not path.is_file():
-        sec.ok, sec.missing = False, "no evidence ledger — nothing has been verified in this " \
-                                      "project, so no claim about it is backed"
+        sec.ok, sec.missing = False, "nothing has been checked yet — until a run actually happens and leaves a log, " \
+                                      "nothing here is backed by proof"
         return sec
     led = EvidenceLedger(path)
     recs = led.records(5)
@@ -284,7 +284,7 @@ def _evidence(path: Path) -> Section:
                        f"{'green' if last.green else 'NOT green'}") if last else UNKNOWN)
     stale = [(rec, problems) for rec, problems in led.audit(5) if problems]
     if stale:
-        sec.row("drifted", f"{len(stale)} record(s) whose artefact moved or vanished")
+        sec.row("drifted", f"{len(stale)} record(s) whose file has moved or gone")
     if last is not None and not last.green:
         sec.row("why not green", "; ".join(last.reasons[:3]) or "the capture did not pass")
     return sec
@@ -330,11 +330,11 @@ def _team(ledger: Path) -> Section:
     if not ledger.is_file():
         # "no ledger" and "a ledger that bills nothing" are different facts: one is a project no
         # run has touched, the other is a run that never billed itself. Both read as 0 otherwise.
-        sec.ok, sec.missing = False, "no cost ledger — no run has billed itself in this project"
+        sec.ok, sec.missing = False, "no run has billed itself yet — the team has not built this project"
         return sec
     s = RunMetrics(ledger).summary()
     if not s:
-        sec.ok, sec.missing = False, "the cost ledger is empty (nothing billed yet)"
+        sec.ok, sec.missing = False, "nothing has been billed yet"
         return sec
     for key in sorted(s):
         sec.row(key, s[key])

@@ -272,13 +272,17 @@ class ActionTests(_Served):
         path is a random temp directory, and a substring check over it is a test that fails at
         random (one run tripped on a tempdir whose name happened to contain "rm").
         """
-        action = next(a for a in ACTIONS if a.key == "6")
         status, res = self.post("/api/action", {"key": "6", "argv": ["rm", "-rf", "/"],
                                                 "command": "git push --force"})
+        self.assertEqual(status, 400, "a body carrying an argv was taken as an instruction")
+        self.assertIn("tables", res["refused"])
+        self.assertEqual(self.calls, [], "the injected argv reached the runner")
+        # and the honest request still works: a key, and the command that runs is the table's
+        action = next(a for a in ACTIONS if a.key == "6")
+        status, res = self.post("/api/action", {"key": "6"})
         self.assertEqual(status, 200)
-        self.assertEqual(len(self.calls), 1, "the panel ran more than the one command the table names")
-        self.assertEqual(self.calls[0], [p.replace("{dir}", str(self.ws)) for p in action.argv],
-                         "what ran was not the table's argv — the request shaped the command")
+        self.assertEqual(self.calls[-1], [q.replace("{dir}", str(self.ws)) for q in action.argv],
+                         "what ran was not the table's argv")
 
     def test_an_unknown_key_is_refused_naming_the_keys_that_exist(self):
         status, res = self.post("/api/action", {"key": "p"})
@@ -492,80 +496,169 @@ class CliDoorTests(unittest.TestCase):
                          "a --host flag would make the loopback rule a suggestion")
 
 
-class PadTests(unittest.TestCase):
-    """The controller is the whole control surface, so the controller gets audited.
+class GuidedFlowTests(_Served):
+    """The panel has to be usable by someone who has never read a manual, and honest about it.
 
-    A game's Controls screen is a promise: *this button does this*. Three failures would make the pad
-    a lie — a control with no command behind it, a command the harness offers that no control reaches,
-    and a control drawn but not wired (or wired and never drawn). All three are checked here. The
-    geometry lives in the served table rather than in the page, so there is no second vocabulary to
-    drift: what the server places is what the browser draws, and what it does not place does not exist.
+    The brief is "build it for gamers, build it like a developer from 2026": one question at a time in
+    plain words on the surface, the full 2026 machinery underneath. What that risks is a friendly skin
+    that lies — a tick because a button was pressed, a step that "ran" while the engine failed, a
+    button that executes what the page asked for. Those are the failures checked here.
     """
 
-    def setUp(self) -> None:
-        self._tmp = TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.ws = _project(Path(self._tmp.name), built=True)
-        self.served = _cockpit(self.ws).state()["pad"]
+    def journey(self):
+        return self.get_json("/api/state")[1]["journey"]
 
-    def test_every_control_on_the_pad_does_something(self):
-        keys = {a.key for a in ACTIONS}
-        for b in self.served:
-            if b["kind"] == "action":
-                self.assertIn(b["key"], keys,
-                              f"[{b['button']}] claims to run key {b['key']!r}, which is not a command")
-            else:
-                self.assertTrue(b["key"].startswith("nav-"),
-                                f"[{b['button']}] is neither a command nor a panel movement")
+    # ---------------------------------------------------------------- the flow itself
+    def test_an_empty_project_asks_the_one_question_first(self):
+        fresh = _cockpit(_project(Path(self._tmp.name) / "empty"))
+        steps = fresh.state()["journey"]
+        self.assertEqual(steps[0]["ask"], "What do you want to build?")
+        self.assertTrue(steps[0]["has_button"], "the first step has no way to be answered")
+        self.assertTrue(steps[0]["needs_text"], "the first step does not ask for the idea")
+        self.assertIn("e.g.", steps[0]["hint"],
+                      "the answer box gives no example, so a person has to guess what to type")
+        self.assertIn('el("answer").placeholder=', web._PAGE,
+                      "the page never puts the example in the answer box")
 
-    def test_every_command_the_panel_offers_has_a_control(self):
-        bound = {b["key"] for b in self.served if b["kind"] == "action"}
-        orphan = {a.key for a in ACTIONS} - bound
-        self.assertFalse(orphan,
-                         f"keys {sorted(orphan)} exist but no control reaches them — a feature nobody "
-                         f"can find is a feature nobody uses")
+    def test_a_step_is_never_done_because_it_was_pressed(self):
+        """The lie this test exists to prevent: a wizard that ticks a step when its button is clicked.
 
-    def test_the_pad_offers_nothing_the_console_forbids(self):
-        table = {a.key: " ".join(a.argv).lower() for a in ACTIONS}
-        for b in self.served:
-            if b["kind"] != "action":
+        The injected runner runs nothing, so a press must leave the step unfinished — and only the
+        artefact appearing on disk may tick it.
+        """
+        self.post("/api/action", {"step": 0, "text": "a newsroom sim"})
+        self.assertFalse(self.journey()[0]["done"],
+                         "step 0 was ticked because its button was pressed, not because a plan exists")
+        (self.ws / ".gamebuilder" / "roadmap.json").write_text(json.dumps(
+            {"seed": "a newsroom sim", "features": [{"id": "boots", "title": "the newsroom boots",
+                                                     "status": "planned"}]}), encoding="utf-8")
+        self.assertTrue(self.journey()[0]["done"], "a real plan on disk did not tick the step")
+
+    def test_a_step_whose_answer_is_missing_is_refused_with_the_question(self):
+        status, res = self.post("/api/action", {"step": 0, "text": "   "})
+        self.assertEqual(status, 400)
+        self.assertIn("What do you want to build", res["refused"])
+
+    def test_a_step_that_cannot_be_pressed_says_why_instead_of_grey_silently(self):
+        status, res = self.post("/api/action", {"step": 3, "text": ""})
+        self.assertEqual(status, 400)
+        self.assertTrue(res["refused"].strip(), "no reason given for the missing button")
+
+    def test_an_unknown_step_is_refused_naming_the_flow(self):
+        status, res = self.post("/api/action", {"step": 99})
+        self.assertEqual(status, 400)
+        self.assertIn("steps", res["refused"])
+
+    def test_the_answer_a_step_asks_for_is_data_not_a_command(self):
+        """The idea goes into a placeholder in the table's argv; the page may not supply an argv."""
+        from gamebuilder.ui.web import JOURNEY
+
+        status, res = self.post("/api/action", {"step": 0, "text": "a fishing boat sim",
+                                                "argv": ["git", "push", "--force"]})
+        self.assertEqual(status, 400, "a body with an argv was accepted")
+        status, res = self.post("/api/action", {"step": 0, "text": "a fishing boat sim"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.calls[-1], ["new", "a fishing boat sim", "--dir", str(self.ws)],
+                         "the step ran something other than the table's argv with the idea filled in")
+        self.assertEqual(JOURNEY[0].run[0], "new")
+
+    def test_every_step_command_parses_and_lands_on_the_right_command(self):
+        from gamebuilder.cli import build_parser
+        from gamebuilder.ui.web import JOURNEY
+
+        parser = build_parser()
+        for st in JOURNEY:
+            if st.run is None:
                 continue
-            verbs = table.get(b["key"], "")
-            for forbidden in ("push", "rollback", "reset", "clean", "shell", "exec", "rm "):
-                self.assertNotIn(forbidden, verbs, f"[{b['button']}] would offer {forbidden!r}")
+            argv = [a.replace("{dir}", str(self.ws)).replace("{idea}", "an idea") for a in st.run]
+            try:
+                ns = parser.parse_args(argv)
+            except SystemExit as exc:
+                self.fail(f"step {st.ask!r} runs {argv}, which the CLI rejects (exit {exc.code})")
+            self.assertEqual(getattr(ns, "func", None).__name__, f"cmd_{argv[0]}")
 
-    def test_every_control_is_placed_inside_the_pad(self):
-        """A binding the renderer cannot place is a control the operator never sees."""
-        for b in self.served:
-            self.assertTrue(b["x"] and b["y"], f"[{b['button']}] has no position on the pad")
-            self.assertTrue(0 < b["x"] < 440 and 0 < b["y"] < 250,
-                            f"[{b['button']}] is drawn outside the pad ({b['x']},{b['y']})")
-        placed = {(b["x"], b["y"]) for b in self.served}
-        self.assertEqual(len(placed), len(self.served), "two controls share one position")
+    def test_no_step_or_key_reaches_the_tier_that_stays_typed(self):
+        from gamebuilder.ui.web import JOURNEY
 
-    def test_the_page_holds_no_geometry_and_no_bindings_of_its_own(self):
-        """The drawing vocabulary is the server's; the page only obeys it."""
-        js = _script()
-        self.assertNotIn("GEO", js, "the page kept its own pad geometry — it will drift from the table")
-        self.assertNotIn('fireKey("', js,
-                         "the page fires a hard-coded key instead of asking the pad what it is bound to")
-        self.assertIn("LIVE=newSet(PAD.map(b=>b.key))".replace(" ", ""), js.replace(" ", ""),
-                      "the page decides which keys are live itself instead of asking the pad")
+        verbs = " ".join(" ".join(st.run) for st in JOURNEY if st.run).lower()
+        verbs += " " + " ".join(" ".join(a.argv) for a in ACTIONS).lower()
+        for forbidden in ("push", "rollback", "reset", "clean", "shell", "exec", "rm "):
+            self.assertNotIn(forbidden, verbs, f"the guided flow offers {forbidden!r}")
+        # and the flow says out loud that pushing is the operator's own typed act
+        self.assertTrue(any("push" in (st.manual or "").lower() for st in JOURNEY),
+                        "the shipping step hides why it has no button")
 
-    def test_the_controls_screen_is_the_first_thing_you_see(self):
-        """Like a game: you meet the controller before you have to explore for it."""
-        page = web._PAGE
-        self.assertIn('id="controls-help"', page)
-        self.assertIn("press any key to start", page)
-        self.assertIn('localStorage.getItem("gb-seen")!=="1"', page,
-                      "the controls screen is not shown to a first-time operator")
-        self.assertLess(page.index('id="controlscard"'), page.index('class="hud"'),
-                        "the pad is not the first thing on the screen")
-        # and the pad is drawn from the state's own controls, not a list the page keeps for itself
-        self.assertIn("padSVG(el(\"pad\"),PAD)", page)
+    def test_the_panel_runs_one_thing_at_a_time(self):
+        gate = threading.Event()
+        self.cockpit.console.runner = lambda argv: (gate.wait(5), 0)[1]
+        first = threading.Thread(target=lambda: self.post("/api/action", {"step": 0, "text": "x"}))
+        first.start()
+        while not self.cockpit._busy:                          # noqa: SLF001 - waiting for the claim
+            threading.Event().wait(0.02)
+        status, res = self.post("/api/action", {"step": 2})
+        gate.set(); first.join(6)
+        self.assertEqual(status, 409, "two guided steps ran side by side")
+        self.assertIn("one action at a time", res["refused"])
+
+
+class VocabularyTests(unittest.TestCase):
+    """Two vocabularies, one set of facts — the whole 'for gamers, built like 2026' claim in tests.
+
+    The failure this guards is the friendly skin: words on the operator surface that mean nothing to
+    a gamer, a developer fold that is a decorative lie, or the two views quietly reading different
+    numbers so the nice one is the optimistic one.
+    """
+
+    def page(self) -> str:
+        return web._PAGE
+
+    def front(self) -> str:
+        """What a gamer sees before asking for the developer view: markup and script, no stylesheet."""
+        page = self.page()[: self.page().index('class="dev"')]
+        return re.sub(r"<style>.*?</style>", "", page, flags=re.S)
+
+    def dev_fold(self) -> str:
+        page = self.page()
+        return page[page.index('class="dev"'):]
+
+    def test_every_technical_word_has_a_plain_equivalent(self):
+        for word in web.JARGON:
+            # the table is applied case-insensitively, so a table keyed `MemAvailable` does cover
+            # `memavailable`; what may not happen is a banned word with no entry at all
+            self.assertIn(word.lower(), {k.lower() for k in web.PLAIN},
+                          f"{word!r} is banned from the operator surface but has no translation, so "
+                          f"it would appear there untranslated")
+
+    def test_the_operator_labels_themselves_speak_plain(self):
+        for name, label in web.HUMAN.items():
+            for word in web.JARGON:
+                self.assertNotIn(word.lower(), label.lower(),
+                                 f"the card for {name!r} is titled with developer jargon ({word!r})")
+
+    def test_the_front_of_the_page_carries_no_jargon(self):
+        front = self.front()
+        for word in web.JARGON:
+            self.assertIsNone(re.search(r"\b%s\b" % word, front, re.I),
+                              f"the first screen says {word!r} out loud before the fold")
+
+    def test_the_developer_fold_shows_the_real_machinery(self):
+        back = self.dev_fold()
+        for needle in ("/api/artefact", "tokens", "slots", "esc(name)", "from "):
+            self.assertIn(needle, back, f"the developer fold no longer renders {needle!r}")
+        # and the fold is populated from the same sections the read model produces
+        fresh = _cockpit(_project(Path(tempfile.mkdtemp())))
+        self.assertTrue({"objective", "gaps", "evidence", "team", "host"}
+                        <= set(fresh.state()["sections"]), "the read model dropped a panel")
+
+    def test_both_vocabularies_read_the_same_state(self):
+        """Friendly card and technical panel must be the same rows twice, never two sources."""
+        page = self.page()
+        self.assertGreaterEqual(page.count("S.sections"), 2,
+                                "one of the two views keeps its own copy of the facts")
+        self.assertEqual(page.count('get("/api/state")'), 1, "there is more than one source of truth")
+        self.assertNotIn("/api/rows", page, "a second endpoint was invented for one of the views")
 
     def test_the_pages_script_actually_parses(self):
-        """The cheapest real check there is: hand the page's JavaScript to a JavaScript engine."""
         import shutil
         import subprocess
 
@@ -575,7 +668,12 @@ class PadTests(unittest.TestCase):
         src = Path(tempfile.mkdtemp()) / "panel.js"
         src.write_text(_script(), encoding="utf-8")
         proc = subprocess.run([node, "--check", str(src)], capture_output=True, timeout=60, text=True)
-        self.assertEqual(proc.returncode, 0, f"the panel's own script does not parse:\n{proc.stderr}")
+        self.assertEqual(proc.returncode, 0, f"the panel's own script does not parse:\n{proc.stderr[:900]}")
+
+    def test_the_page_ships_no_remote_resource(self):
+        page = self.page().replace("http://127.0.0.1", "").replace("http://www.w3.org/2000/svg", "")
+        for scheme in ("http://", "https://"):
+            self.assertNotIn(scheme, page, f"the page reaches out over {scheme}")
 
 
 def _script() -> str:

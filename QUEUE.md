@@ -96,16 +96,27 @@ _(nothing in flight)_
     without_becoming_a_shell_brief` holds the zero-config whitelist; the cockpit adds
     `test_the_state_offers_the_same_keys_the_console_answers` so neither front end can invent a verb.)*
 
-  - **S5 — the controls screen.** *(done: the panel opens on a drawn controller, `ui/web.PAD`, and a
-    first-time operator meets it before anything else — `PadTests` in `tests/test_ui_web.py`: every
-    drawn control does something, every offered action has a control, bindings *and their coordinates*
-    come from the served table so the page holds no vocabulary of its own, Enter fires whatever A is
-    bound to rather than a literal `1`, the live keys are the table's keys, and the page's own script
-    is handed to `node --check` when a JS engine is installed.)* The vocabulary is a gamepad because a
-    builder opening a cockpit mid-run should not have to decode a dashboard to learn what they can do.
+  - **S5 — obvious, not operational.** *(the operator's words: "it should be so easy a gamer could use
+    it". The first draft read that literally and drew a gamepad — `ui/web.PAD`, bindings and coordinates
+    served to a drawn controller, `PadTests` all green. That was the wrong reading: a gamer does not want
+    a controller drawn at them, they want to know what to press first. The pad is gone; what replaced it
+    is `ui/guide.py`: `JOURNEY` (six steps from an idea to something played, each with the one command it
+    runs and the artefact that proves it), `HUMAN` (what each panel is called when the reader is a person),
+    `JARGON`/`PLAIN` (the words the operator surface may not use, and what to say instead). The panel opens
+    as a title screen — the project's name, one question, one big button — and `d` opens the developer
+    fold over the same state.)*
+
+    Two screens, one table: the terminal's `↵` and the browser's hero button both run
+    `guide.JOURNEY`, and the shared-identity test exists precisely because two wizards would mean two
+    answers to "do I have a game yet". `gamebuilder new "<idea>"` is the CLI's side of the same door.
+    Asserted in `GuidedFlowTests` (both files) and `VocabularyTests`: the flow asks the first unfinished
+    question, completion comes from the artefact and **never** from the press, an answer is a sentence and
+    not an argv, a step with no safe command names the command instead of lying, no jargon survives into
+    the pre-fold page or the terminal board, the developer fold still shows the spine/claims/cost/seat and
+    the file each number came from, and both vocabularies read one state.
 
   → *verified*: `make test` and `make test-serial` green on `spark-453b` (see the commit line), with
-  `tests/test_ui_web.py` (31 tests), `tests/test_ui_console.py`, `tests/test_ui_lane.py` and
+  `tests/test_ui_web.py` (54 tests), `tests/test_ui_console.py` (33), `tests/test_ui_lane.py` and
   `tests/test_ui_planes.py` all in the run. The honest gaps stay in `QUEUE.md` rather than becoming
   features claimed: no live tail of the running loop, and one project per panel.
 

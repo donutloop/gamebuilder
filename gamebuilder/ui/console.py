@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .guide import HUMAN, JOURNEY, plain
 from .viewmodel import RunModel, Section
 
 #: Keys the console answers. Every entry maps to one argv list handed to `cli.main()` — the same
@@ -47,7 +48,9 @@ class Action:
 #: shell lane are missing on purpose, and `tests/test_ui_console.py` fails if they appear.
 ACTIONS: tuple[Action, ...] = (
     Action("r", "refresh the whole board", ("status", "--dir", "{dir}", "--json"), "status"),
-    Action("1", "run one feature through the team",
+    Action("n", "start a new game from your idea (type the idea first)",
+           ("new", "{idea}", "--dir", "{dir}"), "roadmap"),
+    Action("1", "build the next feature with the team",
            ("factory", "--dir", "{dir}", "--features", "1"), "roadmap"),
     Action("2", "steer the running loop (post guidance)",
            ("steer", "--dir", "{dir}", "{note}"), "steer"),
@@ -94,6 +97,7 @@ class Console:
         self.stdin = stdin if stdin is not None else sys.stdin
         self.stdout = stdout if stdout is not None else sys.stdout
         self.note: str = ""                        # the operator's next steer note
+        self.idea: str = ""                        # the operator's idea, for `new`
         self.status_line: str = ""
         self.selected: str = ""
         #: injectable so the key loop is testable without a fake terminal (a test that fakes a tty
@@ -105,6 +109,100 @@ class Console:
         factory = self._model_factory or (lambda ws: RunModel.build(ws))
         return factory(self.ws)
 
+    # ------------------------------------------------------------ the guided flow
+    #: The same table the browser panel draws — one flow, two screens, no second copy to drift.
+    def steps(self) -> list[dict]:
+        model = self.snapshot()
+        facts = self._facts(model)
+        out = []
+        for n, st in enumerate(JOURNEY):
+            asks = bool(st.run) and any(a.startswith("{") and "dir" not in a for a in st.run)
+            out.append({"n": n, "ask": st.ask, "button": st.button, "why": st.why, "manual": st.manual,
+                        "optional": st.optional, "needs_text": asks, "has_button": bool(st.run),
+                        "done": facts.get(st.done),
+                        "command": (" ".join(st.run).replace("{dir}", str(self.ws))
+                                    .replace("{idea}", "<your idea>").replace("{note}", "<your note>")
+                                    if st.run else st.manual and st.manual.split(":")[-1].strip())})
+        return out
+
+    def _facts(self, model: RunModel) -> dict[str, object]:
+        """Which steps the *files* say are finished. The panel never remembers a button press.
+
+        Measured on the read model already built for the screen, so the terminal and the browser
+        cannot disagree about whether you have played your own game.
+        """
+        from ..core.evidence import LEDGER_FILE, EvidenceLedger
+
+        root = self.ws / ".gamebuilder"
+        facts: dict[str, object] = {"planned": None, "built": None, "look": None, "seen": None,
+                                    "played": None, "shipped": None}
+
+        def js(p):
+            try:
+                import json as _json
+                data = _json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            return data if isinstance(data, dict) else {}
+
+        plan = js(root / "roadmap.json")
+        feats = plan.get("features") if isinstance(plan.get("features"), list) else []
+        facts["planned"] = bool(feats)
+        bible = js(root / "art_bible.json")
+        if bible:
+            facts["look"] = any(bible.get(k) for k in
+                                ("palette", "references", "materials", "lighting", "camera", "feel"))
+        try:
+            records = [r for r in EvidenceLedger(root / LEDGER_FILE).records() if r.feature]
+        except OSError:
+            records = []
+        if records:
+            facts["built"] = any(r.green for r in records)
+        try:
+            from ..core.vision import review_is_current
+            shots = sorted((root / "frames").glob("*.png"),
+                           key=lambda q: q.stat().st_mtime, reverse=True) if (root / "frames").is_dir() else []
+            if shots:
+                facts["seen"] = any(review_is_current(p) for p in shots)
+        except OSError:
+            pass
+        played = sorted((root / "playtest").glob("*.json")) if (root / "playtest").is_dir() else []
+        if played:
+            facts["played"] = bool(js(played[-1]))
+        return facts
+
+    def current_step(self) -> int:
+        steps = self.steps()
+        for i, st in enumerate(steps):
+            if not st["done"] and not st["optional"]:
+                return i
+        return len(steps) - 1
+
+    def run_step(self, n: int, text: str = "") -> tuple[int, str]:
+        """Run one guided step through the same door as a typed command.
+
+        A step with no button says so and says what to type instead; a step whose question has not
+        been answered is refused, not guessed at. Guidance is data — taking a step never widens what
+        any session is allowed to do.
+        """
+        try:
+            step = JOURNEY[int(n)]
+        except (ValueError, IndexError, TypeError):
+            return 2, f"no step {n} — this flow has {len(JOURNEY)} steps"
+        if not step.run:
+            return 2, step.manual or f"{step.ask} has no button in this build"
+        if any(a.startswith("{") and "dir" not in a for a in step.run):
+            answer = (text or "").strip()
+            if not answer:
+                return 2, f"{step.ask} — type an answer first"
+            for word in ("sudo ", "&&", ";", "|", "rm ", "curl ", "wget "):
+                if word in answer.lower():
+                    return 2, (f"that answer reads like a command, not a description. {step.ask} "
+                               f"wants a sentence about the game")
+        argv = [a.replace("{dir}", str(self.ws)).replace("{idea}", text.strip())
+                 .replace("{note}", text.strip()) for a in step.run]
+        return self.run_argv(argv)
+
     # ------------------------------------------------------------ rendering
     def render(self, model: RunModel | None = None, *, width: int = 100) -> list[str]:
         model = model or self.snapshot()
@@ -115,16 +213,34 @@ class Console:
         lines: list[str] = [f"{bold}gamebuilder — {self.ws}{reset}",
                             f"{dim}built {time.strftime('%H:%M:%S', time.localtime(model.built_at))}"
                             f" · {len(model.sections)} panels{reset}"]
+        try:
+            st = self.steps()[self.current_step()]
+            if st["done"]:
+                lines.append(f"{dim}everything the flow asks has been measured{reset}")
+            elif st["has_button"] and not st["needs_text"]:
+                lines.append(f"{bold}next{reset}  {st['ask']} — press {bold}↵{reset} "
+                             f"{dim}({st['button']}){reset}")
+            else:
+                lines.append(f"{bold}next{reset}  {st['ask']} — type: "
+                             f"{bold}gamebuilder {st['command']}{reset}")
+        except Exception:                                    # a header may not take the screen down
+            pass
         for name, sec in model.sections.items():
-            head = f"{bold}{name}{reset}" if name != self.selected else f"{bold}[{name}]{reset}"
+            # the operator's board speaks the operator's words; the developer view keeps the file
+            # names, and both read the same rows — two vocabularies, never two facts
+            label = HUMAN.get(name, name)
+            head = f"{bold}{label}{reset}" if name != self.selected else f"{bold}[{label}]{reset}"
             lines.append(f"  {head} {dim}{sec.source}{reset}")
             if not sec.ok:
                 lines.append(f"    {dim}— {sec.missing}{reset}")
                 continue
-            pad = max([len(k) for k, _ in sec.rows] + [18]) + 2
-            for key, value in sec.rows:
-                # Width from the rows being printed, not a constant: a long label welded to its
-                # value ("completions in flight0") is the difference between a board and a shrug.
+            # Labels are translated, values are not: the read model writes its own sentences in
+            # plain words, and a table rewriting them turns honest prose into word soup. Pad from
+            # the labels actually printed — a translated key is longer than the technical one, and
+            # a value welded to its label ("time spent waiting (10s)0.0") is a shrug, not a board.
+            rows = [(plain(k), v) for k, v in sec.rows]
+            pad = max([len(k) for k, _ in rows] + [18]) + 2
+            for key, value in rows:
                 lines.append(f"    {dim}{key:<{pad}}{reset}{value}")
             if sec.unknown:
                 # Absence gets its own line and the word "not measured": a panel that silently
@@ -149,19 +265,29 @@ class Console:
     def actions(self) -> tuple[Action, ...]:
         return ACTIONS
 
+    #: the text the operator typed for a text-taking action — the idea for `new`, the guidance for
+    #: `steer`. Data, never permission: no typed sentence widens a role or unlocks a tool.
     def argv_for(self, action: Action) -> list[str]:
         return [part.replace("{dir}", str(self.ws)).replace("{note}", self.note or "")
+                .replace("{idea}", self.idea or "")
                 for part in action.argv]
 
-    def run_action(self, key: str) -> tuple[int, str]:
-        """One action, through the CLI's own parser. The return is (exit code, status line) — the
-        console never executes a tool, a git command or an engine pass by itself."""
-        action = next((a for a in ACTIONS if a.key == key), None)
-        if action is None:
-            return 2, f"no key '{key}' — the console only answers keys it advertises"
+    def needs_text(self, action: Action) -> str:
+        """Which placeholder still needs typing, or "" when the key can run as it stands."""
+        if "{idea}" in action.argv and not (self.idea or "").strip():
+            return "idea"
         if "{note}" in action.argv and not (self.note or "").strip():
-            return 2, "that action needs a note first (type it, then press the key)"
-        argv = self.argv_for(action)
+            return "note"
+        return ""
+
+    def run_argv(self, argv: list[str]) -> tuple[int, str]:
+        """The one door: an argv list from a table we own, through the CLI's parser.
+
+        Keys and guided steps both end up here, so there is exactly one place a UI-initiated command
+        enters the harness — and it is `cli.main`, with the guard, the jail, the watchdog admission,
+        the one device seat and the journal in front of it. Nothing upstream of this method accepts a
+        command line from a browser, a terminal, or a model.
+        """
         runner = self.runner
         if runner is None:
             from ..cli import main as cli_main       # local import: cli builds this console
@@ -171,10 +297,26 @@ class Console:
         except SystemExit as exc:                     # argparse may exit; report, never crash the loop
             rc = int(exc.code or 0)
         except Exception as exc:                      # noqa: BLE001 - a dead action must not kill the loop
-            rc, self.selected = 1, action.section
-            return rc, f"{action.argv[0]} failed: {type(exc).__name__}: {exc}"
+            return 1, f"{argv[0]} failed: {type(exc).__name__}: {exc}"
+        self.selected = argv[0]
+        return rc, f"{' '.join(argv[:1])} → exit {rc}"
+
+    def run_action(self, key: str) -> tuple[int, str]:
+        """One action, through the CLI's own parser. The return is (exit code, status line) — the
+        console never executes a tool, a git command or an engine pass by itself."""
+        action = next((a for a in ACTIONS if a.key == key), None)
+        if action is None:
+            return 2, f"no key '{key}' — the console only answers keys it advertises"
+        missing = self.needs_text(action)
+        if missing:
+            return 2, f"that action needs {missing} first — type it in, then press the key"
+        argv = self.argv_for(action)
+        rc, msg = self.run_argv(argv)
         self.selected = action.section
-        return rc, f"{action.argv[0]} → exit {rc}"
+        # The message the operator sees is the one the door produced: a crash sentence ("… failed:
+        # ConnectionError: endpoint on fire") must survive, or the board reports "exit 1" for a
+        # failure whose own sentence named the fix.
+        return rc, msg if (rc and "failed" in msg) else f"{action.argv[0]} → exit {rc}"
 
     # ------------------------------------------------------------------ loop
     def once(self, *, as_json: bool = False) -> int:
@@ -198,6 +340,9 @@ class Console:
                 self.status_line = ""
             elif key in ("1", "2", "3", "4", "5", "6", "7"):
                 self.status_line = self.run_action(key)[1]
+            elif key in ("\r", "\n", "a"):
+                # one key for the whole guided flow: it runs the step the screen is asking about
+                self.status_line = self.run_step(self.current_step())[1]
             for line in self.render():
                 self.stdout.write(line + "\n")
             self.stdout.flush()

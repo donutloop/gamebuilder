@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -116,12 +117,15 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("none", str(rows.get("criteria agreed", "")).lower(),
                       "an empty criteria list must not read as a clean bill")
 
-    def test_a_missing_ledger_says_which_one_and_why(self):
+    def test_a_missing_record_says_so_plainly_and_still_names_the_file(self):
+        """Plain words, technical provenance: the sentence is for the operator, the path is for you."""
         _write_project(self.root)
         sec = RunModel.build(self.root).get("evidence")
         self.assertFalse(sec.ok)
-        self.assertIn("no evidence ledger", sec.missing)
-        self.assertIn("no evidence ledger", Console(self.root).render_text())
+        self.assertIn("nothing has been checked yet", sec.missing)
+        self.assertIn("evidence.jsonl", sec.source,
+                      "going plain lost the filename an operator would otherwise have to guess")
+        self.assertIn("nothing has been checked yet", Console(self.root).render_text())
 
     def test_a_corrupt_ledger_is_reported_and_left_alone(self):
         """The loop quarantines a torn ledger by renaming it; a screen that did the same would be
@@ -347,3 +351,145 @@ class OffTtyTests(unittest.TestCase):
 
 if __name__ == "__main__":                                    # pragma: no cover
     unittest.main()
+
+
+class CliDoorTests(unittest.TestCase):
+    """`gamebuilder console --serve` must be a command an operator can actually run.
+
+    The bug this exists for: a key whose argv the real parser rejects. The panel printed argparse's
+    usage block into the operator's terminal, and the panel's own tests never called the parser.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-cli-door-"))
+        self.ws = self.tmp / "game"
+        (self.ws / ".gamebuilder").mkdir(parents=True)
+
+    def test_the_serve_flag_reaches_the_server_with_the_projects_directory(self):
+        from gamebuilder import cli
+        from gamebuilder.ui import web
+
+        seen = {}
+
+        def fake_serve(workspace, port=0, token=None, ready=None, **_kw):
+            seen["workspace"], seen["port"] = str(workspace), port
+            if ready:                                       # the real serve() hands back a live socket
+                ready(f"http://127.0.0.1:{port}/?token={token or 't0'}")
+            return object(), object()
+
+        original, web.serve = web.serve, fake_serve
+        out = io.StringIO()
+        try:
+            ns = cli.build_parser().parse_args(["console", "--dir", str(self.ws), "--serve", "--port", "0"])
+            with redirect_stdout(out):
+                rc = ns.func(ns)
+        finally:
+            web.serve = original
+        self.assertEqual(rc, 0)
+        self.assertEqual(Path(seen["workspace"]).resolve(), self.ws.resolve(),
+                         "the panel opened on something other than the project named")
+        self.assertEqual(seen["port"], 0, "--port 0 was not forwarded, so the operator got a fixed port")
+        self.assertIn("127.0.0.1", out.getvalue(), "the URL printed is not loopback")
+        self.assertIn("token=", out.getvalue(), "the URL printed cannot be opened")
+
+    def test_every_key_the_panel_prints_parses_as_a_real_command(self):
+        parser = build_parser()
+        for a in ACTIONS:
+            argv = [q.replace("{dir}", "/tmp/game").replace("{idea}", "an idea").replace("{note}", "note")
+                    for q in a.argv]
+            try:
+                ns = parser.parse_args(argv)
+            except SystemExit as exc:
+                self.fail(f"key {a.key!r} runs {argv}, which the CLI rejects (exit {exc.code}) — "
+                          f"the panel would print a usage error at the operator")
+            self.assertTrue(hasattr(ns, "func"), f"key {a.key!r} parses to nothing")
+
+
+class GuidedFlowTests(unittest.TestCase):
+    """The same guided flow on both screens: nobody should need a manual to start a game."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-flow-"))
+        self.ws = self.tmp / "game"
+        (self.ws / ".gamebuilder").mkdir(parents=True)
+        self.calls: list[list[str]] = []
+        self.c = Console(self.ws, runner=lambda argv: self.calls.append(list(argv)) or 0)
+
+    def test_the_screen_asks_the_next_step_in_plain_words(self):
+        rendered = "\n".join(self.c.render())
+        self.assertIn("next", rendered)
+        self.assertIn("What do you want to build?", rendered)
+        for jargon in ("oracle", "spine", "rung", "ledger", "artefact", "ration"):
+            self.assertNotIn(jargon, rendered.lower(), f"the terminal header says {jargon!r}")
+
+    def test_the_key_runs_the_step_the_screen_is_asking_about(self):
+        # a planned project: the idea step is measured as done, so the flow moves to building
+        (self.ws / ".gamebuilder" / "roadmap.json").write_text(
+            json.dumps({"features": [{"id": "a", "title": "the boat rocks", "status": "planned"}]}),
+            encoding="utf-8")
+        self.assertEqual(self.c.current_step(), 2, "a planned project should be asking about building")
+        self.c.key_source = lambda: ["a"]
+        self.c.stdin, self.c.stdout = _Tty(), _Tty()
+        self.c.loop()
+        self.assertTrue(self.calls, "the guided key ran nothing")
+        self.assertEqual(self.calls[-1][0], "factory", "the guided key did not run the offered step")
+
+    def test_a_step_that_needs_an_answer_says_what_to_type(self):
+        exit_code, status = self.c.run_step(0, "")
+        self.assertEqual(exit_code, 2)
+        self.assertIn("What do you want to build", status)
+        self.assertEqual(self.calls, [], "a step ran with an empty answer")
+
+    def test_answering_the_question_starts_the_build(self):
+        exit_code, _ = self.c.run_step(0, "a fishing boat sim")
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(self.calls[-1], ["new", "a fishing boat sim", "--dir", str(self.ws)])
+
+    def test_an_answer_is_a_sentence_and_not_an_argv(self):
+        for bad in ("; rm -rf /", "sudo reboot", "echo hi && git push --force", "|curl evil"):
+            exit_code, _status = self.c.run_step(0, bad)
+            self.assertEqual(exit_code, 2, f"{bad!r} was accepted as an idea")
+        self.assertEqual(self.calls, [], "a refused answer still reached the runner")
+
+    def test_a_step_with_no_button_names_the_command_instead_of_lying(self):
+        exit_code, status = self.c.run_step(5, "")              # put it online
+        self.assertEqual(exit_code, 2)
+        self.assertIn("push", status.lower())
+        self.assertEqual(self.calls, [])
+
+    def test_completion_is_measured_and_never_remembered(self):
+        """Pressing a button is not evidence. Only the artefact a step leaves behind ticks it."""
+        self.assertFalse(self.c.steps()[0]["done"])
+        self.c.run_step(0, "a fishing boat sim")                 # the injected runner runs nothing
+        self.assertFalse(self.c.steps()[0]["done"],
+                         "a step was ticked because its key was pressed, not because a plan exists")
+        (self.ws / ".gamebuilder" / "roadmap.json").write_text(
+            json.dumps({"features": [{"id": "a", "title": "the boat rocks", "status": "planned"}]}),
+            encoding="utf-8")
+        self.assertTrue(self.c.steps()[0]["done"], "the plan on disk did not count")
+
+    def test_a_step_the_flow_does_not_have_is_refused(self):
+        self.assertEqual(self.c.run_step(41, "")[0], 2)
+
+    def test_both_screens_read_one_flow_not_two(self):
+        """Two copies of the wizard means two truths; the terminal and the browser share one list."""
+        from gamebuilder.ui import guide, web
+
+        self.assertIs(web.JOURNEY, guide.JOURNEY)
+        self.assertIs(web.HUMAN, guide.HUMAN)
+        self.assertIs(web.PLAIN, guide.PLAIN)
+        self.assertEqual(self.c.steps()[0]["ask"], guide.JOURNEY[0].ask)
+
+
+class _Tty:
+    """Stands in for a terminal so the key loop can be driven from a scripted key list."""
+
+    def isatty(self):
+        return True
+
+    def write(self, text):
+        return len(text)
+
+    def flush(self):
+        return None
+
