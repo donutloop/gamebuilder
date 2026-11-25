@@ -332,7 +332,32 @@ The box opens no window and needs no display: it serves bytes, your browser draw
 ships as one self-contained document — no CDN, no font download, no build step — so it still works
 over SSH on a Spark with no internet.
 
-What it is built to answer, in the box's own units:
+**It opens on the controller**, because that is how a game answers "what do I do here" — one screen,
+the pad, every button labelled. First visit gets the Controls screen and *press any key to start*;
+after that the pad stays pinned at the top of the panel, and the keys work from the keyboard too:
+
+| control | what it does | keyboard |
+| --- | --- | --- |
+| **A** | run the next feature | `1` / `Enter` |
+| **B** | refresh the board | `r` |
+| **X** | what the queue settles next (claims) | `3` |
+| **Y** | what "better" currently means (spine, targets) | `4` |
+| **L1** | what the box will afford right now | `5` |
+| **R1** | the team's own bill | `7` |
+| **L2** | the evidence behind the last claim | `6` |
+| **R2** | talk to the running loop (posts guidance) | `2` |
+| **◀ ▶ ▲ ▼** | move around the board | arrows |
+| **SELECT** | fold the dense readout away | `t` |
+| **START** | the menu — run anything, open any artefact | `⌘K` / `/` |
+
+Three rules make the picture more than decoration, all asserted in `tests/test_ui_web.py`: **every
+control drawn does something** (a control with no behaviour behind it is not drawn at all), **every
+action the harness offers has a control** (a key nobody can reach is a feature nobody uses), and
+**the page owns no vocabulary** — the bindings *and their coordinates* come from one server-side
+table, so there is nothing in the browser to drift from the CLI. The pad's script is checked against
+a real JavaScript engine in the suite too, when one is installed.
+
+What the rest of the panel answers, in the box's own units:
 
 | panel | the question |
 | --- | --- |
@@ -356,8 +381,8 @@ The same two properties, extended and asserted in `tests/test_ui_web.py`:
   jail, so `../`, absolute paths and a symlink inside the tree that resolves outside it are all the
   same refusal. A missing artefact answers 404 with a reason, never an empty 200.
 
-`⌘K` (or `/`) runs anything from the table, `t` folds the dense readout away, `?` prints the key map
-— all of it rendered from the one action table, so the screen cannot drift from the CLI.
+`?` (or `h`) brings the Controls screen back at any time. Everything on it is rendered from the one
+action table, so the screen cannot drift from the CLI.
 
 ### Reading the project (`gamebuilder godot`)
 

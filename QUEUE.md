@@ -96,6 +96,14 @@ _(nothing in flight)_
     without_becoming_a_shell_brief` holds the zero-config whitelist; the cockpit adds
     `test_the_state_offers_the_same_keys_the_console_answers` so neither front end can invent a verb.)*
 
+  - **S5 — the controls screen.** *(done: the panel opens on a drawn controller, `ui/web.PAD`, and a
+    first-time operator meets it before anything else — `PadTests` in `tests/test_ui_web.py`: every
+    drawn control does something, every offered action has a control, bindings *and their coordinates*
+    come from the served table so the page holds no vocabulary of its own, Enter fires whatever A is
+    bound to rather than a literal `1`, the live keys are the table's keys, and the page's own script
+    is handed to `node --check` when a JS engine is installed.)* The vocabulary is a gamepad because a
+    builder opening a cockpit mid-run should not have to decode a dashboard to learn what they can do.
+
   → *verified*: `make test` and `make test-serial` green on `spark-453b` (see the commit line), with
   `tests/test_ui_web.py` (31 tests), `tests/test_ui_console.py`, `tests/test_ui_lane.py` and
   `tests/test_ui_planes.py` all in the run. The honest gaps stay in `QUEUE.md` rather than becoming

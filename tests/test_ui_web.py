@@ -17,6 +17,8 @@ exercised over the real `ACTIONS` table rather than a fixture vocabulary of its 
 from __future__ import annotations
 
 import json
+import re
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -366,8 +368,10 @@ class PageTests(_Served):
         for needle in ("<script src", "<link rel=\"stylesheet\"", "cdn.", "googleapis", "unpkg",
                        "jsdelivr"):
             self.assertNotIn(needle, html, f"the page reaches out for {needle!r}")
-        self.assertNotIn("http://", html.replace("http://127.0.0.1", ""),
-                         "the panel loads a remote resource")
+        remote = html.replace("http://127.0.0.1", "").replace("http://www.w3.org/2000/svg", "")
+        for scheme in ("http://", "https://"):
+            self.assertNotIn(scheme, remote,
+                             f"the page reaches out over {scheme} — it must work with no network")
 
     def test_the_page_has_no_command_vocabulary_of_its_own(self):
         """The keys come from /api/state's action list, so the JS cannot drift from the CLI."""
@@ -486,6 +490,98 @@ class CliDoorTests(unittest.TestCase):
         console_parser = p._subparsers._group_actions[0].choices["console"]          # noqa: SLF001
         self.assertFalse(any(a.dest == "host" for a in console_parser._actions),      # noqa: SLF001
                          "a --host flag would make the loopback rule a suggestion")
+
+
+class PadTests(unittest.TestCase):
+    """The controller is the whole control surface, so the controller gets audited.
+
+    A game's Controls screen is a promise: *this button does this*. Three failures would make the pad
+    a lie — a control with no command behind it, a command the harness offers that no control reaches,
+    and a control drawn but not wired (or wired and never drawn). All three are checked here. The
+    geometry lives in the served table rather than in the page, so there is no second vocabulary to
+    drift: what the server places is what the browser draws, and what it does not place does not exist.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.ws = _project(Path(self._tmp.name), built=True)
+        self.served = _cockpit(self.ws).state()["pad"]
+
+    def test_every_control_on_the_pad_does_something(self):
+        keys = {a.key for a in ACTIONS}
+        for b in self.served:
+            if b["kind"] == "action":
+                self.assertIn(b["key"], keys,
+                              f"[{b['button']}] claims to run key {b['key']!r}, which is not a command")
+            else:
+                self.assertTrue(b["key"].startswith("nav-"),
+                                f"[{b['button']}] is neither a command nor a panel movement")
+
+    def test_every_command_the_panel_offers_has_a_control(self):
+        bound = {b["key"] for b in self.served if b["kind"] == "action"}
+        orphan = {a.key for a in ACTIONS} - bound
+        self.assertFalse(orphan,
+                         f"keys {sorted(orphan)} exist but no control reaches them — a feature nobody "
+                         f"can find is a feature nobody uses")
+
+    def test_the_pad_offers_nothing_the_console_forbids(self):
+        table = {a.key: " ".join(a.argv).lower() for a in ACTIONS}
+        for b in self.served:
+            if b["kind"] != "action":
+                continue
+            verbs = table.get(b["key"], "")
+            for forbidden in ("push", "rollback", "reset", "clean", "shell", "exec", "rm "):
+                self.assertNotIn(forbidden, verbs, f"[{b['button']}] would offer {forbidden!r}")
+
+    def test_every_control_is_placed_inside_the_pad(self):
+        """A binding the renderer cannot place is a control the operator never sees."""
+        for b in self.served:
+            self.assertTrue(b["x"] and b["y"], f"[{b['button']}] has no position on the pad")
+            self.assertTrue(0 < b["x"] < 440 and 0 < b["y"] < 250,
+                            f"[{b['button']}] is drawn outside the pad ({b['x']},{b['y']})")
+        placed = {(b["x"], b["y"]) for b in self.served}
+        self.assertEqual(len(placed), len(self.served), "two controls share one position")
+
+    def test_the_page_holds_no_geometry_and_no_bindings_of_its_own(self):
+        """The drawing vocabulary is the server's; the page only obeys it."""
+        js = _script()
+        self.assertNotIn("GEO", js, "the page kept its own pad geometry — it will drift from the table")
+        self.assertNotIn('fireKey("', js,
+                         "the page fires a hard-coded key instead of asking the pad what it is bound to")
+        self.assertIn("LIVE=newSet(PAD.map(b=>b.key))".replace(" ", ""), js.replace(" ", ""),
+                      "the page decides which keys are live itself instead of asking the pad")
+
+    def test_the_controls_screen_is_the_first_thing_you_see(self):
+        """Like a game: you meet the controller before you have to explore for it."""
+        page = web._PAGE
+        self.assertIn('id="controls-help"', page)
+        self.assertIn("press any key to start", page)
+        self.assertIn('localStorage.getItem("gb-seen")!=="1"', page,
+                      "the controls screen is not shown to a first-time operator")
+        self.assertLess(page.index('id="controlscard"'), page.index('class="hud"'),
+                        "the pad is not the first thing on the screen")
+        # and the pad is drawn from the state's own controls, not a list the page keeps for itself
+        self.assertIn("padSVG(el(\"pad\"),PAD)", page)
+
+    def test_the_pages_script_actually_parses(self):
+        """The cheapest real check there is: hand the page's JavaScript to a JavaScript engine."""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no js engine on this box to check the page against")
+        src = Path(tempfile.mkdtemp()) / "panel.js"
+        src.write_text(_script(), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(src)], capture_output=True, timeout=60, text=True)
+        self.assertEqual(proc.returncode, 0, f"the panel's own script does not parse:\n{proc.stderr}")
+
+
+def _script() -> str:
+    m = re.search(r"<script>(.*)</script>", web._PAGE, re.S)
+    assert m, "the page has no script block"
+    return m.group(1)
 
 
 class NextMoveTests(unittest.TestCase):

@@ -509,9 +509,19 @@ screens. `tests/test_ui_console.py` holds the keyboard seat; `tests/test_ui_web.
    front end may not launder it away. An occupied port prints the number and the next number; a
    refused bind prints the rule. The panel never raises into a 500 with a traceback: the handler's own
    crash was once a socket closing without a response.
-7. **Still headless.** The box opens no window, needs no display, and serves one self-contained
+7. **The pad is the control surface, and a drawn control that does nothing is a lie.** `ui/web.PAD`
+   is the single table of bindings *and coordinates*: the browser draws what the server places and
+   has no geometry, no key list and no command vocabulary of its own. Both directions are asserted —
+   a binding that names a key outside `ACTIONS` fails, and an `ACTIONS` key with no control fails —
+   as are placement (nothing overlapping, nothing off-pad), that Enter fires whatever A is bound to
+   rather than a literal `1`, and that the live keys are the table's keys. The Controls screen opens
+   first, like a game's, and `?` brings it back; that a first-time operator meets the controller
+   before hunting for it is a tested property, not a style choice. The page's own script is handed to
+   a JavaScript engine (`node --check`) when one exists on the box, because "it looks right" is not a
+   check.
+8. **Still headless.** The box opens no window, needs no display, and serves one self-contained
    document: no CDN, no remote font, no build step (asserted — `http://` appears in the page only as
-   `127.0.0.1`). Rendering the panel takes no device seat and no completion; it draws fine with the
+   `127.0.0.1` and the SVG namespace literal). Rendering the panel takes no device seat and no completion; it draws fine with the
    endpoint down, which is what keeps it out of the box lane.
 
 ## Godot gotchas already paid for (do not re-learn them)
