@@ -1590,6 +1590,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="seconds between repaints when no key is pressed")
     sp.add_argument("--json", action="store_true", help="the board as data on stdout")
     sp.add_argument("--note", default="", help="the steer note to leave for the next key press")
+    sp.add_argument("--serve", action="store_true",
+                    help="serve the cockpit to your own browser on loopback (the box opens no window)")
+    sp.add_argument("--port", type=int, default=8765,
+                    help="port for --serve (default 8765; 0 picks a free one)")
     sp.set_defaults(func=cmd_console)
     return p
 
@@ -2000,10 +2004,36 @@ def cmd_console(args: argparse.Namespace) -> int:
     c = Console(ws, theme=t)
     if getattr(args, "note", ""):
         c.note = args.note
+    if getattr(args, "serve", False):
+        return _serve_cockpit(ws, int(getattr(args, "port", 8765) or 0))
     if (getattr(args, "once", False) or getattr(args, "json", False)
             or not (hasattr(sys.stdin, "isatty") and sys.stdin.isatty())):
         return c.once(as_json=bool(getattr(args, "json", False)))
     return c.loop(interval=float(getattr(args, "interval", 3.0) or 3.0))
+
+
+def _serve_cockpit(ws: Path, port: int) -> int:
+    """`gamebuilder console --serve` — the cockpit, on loopback, printing the only URL that opens it.
+
+    The box stays headless: nothing here opens a window or needs a display. It binds 127.0.0.1 (a
+    non-loopback bind is refused by `ui/web.serve`, and there is deliberately no `--host` flag to ask
+    for one), and the token in the printed line is what keeps a random page in the operator's own
+    browser from driving a harness that can spend hours of GPU time.
+    """
+    from .ui.web import Refused, serve
+
+    try:
+        _httpd, cockpit = serve(ws, port=port, ready=lambda url: print(
+            f"cockpit for {ws}\n  {url}\n  (loopback only; Ctrl-C stops the panel)"))
+    except Refused as exc:
+        print(f"refused: {exc.reason}")
+        return 2
+    except OSError as exc:
+        # An occupied port is the common case and the operator must know which number to change.
+        print(f"could not bind 127.0.0.1:{port} — {exc}\n  try another port: "
+              f"gamebuilder console --serve --port {port + 1}")
+        return 2
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
