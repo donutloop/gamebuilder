@@ -361,12 +361,18 @@ could drift, and neither view keeps its own optimistic copy of the numbers.
 
 | panel | the question |
 | --- | --- |
-| **right now** | not "building a feature" — *the engineer changing `script/player.gd`*, *the tester playing `main.tscn` with machine presses*, *validate ✗ 3 errors*, with the seconds each step has been running. Read from the journal the run itself writes (`.gamebuilder/live/`), checked against `/proc`: a loop that stopped answering is drawn as *went quiet*, and an idle panel does not animate at all. |
+| **right now** | not "building a feature" — *the engineer changing `script/player.gd`*, *the tester playing `main.tscn` with machine presses*, *validate ✗ 3 errors*, with the seconds each step has been running. Read from the journal the run itself writes (`.gamebuilder/live/`), checked against `/proc`: a loop that stopped answering is drawn as *went quiet*, and an idle panel does not animate at all. Below the sentences sits **the run's own transcript** — the same lines the terminal prints (`⚙ godot_cli_playtest`, `! same file rewritten 12× — circuit breaker suggests a new approach`, a role's bill of calls), mirrored into the journal by the writer rather than re-worded by the page, and folded to `×12` when a tool is called twelve times so the interesting rows survive. |
 | **the ladder** | 0→100: the seven rungs, each *lit*, *red* or **hollow-and-dashed**. Hollow means nobody measured it, and it counts as neither held nor failed — an unmeasured game and a bad game must not look alike. |
 | **the box** | who holds the one GB10 device seat and for how long, and how many of the model's four slots are busy. A quiet panel with the seat held is a 90-second engine pass; a quiet panel with the seat free is a loop that stopped. Those must not look alike either. |
 | **screens so far** | captured frames, each labelled *looked at* only when vision reviewed **those bytes** (sha + mtime) — a PNG on disk is not proof anyone saw it. |
 | **what it cost** | tokens, reads and wall-clock per feature, attributed the way the ledger earns them: role rows are billed while a feature runs, so the panel sums them into the feature row that follows. Reading `feature.tokens` would print 0 forever. |
 | **claims / evidence / steer / checkpoints** | the queues and the receipts, each with the file it was read from, clickable into the drawer (⌘K opens anything). |
+
+**A panel pointed at the wrong project says so.** The cockpit is jailed to the directory it was given,
+so the honest answer to "what is the team doing" in an idle directory is "nothing is running" — and the
+sentence now names the file it read, while `gamebuilder console --serve` looks one level wider (a
+bounded, read-only scan of sibling projects) and prints the busy one plus the `--dir` command that opens
+it. The hint lives in the terminal; the page still reads one directory and no other project's facts.
 
 **The loop photographs the game.** Watching tool names is not seeing the game, so the factory takes a
 picture of the build itself — once per feature, at the seam where QA has just measured it
@@ -716,7 +722,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 1234 tests, no endpoint needed, ~4 min
+make test                                              # 1386 tests, no endpoint needed, ~4 min
 make test-serial                                       # the same suite in one process, ~5 min
 make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)

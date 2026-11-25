@@ -21,6 +21,7 @@ this file attacks:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import re
@@ -36,10 +37,13 @@ from tempfile import TemporaryDirectory
 
 from gamebuilder.core.activity import MAX_KEPT, ActivityJournal, brief_args, read_journal
 from gamebuilder.core.evidence import Artefact, Record
+from gamebuilder.llm.models import StreamEvent
 from gamebuilder.ui import web
+from gamebuilder.ui.factory_feed import FactoryFeed
 from gamebuilder.ui.guide import JARGON
-from gamebuilder.ui.live import (TOOL_SAY, activity_of, live_view, role_say,
+from gamebuilder.ui.live import (STREAM_ROWS, TOOL_SAY, activity_of, live_view, role_say,
                                  testable_verdict)
+from gamebuilder.util.term import Theme
 
 
 # --------------------------------------------------------------------------- fixtures
@@ -594,6 +598,36 @@ class PanelTests(_Served):
         from gamebuilder.safety.gpu import GATE
         self.assertEqual(GATE.holder(), "", "drawing the live band took the device seat")
 
+    def test_the_run_transcript_arrives_over_http_and_painting_it_writes_nothing(self):
+        """The browser asks a socket for this, not a function call: one round trip must carry the
+        run's own lines, escape-free, and drawing them may not touch the project."""
+        feed = FactoryFeed(theme=Theme(enabled=True), stream=io.StringIO(), enabled=True,
+                           workspace=self.ws)
+        feed.journal.run_opened(mode="factory", seed="a newsroom sim", workspace=self.ws)
+        feed.role_start("engineer", "implement the landing feel")
+        feed.event(StreamEvent(kind="tool_start", tool_name="fs_read",
+                               text="", args={"path": "script/player.gd"}))
+        feed.event(StreamEvent(kind="tool_end", tool_name="fs_read", text="24 lines", ok=True,
+                               dur=0.2, reason="", data={}))
+        feed.warning("same file rewritten 12× — circuit breaker suggests a new approach")
+
+        status, payload = self.get_json("/api/live")
+        self.assertEqual(status, 200)
+        self.assertNotIn("\x1b", json.dumps(payload), "the served payload was handed a colour escape")
+        stream = payload["live"]["stream"]
+        self.assertTrue(any("circuit breaker" in r["text"] for r in stream),
+                        "the line that explains a stalled feature never reached the browser")
+        self.assertTrue(any(r["tone"] == "bad" for r in stream))
+
+        def tree() -> list[tuple[str, int, int]]:
+            return [(p.relative_to(self.ws).as_posix(), st.st_size, st.st_mtime_ns)
+                    for p in sorted(self.ws.rglob("*")) for st in [p.stat()]]
+
+        before = tree()
+        for _ in range(5):
+            self.assertEqual(self.get_json("/api/live")[0], 200)
+        self.assertEqual(tree(), before, "streaming the run changed the run's own files")
+
     def test_the_live_band_works_with_nothing_running(self):
         bare = _project(Path(self._tmp.name), name="empty-project")
         cockpit = web.Cockpit(bare, runner=lambda argv: 0,
@@ -766,6 +800,275 @@ class PanelAssetTests(unittest.TestCase):
         _running_journal(ws)
         model = RunModel.build(ws, include=("live", "status"))
         self.assertEqual(list(model.sections)[0], "live", "the board buried the live row")
+
+
+# ------------------------------------------------------- the run's own words, in the browser
+class TranscriptTests(unittest.TestCase):
+    """The cockpit was asked for the terminal's stream: the tool chatter, the circuit breaker's
+    warning, a role's bill of calls. Those lines exist because `FactoryFeed` prints them; the journal
+    mirrors them, and the panel prints the same bytes. Four ways this goes wrong, each asserted:
+    the volatile heartbeat becoming history, escapes reaching a browser, `--json-lines` leaving the
+    panel with nothing human to say, and a run of identical calls pushing every real event off screen.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.ws = _project(Path(self._tmp.name), name="transcript")
+
+    def _feed(self, *, machine: bool = False, enabled: bool = False,
+              stream=None) -> FactoryFeed:
+        feed = FactoryFeed(theme=Theme(enabled=enabled), stream=stream or io.StringIO(),
+                           enabled=enabled, machine=machine, workspace=self.ws)
+        feed.journal.run_opened(mode="factory", seed="a newsroom sim", workspace=self.ws,
+                                features=2, minutes=45)
+        return feed
+
+    def _engineer_session(self, feed: FactoryFeed, *, calls: int = 12) -> FactoryFeed:
+        """One role session, driven the way `Agent.run` drives it: starts, ends, and a warning between."""
+        feed.feature(1, {"id": "F-1", "title": "The player lands with weight"},
+                     ["designer", "engineer", "qa"])
+        feed.role_start("engineer", "implement the landing feel", turns=0, limit_s=600.0)
+        for _ in range(calls):
+            feed.event(StreamEvent(kind="tool_start", tool_name="fs_ls", text="", args={"path": "."}))
+            feed.event(StreamEvent(kind="tool_end", tool_name="fs_ls", text="6 entries", ok=True,
+                                   dur=0.04, reason="", data={}))
+        feed.warning("same file rewritten 12× — circuit breaker suggests a new approach")
+        feed.role_end("engineer", turns=1, tool_calls=calls, note="12 passed",
+                      verify="fs_ls×12 ✓", ok=True)
+        return feed
+
+    # ------------------------------------------------------------------ what is recorded
+    def test_the_panel_shows_the_lines_the_terminal_printed(self):
+        self._engineer_session(self._feed())
+        stream = live_view(self.ws)["stream"]
+        text = "\n".join(r["text"] for r in stream)
+        self.assertIn("circuit breaker suggests a new approach", text,
+                      "the one line that explains a stalled feature was terminal-only")
+        self.assertIn("The player lands with weight", text)
+        self.assertIn("fs_ls×12", text,
+                      "a role's bill of calls — what it spent its turns on — never reached the panel")
+        self.assertGreater(len(stream), 3, "the stream arrived empty")
+        self.assertEqual([r["ts"] for r in stream], sorted([r["ts"] for r in stream], reverse=True),
+                         "the stream must arrive newest first, like the tail")
+
+    def test_no_escape_sequence_reaches_the_record(self):
+        """The terminal paints with colour; the browser must never see the paint."""
+        self._engineer_session(self._feed(enabled=True))
+        raw = (self.ws / ".gamebuilder" / "live" / "events.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("\x1b", raw, "the journal stored a colour escape, so the panel prints paint")
+        for row in live_view(self.ws)["stream"]:
+            self.assertNotIn("\x1b", row["text"])
+
+    def test_the_machine_plane_leaves_the_panel_nothing_human(self):
+        """`--json-lines` keeps stdout machine-clean. The cockpit is the only screen then, so the
+        transcript has to survive the switch — a panel that goes blank under `| tee` is worse than the
+        bug this started as."""
+        out = io.StringIO()
+        self._engineer_session(self._feed(machine=True, stream=out))
+        printed = out.getvalue()
+        self.assertNotIn("circuit breaker", printed,
+                         "--json-lines leaked a human line onto the machine plane")
+        for line in [ln for ln in printed.splitlines() if ln.strip()][:6]:
+            self.assertIsInstance(json.loads(line), dict)
+        self.assertIn("circuit breaker", "\n".join(r["text"] for r in live_view(self.ws)["stream"]))
+
+    def test_the_heartbeat_never_becomes_history(self):
+        """The volatile line is a repaint. Recording it would turn a live view into a log that says
+        nothing but *still here*, and would push the circuit breaker's warning off the screen."""
+        feed = self._feed()
+        feed.role_start("engineer", "implement the landing feel")
+        before = len(live_view(self.ws)["stream"])
+        for tick in range(20):
+            feed.beat(now=time.time() + tick * 0.2)
+        self.assertEqual(len(live_view(self.ws)["stream"]), before,
+                         "a heartbeat repaint was journalled as something that happened")
+
+    def test_the_record_stays_bounded_however_long_the_run_is(self):
+        feed = self._feed()
+        for i in range(400):
+            feed.warning(f"warning {i}")
+        raw = (self.ws / ".gamebuilder" / "live" / "events.jsonl").read_text(encoding="utf-8")
+        self.assertLessEqual(len(raw.splitlines()), MAX_KEPT,
+                             "a week-long autopilot grew the live log past its ceiling")
+        self.assertLessEqual(len(live_view(self.ws)["stream"]), STREAM_ROWS)
+
+    # ------------------------------------------------------------------ how it reads
+    def test_a_tool_called_twelve_times_is_one_line_with_a_count(self):
+        """The terminal says `fs_ls ×12`; the tail said it twelve times, which is how the interesting
+        rows fell off the bottom of the panel during exactly the session that needed reading."""
+        self._engineer_session(self._feed())
+        rows = live_view(self.ws)["tail"]
+        listed = [r for r in rows if r["tool"] == "fs_ls"]
+        self.assertEqual(len(listed), 1, "twelve identical calls drew twelve rows")
+        self.assertEqual(listed[0]["n"], 12)
+        self.assertAlmostEqual(listed[0]["dur_s"], 0.48, places=2,
+                               msg="a folded row must bill the whole run, not its last call")
+
+    def test_an_interleaved_read_edit_read_is_still_three_acts(self):
+        feed = self._feed()
+        feed.role_start("engineer", "implement the landing feel")
+        for tool, args, ok in (("fs_read", {"path": "script/player.gd"}, True),
+                               ("fs_edit", {"path": "script/player.gd"}, True),
+                               ("fs_read", {"path": "script/player.gd"}, True)):
+            feed.event(StreamEvent(kind="tool_start", tool_name=tool, text="", args=args))
+            feed.event(StreamEvent(kind="tool_end", tool_name=tool, text="", ok=ok, dur=0.1,
+                                   reason="", data={}))
+        rows = [r for r in live_view(self.ws)["tail"] if r["kind"] == "tool"]
+        self.assertEqual(len(rows), 3, "folding merged acts that a reader needs to see apart")
+        self.assertTrue(all(r.get("n", 1) == 1 for r in rows))
+
+    def test_the_warning_that_explains_a_stalled_feature_is_toned_not_wallpaper(self):
+        self._engineer_session(self._feed())
+        rows = {r["text"]: r["tone"] for r in live_view(self.ws)["stream"]}
+        breaker = next(t for t in rows if "circuit breaker" in t)
+        self.assertEqual(rows[breaker], "bad", "the run's own diagnosis rendered as scenery")
+        self._engineer_session(self._feed(), calls=1)
+
+    def test_the_clock_is_stated_once(self):
+        """`_commit` stamps the line for the terminal; the row already carries the clock, so the panel
+        would otherwise print the same time twice per row."""
+        self._engineer_session(self._feed())
+        for row in live_view(self.ws)["stream"]:
+            self.assertNotRegex(row["text"], r"^\[\d\d:\d\d:\d\d\]", "the stamp doubled on the row")
+            self.assertRegex(row["at"], r"^\d\d:\d\d:\d\d$")
+
+    # ------------------------------------------------------------------ the page
+    def test_the_page_carries_the_stream_and_polling_it_writes_nothing(self):
+        from gamebuilder.safety.gpu import GATE
+        self._engineer_session(self._feed())
+        cockpit = web.Cockpit(self.ws, runner=lambda argv: 0,
+                              seat=lambda: {"holder": "", "held_s": 0.0, "completions_inflight": 0})
+        self.assertIn("<gb-log", web._PAGE)
+        self.assertIn('customElements.define("gb-log"', (HERE / "panel.js").read_text("utf-8"))
+        self.assertIn("gb-log", (HERE / "panel.css").read_text("utf-8"),
+                      "the log element has no display rule, so it renders as nothing")
+        stream = cockpit.live()["stream"]
+        self.assertTrue(any("circuit breaker" in r["text"] for r in stream))
+
+        def tree() -> list[tuple[str, int, int, int]]:
+            return [(p.relative_to(self.ws).as_posix(), st.st_mode, st.st_size, st.st_mtime_ns)
+                    for p in sorted(self.ws.rglob("*")) for st in [p.stat()]]
+
+        before = tree()
+        for _ in range(6):
+            cockpit.live()
+        self.assertEqual(tree(), before, "watching the stream changed the run's own files")
+        self.assertEqual(GATE.holder(), "", "drawing the stream took the device seat")
+
+    def test_an_idle_panel_names_the_directory_it_is_reading(self):
+        """"Nothing is running" is worthless when the real reason is that the panel was pointed at a
+        different directory than the run — so the read names the file it looked for."""
+        bare = _project(Path(self._tmp.name), name="elsewhere")
+        live = live_view(bare)
+        self.assertFalse(live["available"])
+        self.assertEqual(live["watching"], str(bare / ".gamebuilder" / "live"))
+        self.assertIn(str(bare), live["why"])
+        self.assertIn("--dir", live["why"],
+                      "the panel said 'nothing is running' without saying which project it asked")
+        self.assertEqual(web.Cockpit(bare, runner=lambda argv: 0).live()["watching"],
+                         str(bare / ".gamebuilder" / "live"))
+
+    def test_a_stream_line_is_not_a_fact_about_the_game(self):
+        """The transcript is prose the model wrote about itself. It may be shown and billed; it may
+        not be believed. A journal claiming a green build changes no gate and no role's scope."""
+        from gamebuilder.core.quality import Evidence, QualityBar
+        from gamebuilder.harness import Harness
+        feed = self._feed()
+        feed.role_start("engineer", "implement the landing feel")
+        feed.journal.result(ok=True, status="committed", sha="", title="The player lands with weight")
+        feed.released("deadbeef")
+        h = Harness.build(workspace=self.ws, mcp_enabled=False, read_only=True)
+        try:
+            self.assertTrue(QualityBar("aaa").assess(Evidence()).breaches,
+                            "the transcript talked the quality bar into believing it")
+            scope = set(h.agent.allow_only or ())
+            self.assertFalse({"git_milestone", "git_push"} & scope)
+        finally:
+            h.shutdown()
+
+
+# ------------------------------------------------------- "nothing is running" next door
+class NeighbourTests(unittest.TestCase):
+    """A cockpit pointed at the wrong directory has one true sentence — "nothing is running" — and it
+    is a useless one. The terminal that starts the panel may therefore look wider (a bounded,
+    read-only scan of siblings) and name the project that is actually busy. The page may not: it reads
+    one directory, so these tests assert both halves — the hint exists, and it never leaks into the
+    panel's own facts.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.ws = _project(self.root, name="quiet-project")
+        self.busy = _project(self.root, name="busy-project")
+
+    def _beat(self, ws: Path, **over) -> None:
+        j = ActivityJournal(ws)
+        j.run_opened(mode="factory", seed="a newsroom sim", workspace=ws)
+        j.feature(seq=1, feature_id="F-1", title="The player lands with weight", team=["engineer"])
+        j.role_started("engineer", "implement the landing feel")
+        j.tool_started("godot_cli_validate", {}, heavy=True)
+        path = ws / ".gamebuilder" / "live" / "beat.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.update(over)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_the_busy_project_next_door_is_named_with_the_command_to_open_it(self):
+        from gamebuilder.cli import _cockpit_banner
+        self._beat(self.busy)
+        banner = _cockpit_banner(self.ws, "http://127.0.0.1:8765/?token=x")
+        self.assertIn("busy-project", banner)
+        self.assertIn("godot_cli_validate", banner, "the hint named the project but not the work")
+        self.assertIn(f"--dir {self.busy}", banner,
+                      "it told me something is running without telling me how to look at it")
+
+    def test_the_panel_never_borrows_a_neighbours_facts(self):
+        """The hint belongs to the terminal. The page stays jailed: another project's beat may not
+        become this project's live band, however useful that would be."""
+        self._beat(self.busy)
+        live = web.Cockpit(self.ws, runner=lambda argv: 0).live()
+        self.assertFalse(live["available"])
+        self.assertEqual(live["headline"], "Nothing is running")
+        self.assertEqual(live["stream"], [], "the panel reached into the project next door")
+        self.assertNotIn("busy-project", json.dumps(live["tail"]))
+
+    def test_a_finished_or_wedged_neighbour_is_not_advertised(self):
+        from gamebuilder.cli import _cockpit_banner
+        self._beat(self.busy, phase="finished")
+        self.assertNotIn("busy-project", _cockpit_banner(self.ws, "u"))
+        self._beat(self.busy, pid=4_000_011)                          # a process that is not here
+        self.assertNotIn("busy-project", _cockpit_banner(self.ws, "u"))
+
+    def test_a_running_panel_is_not_lectured(self):
+        from gamebuilder.cli import _cockpit_banner
+        self._beat(self.busy)
+        self._beat(self.ws)
+        banner = _cockpit_banner(self.ws, "http://127.0.0.1:8765/?token=x")
+        self.assertNotIn("busy-project", banner,
+                         "a panel watching its own run was told to go and look elsewhere")
+        self.assertIn("http://127.0.0.1:8765/?token=x", banner)
+
+    def test_the_scan_writes_nothing_and_boots_nothing(self):
+        from gamebuilder.cli import _cockpit_banner
+        from gamebuilder.safety.gpu import GATE
+
+        def tree() -> list[tuple[str, int, int]]:
+            return [(p.relative_to(self.root).as_posix(), st.st_size, st.st_mtime_ns)
+                    for p in sorted(self.root.rglob("*")) for st in [p.stat()]]
+
+        before = tree()
+        for _ in range(5):
+            _cockpit_banner(self.ws, "u")
+        self.assertEqual(tree(), before, "looking for a live run wrote into the projects")
+        self.assertEqual(GATE.holder(), "", "a hint took the device seat")
+
+    def test_the_serve_banner_is_the_ones_ready_callback(self):
+        """Wiring, not just content: the hint must be on the line the operator actually reads."""
+        from gamebuilder import cli
+        src = inspect.getsource(cli._serve_cockpit)
+        self.assertIn("_cockpit_banner", src)
 
 
 if __name__ == "__main__":

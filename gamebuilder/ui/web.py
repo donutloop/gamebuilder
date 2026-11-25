@@ -950,6 +950,11 @@ _TEMPLATE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
    <ul class="tail" id="lvtail" tabindex="0" aria-label="what the loop has done so far"></ul>
    <div class="newpill" id="lvnew" hidden></div>
   </gb-tail>
+  <gb-log class="logbox" id="lvlogbox" hidden>
+   <div class="loghead">the loop's own words<span class="m"> — the same lines the terminal prints</span></div>
+   <div class="log" id="lvlog" tabindex="0" aria-label="the run's own output, newest at the bottom"></div>
+   <div class="newpill" id="lvlognew" hidden></div>
+  </gb-log>
   <gb-shots class="shots" id="lvshots" hidden></gb-shots>
   <div class="need" id="lvneed" hidden></div>
   <gb-check class="chk" id="lvcheck" hidden></gb-check>

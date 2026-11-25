@@ -31,10 +31,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1367 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1386 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed → 291s
-   serial now (1367 tests) and 230s with the pool**; the floor left is the serialised lane's ~180s,
+   serial now (1386 tests) and 231s with the pool**; the floor left is the serialised lane's ~180s,
    not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
    `box` (one at a time) when it **acquires the device seat even once** (`SEAT_LIMIT = 1`),
@@ -424,6 +424,27 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       the camera (asserted by source scan), a fabricated journal changes no scorecard and no
       `Agent.allow_only`, and polling `/api/live` changes zero bytes in the tree and takes no seat.
       The panel's own steering box posts guidance to the existing `steer` key — data, never permission.
+    * **The transcript is the terminal's committed line, mirrored once** (`ActivityJournal.line`,
+      called from `FactoryFeed._commit`). The browser shows the same words the operator reads — the
+      tool chatter, the circuit breaker's `! same file rewritten 12×`, a role's bill of calls — because
+      re-rendering them in the front end would be a second voice for one fact. Escapes are stripped at
+      write (a browser must never see the paint), the stamp is taken off at read (the row carries the
+      clock), and the **volatile heartbeat is never recorded**: it is a repaint, and journalling it
+      turns a live view into a log that says only *still here* — pushing the one line that explains a
+      stalled feature off the screen. `--json-lines` silences stdout and must still fill the panel,
+      which is the only screen then. The tail folds *neighbouring* identical rows into `×N` like the
+      terminal (`_collapse`, durations added, newest stamp kept) so twelve `fs_ls` cannot bury a
+      feature; `read → edit → read` stays three acts, asserted.
+    * **"Nothing is running" names the directory it read** (`Activity.watching`), because that sentence
+      is worthless when the real reason is that the panel was pointed at another project. The terminal
+      that starts the cockpit may look wider — `live_neighbours` scans siblings only, needs a fresh
+      beat, a live pid and an open role session, and prints the `--dir` command that opens the busy
+      project. The hint is terminal-side on purpose: the page keeps its jail and must never borrow a
+      neighbour's beat (both directions asserted).
+    * **The writer stays bounded and cheap**: `MAX_KEPT` is enforced on the *count* as well as the byte
+      ceiling (the count was documentation, not a bound, until a test counted), and whether the file
+      ends in a newline is asked once per process instead of once per record — re-reading the whole
+      journal to inspect its last byte made every event cost a full read of the file it was appending to.
 
 17. **The loop photographs the game, and a photograph is not a verdict** (`core/shots.py`,
     `gamebuilder factory --no-shots`). The dashboard only had pictures on the days the model felt

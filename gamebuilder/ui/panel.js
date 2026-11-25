@@ -312,7 +312,7 @@ class GBTail extends HTMLElement {
       else if (this._list.scrollTop <= 8 && !this._follow) { this._follow = true; this.pill() } });
     this._off = [LIVE.watch(v => this.draw(v))] }
   disconnectedCallback() { (this._off || []).forEach(f => f()) }
-  key(r) { return [r.ts, r.tool, r.say, r.dur_s].join("|") }
+  key(r) { return [r.ts, r.tool, r.say, r.dur_s, r.n].join("|") }
   draw(live) {
     const rows = (live && live.tail) || [];
     if (!this._follow) { this._pending = rows.filter(r => !this._seen.includes(this.key(r))).length; this.pill(); return }
@@ -320,7 +320,8 @@ class GBTail extends HTMLElement {
     this._list.innerHTML = rows.slice(0, 40).map(r => `<li data-m="${r.mark}">
       <span class="t">${esc(r.at)}</span>
       <span class="r">${esc(r.role_say || "")}</span>
-      <span class="s">${say2(r.say)}${r.technical && r.code ? ` <em>${esc(r.code)}</em>` : ""}</span>
+      <span class="s">${say2(r.say)}${r.n > 1 ? ` <span class="n">×${r.n}</span>` : ""}
+        ${r.technical && r.code ? ` <em>${esc(r.code)}</em>` : ""}</span>
       <span class="d">${r.dur_s ? dur(r.dur_s) : ""}</span></li>`).join("")
       || `<li class="empty">${esc(plain((live && live.why) || "nothing has happened yet"))}</li>`;
     if (this._pill) { this._pending = 0; this.pill() } }
@@ -331,6 +332,42 @@ class GBTail extends HTMLElement {
     p.onclick = () => { this._follow = true; this.draw(LIVE.get()); this._list.scrollTop = 0 } }
 }
 customElements.define("gb-tail", GBTail)
+
+class GBLog extends HTMLElement {
+  /* the run's own words, newest at the bottom, exactly as the terminal prints them. It follows the
+     bottom while you are watching live and stops the moment you scroll up to read history — being
+     told what the team is doing should not move your place in what it already did. */
+  connectedCallback() {
+    this._follow = true; this._seen = []; this._pending = 0
+    this._box = this.querySelector("#lvlog")
+    this._pill = this.querySelector("#lvlognew")
+    if (this._box) this._box.addEventListener("scroll", () => {
+      const bottom = this._box.scrollTop + this._box.clientHeight >= this._box.scrollHeight - 12
+      if (bottom && !this._follow) { this._follow = true; this.pill(); this.draw(LIVE.get()) }
+      else if (!bottom && this._follow) { this._follow = false; this.pill() } })
+    this._off = [LIVE.watch(v => this.draw(v))] }
+  disconnectedCallback() { (this._off || []).forEach(f => f()) }
+  key(r) { return [r.at, r.role, r.text].join("|") }
+  draw(live) {
+    const rows = ((live || {}).stream || []).slice().reverse()      // oldest first: it reads downward
+    this.hidden = !rows.length
+    if (!rows.length) return
+    if (!this._follow) {
+      this._pending = rows.filter(r => !this._seen.includes(this.key(r))).length; this.pill(); return }
+    this._seen = rows.map(r => this.key(r))
+    this._box.innerHTML = rows.map(r => `<div class="ln"${r.tone ? ` data-tone="${r.tone}"` : ""}>
+      <span class="t">${esc(r.at)}</span>
+      ${r.role_say ? `<span class="r">${esc(r.role_say)}</span>` : ""}
+      <span class="x">${esc(r.text)}</span></div>`).join("")
+    this._box.scrollTop = this._box.scrollHeight
+    if (this._pill) { this._pending = 0; this.pill() } }
+  pill() { const p = this._pill; if (!p) return
+    if (this._follow || !this._pending) { p.hidden = true; return }
+    p.hidden = false
+    p.textContent = `${this._pending} new line(s) — click to follow again`
+    p.onclick = () => { this._follow = true; this.draw(LIVE.get()) } }
+}
+customElements.define("gb-log", GBLog)
 
 class GBCheck extends HTMLElement {
   /* "can I try it yet?" — reached only when the engine's own captured pass says so, and the answer

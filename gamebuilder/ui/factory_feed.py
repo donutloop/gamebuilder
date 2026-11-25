@@ -681,6 +681,9 @@ class FactoryFeed:
 
     # ------------------------------------------------------------------ paint
     def _commit(self, text: str, stamp: bool = True) -> None:
+        # The journal mirrors the human plane even when the human plane is silent (`--json-lines`
+        # keeps stdout machine-clean; the panel still has to say what the team is doing).
+        self._jr("line", text=text, role=self._role)
         if self.machine:
             return                       # the human plane stays silent; the JSONL plane is stdout
         with self._lock:

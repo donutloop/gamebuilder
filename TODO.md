@@ -246,6 +246,13 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       bytes (dimensions from the PNG header, deleted or non-PNG files recorded as failed shots with
       their reasons), labelled *looked at* only when vision reviewed those exact bytes, and read by no
       gate anywhere — a photograph is for the human.
+      *The transcript* (`ActivityJournal.line`, fed by `FactoryFeed._commit`, drawn by `gb-log`): the
+      browser shows the lines the terminal prints — the tool chatter, the circuit breaker's warning, a
+      role's bill of calls — mirrored once by the writer instead of re-worded by the page. The volatile
+      heartbeat is never recorded (a log of *still here* buries the one line that explains a stalled
+      feature), `--json-lines` still fills the panel, and the tail folds neighbouring identical calls to
+      `×12` the way the terminal does. An idle panel names the directory it read, and `console --serve`
+      points at the sibling project that is actually busy; the page still reads one directory only.
 - [x] **M-STEER** **Talk to a run that is already running (P1).**
       The unattended lanes were *stoppable* (Ctrl-C, `.gamebuilder/AUTOSTOP`, `Autopilot.stop()`) and
       they were *watchable*, but nothing in between: once a seed was in, the only way to change the

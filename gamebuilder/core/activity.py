@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +55,13 @@ COMPACT_BYTES = 220_000
 STALE_S = 6.0
 #: a tool call with no completion event this long is reported as *still going* — no more
 TOOL_INFLIGHT_MAX_S = 3600.0
+#: how many of the run's own committed lines one read returns. The terminal prints the team's words
+#: as they happen; the cockpit is asked to show the same stream, so the record carries the line
+#: plainly (escapes stripped, clipped) instead of making the front end re-render a feed it cannot run.
+STREAM_ROWS = 60
+#: one committed line, as stored — long enough to read, short enough to keep 600 of them
+MAX_TEXT = 220
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 #: argument keys the journal may copy. Everything else is dropped: an `fs_write` call carries the
 #: whole file body, and a screen that stored it would be a log file full of the project's source.
@@ -128,6 +136,8 @@ class ActivityJournal:
         self.pid = int(os.getpid() if pid is None else pid)
         self._beaten = 0.0
         self._appends = 0
+        self._lines_est = 0
+        self._lead: bool | None = None                  #: does the file end in a newline (asked once)
         self._cur: dict[str, Any] = {}                    #: what the next beat will say
         self._run: dict[str, Any] = {}
 
@@ -143,27 +153,41 @@ class ActivityJournal:
             return
         try:
             path = self.dir / EVENTS_FILE
-            lead = path.is_file() and path.stat().st_size and \
-                path.read_bytes()[-1:] != b"\n"
+            # Whether the file ends in a newline is asked once per process, not once per record:
+            # every write below ends with `\n`, so re-reading the whole journal to look at its last
+            # byte made each event cost a full read of the file it was appending to.
+            if self._lead is None:
+                self._lead = not (path.is_file() and path.stat().st_size
+                                  and path.read_bytes()[-1:] != b"\n")
             line = json.dumps({"ts": round(float(self.clock()), 3), "pid": self.pid,
                                **record}, ensure_ascii=False, default=str)
             self.dir.mkdir(parents=True, exist_ok=True)
             with open(path, "a", encoding="utf-8") as fh:
-                fh.write(("\n" if lead else "") + line + "\n")
+                fh.write(("" if self._lead else "\n") + line + "\n")
+            self._lead = True
             self._appends += 1
-            if self._appends % 200 == 0:
+            self._lines_est += 1
+            if self._appends % 200 == 0 or self._lines_est > MAX_KEPT:
                 self._compact(path)
         except Exception as exc:                            # noqa: BLE001 - instrumentation never wins
             log.debug("live journal append dropped: %s", exc)
 
     def _compact(self, path: Path) -> None:
-        """Keep the newest `MAX_KEPT` lines. A trim is a rewrite, so it happens on a boundary."""
+        """Keep the newest `MAX_KEPT` lines. A trim is a rewrite, so it happens on a boundary.
+
+        Both bounds are enforced, not just the byte one: `MAX_KEPT` is the header's promise about how
+        much history exists, and a reader (or a panel drawing the last of it) should not have to find
+        out by waiting. The byte ceiling is what protects the disk; the count is what protects the
+        meaning — 600 records is the recent run, not the whole month.
+        """
         try:
-            if path.stat().st_size < COMPACT_BYTES:
-                return
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            path.write_text("\n".join(lines[-MAX_KEPT:]) + ("\n" if lines else ""),
-                            encoding="utf-8")
+            if len(lines) <= MAX_KEPT and path.stat().st_size < COMPACT_BYTES:
+                self._lines_est = len(lines)
+                return
+            keep = lines[-MAX_KEPT:]
+            path.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
+            self._lines_est = len(keep)
         except Exception as exc:                            # noqa: BLE001 - still just instrumentation
             log.debug("live journal trim failed: %s", exc)
 
@@ -283,6 +307,21 @@ class ActivityJournal:
         self._append({"kind": kind, "role": self._cur.get("role", ""),
                       "text": " ".join((text or "").split())[:240]})
 
+    def line(self, text: str, *, role: str = "", mark: str = "") -> None:
+        """Mirror one committed terminal line, so the cockpit can show the run's own words.
+
+        The panel was asked to show the same stream the terminal shows — the tool chatter, the
+        circuit breaker's warning, a role's bill of calls. Re-rendering those in the front end would
+        be a second voice for one fact, so the line a human reads is stored once: escapes stripped,
+        clipped, attributed. Only the committed plane comes here; the volatile heartbeat is a repaint,
+        not a record, and journalling it would turn a live view into a log of nothing.
+        """
+        text = _ANSI.sub("", str(text or "")).strip()
+        if not text:
+            return
+        self._append({"kind": "line", "role": str(role or ""), "mark": str(mark or ""),
+                      "text": text[:MAX_TEXT]})
+
     def quality(self, *, bar: str = "", score: int = 0, possible: int = 0,
                 breaches: list[str] | None = None, ok: bool = True) -> None:
         self._append({"kind": "quality", "bar": bar, "score": int(score), "possible": int(possible),
@@ -317,6 +356,7 @@ class Activity:
     stale: bool = False
     finished: bool = False
     foreign: str = ""                                      # the dir another project's beat names
+    watching: str = ""                                     # the directory this read actually came from
     pid: int = 0
     pid_alive: bool | None = None
     sources: tuple[str, ...] = ()
@@ -339,6 +379,59 @@ class Activity:
             return 0.0
 
 
+#: how many sibling directories the neighbour scan may look at, and how many it may name
+NEIGHBOURS_SCANNED = 16
+NEIGHBOURS_NAMED = 3
+
+
+def live_neighbours(workspace: Path | str, *, clock: Callable[[], float] = time.time,
+                    stale_s: float = STALE_S) -> list[dict[str, Any]]:
+    """Projects *next door* that are running right now, newest beat first.
+
+    The cockpit is jailed to one directory — correctly — so a panel pointed at the wrong project has
+    exactly one honest answer, "nothing is running", and the operator is left to work out that the run
+    is two directories away. Naming the project that is actually busy is the difference between a hint
+    and a dead screen.
+
+    Bounded and read-only by construction: siblings of the workspace only, a fixed number of them, a
+    beat must be fresh, its process must still be in `/proc`, and a role session must be open. The
+    terminal asks for this (at `console --serve` startup), never the page: the panel keeps its jail.
+    """
+    ws = Path(workspace).expanduser().resolve()
+    now = float(clock())
+    try:
+        candidates = [p for p in sorted(ws.parent.iterdir(), key=lambda p: p.name)
+                      if p.is_dir() and not p.name.startswith(".")][:NEIGHBOURS_SCANNED]
+    except OSError:
+        return []
+    found: list[dict[str, Any]] = []
+    for cand in candidates:
+        if cand == ws:
+            continue
+        beat_path = cand / ".gamebuilder" / LIVE_DIR / BEAT_FILE
+        if not beat_path.is_file():
+            continue
+        try:
+            beat = json.loads(beat_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(beat, dict) or str(beat.get("phase") or "") == "finished" \
+                or not beat.get("role"):
+            continue                                        # between role sessions is not a run to chase
+        try:
+            age = now - float(beat.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if age > stale_s or _pid_alive(beat.get("pid")) is False:
+            continue
+        feature = beat.get("feature") if isinstance(beat.get("feature"), dict) else {}
+        found.append({"dir": str(cand), "name": cand.name, "role": str(beat.get("role") or ""),
+                      "tool": str(beat.get("tool") or ""),
+                      "title": str(feature.get("title") or ""), "age_s": round(age, 1)})
+    found.sort(key=lambda r: r["age_s"])
+    return found[:NEIGHBOURS_NAMED]
+
+
 def read_journal(workspace: Path | str, *, limit: int = 90,
                  clock: Callable[[], float] = time.time, stale_s: float = STALE_S) -> Activity:
     """Read the two files a run leaves behind. Never creates, never repairs, never raises.
@@ -351,11 +444,14 @@ def read_journal(workspace: Path | str, *, limit: int = 90,
     ws = Path(workspace).expanduser().resolve()
     art = ws / ".gamebuilder" / LIVE_DIR
     ev_path, beat_path = art / EVENTS_FILE, art / BEAT_FILE
+    watching = str(art)
     src = tuple(str(p.relative_to(ws)) for p in (beat_path, ev_path) if p.is_file())
     if not ev_path.is_file() and not beat_path.is_file():
-        return Activity(available=False,
-                        why="nothing has run yet — no live record exists in "
-                            f".gamebuilder/{LIVE_DIR}/",
+        # Named in full, because "Nothing is running" is worthless when the real reason is that the
+        # panel was pointed at a different directory than the run.
+        return Activity(available=False, watching=watching,
+                        why=f"nothing is running in {ws}, and there is no live record at "
+                            f"{watching} — a run started with `--dir` elsewhere writes its own",
                         sources=tuple(str(p.relative_to(ws)) for p in (beat_path, ev_path)))
 
     events: list[dict[str, Any]] = []
@@ -376,7 +472,8 @@ def read_journal(workspace: Path | str, *, limit: int = 90,
                 if len(events) >= limit:
                     break
         except OSError as exc:
-            return Activity(available=False, why=f"the live record could not be read: {exc}",
+            return Activity(available=False, watching=watching,
+                        why=f"the live record could not be read: {exc}",
                             sources=src)
 
     beat: dict[str, Any] = {}
@@ -402,6 +499,7 @@ def read_journal(workspace: Path | str, *, limit: int = 90,
     act = Activity(
         available=bool(events or beat),
         why="" if (events or beat) else "the live record is empty",
+        watching=watching,
         events=events, beat=beat, age_s=round(age, 2) if age >= 0 else -1.0,
         stale=(age >= 0 and age > stale_s),
         finished=str(beat.get("phase") or "") == "finished",

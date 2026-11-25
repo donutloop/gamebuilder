@@ -2042,6 +2042,36 @@ def cmd_console(args: argparse.Namespace) -> int:
     return c.loop(interval=float(getattr(args, "interval", 3.0) or 3.0))
 
 
+def _cockpit_banner(ws: Path, url: str) -> str:
+    """What `console --serve` prints: the URL, and — when nothing runs *here* — where the run actually is.
+
+    The panel is jailed to the project it was given, so a cockpit opened in the wrong directory can
+    only say "nothing is running". That is true and it is useless, and it is exactly the dead panel
+    an operator screenshots. The terminal that started it may look wider — a bounded, read-only scan
+    of sibling projects — so the banner names the one that is busy and gives back the command that
+    opens the right panel. The page itself still reads one directory and nothing else.
+    """
+    lines = [f"cockpit for {ws}", f"  {url}", "  (loopback only; Ctrl-C stops the panel)"]
+    try:
+        from .core.activity import live_neighbours, read_journal
+
+        if read_journal(ws).available:
+            return "\n".join(lines)
+        near = live_neighbours(ws)
+    except Exception:                                       # noqa: BLE001 - a hint is never a fault line
+        return "\n".join(lines)
+    if not near:
+        return "\n".join(lines)
+    first = near[0]
+    doing = " ".join(x for x in (first.get("role"), first.get("tool")) if x)
+    lines.append(f"  nothing is running in this project"
+                 f" — {first['name']} is{': ' + doing if doing else ''}"
+                 f" ({first['age_s']:.0f}s ago)"
+                 + (f", and {len(near) - 1} more" if len(near) > 1 else ""))
+    lines.append(f"  open that one instead: gamebuilder console --serve --dir {first['dir']}")
+    return "\n".join(lines)
+
+
 def _serve_cockpit(ws: Path, port: int) -> int:
     """`gamebuilder console --serve` — the cockpit, on loopback, printing the only URL that opens it.
 
@@ -2053,8 +2083,7 @@ def _serve_cockpit(ws: Path, port: int) -> int:
     from .ui.web import Refused, serve
 
     try:
-        _httpd, cockpit = serve(ws, port=port, ready=lambda url: print(
-            f"cockpit for {ws}\n  {url}\n  (loopback only; Ctrl-C stops the panel)"))
+        _httpd, cockpit = serve(ws, port=port, ready=lambda url: print(_cockpit_banner(ws, url)))
     except Refused as exc:
         print(f"refused: {exc.reason}")
         return 2

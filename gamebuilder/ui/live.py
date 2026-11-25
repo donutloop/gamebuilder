@@ -23,6 +23,7 @@ So this file owns the words, and only the words:
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -348,6 +349,55 @@ class CheckCommand:
     what: str
 
 
+#: how many of the run's own committed lines the band shows
+STREAM_ROWS = 24
+
+
+_STAMP = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}(?::\d{2})?\]\s*")
+
+
+def _tone(text: str) -> str:
+    """Say how a line should read, from the mark the feed printed — not from the front end guessing.
+
+    The glyphs belong to the theme, so the panel is not the place to decide what is a warning; this
+    lane writes them and this lane knows that `⚠ 4 same file rewritten 12×` is the sentence an
+    operator most needs to see coloured.
+    """
+    head = text.lstrip("├│╰ \t")
+    if head[:1] in ("✗", "✕", "☠") or "circuit breaker" in head or head.startswith("halted"):
+        return "bad"
+    if head[:1] == "⚠" or head.startswith("refused") or "blocked" in head[:24]:
+        return "warn"
+    if head[:1] in ("✓", "✔") or head.startswith("released"):
+        return "ok"
+    if head[:1] == "⚙" or head[:1] == "▸":
+        return "work"
+    return ""
+
+
+def _collapse(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fold a run of identical rows into one line with a count — the terminal's `×12` habit.
+
+    A role that listed the project twelve times said so once in the terminal and twelve times in the
+    panel, which pushed every other fact off the screen. Only *neighbouring* rows of the same kind,
+    sentence and mark fold, so an interleaved `read → edit → read` still reads as three separate acts.
+    The row keeps the newest timestamp and carries the oldest it swallowed, and its durations add up:
+    twelve 0.1s calls and one 12s call are not the same information.
+    """
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if out and (out[-1]["kind"], out[-1]["say"], out[-1]["mark"]) == (
+                row["kind"], row["say"], row["mark"]):
+            prev = out[-1]
+            prev["n"] = int(prev.get("n") or 1) + 1
+            prev["then"] = row["at"]
+            prev["dur_s"] = round(float(prev.get("dur_s") or 0.0)
+                                  + float(row.get("dur_s") or 0.0), 2)
+            continue
+        out.append(dict(row, n=1))
+    return out
+
+
 def check_commands(ws: Path | str, *, scene: str = "") -> list[CheckCommand]:
     """The command line to check the build yourself — the panel does not run these, on purpose.
 
@@ -579,7 +629,12 @@ def live_view(workspace: Path | str, *, limit: int = TAIL_ROWS,
     now = float(clock())
     act: Activity = read_journal(ws, limit=limit * 3, clock=clock, stale_s=stale_s)
     beat = act.beat or {}
-    rows = [r for r in (_row(rec, now=now) for rec in act.events) if r][:limit]
+    # The run's own committed lines, newest first: the terminal transcript, stripped and clipped by
+    # the writer. They are the stream; the sentence tail below is the same events re-spoken. Showing
+    # both is deliberate — one is what the operator reads, the other is what the panel can label.
+    stream = [_stream_row(rec) for rec in act.events
+              if str(rec.get("kind") or "") == "line"][:STREAM_ROWS]
+    rows = _collapse([r for r in (_row(rec, now=now) for rec in act.events) if r][:limit])
 
     phase, animate, headline, subline = "idle", False, "", ""
     waiting = str(beat.get("waiting") or "")
@@ -654,13 +709,26 @@ def live_view(workspace: Path | str, *, limit: int = TAIL_ROWS,
         "waiting": ({"reason": waiting, "age_s": round(wait_age, 1),
                      "stale": wait_age > 15.0} if waiting else None),
         "tail": rows,
+        "stream": stream,
         "quiet_rows": sum(1 for r in rows if r["mark"] == "note"),
         "testable": testable_verdict(ws, index=index, records=records or [], now=now),
         "shots": shot_rows, "shot_reason": plain(shot_reason), "shot_count": shot_count,
         "sources": list(act.sources),
+        "watching": act.watching,
         "why": plain(act.why or ""),
         "torn": int(beat.get("_torn_lines") or 0),
     }
+
+
+def _stream_row(rec: dict[str, Any]) -> dict[str, Any]:
+    """One committed line as the panel prints it: the clock comes off the text (the row carries it),
+    escapes are gone, and a tone is added so a warning does not read as wallpaper."""
+    text = plain(" ".join(str(rec.get("text") or "").split()).strip())
+    text = _STAMP.sub("", text)
+    role = str(rec.get("role") or "")
+    return {"at": _stamp(float(rec.get("ts") or 0.0)), "ts": float(rec.get("ts") or 0.0),
+            "role": role, "role_say": role_say(role) if role else "",
+            "mark": str(rec.get("mark") or ""), "text": text, "tone": _tone(text)}
 
 
 def _shots(ws: Path, limit: int = 6) -> tuple[list[dict[str, Any]], str, int]:

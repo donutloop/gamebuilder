@@ -114,7 +114,7 @@ kbd i{font-style:normal;font-weight:400;color:var(--ink3);font-family:var(--sans
      page after the hero. Informative, never interruptive: no dialog, no toast for somebody else's
      news, no page scroll, no focus steal, and nothing animates unless the journal says a role
      session is actually open (`live.animate`, computed from the run's own beat + its pid). */
-gb-band,gb-tail,gb-check,gb-clock,gb-shots{display:block}
+gb-band,gb-tail,gb-check,gb-clock,gb-shots,gb-log{display:block}
 .lv{position:relative;overflow:hidden}
 .lv .drive{display:flex;align-items:center;gap:9px;min-height:18px;flex-wrap:wrap}
 .lamp{width:9px;height:9px;border-radius:50%;background:var(--ink3);flex:0 0 9px}
@@ -162,6 +162,21 @@ gb-band,gb-tail,gb-check,gb-clock,gb-shots{display:block}
 .tail .s b{color:var(--ink);font-weight:600}
 .tail .s .f{cursor:pointer;border-bottom:1px dotted var(--line2)}
 .tail .s em{color:var(--ink3);font-style:normal}
+.tail .s .n{color:var(--cool);font-weight:650}
+.logbox{margin:12px 0 0}
+.loghead{font:650 11px/1.6 var(--sans);color:var(--ink3);letter-spacing:.05em;text-transform:uppercase}
+.loghead .m{text-transform:none;letter-spacing:0;font-weight:400;color:var(--ink3)}
+.log{margin:6px 0 0;max-height:230px;overflow-y:auto;scrollbar-width:thin;background:var(--bg);
+     border:1px solid var(--line);border-radius:10px;padding:8px 10px;
+     font-family:var(--mono);font-size:12px;line-height:1.6}
+.log .ln{display:grid;grid-template-columns:62px 86px 1fr;gap:8px;align-items:baseline;
+     white-space:pre-wrap;word-break:break-word;color:var(--ink2)}
+.log .ln .t{color:var(--ink3);font-variant-numeric:tabular-nums}
+.log .ln .r{color:var(--ink3);font-family:var(--sans);font-size:11px}
+.log .ln[data-tone=bad] .x{color:var(--miss)}
+.log .ln[data-tone=warn] .x{color:var(--dim)}
+.log .ln[data-tone=ok] .x{color:var(--go)}
+.log .ln[data-tone=work] .x{color:var(--cool)}
 .tail .d{color:var(--ink3);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .tail li[data-m=ok] .s{color:var(--ink)}
 .tail li[data-m=bad] .s{color:var(--miss)}
