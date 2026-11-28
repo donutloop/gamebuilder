@@ -23,8 +23,9 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .broker import ExecResult
 from .gaps import Gap, ORACLES
@@ -213,3 +214,209 @@ def _find_log(res: Any, art: Path) -> Path | None:
         if files:
             newest = max(files, key=lambda p: p.stat().st_mtime)
     return newest
+
+
+# --------------------------------------------------------------------------- #
+# the door the CLI used to own
+# --------------------------------------------------------------------------- #
+class AuditedEngineLane:
+    """The engine oracle's one door: `godot_cli_validate` through the harness registry.
+
+    This class could build a `GodotCLI` itself, and that is the failure: the guard, the capability
+    probe, the jail, the memory admission and the single GPU seat live behind `registry.call`, so a
+    scheduler that called the engine directly would print — and settle — a greener verdict than the
+    agent is ever allowed.
+    """
+
+    def __init__(self, harness) -> None:
+        self._h = harness
+
+    @property
+    def available(self) -> bool:
+        """Is the lane *wired* — not "will it pass".
+
+        Deliberately not `caps.have("godot")`: a capability guess that says "no binary" would put the
+        engine oracle into `unknown` before it had asked anything. `registry.call` answers
+        `no-binary`, and the executor turns that verdict into `unknown` with the lane's own words.
+        """
+        try:
+            return self._h.registry.get("godot_cli_validate") is not None
+        except Exception:                                    # noqa: BLE001 - unknown, not broken
+            return False
+
+    def validate(self, *, force: bool = True):
+        return self._h.registry.call("godot_cli_validate",
+                                     {"force": bool(force), "verbose": False})
+
+    def close(self) -> None:
+        try:
+            self._h.shutdown()
+        except Exception:                                    # noqa: BLE001 - closing must not out-shout
+            log.debug("engine lane shutdown failed", exc_info=True)
+
+
+def engine_lane(ws: Path | str):
+    """The audited engine lane for a project, or None — which the engine oracle reads as `unknown`.
+
+    "No Godot on this box" is a fact the ledger records, not a crash.
+    """
+    from ..harness import Harness
+
+    try:
+        lane = AuditedEngineLane(Harness.build(workspace=Path(ws), mcp_enabled=False,
+                                               engine="godot"))
+    except Exception:                                        # noqa: BLE001 - "no lane" is a real answer
+        log.debug("engine lane unavailable for %s", ws, exc_info=True)
+        return None
+    if not lane.available:
+        log.debug("engine lane registered nothing for %s", ws)
+        lane.close()
+        return None
+    return lane
+
+
+def _offline_scan(ws: Path):
+    """The engine-free structural scan, or None when there is no project to scan."""
+    from ..tools.godot_project import scan_project
+
+    try:
+        if (ws / "project.godot").is_file():
+            return scan_project(ws)
+    except Exception:                                        # noqa: BLE001 - unknown, not zero
+        return None
+    return None
+
+
+def _evidence_records(ws: Path) -> list:
+    from .evidence import LEDGER_FILE, EvidenceLedger
+
+    try:
+        return EvidenceLedger(ws / ".gamebuilder" / LEDGER_FILE).records()
+    except Exception:                                        # noqa: BLE001 - absence is not a verdict
+        return []
+
+
+def _feature_dicts(rm) -> list:
+    try:
+        return list(rm.features)
+    except Exception:                                        # noqa: BLE001
+        return []
+
+
+@dataclass
+class WorkResult:
+    """What an oracle run did. The lane returns facts; whoever prints them decides the words."""
+
+    code: int = 0
+    lines: list[str] = field(default_factory=list)
+    refused_oracles: list[str] = field(default_factory=list)
+    report: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.code == 0
+
+
+def work(workspace: Path | str, *, oracles: Iterable[str] = (), steps: int = 0,
+         minutes: float = 0.0, reporter: Callable[[str], None] | None = None) -> WorkResult:
+    """Run the scheduler against the lanes this build really has.
+
+    This is where a claim meets the instrument that closes it. It used to be `gamebuilder gaps work`
+    — the only door the scheduler had — and it moved here when the CLI became one command, because a
+    scheduler nobody can start is decoration. Two rules it does not re-implement: only a gap's
+    declared prover may settle it, and an oracle with no executor here is a refusal that names it
+    (`core/gaps.py`, asserted in `tests/test_broker_executors.py`).
+    """
+    from .broker import Broker
+    from .budget import Ration
+    from .gaps import GapLedger
+    from .metrics import RunMetrics
+    from .objective import ObjectiveBook, Spine, measure
+    from .roadmap import Roadmap
+    from ..host.dgx import SparkPlan, calibration, probe
+    from ..safety.gpu import GATE, completions_inflight
+
+    ws = Path(workspace).expanduser().resolve()
+    art = ws / ".gamebuilder"
+    out = WorkResult()
+    wanted = {str(o).strip() for o in (oracles or ()) if str(o).strip()}
+    unwired = sorted(wanted - set(WIRED))
+    if unwired:
+        out.code = 2
+        out.refused_oracles = unwired
+        out.lines = [f"refused: not wired on this build: {', '.join(unwired)}",
+                     f"  wired: {', '.join(WIRED)} — an unwired oracle is a refusal that names it, "
+                     f"not a capability claim"]
+        # The machine plane carries the refusal too. `{}` on a refusal is the "failure with no text"
+        # bug this project has already been bitten by: the supervisor sees an empty success-shaped
+        # object and the loop cannot act on a sentence that only ever existed in colour.
+        out.report = {"refused": unwired, "reason": "not wired on this build",
+                      "wired": list(WIRED), "settled": 0, "steps": 0}
+        return out
+
+    led = GapLedger(art)
+    led.load()
+    book = ObjectiveBook(art)
+    book.load()
+    host_probe = probe(inflight=completions_inflight, seat=GATE.holder)
+    plan = SparkPlan(host_probe, calibration=calibration(art))
+    lane = engine_lane(ws) if not wanted or "engine-verify" in wanted else None
+    executors = {k: v for k, v in build_executors(ws, godot=lane).items()
+                 if not wanted or k in wanted}
+    if not executors:
+        out.code = 2
+        out.refused_oracles = sorted(wanted)
+        out.lines = [f"refused: nothing to run: none of {sorted(wanted)} has an executor here"]
+        out.report = {"refused": sorted(wanted), "reason": "no executor for these oracles",
+                      "wired": list(WIRED), "settled": 0, "steps": 0}
+        if lane is not None:
+            lane.close()
+        return out
+
+    def index():
+        """The same measurement the screens read, from the same readers.
+
+        `scan=None` used to reopen the structural claim every loop: the broker re-checks a settled
+        gap against the index, and an index that never looked at the tree says "still broken" — so the
+        run settled the same gap over and over and billed itself for each re-settle.
+        """
+        return measure(art, records=_evidence_records(ws), scan=_offline_scan(ws),
+                       features=_feature_dicts(Roadmap(art)),
+                       ledger_path=str(art / "evidence.jsonl"))
+
+    def refill(idx) -> int:
+        """Work comes from every spine rung no artefact has earned yet. `None` opens a gap just as
+        `False` does: "nobody looked" is a claim to settle, not a rung to skip."""
+        opened = 0
+        try:
+            for stage in Spine(idx).stages:
+                if stage.holds(idx) is True:
+                    continue
+                before = len(led.gaps)
+                led.open("spine", stage.key, oracle=stage.oracle, detail=stage.title,
+                         origin="spine")
+                opened += max(0, len(led.gaps) - before)
+        except Exception:                                    # noqa: BLE001 - refill is a convenience
+            log.debug("spine refill failed", exc_info=True)
+        return opened
+
+    say = reporter or (lambda s: None)
+    broker = Broker(ledger=led, book=book, plan=plan, executors=executors, index=index,
+                    budget=Ration(), metrics=RunMetrics(art / "run_metrics.jsonl"), reporter=say,
+                    max_steps=int(steps or 4), max_minutes=float(minutes or 0.0),
+                    max_waits=2, max_total_waits=6)
+    try:
+        rep = broker.run(refill=refill)
+    finally:
+        if lane is not None:
+            lane.close()
+    out.report = {"steps": rep.steps, "loops": rep.loops, "settled": rep.settled,
+                  "emitted": rep.emitted, "refused": rep.refused, "waited": rep.waited,
+                  "parked": rep.parked, "stopped": rep.stopped, "tokens": rep.tokens,
+                  "spine_score": rep.spine_score, "spine_open": rep.spine_open}
+    out.lines = [f"{rep.loops} loops · {rep.settled} settled · {rep.emitted} opened · "
+                 f"{rep.waited} wait(s) · {rep.tokens:,} tokens",
+                 f"stopped: {rep.stopped or 'step budget spent'}",
+                 f"spine: {rep.spine_score:.0%}"
+                 + (f" · {rep.spine_open} still open" if rep.spine_open else " · complete")]
+    return out

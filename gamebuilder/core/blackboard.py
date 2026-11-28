@@ -45,7 +45,10 @@ log = logging.getLogger("gamebuilder.blackboard")
 #: territory, and a bloated shared block is just a context window moved upstream.
 PACK_LIMIT_DEFAULT = 4200
 SECTION_LIMITS = {"feature": 1400, "project": 900, "problems": 1400, "handover": 1400,
-                  "history": 700, "backlog": 700, "release": 500, "gates": 900}
+                  "history": 700, "backlog": 700, "release": 500, "gates": 900,
+                  # The design outranks a git log line for what a role needs to know, so it gets a
+                  # real budget rather than the 1200-char default it would quietly be cut to.
+                  "plan": 2200}
 #: structural codes that make a feature unshippable and are *provable without the engine*. These are
 #: the ones the pre-QA gate acts on; anything softer is printed and left to QA's judgement.
 BLOCKING_CODES = frozenset({
@@ -234,12 +237,62 @@ class Blackboard:
                                default=str).encode()).hexdigest()[:12]))
             except Exception:                                   # noqa: BLE001
                 bits.append("ledger:-")
+        # A re-design has to move the key: the plan governs what "good" means, so a cached brief
+        # built under the old look would keep the roles aimed at a target that no longer exists.
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+            bits.append("plan:" + (plan.fingerprint() if plan else "none"))
+        except Exception:                                       # noqa: BLE001 - the read is optional
+            bits.append("plan:-")
         bits.append("gates:" + ",".join(gates or ()))
         bits.append("hist:" + ",".join(list(history or ())[:10]))
         bits.append("rel:" + json.dumps(last_release or {}, sort_keys=True, default=str)[:200])
         return hashlib.sha256("\u241f".join(bits).encode("utf-8", "replace")).hexdigest()[:16]
 
     # --------------------------------------------------------------- sections
+    def _plan_lines(self) -> list[str]:
+        """The session's design, from the file — not from a role's memory of it.
+
+        Compact on purpose: every byte here is paid by five role sessions per feature, so the plan
+        arrives as the numbers a gate can fail, and `docs/PRODUCTION.md` stays the long form a human
+        reads.
+        """
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                        # noqa: BLE001 - never a fault line
+            return []
+        if plan is None:
+            return []
+        a, t = plan.assets, plan.tech
+        lines = [f"… the design every role in this session is building to "
+                 f"(plan {plan.fingerprint()}, source {plan.source}):",
+                 f"«{plan.title}» — {plan.logline}",
+                 f"- look: {plan.look}",
+                 f"- palette: {' '.join(plan.palette)} · post: {', '.join(plan.post)}",
+                 f"- budget: {plan.perf.fps:g} fps, p95 {plan.perf.frame_ms_p95:g} ms, "
+                 f"{plan.perf.draw_calls} draws, {plan.perf.triangles:,} triangles",
+                 f"- feel: hit-stop {plan.feel.hit_stop_ms:g} ms, shake ≤ "
+                 f"{plan.feel.shake_amplitude_max:g}px, ≥{plan.feel.sfx_per_player_action} SFX per "
+                 f"player action",
+                 f"- assets: make {', '.join(a.generate) or '—'}; borrow "
+                 f"{', '.join(a.borrow) or 'nothing'}"
+                 f"{' (' + ', '.join(a.licences) + ')' if a.licences else ''}; blockout "
+                 f"{', '.join(a.blockout) or '—'}",
+                 f"- scenes: {', '.join(t.scenes)}",
+                 f"- systems: {', '.join(t.systems)}",
+                 f"- input actions (must exist in [input]): {', '.join(t.input_actions)}",
+                 "- milestones:"]
+        for i, m in enumerate(plan.milestones, 1):
+            lines.append(f"  {i}. {m.name}: {m.playable_claim}")
+            lines.append(f"     verify: {m.verify}")
+            lines.extend(f"     - {c}" for c in m.acceptance)
+        if plan.problems:
+            lines.append("- refused when designed (build without them): "
+                         + " | ".join(p[:160] for p in plan.problems[:4]))
+        return lines[:60]
+
     def _build(self, feature: Any, *, roadmap: Any = None, gates: Iterable[str] | None = None,
                history: Iterable[str] | None = None,
                last_release: dict[str, Any] | None = None) -> ContextPack:
@@ -257,6 +310,17 @@ class Blackboard:
             sections.append((name.title(), lines))
 
         add("feature", self._feature_lines(feature))
+
+        # The design the whole session shares, read once by the supervisor instead of four times by
+        # four amnesiac roles. It is data: the pack's own fence says it grants nothing, and tool
+        # names the reading role does not hold are scrubbed from it like any other quoted prose.
+        plan_lines = self._plan_lines()
+        if plan_lines:
+            add("plan", plan_lines, cap="plan")
+        else:
+            missing.append("the production plan (.gamebuilder/production.json) — nobody designed "
+                           "this game, so there is no look target, no budget and no licence list to "
+                           "hold the work to; say so rather than inventing one")
 
         scan = self.scan()
         if scan is None:

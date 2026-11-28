@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..tools.base import CHIP_KEYS                                    # noqa: F401 - re-exported
+from .tools.base import CHIP_KEYS                                    # noqa: F401 - re-exported
 
 _ERRORS = re.compile(r"errors?:\s*(\d+)", re.I)
 _WARN = re.compile(r"warnings?:\s*(\d+)", re.I)
@@ -50,7 +50,7 @@ def _dims(data: dict[str, Any], head: str) -> tuple[int, int]:
     png = str(data.get("png") or data.get("frame") or "")
     if png:
         try:
-            from ..core.vision import image_dims
+            from .core.vision import image_dims
             p = Path(png)
             if p.is_file():
                 got = image_dims(p.read_bytes())
@@ -93,7 +93,7 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
         png = str(d.get("png") or "")
         if png:
             try:
-                from ..core.vision import review_path
+                from .core.vision import review_path
                 shot += " reviewed" if review_path(png).is_file() else " UNREVIEWED"
             except Exception:                                   # noqa: BLE001 - cosmetic at worst
                 pass

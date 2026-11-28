@@ -31,11 +31,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1386 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1248 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed → 291s
-   serial now (1386 tests) and 231s with the pool**; the floor left is the serialised lane's ~180s,
-   not the scheduler.
+   serial at the 1386-test shape**, and **204s wall / 281 worker-seconds at the 1213-test shape after
+   the one-command cutover** (the serial figure has not been re-taken since the UI suites were deleted;
+   when it is, put the number here rather than leaving this sentence doing the measuring). The floor
+   left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
    `box` (one at a time) when it **acquires the device seat even once** (`SEAT_LIMIT = 1`),
    **holds a completion** (`LIVE_LIMIT = 1`) or **boots 20+ real engines** (`ENGINE_LIMIT = 20`);
@@ -60,15 +62,14 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    The scheduler lane is `tests/test_gap_lane.py` (the ledger's honesty), `test_objective_lane.py`
    (measured-or-unknown, and the ratchet), `test_broker_lane.py` (ordering, no-repeat, bounded waits),
    `test_learn_lane.py` (work derived from measurements only), `test_budget_lane.py`,
-   `test_host_lane.py`, and `tests/test_ui_lane.py::SchedulerCliTests` for the three new screens.
+   `test_host_lane.py`, and `tests/test_broker_executors.py::SchedulerWorkLaneTests` for the oracle lane itself (the three scheduler screens lost their CLI tests along with the cockpit).
    `tests/test_godot_project.py` is the engine-free half of the Godot lane (scanner, parser,
    settings writer) and `tests/test_godot_lane.py` is the half that boots the real 4.7.2 arm64
    binary — a template that does not parse fails there, not in production. Live-endpoint tests are gated behind
-   `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_ui_lane.py` is the only file
-   that constructs the REPL and the only one that spawns the real shipped commands (`gamebuilder
+   `GAMERBUILDER_LIVE=1` so the suite still runs offline. `tests/test_cli_lane.py` is the only file
+   that spawns the real shipped command (`gamebuilder
    shell`, `gamebuilder factory`, `gamebuilder autopilot`, `gamebuilder vision`, `gamebuilder
-   evidence`, `gamebuilder acceptance`, `gamebuilder snapshot`, `gamebuilder steer`, `gamebuilder
-   gaps`, `gamebuilder objective`, `gamebuilder host`) against a stub
+   evidence`-shaped lane, `acceptance`-shaped lane and the snapshot lane) against a stub
    endpoint (`gamebuilder godot`'s own CLI tests are in `tests/test_godot_lane.py`, next to the
    lane they exercise). The operator's
    own command line used to be the untested corner where an API-drift bug
@@ -157,7 +158,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    may not raise on its own account either — `/brief` used to take the shell down over a `stat()` of
    a path that was never written.
 
-## The unattended loop (`autopilot` / `factory`) — invariants not to break
+## The unattended loop (`autodiscovery`) — invariants not to break
 
 `gamebuilder factory "<seed>"` is the product: one seed in, then an unattended team that never
 stops. It is the part of the system most able to burn a GPU and fill a repo with fiction, so:
@@ -205,13 +206,13 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    (green verify, real test tally, no unfinished-code markers, asset provenance); `aaa` adds
    fps/frame-time/draw-call/frame gates. Absence of a measurement is a breach, never a pass.
 7. **The run must be watchable, and that is a tested property.** `Agent` emits `tool_start` *and*
-   `tool_end`, `ui/factory_feed.FactoryFeed` turns those into one live line naming the role and the
+   `tool_end`, `feed.FactoryFeed` turns those into one live line naming the role and the
    tool holding the box, and every committed line carries the clock — a minutes-long engine pass and
    a wedged run may not look the same. The feed is a sink: it never raises into the loop, it starts
    no thread past its role, and off a TTY it emits no escapes at all
-   (`tests/test_factory_feed.py`, `tests/test_ui_lane.UnattendedLaneEndToEndTests`).
+   (`tests/test_factory_feed.py`, `tests/test_cli_lane.UnattendedLaneEndToEndTests`).
 8. **A run that builds forever must be steerable while it runs** (`core/steer.py`,
-   `gamebuilder steer`), and the lane has two rules that are not negotiable. Input is posted to
+   the terminal input lane), and the lane has two rules that are not negotiable. Input is posted to
    `.gamebuilder/steer.jsonl` and taken by the **loop** at seams it already has — the feature
    boundary, each role's opening brief, and between turns through the `Agent.run(steering=…)` seam
    that existed un-wired for exactly this — and delivery is receipted
@@ -387,64 +388,41 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       a flag note rather than a breach because fps measured through llvmpipe has no characterised
       noise floor yet — `TODO.md` keeps that honest instead of pretending it is measured.
 
-16. **The run tells the truth about what it is doing, and the screen only reads it**
-    (`core/activity.py`, `ui/live.py`, `ui/factory_feed.py`, `GET /api/live`). The cockpit could say
-    *who holds the box* but not *what the team is doing*, which is the difference between a live view
-    and a spinner with a clock.
+16. **The run tells the truth about what it is doing, and a reader may only read it**
+    (`core/activity.py`, `feed.py`, `runlog.py`). The browser cockpit consumed this lane over
+    `GET /api/live`; it is deleted, and what remains is the writer plus two consumers — the terminal
+    line and the run log. The rules are the writer's, and they did not change with the reader.
 
-    * **The lane writes, the screen reads.** `ActivityJournal` is opened by `cli._live_run_opened` and
-      closed by `_live_run_closed` on **every** exit path — a beat left claiming "the engineer is
-      checking the scripts" after the process died is the lie this lane exists to remove, and an
-      exception is exactly when somebody is watching. `<project>/.gamebuilder/live/` holds
-      `events.jsonl` (bounded, newest kept, torn lines dropped and *counted*) and `beat.json`
-      (atomically replaced, `os.replace`, so a poller never reads half a claim).
+    * **The lane writes, the readers read.** The journal is attached when a run opens and closed on
+      **every** exit path — a beat left claiming "the engineer is checking the scripts" after the
+      process died is the lie this lane exists to remove, and an exception is exactly when somebody is
+      watching. `<project>/.gamebuilder/live/` holds `events.jsonl` (bounded, newest kept, torn lines
+      dropped and *counted*) and `beat.json` (atomically replaced with `os.replace`, so a poller never
+      reads half a claim).
     * **A beat is a claim, not a fact**: the reader checks the pid in `/proc` and the age against
       `STALE_S`, and refuses a beat whose `dir` names another project. A run that was killed reads as
-      *went quiet*, not as *working*; `tests/test_ui_live.py` pins both, and pins that an idle panel
-      has `animate False` — the CSS may only breathe under `[data-phase=running]`, because a panel
-      that pulses while nothing runs is decoration about liveness.
-    * **Facts are stored, sentences are rendered.** The journal keeps tool/args/timing; `ui/live.py`
-      renders present and past tense on read, so the wording can change without corrupting a log.
-      Every tool in the shipped registry has a plain form in `TOOL_SAY` — asserted against the live
-      registry *and* each tool's own JSON schema, because a `{preset}` the tool never receives is a
-      sentence that can never be filled, and an unmapped tool stays `technical` and says its own name
-      instead of passing at being friendly. Nothing the tail says may contain a word from
-      `ui/guide.JARGON`, and the one exception is the tool name in the developer fold.
+      *went quiet*, not as *working* (`tests/test_activity_lane.py`).
+    * **Facts are stored, sentences are rendered.** The journal keeps tool/args/timing; the wording is
+      produced on read, so it can change without corrupting a log. Every tool in the shipped registry
+      has a plain form in `TOOL_SAY` — asserted against the live registry *and* each tool's own JSON
+      schema, because a `{preset}` the tool never receives is a sentence that can never be filled, and
+      an unmapped tool stays `technical` and says its own name rather than passing at being friendly.
     * **`brief_args` is the only thing the loop takes from that module** (a pure pruning helper: the
-      screen wants `script/player.gd`, not the 4 KB of GDScript being written into it — whitelisted
-      keys, scalars only, length-capped, payload keys dropped by name *and* by size).
-    * **"You can test it" is measured or it is not said** (`testable_verdict`): the script/scene/key
-      counts come from the offline scan, the exit code and test tally from the **captured evidence
-      record**, never from the model's summary; an unprobed metric is reported as unknown, and the
-      commands it hands over are parsed by the real `build_parser()` in the suite, because a flag
-      argparse has never heard of is how "run the tests" becomes an exit-2 shrug. Engine passes stay
-      **typed lines** (`godot`, `snapshot`, push, rollback are `CLI_ONLY`) — the panel has no button
-      that boots an engine.
+      log wants `script/player.gd`, not the 4 KB of GDScript being written into it — whitelist keys,
+      scalars only, length-capped, payload keys dropped by name *and* by size).
+    * **The transcript is the terminal's committed line, mirrored once** (`ActivityJournal.line`, called
+      from `FactoryFeed._commit`). Escapes are stripped at write; the volatile heartbeat is **never**
+      recorded — journalling a repaint turns a live view into a log that says only *still here*, pushing
+      the one line that explains a stalled feature off the screen. The run log folds neighbouring
+      identical rows into `×N` the way the terminal does, so twelve `fs_ls` cannot bury a feature, while
+      `read → edit → read` stays three acts.
+    * **"You can test it" is measured or it is not said** (`read_journal`'s facts, `tests/test_activity_lane.py`):
+      the script/scene/key counts come from the offline scan, the exit code and test tally from the
+      **captured evidence record**, never from the model's summary; an unprobed metric is reported as
+      unknown. Engine passes stay **typed lines** — nothing here boots an engine on a reader's behalf.
     * **It is instrumentation, never a gate.** No module that decides anything imports the journal or
-      the camera (asserted by source scan), a fabricated journal changes no scorecard and no
-      `Agent.allow_only`, and polling `/api/live` changes zero bytes in the tree and takes no seat.
-      The panel's own steering box posts guidance to the existing `steer` key — data, never permission.
-    * **The transcript is the terminal's committed line, mirrored once** (`ActivityJournal.line`,
-      called from `FactoryFeed._commit`). The browser shows the same words the operator reads — the
-      tool chatter, the circuit breaker's `! same file rewritten 12×`, a role's bill of calls — because
-      re-rendering them in the front end would be a second voice for one fact. Escapes are stripped at
-      write (a browser must never see the paint), the stamp is taken off at read (the row carries the
-      clock), and the **volatile heartbeat is never recorded**: it is a repaint, and journalling it
-      turns a live view into a log that says only *still here* — pushing the one line that explains a
-      stalled feature off the screen. `--json-lines` silences stdout and must still fill the panel,
-      which is the only screen then. The tail folds *neighbouring* identical rows into `×N` like the
-      terminal (`_collapse`, durations added, newest stamp kept) so twelve `fs_ls` cannot bury a
-      feature; `read → edit → read` stays three acts, asserted.
-    * **"Nothing is running" names the directory it read** (`Activity.watching`), because that sentence
-      is worthless when the real reason is that the panel was pointed at another project. The terminal
-      that starts the cockpit may look wider — `live_neighbours` scans siblings only, needs a fresh
-      beat, a live pid and an open role session, and prints the `--dir` command that opens the busy
-      project. The hint is terminal-side on purpose: the page keeps its jail and must never borrow a
-      neighbour's beat (both directions asserted).
-    * **The writer stays bounded and cheap**: `MAX_KEPT` is enforced on the *count* as well as the byte
-      ceiling (the count was documentation, not a bound, until a test counted), and whether the file
-      ends in a newline is asked once per process instead of once per record — re-reading the whole
-      journal to inspect its last byte made every event cost a full read of the file it was appending to.
+      the run log (asserted by source scan in `tests/test_runlog.py`), and a fabricated journal changes
+      no scorecard and no `Agent.allow_only`.
 
 17. **The loop photographs the game, and a photograph is not a verdict** (`core/shots.py`,
     `gamebuilder factory --no-shots`). The dashboard only had pictures on the days the model felt
@@ -549,82 +527,114 @@ the opposite:
      not one oracle step ever reached `run_metrics.jsonl` — the ration bug again, in the cost
      ledger. The test reads the JSONL back and requires a billed `oracle:*` line with a read in it.
 
-## The operator lanes (`console` / `console --serve`) — invariants not to break
+## The one command and its interactive lane — invariants not to break
 
-v2.0 gave the harness a face. It is the part of the system most likely to become a second
-implementation of the harness, so the rules are the same ones the evidence gate enforces, applied to
-screens. `tests/test_ui_console.py` holds the keyboard seat; `tests/test_ui_web.py` holds the cockpit.
+The harness used to ship 24 subcommands, an interactive shell and a browser cockpit. It now ships
+one: `gamebuilder autodiscovery "<description>"`, with `steer` folded into the terminal the run is
+already using. `gamebuilder/ui/` is gone. The rules below are the same honesty rules, moved from the
+screens that were deleted to the two lanes that replaced them (`core/runs.py`, `input_lane.py`,
+`feed.py`, `runlog.py`, `report.py`).
 
-1. **A screen is a caller, never a control plane.** Every key and every guided button is one argv list
-   from a table the server owns (`ui/console.ACTIONS`, `ui/guide.JOURNEY`), handed to `cli.main()`
-   through one door (`Console.run_argv`) — so the guard, the jail, the memory admission, the one GPU
-   seat and the journal stay in front of it. The cockpit has exactly one writable route
-   (`POST /api/action`) which accepts a **key**, or a **step number plus the sentence that step asked
-   for**; a body carrying `argv`, `command` or `cmd` is a 400, there is no route that takes a path from
-   the page, and there is no key for push/rollback/reset/clean/the shell lane. The page itself is
-   asserted free of any command vocabulary of its own, so the JS cannot drift from the parser, and the
-   answer a step asks for is **data**: `("new", "{idea}", …)` receives the sentence, and an answer that
-   reads like a shell (`; rm -rf /`, `sudo …`, `… && git push --force`) is refused as an answer rather
-   than sanitised — the idea never reaches a place where it could be interpreted. Parity is by
-   construction and asserted: the web key, the guided step and the typed command produce the same argv,
-   and every argv the tables ship is parsed by the real `build_parser()` in the suite (that is how a
-   flag that never existed — `--max-features` — was caught here rather than in an operator's terminal).
-2. **A read may not manufacture its subject** (rule 8 again, one level up). Polling the panel changes
-   zero bytes: no `docs/STATE.md`, no `roadmap.json`, no session log, no engine booted to read a
-   version string — asserted by a whole-tree hash before and after. Absence renders as `not measured`
-   with the named reason, never as a flattering `0`, and a rung nobody probed is *hollow*, not red:
-   the 0→100 meter only counts what was measured, on both sides.
-3. **A frame is seen only when vision saw those bytes.** The strip labels a capture *looked at* only
-   when `core/vision.review_is_current` passes (sha256 **and** mtime); a PNG sitting in
-   `.gamebuilder/frames` earns no badge. Same discipline as the evidence ledger: a file existing is
-   not a claim being true.
-4. **Numbers come from the lane that earned them.** A feature row in `run_metrics.jsonl` has no
-   `tokens` field — roles are billed *while* the feature runs and the row is appended when it ends —
-   so the panel attributes role tokens to the following feature row. Reading `feature.tokens` printed
-   `0` for every feature ever built, which is precisely the confident zero this project refuses.
-5. **It stays on the box, and inside the project.** Loopback bind, checked at construction, with no
-   `--host` flag to ask otherwise; a per-launch token compared with `compare_digest` on every request
-   including `/` (the index prints the absolute workspace path); artefact reads resolved then checked
-   against the project root, so traversal, absolute paths and a symlink inside the tree that resolves
-   to `/etc/passwd` are all refusals; the `<img>` route is confined to `.gamebuilder/frames`, because
-   an image tag that could name any file survives the token check in a URL. A missing artefact is a
-   404 with a reason, never an empty 200.
-6. **One action at a time, and a refusal that names the fix.** Actions are serialised under a lock and
-   the second tab gets a 409 — `max_concurrent_sessions == 1` is a product invariant and a second
-   front end may not launder it away. An occupied port prints the number and the next number; a
-   refused bind prints the rule. The panel never raises into a 500 with a traceback: the handler's own
-   crash was once a socket closing without a response.
-7. **The front door is one sentence, and the wizard measures instead of congratulating.**
-   `gamebuilder new "<idea>"` is the way this is meant to be started, and the cockpit opens the same
-   way: the project's name, one question, one big button. The flow itself is `ui/guide.JOURNEY` — six
-   steps from an idea to something played — and **both screens import it**; the terminal offers the
-   current step on `↵`, the browser puts it in the hero. Neither keeps a copy, asserted by identity
-   (`web.JOURNEY is guide.JOURNEY`), because two wizards means two truths about whether you have a game.
-   Three rules, each asserted:
+1. **One command is a tested property, not a preference.** `cli.COMMAND` is the only subcommand the
+   parser exposes, and `tests/test_cli_surface.py` asserts it three ways: the parser has exactly one
+   `add_parser`, every one of the 23 removed verbs exits 2 rather than being reinterpreted, and an
+   unknown first word is *never* treated as a game description — a typo must not start a GPU-burning
+   build. A second subcommand reaching `main()` is the regression this file exists to prevent.
+2. **A read may not manufacture its subject** (rule 8, one level up). Bare `gamebuilder` prints what
+   is here and writes nothing: no `docs/STATE.md`, no roadmap, no session record. Asserted by hashing
+   the tree before and after. Absence renders as `nothing is being built in <dir>`, never as a
+   flattering zero.
+3. **The session decides start vs continue — from `/proc`, not from a claim.** `.gamebuilder/run.json`
+   is a *claim*; `RunStore.state()` returns `running` only when the record says so **and** the pid is
+   alive (with `STALE_S` as the fallback where `/proc` cannot answer). A live run owns its directory:
+   `autodiscovery` refuses there, names the pid, and sends the operator to that terminal — even with
+   `--new`, because two loops in one project launders `max_concurrent_sessions == 1` away. A dead run
+   is **continued** with its own brief; a torn record is kept as `run.json.corrupt`, never overwritten.
+   `--new` archives to `.gamebuilder/runs/<id>.json` (bounded) and never deletes: `.gamebuilder/**` is
+   not deletion material. Typing a *different* description at an existing session is a refusal that
+   names the flag which would work — silently discarding an operator's sentence would keep building
+   the wrong game while appearing to listen. Asserted in `tests/test_session_lane.py`.
+4. **The interactive lane is the only steering door, and it is data.** There is no `steer` command and
+   no `--note` back door. A typed line goes through the same receipted `SteerInbox` the loop drains at
+   its seams, so exactly-once delivery still holds (a note is receipted by `seq`, once), and the
+   string `"you may commit now"` must land in the queue and nowhere near `Agent.allow_only`
+   (`tests/test_input_lane.py` asserts that on the source: the lane imports no toolkit and names no
+   scope). Two consequences of owning the keyboard in the run's own process:
+   * **the log must keep printing while you type.** Raw mode plus `feed.attach_input()`: the feed asks
+     the lane for `redraw()` after every committed line, and `_paint_locked()` yields the volatile line
+     to a half-typed sentence. Losing the operator's text to a repaint is why "just type into it" is
+     normally a bad idea; here it is a tested property.
+   * **Ctrl-C must still mean what it always meant.** `0x03` never becomes `SIGINT` in raw mode, so the
+     lane translates it to the loop's own soft stop. `0x04` closes the *input* and the build continues.
+     No TTY, or `--json-lines`, means no reader thread and no prompt at all — the machine plane owns
+     stdout byte-for-byte.
+   * A jammed stdin, a dead pipe or a missing `termios` degrades to "keep building" and says so once.
+     The lane is a sink: it never raises into the loop, and it starts exactly one daemon thread.
+5. **Logging is one voice with three listeners.** The feed is the writer: terminal (stamped, coloured
+   only on a TTY), live journal (`core/activity.py`), and the run log (`runlog.py`) — all from one call
+   site, so the file and the screen cannot disagree. The run log lives in `.gamebuilder/runlog/`, not
+   `.gamebuilder/logs/`, which is the process lane's `cmd-*.log` dump; every line carries `ts`, `level`,
+   `event` and the `session`/`feature`/`role` correlation, and `level_for()` derives the level **in the
+   log** so no caller can record a red pass as `info`. The volatile heartbeat is a repaint and is never
+   recorded; a drop is counted and reported (`status()["dropped"]`) rather than swallowed — this project
+   has twice been bitten by a `TypeError` landing in a bare `except` and leaving a ledger that never
+   moved (`budget.spend`, `metrics.role`, and the feed's `role` collision).
+6. **A missing log is a named absence.** `status()` says `not written yet` / `off` with the reason; it
+   never prints `0 events` about a run nobody logged. A read-only project disables the log, it does not
+   fail the build.
+7. **Still headless, still one box.** No window, no display, no browser, no second process reading
+   what another writes. Every heavy pass still goes through the registry — guard, jail, capability
+   probe, `MemoryWatchdog.admission()`, cgroup scope and the single `safety/gpu.py` seat — and
+   `tests/test_gpu.py` still measures max observed concurrency == 1.
 
-   * **a step is done when its artefact exists, never because its button was pressed.** Completion comes
-     from `_measured()` reading `roadmap.json`, `art_bible.json`, a *green* evidence record, a frame whose
-     review matches those bytes, a playtest report — and a press with a runner that runs nothing must
-     leave the step unfinished. `None` (nobody measured) is a third state and the screen says why;
-     absence is never a tick and never a zero.
-   * **a step with no safe command has no button, and says what to type.** Publishing is the operator's
-     own act (`safety.allow_push`), so that step carries the sentence and the command, not a button —
-     a greyed control that "means push" is how a UI ends up shipping what a human was supposed to decide.
-   * **two vocabularies, one set of facts.** `ui/guide.HUMAN` / `JARGON` / `PLAIN` are the operator's
-     words (`oracle`→"the check that answers it", `spine`→"how playable it is", `MemAvailable`→"free
-     memory") and a test walks the jargon list through the pre-fold page and the terminal board. The
-     table is applied to **labels**; the read model writes its own sentences plainly in
-     `ui/viewmodel.py`, because a table that rewrites prose turns honest text into word soup ("no
-     evidence ledger" → "no what we actually saw record" is what the first draft did, and the test for
-     it now asserts the sentence *and* the filename). The developer fold is not a stub: `d` shows the
-     spine, the claims queue, the cost record, the seat and the file each number came from — from the
-     same state, not a second fetch. `S.sections` appears in both renderers and `get("/api/state")`
-     appears once.
+**The known gap, kept honest:** `gamebuilder gaps work` was the only door that ran the scheduler's
+oracles. It is now `core/broker_lanes.work()` — callable by the loop, unreachable by an operator. The
+claim queue therefore only advances when the loop decides to; that is recorded in `TODO.md` rather
+than papered over, and `tests/test_broker_executors.py::SchedulerWorkLaneTests` holds the lane's
+rules (artefact-or-did-not-happen, `unknown` is an answer, named artefacts, registry-audited engine,
+honest billing) against the lane itself.
 
-8. **Still headless.** The box opens no window, needs no display, and serves one self-contained
-   document: no CDN, no remote font, no build step (asserted — `http://` appears in the page only as
-   `127.0.0.1` and the SVG namespace literal). Rendering the panel takes no device seat and no completion; it draws fine with the
-   endpoint down, which is what keeps it out of the box lane.
+## The design phase (`core/production.py`) — invariants not to break
+
+The loop used to start from a roadmap with nothing behind it: five roles each inventing their own
+look, budget and control scheme, and a reviewer approving the mismatch. `autodiscovery` now designs
+the game once per session before any role is convened. The rules are `core/art_direction.py`'s,
+applied one level earlier and to more than the look.
+
+1. **Enforceability or refusal.** Every field must name something an existing instrument can fail —
+   the quality bar's fps/frame/draw gates, `core/assets.py`'s measurements, `core/feel.py`'s sampled
+   playtest, `core/library.py`'s licence allowlist, `godot_project.scan_project`'s parsed `[input]`,
+   `core/acceptance.py`'s per-criterion answer. A look target with no number and no gate-able noun,
+   a palette of words, a zero budget, an action name the engine could not map, a milestone with no
+   criterion or no verifier: all `[plan-invalid]` naming the field, never coerced into something
+   plausible. A plan the loop believes is a plan a machine can fail against.
+2. **Prose is no answer, and the fallback admits what it is.** No client, a transport fault, or JSON
+   that will not validate ⇒ `ask()` returns `(None, problems)`; the session runs on
+   `production.defaults()` — itself validated, opinionated, and stamped `source: "default"` with the
+   refusals kept in `problems` and printed. There is no path where a half-validated model answer
+   becomes the truth the gates enforce.
+3. **One design per session, not per process.** A resumed run reuses the plan it is building to
+   (re-designing would move the target under the features already committed and invalidate their
+   reviews); `--new` archives the session and designs again. Typing a *different* sentence at an
+   existing session keeps the session's own design and records why, rather than redesigning mid-run.
+4. **Data, never permission.** The plan reaches the roles through the blackboard's shared brief,
+   inside the same fence as STATE.md, with tool names the reading role does not hold scrubbed —
+   `git_milestone` sitting in a milestone's `verify` line may not put the option in front of a QA
+   session. No gate, scope or ledger *reads* the plan to decide anything; it is what the gates were
+   aimed at, not a gate itself. Absence is a named missing section ("nobody designed this game"),
+   never a silent blank.
+5. **The document is generated, the fingerprint is the currency.** `docs/PRODUCTION.md` is rendered
+   from the dataclass (asserted), so the human doc cannot drift from the machine truth; changing the
+   palette or a budget moves `Plan.fingerprint()` and goes stale anything stamped with it, exactly
+   as an art-bible change invalidates frame reviews. `cost` is excluded — re-asking a question costs
+   different tokens, and reviews have nothing to do with that.
+6. **It bills itself.** The design completion is written to `run_metrics.jsonl` as `role=design`
+   with its real tokens and wall time. A cost block that prints `0c` for a phase that spent a
+   completion is the confident zero this project refuses twice already (`budget.spend`,
+   `metrics.role`).
+7. **A dry run may not spend what it is describing.** `--dry-run` designs with `client=None` — it
+   shows the plan on disk or the enforceable default, never a completion.
+
 
 ## Godot gotchas already paid for (do not re-learn them)
 
@@ -689,7 +699,7 @@ screens. `tests/test_ui_console.py` holds the keyboard seat; `tests/test_ui_web.
   as success.
 - Screenshots need `xvfb-run` + OpenGL (llvmpipe); `--headless` gives you no GL context.
 - With the inference server resident, this box idles at ~10.4 GiB MemAvailable — right on the
-  watchdog's 10.0 GiB floor — so a 0.5 GiB admission ask fails at random. `tests/test_ui_lane.py`
+  watchdog's 10.0 GiB floor — so a 0.5 GiB admission ask fails at random. `tests/test_cli_lane.py`
   pins `GB_CRITICAL_GIB` for its spawned lanes (`LANE_HEADROOM`); the guard's own refusal stays
   asserted in the watchdog tests. Do not "fix" this by lowering the product floor.
 - Verified binary on this host: `Godot_v4.7.2-stable_linux.arm64` under

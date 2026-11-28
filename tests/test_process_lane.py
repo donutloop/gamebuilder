@@ -33,7 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from gamebuilder import cli                                                   # noqa: E402
+from gamebuilder import report                                                # noqa: E402
 from gamebuilder.config import load_config                                    # noqa: E402
 from gamebuilder.core import factory as F                                     # noqa: E402
 from gamebuilder.core.blackboard import Blackboard, ContextPack               # noqa: E402
@@ -738,9 +738,9 @@ class CostDisplayTests(_Case):
         return RunMetrics(self.tmp / ".gamebuilder" / METRICS_FILE)
 
     def test_a_project_nobody_has_built_yet_says_so(self):
-        self.assertIn("no factory run recorded", cli.team_row(self.tmp))
+        self.assertIn("no run recorded", report.team_row(self.tmp))
         cfg, ledger, gf = self._feat(title="Player can jump")
-        self.assertEqual(cli.cost_lines(gf), [], "nothing billed, nothing printed")
+        self.assertEqual(report.cost_lines(gf), [], "nothing billed, nothing printed")
 
     def test_the_row_bills_the_reads_and_the_block_names_the_skips(self):
         m = self._m()
@@ -748,12 +748,12 @@ class CostDisplayTests(_Case):
                calls=["fs_read", "fs_read", "fs_ls", "godot_cli_lint"])
         m.feature(feature="f1", title="Player can jump", status="done", roles=["engineer"],
                   skipped={"designer": "spec already agreed"}, turns=14, tool_calls=11, wall_s=90.0)
-        row = cli.team_row(self.tmp)
+        row = report.team_row(self.tmp)
         self.assertIn("1 role session ·", row)
         self.assertIn("3 reads", row, "the read column is the whole point of the ledger")
         self.assertIn("1/1 features shipped", row)
         cfg, ledger, gf = self._feat(title="Player can jump")
-        block = "\n".join(cli.cost_lines(gf))
+        block = "\n".join(report.cost_lines(gf))
         self.assertIn("team cost", block)
         self.assertIn("engineer", block)
         self.assertIn("not convened", block)
@@ -765,7 +765,7 @@ class CostDisplayTests(_Case):
         m = self._m()
         m.role(feature="f1", role="engineer", turns=14, tool_calls=11, wall_s=90.0,
                calls=["fs_read"])
-        row = cli.team_row(self.tmp)
+        row = report.team_row(self.tmp)
         self.assertIn("stopped mid-feature", row)
         self.assertNotIn("0/0 features shipped", row,
                          "four billed sessions with no closed feature is an interrupted run; "
@@ -775,9 +775,9 @@ class CostDisplayTests(_Case):
         p = self.tmp / ".gamebuilder" / METRICS_FILE
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text('{"ev": "role", "tur', encoding="utf-8")     # a torn write, as in a killed run
-        self.assertIn("no factory run recorded", cli.team_row(self.tmp))
+        self.assertIn("no run recorded", report.team_row(self.tmp))
         cfg, ledger, gf = self._feat(title="Player can jump")
-        self.assertEqual(cli.cost_lines(gf), [])
+        self.assertEqual(report.cost_lines(gf), [])
 
 
 class FactoryCliTests(unittest.TestCase):
@@ -792,7 +792,7 @@ class FactoryCliTests(unittest.TestCase):
     def _cli(self, tmp: Path, *extra: str):
         env = dict(os.environ, GB_BASE_URL="http://127.0.0.1:1/v1",
                    GB_CRITICAL_GIB="4", GB_WARN_GIB="5", PYTHONPATH=str(ROOT))
-        return subprocess.run([sys.executable, "-m", "gamebuilder", "factory",
+        return subprocess.run([sys.executable, "-m", "gamebuilder", "autodiscovery",
                                "a neon snake that eats data packets", "--dir", str(tmp),
                                "--dry-run", "--no-planner", *extra],
                               cwd=tmp, env=env, capture_output=True, text=True, timeout=180)

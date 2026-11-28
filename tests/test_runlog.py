@@ -1,0 +1,201 @@
+"""The run log: a build that nobody watched must still leave something to read.
+
+`runlog.RunLog` is instrumentation, so the interesting cases are all the ways instrumentation lies:
+a counter that never moved because of a swallowed `TypeError`, a file that says a run happened when
+it did not, escapes baked into a log by a coloured terminal, a heartbeat that fills the file with
+"still here", and a full disk that takes the run down with the log.
+
+None of these tests boot an engine or reach the endpoint — the log is a file writer, and it is a
+`light` lane module precisely because of that.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from gamebuilder.feed import FactoryFeed                          # noqa: E402
+from gamebuilder.runlog import LEVELS, RunLog, normalise_level     # noqa: E402
+
+
+def _ws() -> Path:
+    d = tempfile.mkdtemp(prefix="gb-runlog-")
+    return Path(d).resolve()
+
+
+def _machine(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+
+class WrittenBothPlanesTests(unittest.TestCase):
+    def test_a_structured_event_lands_in_the_json_and_the_human_file(self):
+        ws = _ws()
+        rl = RunLog(ws, "sess")
+        rl.event("tool_finished", tool="godot_cli_validate", ok=True, dur_s=2.4, head="0 errors",
+                 role="engineer", feature="boot-is-green")
+        recs = _machine(rl.paths.machine)
+        self.assertEqual(len(recs), 1)
+        rec = recs[0]
+        for field in ("ts", "level", "event", "session", "role", "feature", "tool", "dur_s", "ok"):
+            self.assertIn(field, rec, f"a 2026 log line needs a {field} field")
+        self.assertEqual(rec["tool"], "godot_cli_validate")
+        human = rl.paths.human.read_text(encoding="utf-8")
+        self.assertRegex(human, r"^\[\d{2}:\d{2}:\d{2}\] ")
+        self.assertIn("godot_cli_validate", human)
+        self.assertIn("engineer", human)
+
+    def test_a_failing_pass_is_error_and_a_refusal_is_warning_not_error(self):
+        """A circuit breaker reads levels to decide what happened; a refusal is not an outage."""
+        ws = _ws()
+        rl = RunLog(ws, "sess")
+        rl.event("tool_finished", tool="godot_cli_test", ok=False, kind="tests-failed")
+        rl.event("tool_finished", tool="fs_write", ok=False, kind="refused")
+        recs = _machine(rl.paths.machine)
+        self.assertEqual([r["level"] for r in recs], ["error", "warning"],
+                         "a red pass and a guard refusal must not land at the same level")
+        self.assertEqual([r.get("kind") for r in recs], ["tests-failed", "refused"],
+                         "the reason must survive: level=error alone does not say what happened")
+
+    def test_min_level_filters_without_losing_the_counts_it_printed(self):
+        ws = _ws()
+        rl = RunLog(ws, "sess", min_level="warning")
+        rl.event("line", level="info", text="chatter")
+        rl.event("halted", level="error", text="breaker")
+        events = [r["event"] for r in _machine(rl.paths.machine)]
+        self.assertEqual(events, ["halted"], "the floor filters, it does not silence everything")
+        human = rl.paths.human.read_text(encoding="utf-8")
+        self.assertNotIn("chatter", human, "a filtered line must not reach the human file either")
+        self.assertEqual(rl.counts()["error"], 1)
+        self.assertEqual(rl.counts()["info"], 0, "a filtered line must not be counted as written")
+
+    def test_no_escape_sequence_ever_reaches_the_file(self):
+        ws = _ws()
+        rl = RunLog(ws, "sess")
+        rl.event("line", text="\x1b[32m✓ green\x1b[0m")
+        blob = rl.paths.human.read_text(encoding="utf-8") + rl.paths.machine.read_text()
+        self.assertNotIn("\x1b", blob)
+
+    def test_normalise_level_maps_the_aliases_instead_of_dropping_the_line(self):
+        for raw, want in (("warn", "warning"), ("err", "error"), ("TRACE", "debug"),
+                          ("nonsense", "info"), ("", "info")):
+            self.assertEqual(normalise_level(raw), want)
+
+
+class FeedWritesTheLogTests(unittest.TestCase):
+    """The feed is the writer. If these break, the log quietly stops and nobody notices for a week."""
+
+    def _feed(self, ws: Path, *, runlog=None):
+        rl = runlog if runlog is not None else RunLog(ws, "feed")
+        f = FactoryFeed(stream=io.StringIO(), enabled=False, journal=False, runlog=rl)
+        f._live = True
+        return f, rl
+
+    def test_every_committed_line_and_tool_event_reaches_the_log(self):
+        ws = _ws()
+        f, rl = self._feed(ws)
+        f.role_start("engineer", "Engineer")
+        f.line("team: designer → engineer")
+        f.event(type("E", (), {"kind": "tool_end", "tool_name": "godot_cli_validate", "ok": True,
+                               "dur": 1.5, "text": "0 errors", "reason": "", "data": None,
+                               "args": {}})())
+        events = [r["event"] for r in _machine(rl.paths.machine)]
+        self.assertIn("role_started", events)
+        self.assertIn("tool_finished", events)
+        self.assertIn("line", events, "the transcript the operator read must survive the terminal")
+
+    def test_the_volatile_heartbeat_is_never_recorded(self):
+        """A repaint is not an event. Recording it turns the log into 'still here' ×10k."""
+        ws = _ws()
+        f, rl = self._feed(ws)
+        f.role_start("qa", "QA")
+        before = len(_machine(rl.paths.machine))
+        f._live = True
+        for _ in range(30):
+            f._paint()
+        self.assertEqual(len(_machine(rl.paths.machine)), before,
+                         "repainting the live line must not append to the run log")
+
+    def test_the_log_names_the_feature_and_role_without_being_told_each_time(self):
+        ws = _ws()
+        f, rl = self._feed(ws)
+        f.feature(1, type("F", (), {"id": "boot-is-green", "title": "Boot"})(), ["engineer"])
+        f.role_start("engineer", "Engineer")
+        f.line("writing the player controller")
+        recs = _machine(rl.paths.machine)
+        # The feature announcement itself is a `line` written before anybody had a role; the honest
+        # answer for that record is "no role yet", so select the line that was actually said by one.
+        line = next(r for r in recs if r["event"] == "line" and "controller" in r.get("text", ""))
+        self.assertEqual(line["feature"], "boot-is-green")
+        self.assertEqual(line["role"], "engineer")
+
+    def test_a_keyword_collision_is_counted_not_swallowed(self):
+        """The bug this guard exists for: `got multiple values for 'role'` + a bare except = a log
+        that quietly stops. A drop must be a number on the status line, never silence."""
+        ws = _ws()
+        f, rl = self._feed(ws)
+        calls: list[dict] = []
+
+        def boom(*a, **kw):
+            calls.append(kw)
+            raise TypeError("got multiple values for keyword argument 'role'")
+
+        rl.event = boom                                             # the real bug's exact signature
+        f._rl("tool_finished", tool="godot_cli_test", role="qa")
+        self.assertEqual(len(calls), 1, "the feed never reached the writer at all")
+        st = rl.status()
+        self.assertEqual(st["dropped"], 1,
+                         "a swallowed exception must show up as a number, not as silence")
+        self.assertIn("multiple values", st["drop_reason"], "and it must name what went wrong")
+
+    def test_a_run_that_cannot_write_its_log_still_runs(self):
+        """A read-only project is a disk situation, not a build failure."""
+        ws = _ws()
+        ro = ws / "ro"
+        ro.mkdir()
+        rl = RunLog(ws, "sess", directory=ro)
+        ro.chmod(0o500)
+        try:
+            rl.event("line", text="keep going")                       # must not raise
+            rl.event("tool_finished", tool="godot_cli_validate")
+        finally:
+            ro.chmod(0o700)
+        self.assertTrue(rl.enabled or rl.write_error,
+                        "either it worked, or it said why it stopped")
+        if rl.write_error:
+            self.assertIn("off", rl.status()["state"])
+
+
+class BoundedTests(unittest.TestCase):
+    def test_the_file_rotates_instead_of_growing_forever(self):
+        ws = _ws()
+        rl = RunLog(ws, "sess", max_bytes=4096, keep_rotations=1)
+        for i in range(400):
+            rl.event("line", text=f"line {i} " + ("x" * 60))
+        size = rl.paths.human.stat().st_size
+        self.assertLess(size, 12000, f"rotation did not bound the file ({size} bytes)")
+        self.assertGreaterEqual(rl._rotated, 1)
+        self.assertTrue(rl.paths.human.with_suffix(".log.1").exists(), "the old log is kept, not lost")
+
+    def test_status_reports_absence_as_a_named_absence(self):
+        """`not written yet` and `0 events` are different claims; only one of them is a lie."""
+        ws = _ws()
+        rl = RunLog(ws, "never-wrote")
+        self.assertFalse(rl.exists())
+        st = rl.status()
+        self.assertEqual(st["state"], "not written yet")
+        self.assertEqual(st["bytes"], 0)
+        off = RunLog(ws, "off", enabled=False)
+        self.assertEqual(off.status()["state"], "off")
+
+
+if __name__ == "__main__":                                              # pragma: no cover
+    unittest.main(verbosity=2)

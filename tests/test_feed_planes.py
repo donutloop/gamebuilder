@@ -30,9 +30,8 @@ from gamebuilder.harness import Harness
 from gamebuilder.llm.models import StreamEvent
 from gamebuilder.safety.guard import Guard
 from gamebuilder.tools.base import Tier, ToolRegistry, ToolResult, ToolSpec
-from gamebuilder.ui import chips
-from gamebuilder.ui.factory_feed import FactoryFeed
-from gamebuilder.ui.status import Renderer, StatusBar
+from gamebuilder import chips
+from gamebuilder.feed import FactoryFeed
 from gamebuilder.util.term import Theme, display_width as chips_display_width
 
 REPO = Path(__file__).resolve().parents[1]
@@ -228,148 +227,21 @@ class ToolEndCarriesEvidenceTests(unittest.TestCase):
         self.assertEqual(len(ends), 1)
         self.assertEqual(ends[0].data["tests_passed"], 12)
 
-        # and the renderer turns that into a chip, not just prose
-        buf = io.StringIO()
-        agent2 = make_agent(self.tmp,
-                            [{"want": "tool", "tool": "godot_cli_test"},
-                             {"want": "final", "text": "all green"}],
-                            [("godot_cli_test", godot_test, "run tests")])
-        agent2.on_event = Renderer(THEME, stream=buf).event
-        agent2.run("go again", max_turns=4)
-        out = buf.getvalue()
-        self.assertIn("tests 12/12", out)
+        # and the feed turns that into a chip, not just prose — the same measurement, one voice less
+        from gamebuilder import chips
 
-    def test_a_log_line_from_the_engine_is_quotable_not_paraphrased(self):
-        def validate(**_):
-            return ToolResult(True, content="validated",
-                              data={"log": "modules/gb_lint.gd:27: invalid call to 'foo'"})
+        chip = chips.chip("godot_cli_test", ok=True, head="",
+                          data={"tests_passed": 12, "tests_failed": 0})
+        self.assertIn("12", chip, "a tally that cannot be read is not evidence")
+        self.assertIn("✓", chip)
+        self.assertEqual(chips.chip("godot_cli_validate", ok=True, head="", data={}),
+                         "validate ✓ ? errors",
+                         "absence renders as unknown, never as a clean zero")
 
-        buf = io.StringIO()
-        agent = make_agent(self.tmp,
-                           [{"want": "tool", "tool": "godot_cli_validate"},
-                            {"want": "final", "text": "ok"}],
-                           [("godot_cli_validate", validate, "validate")])
-        agent.verbose = True
-        agent.on_event = Renderer(THEME, stream=buf, verbose=True).event
-        agent.run("go", max_turns=4)
-        self.assertIn("invalid call to 'foo'", buf.getvalue())
 
-    def test_the_shell_does_not_print_a_tool_it_already_narrated_live(self):
-        # repl replays res.events after the turn; anything the live renderer already printed must
-        # not appear twice — the operator would count tools that never ran.
-        buf = io.StringIO()
-        agent = make_agent(self.tmp,
-                           [{"want": "tool", "tool": "fs_write"},
-                            {"want": "final", "text": "ok"}],
-                           [("fs_write", lambda **_: ToolResult(True, content="wrote"), "write")])
-        r = Renderer(THEME, stream=buf)
-        r.start_turn()
-        agent.on_event = r.event
-        res = agent.run("go", max_turns=4)
-        # exactly what repl.py does after a turn: replay only when nothing was narrated live
-        if not r.live_tool_lines:
-            for ev in res.events:
-                r.tool_result(ev["tool"], ev["ok"], ev["kind"], ev.get("head", ""),
-                              ev.get("dur", 0.0), ev.get("data") or {})
-        row = [l for l in buf.getvalue().splitlines() if "fs_write" in l]
-        self.assertEqual(len(row), 1, buf.getvalue())
-        self.assertEqual(row[0].count("fs_write"), 1,
-                         f"the live row repeats the tool name: {row[0]!r}")
-        self.assertIn("✓", row[0])
-        self.assertEqual(r.live_tool_lines, 1)
-        self.assertIn("data", res.events[0])             # the replay path has chips too
 
 
 # ------------------------------------------------------------------------- the supervision row
-class StatusBarRowTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="gb-bar-"))
-
-    def bar(self, width: int = 200):
-        h = Harness.build(workspace=self.tmp, brief="plane test", mcp_enabled=False)
-        h.agent.stats.update({"turns": 7, "tool_calls": 4, "prompt_tokens": 5000,
-                              "completion_tokens": 900})
-        bar = StatusBar(h, theme=THEME, enabled=True, stream=io.StringIO())
-        bar.min_interval = 0.0
-        self._width = width
-        return h, bar
-
-    def row(self, bar, width=None):
-        """The row as an 80-column or 200-column terminal would actually see it."""
-        with mock.patch("gamebuilder.ui.status.term_width",
-                       return_value=int(width or getattr(self, "_width", 200))):
-            return bar.snapshot()
-
-    def test_the_row_answers_what_is_running_what_it_cost_and_since_when(self):
-        h, bar = self.bar(width=200)
-        row = self.row(bar)
-        for needle, why in (("RAM ", "free memory"),
-                            ("ctx ", "context fill"),
-                            ("feat ", "the feature being built"),
-                            ("7t 4c 5.9k tok", "turns, tool calls and tokens spent"),
-                            ("+0s", "how long this session has been up")):
-            self.assertIn(needle, row, f"{why} missing from: {row}")
-        self.assertIn(h.cfg.llm.model.rsplit("/", 1)[-1], row, "which model is answering")
-        self.assertIn("tools", row, "how many tools are wired")
-
-    def test_a_narrow_terminal_drops_the_decoration_before_it_drops_the_clock(self):
-        # The old row truncated its right edge, so an 80-column ssh window lost the clock first and
-        # kept the asset count — the exact inverse of what an operator needs to answer "is it stuck".
-        _, bar = self.bar()
-        for width in (100, 80, 64, 48):
-            row = self.row(bar, width)
-            self.assertLessEqual(chips_display_width(row), width,
-                                 f"row overflows at {width} cols: {row}")
-            self.assertIn("+0s", row, f"the clock vanished at {width} cols: {row}")
-            self.assertIn("7t 4c", row, f"the counters vanished at {width} cols: {row}")
-            self.assertIn("RAM", row, f"the memory truth vanished at {width} cols: {row}")
-
-    def test_the_clock_comes_from_the_wall_not_from_a_counter(self):
-        _, bar = self.bar(width=200)
-        with mock.patch("gamebuilder.ui.status.time.strftime", return_value="14:05:09"):
-            row = self.row(bar)
-        self.assertIn("14:05:09", row)
-
-    def test_a_held_device_seat_is_named_rather_than_left_as_a_bare_percentage(self):
-        from gamebuilder.safety.gpu import GATE
-        _, bar = self.bar(width=200)
-        with GATE.heavy("godot:screenshot"):
-            row = self.row(bar)
-        self.assertIn("godot:screenshot", row)
-        # and it is a supervision field, so a narrow window keeps it while the GPU percentage goes
-        with GATE.heavy("godot:screenshot"):
-            self.assertIn("godot:screenshot", self.row(bar, 64))
-
-    def test_no_measurement_is_no_glyph_rather_than_a_confident_one(self):
-        h, bar = self.bar(width=200)
-        real = h.status_snapshot()
-        with mock.patch.object(h, "status_snapshot",
-                               return_value=dict(real, gpu_util=-1.0, gpu_holder="")):
-            row = self.row(bar)
-        self.assertIn("GPU --", row)
-
-    def test_a_broken_harness_degrades_to_one_line_instead_of_killing_the_shell(self):
-        class Broken:
-            def status_snapshot(self):
-                raise RuntimeError("no /proc here")
-
-        row = StatusBar(Broken(), theme=THEME, enabled=True,
-                       stream=io.StringIO()).snapshot()
-        self.assertIn("status unavailable", row)
-
-    def test_the_shell_names_the_tool_holding_the_box_while_it_runs(self):
-        # The live line is the answer to "is it stuck?" — it has to name the process, not just
-        # count turns, or a 9-minute Godot import and a wedged subprocess look identical.
-        from gamebuilder.ui.repl import REPL
-        with mock.patch.object(REPL, "__init__", lambda self, *a, **k: None):
-            repl = REPL()
-            repl.status = mock.Mock(enabled=True)
-            repl.renderer = mock.Mock()
-            repl._outer_event = None
-            repl.h = Harness.build(workspace=self.tmp, brief="plane test", mcp_enabled=False)
-            repl._on_event(StreamEvent("tool_start", tool_name="godot_cli_import"))
-            labels = [c.args[0] for c in repl.status.begin_live.call_args_list]
-        self.assertTrue(any("godot_cli_import" in l for l in labels), labels)
 
 
 # ---------------------------------------------------------------------------- the agent plane
@@ -435,75 +307,6 @@ class MachinePlaneTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- CLI: the machine plane
-class MachinePlaneCliTests(unittest.TestCase):
-    """`--json-lines` under subprocess: the bytes a supervising process would actually read.
-
-    Same fixture and stub endpoint as the unattended-lane tests in `test_ui_lane.py`: the point is
-    to check the shipped command line, not an in-process impression of it.
-    """
-
-    def setUp(self):
-        from .test_core import make_fixture
-        from .test_ui_lane import _StubVLM
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = make_fixture(Path(self._tmp.name))
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubVLM)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.addCleanup(self.srv.shutdown)
-        self.addCleanup(self.srv.server_close)
-        self.addCleanup(self._tmp.cleanup)
-
-    def run_cli(self, argv, *, extra_env=None):
-        env = dict(os.environ)
-        env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
-                    "GB_MODEL": "qwen3.8-flash-next",
-                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
-                    "AUTOPILOT_IDLE_S": "1", "NO_COLOR": "1", "COLUMNS": "140"})
-        env.pop("GB_OUTPUT", None)
-        env.update(extra_env or {})
-        forced = os.environ.get("GAMEBUILDER_BIN")
-        cmd = forced.split() if forced else [sys.executable, "-m", "gamebuilder"]
-        if not forced:
-            env["PYTHONPATH"] = str(REPO)
-        return subprocess.run([*cmd, *argv], capture_output=True, text=True, timeout=240,
-                              env=env, cwd=str(self.root))
-
-    def test_json_lines_emits_only_json_and_closes_with_a_report(self):
-        r = self.run_cli(["factory", "a neon snake with mesh enemies", "--dir", str(self.root),
-                          "--no-planner", "--features", "1", "--review-rounds", "0",
-                          "--turns", "2", "--json-lines"])
-        self.assertNotIn("Traceback", r.stdout + r.stderr)
-        lines = [l for l in r.stdout.splitlines() if l.strip()]
-        self.assertTrue(lines, "the agent plane produced nothing")
-        rows = []
-        for line in lines:
-            self.assertTrue(line.startswith("{"), f"non-JSON on the agent plane: {line!r}")
-            rows.append(json.loads(line))
-        kinds = [x["ev"] for x in rows]
-        self.assertEqual(kinds[0], "feature", "the first thing a supervisor learns must be the goal")
-        self.assertIn("role_start", kinds)
-        self.assertIn("role_end", kinds)
-        self.assertEqual(kinds[-1], "report")
-        self.assertEqual(rows[-1]["exit_code"], r.returncode,
-                         "the report must agree with the process exit code")
-        self.assertNotIn("\x1b", r.stdout, "no escapes on the agent plane")
-        self.assertNotIn("gamebuilder factory", r.stdout, "the human banner leaked into the JSON")
-
-    def test_the_human_plane_is_the_default_and_the_env_var_switches_it(self):
-        argv = ["autopilot", "a neon snake", "--dir", str(self.root), "--no-planner",
-                "--features", "1", "--turns", "2"]
-        human = self.run_cli(argv)
-        self.assertNotIn("Traceback", human.stdout + human.stderr)
-        self.assertIn("gamebuilder autopilot", human.stdout)
-        self.assertNotIn('"ev": "report"', human.stdout)
-
-        machine = self.run_cli(argv, extra_env={"GB_OUTPUT": "json"})
-        self.assertNotIn("Traceback", machine.stdout + machine.stderr)
-        self.assertNotIn("gamebuilder autopilot", machine.stdout,
-                         "GB_OUTPUT=json must replace the human plane, not share stdout with it")
-        last = json.loads(machine.stdout.strip().splitlines()[-1])
-        self.assertEqual(last["ev"], "report")
-        self.assertEqual(machine.returncode, last["exit_code"])
 
 
 if __name__ == "__main__":

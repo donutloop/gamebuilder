@@ -33,7 +33,6 @@ packages = [
     "gamebuilder.safety",
     "gamebuilder.host",
     "gamebuilder.tools",
-    "gamebuilder.ui",
 ]
 
 [tool.setuptools.package-data]
@@ -45,11 +44,3 @@ gamebuilder = [
     "templates/blender/*.py",
     "templates/*/*.md",
 ]
-# The cockpit's front end is two real files, not a string in a string — and they are inlined into the
-# one served document at import, so a missing file would silently ship a panel with no styles or no
-# behaviour. They are package data for the same reason the .gd harnesses are: an installed wheel that
-# cannot draw its own cockpit is a broken install nobody notices until they need it.
-# The dotted name is quoted on purpose: unquoted, TOML reads it as a sub-table of the
-# `gamebuilder` key above and refuses to parse the file — which shows up as a wheel that
-# cannot be built, audited only by scripts/verify_install.py at the end of `make install`.
-"gamebuilder.ui" = ["panel.css", "panel.js"]

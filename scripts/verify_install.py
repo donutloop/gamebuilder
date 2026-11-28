@@ -26,10 +26,19 @@ from pathlib import Path
 NEED_MODULES = ["gamebuilder.caps", "gamebuilder.cli", "gamebuilder.config", "gamebuilder.detect",
                 "gamebuilder.harness", "gamebuilder.mcp.client", "gamebuilder.core.agent",
                 "gamebuilder.core.context", "gamebuilder.safety.guard", "gamebuilder.tools.base",
-                "gamebuilder.tools.godot_cli", "gamebuilder.ui.repl", "gamebuilder.util.procs",
+                "gamebuilder.tools.godot_cli", "gamebuilder.util.procs",
+                # the one-command surface: a wheel that shipped the loop but not its session record,
+                # its log or its input lane installs a `gamebuilder` that cannot be resumed, read or
+                # steered — and `make install`'s audit is the only thing standing between that and
+                # someone's afternoon
+                "gamebuilder.autodiscovery", "gamebuilder.core.runs", "gamebuilder.feed",
+                "gamebuilder.runlog", "gamebuilder.input_lane",
                 # the asset-library lane is imported lazily by the harness, so a wheel that dropped
                 # either file would only fail on the first `assets search` of the first factory run
-                "gamebuilder.core.library", "gamebuilder.tools.library"]
+                "gamebuilder.core.library", "gamebuilder.tools.library",
+                # the design phase: without it the loop still builds, and builds the same grey boxes it
+                # built before anything was decided — which is the failure this whole lane exists to stop
+                "gamebuilder.core.production"]
 NEED_TEMPLATES = [("templates/godot", ["gb_harness.gd", "gb_lint.gd", "gb_assert.gd"]),
                   ("templates/blender", ["generate_mesh.py", "generate_batch.py"])]
 

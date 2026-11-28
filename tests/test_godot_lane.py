@@ -745,7 +745,7 @@ class ChipTests(unittest.TestCase):
     number must put that number on the screen — and must never put a dict there instead."""
 
     def setUp(self):
-        from gamebuilder.ui.chips import chip
+        from gamebuilder.chips import chip
         self.chip = chip
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-chip-"))
         self.proj = imported_project(self.tmp, with_failing_test=False)
@@ -791,67 +791,6 @@ class ChipTests(unittest.TestCase):
 
 
 
-@need_godot
-class GodotCliLaneTests(unittest.TestCase):
-    """`gamebuilder godot …` — the same lane the agent calls, from an operator's keyboard.
-
-    The point of these is the *wiring*: the command must go through the Harness registry (so the
-    guard, the jail and the capability probe apply), the read views must not need an engine pass,
-    and a red audit must exit non-zero so it can be a CI gate and not only a screen.
-    """
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="gb-cli-"))
-        self.proj = imported_project(self.tmp, with_failing_test=False)
-
-    def _run(self, *argv: str, timeout: int = 240):
-        import os
-        import subprocess
-        env = dict(os.environ)
-        env.update({"PYTHONPATH": str(ROOT), "NO_COLOR": "1", "COLUMNS": "120",
-                    "GB_CRITICAL_GIB": "1"})   # as in test_ui_lane: the guard is tested elsewhere
-        return subprocess.run([sys.executable, "-m", "gamebuilder", "godot", *argv],
-                              capture_output=True, text=True, timeout=timeout,
-                              env=env, cwd=str(self.proj))
-
-    def test_a_read_view_answers_and_exits_zero(self):
-        r = self._run("tree", "scenes/main.tscn")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("Main/HUD/Score", r.stdout)
-        self.assertIn("res://scripts/main.gd", r.stdout)
-
-    def test_an_unplayable_input_map_is_said_out_loud(self):
-        r = self._run("input")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("no input actions", r.stdout)
-
-    def test_a_red_audit_exits_nonzero_naming_the_missing_file(self):
-        (self.proj / "scenes" / "levels.tscn").write_text(
-            '[gd_scene load_steps=2 format=3]\n'
-            '[ext_resource type="Script" path="res://scripts/ghost.gd" id="1"]\n'
-            '[node name="Levels" type="Node2D"]\nscript = ExtResource("1")\n', encoding="utf-8")
-        r = self._run("audit")
-        self.assertEqual(r.returncode, 1, "an audit that found a problem must fail a pipeline")
-        self.assertIn("res://scripts/ghost.gd", r.stdout)
-
-    def test_an_unknown_verb_is_exit_2_not_a_traceback(self):
-        r = self._run("teleport")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("usage:", (r.stdout + r.stderr).lower())
-
-    def test_the_command_is_reachable_without_becoming_a_shell_brief(self):
-        # `gamebuilder godot` with no verb must print the project, not open a shell on the word.
-        r = self._run()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("main scene", r.stdout.lower())
-
-    def test_json_output_carries_the_lane_own_verdict(self):
-        r = self._run("audit", "--json")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        import json
-        doc = json.loads(r.stdout)
-        self.assertTrue(doc["ok"])
-        self.assertEqual(doc["errors"], 0)
 
 
 if __name__ == "__main__":

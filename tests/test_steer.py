@@ -35,7 +35,7 @@ from gamebuilder.core.agent import TurnResult                                   
 from gamebuilder.core.autopilot import Autopilot                               # noqa: E402
 from gamebuilder.core.roadmap import BLOCKED, Roadmap                          # noqa: E402
 from gamebuilder.core.steer import SteerError, SteerInbox, turns_requested     # noqa: E402
-from gamebuilder.ui.factory_feed import FactoryFeed                            # noqa: E402
+from gamebuilder.feed import FactoryFeed                            # noqa: E402
 from gamebuilder.util.term import Theme                                        # noqa: E402
 
 from .test_factory import GOOD_QA, RoleAgent, RoleHarness, make                # noqa: E402
@@ -397,55 +397,6 @@ class FeedSteerTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------- the CLI
-class SteerCliTests(unittest.TestCase):
-    """`gamebuilder steer` from the operator's own command line, exit codes included."""
-
-    def setUp(self):
-        from gamebuilder import cli
-        self.cli = cli
-        self.ws = tmpdir("gb-steer-cli-")
-
-    def _args(self, *argv):
-        parser = __import__("argparse").ArgumentParser()
-        sub = parser.add_subparsers()
-        # use the real parser: the flags under test are the shipped ones
-        from gamebuilder.cli import build_parser
-        return build_parser().parse_args(["steer", *argv, "--dir", str(self.ws)])
-
-    def _run(self, *argv) -> tuple[int, str, str]:
-        out, err = io.StringIO(), io.StringIO()
-        import contextlib
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = self.cli.cmd_steer(self._args(*argv))
-        return code, out.getvalue(), err.getvalue()
-
-    def test_posting_then_listing_round_trips(self):
-        code, out, _ = self._run("fix the jump height first")
-        self.assertEqual(code, 0, out)
-        self.assertIn("posted", out)
-        code, out, _ = self._run("--list")
-        self.assertEqual(code, 0)
-        self.assertIn("fix the jump height first", out)
-
-    def test_the_json_plane_is_machine_readable(self):
-        self._run("ship the coin pickup")
-        code, out, _ = self._run("--list", "--json")
-        self.assertEqual(code, 0)
-        data = json.loads(out)
-        self.assertEqual(data["pending"][0]["text"], "ship the coin pickup")
-        self.assertIn("queue", data)
-
-    def test_an_empty_note_is_refused_with_an_exit_code_that_means_it(self):
-        code, _, err = self._run("")
-        self.assertEqual(code, 1)
-        self.assertIn("next:", err, "a refusal must name the fix")
-
-    def test_clear_empties_the_queue_without_touching_the_receipts(self):
-        self._run("a note")
-        self._run("--clear")
-        code, out, _ = self._run("--list")
-        self.assertEqual(code, 0)
-        self.assertIn("queue empty", out)
 
 
 if __name__ == "__main__":

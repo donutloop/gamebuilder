@@ -1,0 +1,640 @@
+"""The design the loop is held to: every aspect of *this* game, decided before the first feature.
+
+An autonomous team given a sentence ("a neon snake that eats light") and no design produces the same
+game every time: grey boxes, three scripts, a camera it never thought about, and a roadmap of
+features that were never about anything. The roadmap lane knows how to order work; it has never
+known what the work was *for*. This module is that missing decision, made once per session from the
+operator's sentence and believed only as data.
+
+Why a phase and not a prompt: the alternative is five amnesiac roles each inventing their own
+answer. The designer writes a GDD, the engineer builds a different game, QA verifies a third, and
+the reviewer — who was handed nobody's plan — approves the mismatch. So style, asset strategy,
+technical architecture and the milestone order are decided **once**, by one strict-schema call, and
+then read by every role from one file (`core/blackboard.py` ships it in the shared brief as data
+that grants nothing, exactly like STATE.md).
+
+Every field is here because an existing instrument can fail it. That is the whole test of whether a
+field belongs in a plan this box writes:
+
+| field                     | who can say no to it
+| --------------------------- -----------------------------------------------------------
+| look / palette / post      | `core/vision.py` critiques a captured frame against it, and
+|                            | `core/art_direction.py` already refuses an unmeasurable look target
+| fps / frame_ms / draw calls| `core/quality.py` at the `aaa` bar (absence is a breach, never a pass)
+| triangles / texture px     | `core/assets.py` measures the files; `core/library.py` re-measures
+|                            | what was borrowed
+| hit-stop / shake / sfx     | `core/feel.py` reads an instrumented playtest, not a description
+| licences                   | `core/library.py` refuses a licence off `cfg.library.licenses`
+| input actions              | `godot_project.scan_project` parses `[input]`; the objective lane
+|                            | refused to call a game playable while the section was empty
+| acceptance per milestone   | `core/acceptance.py` answers criterion by criterion; a milestone
+|                            | with nothing agreed has no oracle and is refused here
+
+Stored as `.gamebuilder/production.json` (the machine truth, fingerprinted) and rendered to
+`docs/PRODUCTION.md` (the human truth, generated — never hand-written beside the data, same rule as
+`docs/ART_BIBLE.md`). A plan is designed once per **session**: a resumed session reuses the plan it
+is mid-way through building, because re-designing the game the operator is currently steering is
+not "from scratch", it is amnesia with a GPU bill. `--new` archives the session and designs again.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any, Callable
+
+PATH = ".gamebuilder/production.json"
+DOC = "docs/PRODUCTION.md"
+
+#: what a first pass looks like when nobody has designed the game yet. Opinionated on purpose: a
+#: blank plan is how a loop ends up shipping flat-lit grey boxes and calling them a prototype.
+DEFAULT_PALETTE = ("#0b0f1a", "#1b2b4a", "#3fd6c9", "#ffd166", "#ef476f")
+DEFAULT_PERF = {"fps": 60, "frame_ms_p95": 16.7, "draw_calls": 220, "triangles": 180_000}
+DEFAULT_FEEL = {"hit_stop_ms": 60, "shake_amplitude_max": 8.0, "sfx_per_player_action": 1}
+
+#: the kinds the asset lanes can actually produce or legitimately borrow. A plan that asks for
+#: photogrammetry on one GB10 is not ambitious, it is a promise nobody can keep (`TODO.md`).
+KINDS = ("mesh", "prop", "environment", "character", "texture", "material", "hdris",
+         "audio", "sprite", "ui", "vfx")
+UNREACHABLE = ("photogrammetry", "mocap", "motion capture", "4k scan", "scanned asset")
+
+HEX_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+ACTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+NUMBER_RE = re.compile(r"\d")
+
+PLAN_SYSTEM = (
+    "You are the supervisor of a one-node game studio designing a game from scratch.\n"
+    "You are not writing a mood board. Every field must be something an instrument can fail:\n"
+    "a number a playtest samples, a triangle budget a file is measured against, a licence an\n"
+    "allowlist either contains or does not, an input action the engine can parse, an acceptance\n"
+    "criterion a reviewer can answer yes or no to. Anything you cannot picture a machine checking\n"
+    "must not be in the answer. Answer with the requested JSON object and nothing else."
+)
+
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["title", "logline", "look", "palette", "post", "perf", "feel",
+                 "assets", "tech", "milestones"],
+    "properties": {
+        "title": {"type": "string"},
+        "logline": {"type": "string"},
+        "look": {"type": "string"},
+        "palette": {"type": "array", "items": {"type": "string"}},
+        "post": {"type": "array", "items": {"type": "string"}},
+        "perf": {"type": "object", "additionalProperties": False,
+                 "required": ["fps", "frame_ms_p95", "draw_calls", "triangles"],
+                 "properties": {"fps": {"type": "number"}, "frame_ms_p95": {"type": "number"},
+                                "draw_calls": {"type": "number"}, "triangles": {"type": "number"}}},
+        "feel": {"type": "object", "additionalProperties": False,
+                 "required": ["hit_stop_ms", "shake_amplitude_max", "sfx_per_player_action"],
+                 "properties": {"hit_stop_ms": {"type": "number"},
+                                "shake_amplitude_max": {"type": "number"},
+                                "sfx_per_player_action": {"type": "number"}}},
+        "assets": {"type": "object", "additionalProperties": False,
+                   "required": ["generate", "borrow", "blockout", "licences"],
+                   "properties": {"generate": {"type": "array", "items": {"type": "string"}},
+                                  "borrow": {"type": "array", "items": {"type": "string"}},
+                                  "blockout": {"type": "array", "items": {"type": "string"}},
+                                  "licences": {"type": "array", "items": {"type": "string"}}}},
+        "tech": {"type": "object", "additionalProperties": False,
+                 "required": ["scenes", "systems", "data", "input_actions"],
+                 "properties": {"scenes": {"type": "array", "items": {"type": "string"}},
+                                "systems": {"type": "array", "items": {"type": "string"}},
+                                "data": {"type": "array", "items": {"type": "string"}},
+                                "input_actions": {"type": "array", "items": {"type": "string"}}}},
+        "milestones": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["name", "playable_claim", "acceptance", "verify"],
+            "properties": {"name": {"type": "string"}, "playable_claim": {"type": "string"},
+                           "acceptance": {"type": "array", "items": {"type": "string"}},
+                           "verify": {"type": "string"}}}},
+    },
+}
+
+
+class PlanError(ValueError):
+    """A plan that cannot mean anything. Raise with the field named; never coerce silently."""
+
+    def __init__(self, kind: str, message: str, hint: str = "") -> None:
+        super().__init__(f"{message}" + (f" — {hint}" if hint else ""))
+        self.kind = kind
+        self.hint = hint
+
+
+# ------------------------------------------------------------------------ data
+@dataclass
+class Perf:
+    fps: float
+    frame_ms_p95: float
+    draw_calls: int
+    triangles: int
+
+
+@dataclass
+class Feel:
+    hit_stop_ms: float
+    shake_amplitude_max: float
+    sfx_per_player_action: int
+
+
+@dataclass
+class Assets:
+    generate: list[str] = field(default_factory=list)
+    borrow: list[str] = field(default_factory=list)
+    blockout: list[str] = field(default_factory=list)
+    licences: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Tech:
+    scenes: list[str] = field(default_factory=list)
+    systems: list[str] = field(default_factory=list)
+    data: list[str] = field(default_factory=list)
+    input_actions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Milestone:
+    name: str
+    playable_claim: str
+    acceptance: list[str] = field(default_factory=list)
+    verify: str = ""
+
+
+@dataclass
+class Plan:
+    """The design, as decided. `source` says who decided it; `problems` says what was refused."""
+
+    title: str
+    logline: str
+    look: str
+    palette: list[str]
+    post: list[str]
+    perf: Perf
+    feel: Feel
+    assets: Assets
+    tech: Tech
+    milestones: list[Milestone]
+    description: str = ""
+    source: str = "model"                 # model | default | file
+    problems: list[str] = field(default_factory=list)
+    #: what the design actually cost. Billed by the caller (`core/metrics.py`), because a completion
+    #: nobody paid for is how a run's cost block starts printing confident zeros.
+    cost: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        return d
+
+    def fingerprint(self) -> str:
+        """Identity of the *design*, not of the file. A review stamped with this must go stale when
+        the palette or a budget moves, exactly as an art-bible change invalidates frame reviews."""
+        # `cost` is not part of the design: re-asking the same question costs different tokens, and a
+        # fingerprint that moved would invalidate frame reviews that have nothing to do with tokens.
+        core = {k: v for k, v in self.to_dict().items()
+                if k not in ("source", "problems", "cost")}
+        blob = json.dumps(core, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+    def headline(self) -> list[str]:
+        """The plan in the four lines an operator should see before a GPU starts burning."""
+        a = self.assets
+        return [
+            f"title   {self.title} — {self.logline}"[:150],
+            f"look    {self.look}"[:150],
+            f"budget  {self.perf.fps:g} fps · p95 {self.perf.frame_ms_p95:g} ms · "
+            f"{self.perf.draw_calls} draws · {self.perf.triangles:,} tris · palette "
+            f"{len(self.palette)}",
+            f"assets  make {a.generate or '—'} · borrow {a.borrow or 'nothing'} "
+            f"({', '.join(a.licences) or 'no licences'})",
+            f"tech    {len(self.tech.scenes)} scenes · {len(self.tech.systems)} systems · "
+            f"input {', '.join(self.tech.input_actions) or 'none named'}",
+            f"plan    {len(self.milestones)} milestones, first is "
+            f"{self.milestones[0].name if self.milestones else '—'}",
+        ]
+
+
+def _words(items: Any, cap: int, *, lower: bool = False) -> list[str]:
+    out: list[str] = []
+    for it in items if isinstance(items, list) else []:
+        s = " ".join(str(it).split())
+        if not s:
+            continue
+        out.append(s.lower() if lower else s)
+        if len(out) >= cap:
+            break
+    return out
+
+
+# ------------------------------------------------------------------- validation
+def validate(raw: dict[str, Any], *, description: str = "",
+             allowed_licences: list[str] | None = None,
+             source: str = "model") -> Plan:
+    """Accept a design or refuse it, naming the field. Nothing here coerces a bad value into a
+    plausible one: a plan the loop believes is a plan a machine can fail against.
+
+    `allowed_licences` is the config's allowlist. Borrowing is the whole point of the library lane
+    and the whole source of its licence debt, so an unknown licence is a refusal, not a warning.
+    """
+    if not isinstance(raw, dict):
+        raise PlanError("plan-invalid", "the design came back as something other than an object")
+
+    def bad(field_: str, why: str, hint: str = "") -> PlanError:
+        return PlanError("plan-invalid", f"{field_}: {why}", hint or f"fix `{field_}` and ask again")
+
+    def num(field_: str, val: Any, lo: float, hi: float) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise bad(field_, f"must be a number between {lo:g} and {hi:g}, got {val!r}",
+                      "a budget nobody can measure is not a budget")
+        v = float(val)
+        if not (lo <= v <= hi):
+            raise bad(field_, f"{v:g} is outside {lo:g}…{hi:g} on this hardware",
+                      "raise the bar deliberately, never by omission")
+        return v
+
+    def strs(field_: str, val: Any, cap: int, *, minimum: int = 0) -> list[str]:
+        got = _words(val, cap)
+        if len(got) < minimum:
+            raise bad(field_, f"needs at least {minimum} entr(y|ies), got {len(got)}")
+        return got
+
+    title = " ".join(str(raw.get("title") or "").split())[:80]
+    logline = " ".join(str(raw.get("logline") or "").split())[:200]
+    look = " ".join(str(raw.get("look") or "").split())[:400]
+    if not title:
+        raise bad("title", "the game has no name, so no role can tell what it is building")
+    if not logline:
+        raise bad("logline", "nothing states what the player does, which is what the milestones "
+                             "must deliver")
+    # Enforceability, not poetry: a look target with no number and no gate-able noun in it is a mood,
+    # and `core/art_direction.py` already refuses those. Same rule, one level earlier.
+    if not look or not (NUMBER_RE.search(look) or any(
+            w in look.lower() for w in ("silhouette", "thumbnail", "palette", "tonemap", "glow",
+                                        "occlusion", "reflection", "rim", "contrast"))):
+        raise bad("look", f"{look!r} names nothing an instrument can check",
+                  "name a number, or the thing a gate measures (silhouette, thumbnail, palette, "
+                  "tonemap, glow, occlusion, contrast)")
+
+    palette = _words(raw.get("palette"), 8)
+    if len(palette) < 3:
+        raise bad("palette", f"needs 3–8 hex colours, got {len(palette)}",
+                  "a palette of words is not a palette")
+    for c in palette:
+        if not HEX_RE.match(c):
+            raise bad("palette", f"{c!r} is not #rrggbb", "the VLM compares bytes, not adjectives")
+    palette = [c if c.startswith("#") else f"#{c}" for c in (p.lstrip("#") for p in palette)]
+
+    post = strs("post", raw.get("post"), 6, minimum=1)
+
+    perf_raw = raw.get("perf") or {}
+    perf = Perf(fps=num("perf.fps", perf_raw.get("fps") if isinstance(perf_raw, dict) else None,
+                        15, 240),
+                frame_ms_p95=num("perf.frame_ms_p95",
+                                 perf_raw.get("frame_ms_p95") if isinstance(perf_raw, dict) else None,
+                                 2.0, 200.0),
+                draw_calls=int(num("perf.draw_calls",
+                                   perf_raw.get("draw_calls") if isinstance(perf_raw, dict) else None,
+                                   1, 4000)),
+                triangles=int(num("perf.triangles",
+                                  perf_raw.get("triangles") if isinstance(perf_raw, dict) else None,
+                                  100, 5_000_000)))
+
+    feel_raw = raw.get("feel") or {}
+    feel = Feel(hit_stop_ms=num("feel.hit_stop_ms",
+                                feel_raw.get("hit_stop_ms") if isinstance(feel_raw, dict) else None,
+                                0, 400),
+                shake_amplitude_max=num("feel.shake_amplitude_max",
+                                        feel_raw.get("shake_amplitude_max")
+                                        if isinstance(feel_raw, dict) else None, 0, 60),
+                sfx_per_player_action=int(num("feel.sfx_per_player_action",
+                                              feel_raw.get("sfx_per_player_action")
+                                              if isinstance(feel_raw, dict) else None, 0, 8)))
+
+    araw = raw.get("assets") or {}
+    if not isinstance(araw, dict):
+        raise bad("assets", "must be an object with generate/borrow/blockout/licences")
+    generate = [k.lower() for k in _words(araw.get("generate"), 8)]
+    borrow = [k.lower() for k in _words(araw.get("borrow"), 8)]
+    blockout = [k.lower() for k in _words(araw.get("blockout"), 6)]
+    for kind_, named in (("assets.generate", generate), ("assets.borrow", borrow),
+                         ("assets.blockout", blockout)):
+        for k in named:
+            if k in UNREACHABLE:
+                raise bad(kind_, f"{k!r} cannot be produced on this node",
+                          "one GB10 has no mocap rig, no scanner and no GI farm (see TODO.md) — "
+                          "design around it, do not promise it")
+            if k not in KINDS:
+                raise bad(kind_, f"{k!r} is not something the asset lanes can make or borrow",
+                          f"known kinds: {', '.join(KINDS)}")
+    licences = sorted({l.lower() for l in _words(araw.get("licences"), 6)} |
+                      {str(l).lower() for l in (araw.get("licenses") or []) if str(l).strip()})
+    if borrow and not licences:
+        raise bad("assets.licences", "the plan borrows art but names no licence",
+                  "borrowed art without an allowlisted licence is licence debt, not an asset")
+    if allowed_licences is not None and licences:
+        allowed = {str(l).lower() for l in allowed_licences}
+        stray = [l for l in licences if l not in allowed]
+        if stray:
+            raise bad("assets.licences", f"{', '.join(stray)} not in the project's allowlist",
+                      f"allowed: {', '.join(sorted(allowed)) or '(none)'} — `core/library.py` will "
+                      f"refuse the download either way; name one that is allowed or make it")
+
+    traw = raw.get("tech") or {}
+    if not isinstance(traw, dict):
+        raise bad("tech", "must be an object with scenes/systems/data/input_actions")
+    scenes = strs("tech.scenes", traw.get("scenes"), 12, minimum=1)
+    systems = strs("tech.systems", traw.get("systems"), 16, minimum=1)
+    data = strs("tech.data", traw.get("data"), 12)
+    actions = [a.lower() for a in _words(traw.get("input_actions"), 16)]
+    if not actions:
+        raise bad("tech.input_actions", "the player can do nothing that the engine can name",
+                  "`godot_project.scan_project` reads `[input]`, and the spine will not call a game "
+                  "playable while that section is empty — name the mapped actions")
+    for a in actions:
+        if not ACTION_RE.match(a):
+            raise bad("tech.input_actions", f"{a!r} is not a Godot action name",
+                      "lowercase letters, digits and underscores, starting with a letter")
+
+    mraw = raw.get("milestones") or []
+    milestones: list[Milestone] = []
+    for i, m in enumerate(mraw[:8], start=1):
+        if not isinstance(m, dict):
+            raise bad(f"milestones[{i}]", "must be an object")
+        name = " ".join(str(m.get("name") or "").split())[:80]
+        claim = " ".join(str(m.get("playable_claim") or "").split())[:240]
+        acc = strs(f"milestones[{i}].acceptance", m.get("acceptance"), 6, minimum=1)
+        verify = " ".join(str(m.get("verify") or "").split())[:200]
+        if not name or not claim:
+            raise bad(f"milestones[{i}]", "a milestone needs a name and the claim it makes about "
+                                          "what the player can now do")
+        if not verify:
+            raise bad(f"milestones[{i}].verify",
+                      "nothing states how it gets checked",
+                      "name the command or tool that proves it; an acceptance answer with no oracle "
+                      "is a mood")
+        milestones.append(Milestone(name=name, playable_claim=claim, acceptance=acc, verify=verify))
+    if not milestones:
+        raise bad("milestones", "the plan has no order to work through",
+                  "at least one milestone, each with a playable claim, ≥1 acceptance criterion and "
+                  "a way to verify it")
+
+    return Plan(title=title, logline=logline, look=look, palette=palette, post=post, perf=perf,
+                feel=feel, assets=Assets(generate=generate, borrow=borrow, blockout=blockout,
+                                         licences=licences),
+                tech=Tech(scenes=scenes, systems=systems, data=data, input_actions=actions),
+                milestones=milestones, description=" ".join(description.split())[:300],
+                source=source)
+
+
+# --------------------------------------------------------------------- defaults
+def defaults(description: str) -> dict[str, Any]:
+    """A first pass that is itself enforceable. Not a stand-in for taste: the loop can keep it and
+    every gate still applies, or the operator can `--new` and ask for another design."""
+    words = [w for w in re.findall(r"[a-zA-Z]{4,}", description.lower())]
+    hook = max(set(words), key=words.count) if words else "the idea"
+    return {
+        "title": hook.title()[:80],
+        "logline": f"A short, legible game about {hook}, playable inside three scenes.",
+        "look": ("Reads as a silhouette at 25% brightness; one accent hue against a dark palette, "
+                 "ACES tonemap, glow on emissives only, SSAO so contacts are visible."),
+        "palette": list(DEFAULT_PALETTE),
+        "post": ["ACES tonemap", "glow on emissives > 1.0", "SSAO", "colour grade in shadows"],
+        "perf": dict(DEFAULT_PERF),
+        "feel": dict(DEFAULT_FEEL),
+        "assets": {"generate": ["mesh", "prop", "material"], "borrow": [], "blockout": ["mesh"],
+                   "licences": []},
+        "tech": {"scenes": ["main.tscn", "arena.tscn", "ui.tscn"],
+                 "systems": ["player controller", "score/state machine", "input map",
+                             "audio cues", "restart flow"],
+                 "data": ["docs/GDD.md", ".gamebuilder/production.json"],
+                 "input_actions": ["move_left", "move_right", "confirm", "pause"]},
+        "milestones": [
+            {"name": "playable core",
+             "playable_claim": "the player can move the subject and one verb changes the world",
+             "acceptance": ["pressing the mapped actions moves the subject on screen",
+                            "the score changes and is visible"],
+             "verify": "godot_cli_validate then godot_cli_playtest"},
+            {"name": "loop closes",
+             "playable_claim": "the game can be won and lost, and restarting takes one press",
+             "acceptance": ["a lose state and a win state are both reachable",
+                            "confirm restarts without reloading the process"],
+             "verify": "godot_cli_test"},
+            {"name": "reads like the look",
+             "playable_claim": "a captured frame matches the look target when the VLM reviews it",
+             "acceptance": ["vision_inspect reports the accent hue and no flat grey box",
+                            "the frame meets the perf numbers in this plan"],
+             "verify": "godot_cli_screenshot then vision_inspect"},
+        ],
+    }
+
+
+# -------------------------------------------------------------------------- ask
+def _extract(blob: str) -> dict[str, Any] | None:
+    """The model's answer, or None. Never a partial guess: prose over a refused plan is the
+    fail-open this lane replaces."""
+    text = (blob or "").strip()
+    if not text:
+        return None
+    try:
+        got = json.loads(text)
+        return got if isinstance(got, dict) else None
+    except Exception:                                           # noqa: BLE001 - try the fences
+        pass
+    for chunk in reversed(text.split("```")):
+        c = chunk.strip()
+        if c.startswith("{"):
+            try:
+                got = json.loads(c)
+                if isinstance(got, dict):
+                    return got
+            except Exception:                                   # noqa: BLE001
+                continue
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        try:
+            got = json.loads(text[start:end + 1])
+            return got if isinstance(got, dict) else None
+        except Exception:                                       # noqa: BLE001
+            return None
+    return None
+
+
+def ask(client, *, description: str, allowed_licences: list[str] | None = None,
+        model: str = "", max_tokens: int = 2600) -> tuple[Plan | None, list[str]]:
+    """One strict-schema completion that designs the game.
+
+    Returns `(plan, problems)`. `plan` is None when there is no answer to believe — no client, a
+    transport fault, prose instead of JSON. It is **never** a half-validated plan: a design that
+    cannot be enforced is worse than the default one, because the loop will believe whichever file
+    it found.
+    """
+    if client is None or not hasattr(client, "complete"):
+        return None, ["no model available to design with"]
+    prompt = (
+        "Design this game from scratch for a single NVIDIA GB10 (one GPU, 60 fps target, "
+        "llvmpipe screenshots, local model only).\n\n"
+        f"What the operator asked for: {description!r}\n\n"
+        "Rules:\n"
+        "- `look` must name something a frame review can fail (a number, or silhouette/thumbnail/"
+        "palette/tonemap/glow/occlusion/contrast).\n"
+        "- `perf` and `feel` are budgets measured by the quality bar and the instrumented playtest. "
+        "Zero is not conservative, it is a missing measurement.\n"
+        "- `assets.borrow` only if you also list licences the project allowlists; otherwise make it.\n"
+        "- `tech.input_actions` are the mapped action names the engine will parse.\n"
+        "- Every milestone states what the player can do, ≥1 acceptance criterion a reviewer can "
+        "answer, and how it gets verified."
+    )
+    t0 = time.time()
+    try:
+        res = client.complete(prompt, system=PLAN_SYSTEM, thinking=False,
+                              max_tokens=max_tokens, model=model or None,
+                              extra={"response_format": {
+                                  "type": "json_schema",
+                                  "json_schema": {"name": "production_plan",
+                                                  "schema": SCHEMA, "strict": True}}})
+    except Exception as exc:                                    # noqa: BLE001 - no answer is one
+        return None, [f"the design call failed: {exc}"]
+    usage = getattr(res, "usage", None)
+    cost = {"calls": 1,
+            "tokens_in": int(getattr(usage, "prompt_tokens", 0) or 0),
+            "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
+            "wall_s": round(time.time() - t0, 2)}
+    data = _extract(getattr(res, "text", "") or "")
+    if not data:
+        return None, [f"the design came back as prose, not JSON: "
+                      f"{(getattr(res, 'text', '') or '')[:120]!r}"]
+    try:
+        plan = validate(data, description=description,
+                        allowed_licences=allowed_licences, source="model")
+        plan.cost = cost
+        return plan, []
+    except PlanError as exc:
+        # Refused, not repaired. The problems go in the artefact so the operator can see *why* the
+        # loop is building to the default design instead of the one the model proposed.
+        return None, [f"{exc.kind}: {exc}"]
+
+
+# ------------------------------------------------------------------------ store
+class PlanStore:
+    """`.gamebuilder/production.json` plus the generated `docs/PRODUCTION.md`."""
+
+    def __init__(self, workspace: Path | str, *, clock: Callable[[], float] | None = None) -> None:
+        self.ws = Path(workspace)
+        self.path = self.ws / PATH
+        self.doc = self.ws / DOC
+        self._clock = clock
+
+    # -- read/write
+    def load(self) -> Plan | None:
+        if not self.path.is_file():
+            return None
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:                                        # noqa: BLE001 - corrupt ≠ absent
+            return None
+        try:
+            return validate(raw, description=str(raw.get("description") or ""),
+                            allowed_licences=None, source=str(raw.get("source") or "file"))
+        except PlanError:
+            # A plan written by an older build that no longer validates is *not* a plan: keeping it
+            # quietly would hold the loop to a budget nobody can enforce any more.
+            return None
+
+    def save(self, plan: Plan) -> Path:
+        blob = json.dumps(plan.to_dict(), indent=2, ensure_ascii=False,
+                          separators=(",", ": ")) + "\n"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(blob, encoding="utf-8")
+        tmp.replace(self.path)                                   # atomic: a reader never sees half
+        self.write_doc(plan)
+        return self.path
+
+    def write_doc(self, plan: Plan) -> Path:
+        """Generated from the data — a hand-written PRODUCTION.md drifts from the machine truth,
+        which is the bug `docs/ART_BIBLE.md` already had and fixed."""
+        lines = [f"# Production plan — {plan.title}", "",
+                 f"> Generated from `.gamebuilder/production.json` (fingerprint "
+                 f"`{plan.fingerprint()}`, source `{plan.source}`). Do not edit this file: change "
+                 f"the plan and re-run, or this document becomes a second, contradicting truth.",
+                 "", f"*{plan.logline}*", ""]
+        if plan.description:
+            lines += [f"Asked for: “{plan.description}”", ""]
+        lines += ["## Look", "", f"{plan.look}", "",
+                  f"Palette: {' '.join(plan.palette)}", "",
+                  "Post: " + "; ".join(plan.post), "",
+                  "## Budget (measured, not admired)", "",
+                  f"- {plan.perf.fps:g} fps, p95 frame {plan.perf.frame_ms_p95:g} ms, "
+                  f"{plan.perf.draw_calls} draw calls, {plan.perf.triangles:,} triangles",
+                  f"- feel: hit-stop {plan.feel.hit_stop_ms:g} ms, shake ≤ "
+                  f"{plan.feel.shake_amplitude_max:g}px, ≥{plan.feel.sfx_per_player_action} SFX "
+                  f"per player action", "",
+                  "## Assets", "",
+                  f"- make: {', '.join(plan.assets.generate) or '—'}",
+                  f"- borrow: {', '.join(plan.assets.borrow) or 'nothing'}"
+                  f"{' under ' + ', '.join(plan.assets.licences) if plan.assets.licences else ''}",
+                  f"- blockout: {', '.join(plan.assets.blockout) or '—'}", "",
+                  "## Architecture", "",
+                  f"- scenes: {', '.join(plan.tech.scenes)}",
+                  f"- systems: {', '.join(plan.tech.systems)}",
+                  f"- data: {', '.join(plan.tech.data) or '—'}",
+                  f"- input actions: {', '.join(plan.tech.input_actions)}", "",
+                  "## Milestones", ""]
+        for i, m in enumerate(plan.milestones, 1):
+            lines += [f"{i}. **{m.name}** — {m.playable_claim}",
+                      f"   - verify: `{m.verify}`"]
+            lines += [f"   - [ ] {a}" for a in m.acceptance]
+            lines += [""]
+        if plan.problems:
+            lines += ["## Refused at design time", "",
+                      "These were asked for and rejected; the loop is building to what remains.", ""]
+            lines += [f"- {p}" for p in plan.problems]
+            lines += [""]
+        self.doc.parent.mkdir(parents=True, exist_ok=True)
+        self.doc.write_text("\n".join(lines), encoding="utf-8")
+        return self.doc
+
+
+def design(workspace: Path | str, description: str, *, client: Any = None,
+           allowed_licences: list[str] | None = None, force: bool = False,
+           store: PlanStore | None = None) -> Plan:
+    """The session's design: reuse what this session already decided, otherwise design it now.
+
+    `force` is `--new`: the session is being started from scratch, so the old design goes and a new
+    one is asked for. Reusing is not laziness — a resumed session that re-designed the game would
+    hold the roles to a different look than the one the features so far were built to.
+    """
+    store = store or PlanStore(workspace, )
+    existing = store.load()
+    same = existing is not None and " ".join(existing.description.split()) == \
+        " ".join((description or "").split())
+    if existing is not None and not force:
+        if same:
+            return existing
+        # The operator typed a different sentence at an existing session (the CLI refuses that
+        # combination; a resumed session keeps the description it was designed for).
+        # `replace`, not `Plan(**asdict(...))`: asdict recurses, and re-feeding its own output built
+        # a Plan whose `perf` was a dict — a plan that renders fine and then crashes the moment a
+        # role asks for a number out of it.
+        kept = replace(existing, description=" ".join((description or "").split()))
+        kept.source = "file"
+        kept.problems = list(existing.problems) + [
+            "the description typed now differs from the one this plan was designed for; the plan "
+            "was kept, because re-designing mid-session would move the target under the features "
+            "already built"]
+        store.save(kept)
+        return kept
+
+    plan, problems = ask(client, description=description, allowed_licences=allowed_licences)
+    if plan is None:
+        plan = validate(defaults(description), description=description,
+                        allowed_licences=allowed_licences, source="default")
+        plan.problems = problems
+        plan.cost = {"calls": 0, "tokens_in": 0, "tokens_out": 0, "wall_s": 0.0}
+    store.save(plan)
+    return plan
