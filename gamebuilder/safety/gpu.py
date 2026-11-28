@@ -151,6 +151,21 @@ class GpuGate:
                     "completions_inflight": self.completions_inflight(),
                     "waits": self.waits, "refusals": self.refusals}
 
+    def acquisitions(self) -> int:
+        """Seats granted since process start — re-entries are not new passes, so this is a count of
+        *engine passes*, not of `acquire()` calls.
+
+        A lane that wants to know whether the tool call it is about to make booted anything samples
+        this before and after. That is measurement where the old `startswith("godot_cli_")` table was
+        guesswork: it billed `godot_cli_inspect` (an offline file read that never touches the device)
+        as a boot and missed `godot_cli_eval`, which really does start Godot — so the same ledger line
+        was wrong in both directions. A lane that spawns an engine *without* taking the seat is not
+        counted here, and is a bug in that lane: `safety/gpu.py` requires every heavy pass through
+        this gate, and `tests/test_gpu.py` holds the one-seat invariant.
+        """
+        with self._cv:
+            return self._token
+
     def heavy(self, label: str, *, timeout_s: float = 30.0, need_quiescence: bool = True):
         """`with GATE.heavy("blender") as p:` — released on every exit path, exception included."""
         return _Seat(self, label, timeout_s, need_quiescence)
@@ -159,6 +174,7 @@ class GpuGate:
         """Test seam only: forget the seat and the counters."""
         with self._cv:
             self._seat, self._depth, self._held_since = None, {}, 0.0
+            self._token = 0                                      # so `acquisitions()` is per-test
             self.history.clear()
             self.waits = self.refusals = 0
 

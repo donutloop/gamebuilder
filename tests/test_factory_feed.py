@@ -591,6 +591,39 @@ class ToolEndEventTests(unittest.TestCase):
         self.assertEqual(len([r for r in recs if r.get("ev") == "tool"]), 4,
                          "the machine plane collapsed the record too")
 
+    def test_a_gate_refusal_is_collapsed_too_and_the_two_lists_cannot_drift_apart(self):
+        """`read-first` is a decision like every other refusal.
+
+        The breaker and the feed answer one question — *is this the harness deciding, or the box
+        breaking?* — so they must not keep two lists with the same name. When the read-before-edit gate
+        was added to the breaker and not to the feed, a session repeatedly editing a file it had never
+        read painted the same red line up to eight times: exactly the wallpaper this collapsing exists
+        to prevent, and the same two-voices-one-fact bug the ledger keeps being bitten by.
+        """
+        from gamebuilder import feed as feed_mod
+        from gamebuilder.core import circuit
+        drift = set(circuit.REFUSAL_KINDS) - set(feed_mod.REFUSAL_KINDS)
+        self.assertFalse(drift,
+                         "the loop treats these as decisions while the operator's screen paints them "
+                         f"as failures: {sorted(drift)}")
+
+        stream = io.StringIO()
+        machine = io.StringIO()
+        feed = make_feed(stream, enabled=True)
+        feed._emit_json = lambda rec: machine.write(json.dumps(rec) + "\n")
+        feed.role_start("engineer", "writes the code")
+        for _ in range(4):
+            feed.event(StreamEvent("tool_end", tool_name="fs_edit", ok=False, dur=0.0,
+                                   reason="read-first", text="this session has not read player.gd"))
+        feed.role_end("engineer", turns=2, tool_calls=4)
+        out = strip(stream.getvalue())
+        self.assertEqual(out.count("[read-first]"), 1,
+                         "a refusal the guard repeats is one diagnosis, not four")
+        self.assertIn("fs_edit×4", out, "collapsed on the screen, still counted in the close line")
+        recs = [json.loads(l) for l in machine.getvalue().splitlines() if l.strip()]
+        self.assertEqual(len([r for r in recs if r.get("ev") == "tool"]), 4,
+                         "the record keeps all four attempts")
+
 
 # ------------------------------------------------ the CLI lane that runs it ---
 class _Rep:

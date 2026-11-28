@@ -47,6 +47,7 @@ from typing import Any, Callable, Iterable
 from .gaps import (COST_ENGINE, COST_FREE, COST_SESSION, Gap, GapLedger, ORACLES, Attempt,
                    RETIRED, SETTLED)
 from .objective import ORACLE_COST, GameIndex, ObjectiveBook, Spine
+from ..safety.gpu import GATE
 
 log = logging.getLogger("gamebuilder.broker")
 
@@ -338,12 +339,22 @@ class Broker:
             return StepResult(gap=gap.id, oracle=oracle, cost=act.cost, ok=False,
                               kind="unwired", note=why)
         t0 = self.clock()
+        # Sampled at the device, not inferred from the oracle's name: the scheduler's engine claims are
+        # settled by real boots through the registry, and a lane that queues for the one GPU seat has to
+        # show for it in the same ledger the role lane writes — otherwise "everything heavy waits for the
+        # seat" is a claim no run record can check (`Agent._note_box_pass` does the same thing one door
+        # over).
+        seats0 = GATE.acquisitions()
         try:
             res = fn(gap)
         except Exception as exc:                            # noqa: BLE001 - an oracle dying is data
             log.exception("oracle %s raised", oracle)
             res = ExecResult(ok=False, note=f"{type(exc).__name__}: {exc}")
         secs = max(0.0, self.clock() - t0)
+        try:
+            box_passes = max(0, GATE.acquisitions() - seats0)
+        except Exception:                                   # noqa: BLE001 - telemetry never wins
+            box_passes = 0
         if getattr(res, "unknown", False):
             self.ledger.record(gap.id, Attempt(oracle=oracle, ok=False, secs=secs,
                                                tokens=res.tokens, note=f"unknown: {res.note}"))
@@ -389,6 +400,7 @@ class Broker:
                 self.metrics.role(feature=gap.feature, role=f"oracle:{oracle}",
                                   ok=bool(settle and settle.ok),
                                   tool_calls=1, reads=0 if act.cost == COST_SESSION else 1,
+                                  engine_passes=box_passes,
                                   turns=0, tokens=res.tokens, wall_s=secs)
             except Exception:                               # noqa: BLE001 - the ledger is instrumentation
                 log.debug("metric line failed", exc_info=True)

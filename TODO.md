@@ -469,6 +469,28 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         cost block says `tokens unknown — the endpoint reported no usage` instead of a flattering zero.
         → *verified*: `tests/test_factory.py::LedgerBillingTests` (2), both lanes green at 1273 tests
         (275s serial, 198s wall / 286 worker-seconds, box peak concurrency 1).
+      * **the box now bills itself too** (`Agent._note_box_pass`, `RoleRun.engine_passes`,
+        `metrics.role(engine_passes=)`, `report.cost_lines`). "How many engine passes did that feature
+        cost?" is the question an operator on one GB10 asks, and it used to be answered by
+        `name.startswith("godot_cli_")` — which billed `godot_cli_inspect` (an offline read: no engine,
+        no seat, no GPU) as a boot, and did not bill `godot_cli_eval`, which really does start Godot. The
+        real ledger showed it: a reviewer session reading the project reported 13 "engine passes", while
+        the claim this whole file makes — *every heavy pass queues for the seat* — could not be checked
+        from the run's own numbers. An engine pass is now whatever took the seat, sampled from
+        `safety/gpu.py` around the call, so it cannot drift and it catches a lane that boots something
+        indirectly; a session that never sampled the gate reports *unknown*, never a silent 0 (same rule
+        as `tokens`). The feed's refusal list was the same disease one layer out — `read-first` went into
+        `core/circuit.py` and never reached `feed.REFUSAL_KINDS`, so the read-before-edit gate painted the
+        same red line up to eight times per session; the feed now imports control's set, and a drift test
+        fails if a kind is ever in one list and not the other.
+        → *verified*: `tests/test_core.py::BoxPassAccountingTests` (4, mutation-checked),
+        `tests/test_factory.py::BoxPassLedgerTests` (2), the two cases in
+        `tests/test_process_lane.py::CostLedgerTests` (and the pre-existing
+        `test_the_ledger_can_tell_reading_from_doing`, which had to be corrected from 2 passes to 1 — it was
+        asserting the bug), `tests/test_factory_feed.py` drift guard, and the scheduler's own version of
+        it in `tests/test_broker_executors.py::SchedulerWorkLaneTests` (the `gaps work` lane bills the seat
+        its engine oracle really took, and gives the free scan 0); both lanes green at 1283 tests
+        (277s serial, 198s wall / 286 worker-seconds, box peak concurrency 1).
       → *verified*: `tests/test_factory.py::ReworkHandoffTests` (4), `tests/test_tool_scope.py::PromptCacheShapeTests`
         (3, mutation-checked), both suites green at 1262 tests (275s serial, 200s wall / 288 worker-seconds,
         box peak concurrency 1) — see the two follow-ups below.

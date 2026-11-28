@@ -188,13 +188,15 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
               ("tokens unknown — the endpoint reported no usage" if tok is None else "0 tok"))
     out = [f"  {t.bold}team cost{t.reset}{t.muted}  {s['sessions']} role sessions · "
            f"{s['turns']} turns · {s['tool_calls']} tool calls "
-           f"({s['reads']} of them reading the project) · {figure}{t.reset}"]
+           f"({s['reads']} of them reading the project) · "
+           f"{s.get('engine_passes', 0)} engine pass(es) · {figure}{t.reset}"]
     for role, row in sorted(s.get("by_role", {}).items()):
         rt = row.get("tokens")
         rt_txt = (f"{rt:,} tok" if isinstance(rt, int) and rt else
                   ("tok unknown" if rt is None else "0 tok"))
         out.append(f"    {t.cyan}{role:<9}{t.reset}{t.muted}{row['sessions']:>3} session(s) · "
-                   f"{row['turns']:>4}t{row['tool_calls']:>5}c{row['reads']:>5} reads · "
+                   f"{row['turns']:>4}t{row['tool_calls']:>5}c{row['reads']:>5} reads"
+                   f"{row.get('engine_passes', 0):>5} boots · "
                    f"{rt_txt:>12}{t.reset}")
     for why, n in sorted(s.get("skips", {}).items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
         out.append(f"    {t.yellow}not convened{t.reset}{t.muted}  {why} ×{n}{t.reset}")

@@ -112,12 +112,20 @@ class RunMetrics:
     def role(self, *, feature: str = "", role: str = "", ok: bool = True, turns: int = 0,
              tool_calls: int = 0, calls: list[str] | None = None, wall_s: float = 0.0,
              tokens: int | None = 0, reads: int | None = None,
+             engine_passes: int | None = None, box_tools: dict[str, int] | None = None,
              note: str = "") -> dict[str, Any]:
         """One session's cost. `calls` are the tool ids it called, so reads are measurable.
 
         `reads` may be stated outright: an oracle step is one instrument reading the project, and
         counting its call ids against `OBSERVE_CALLS` would answer 0 for something that is nothing
         but a read. Left None, it is derived, which is what a role session wants.
+
+        `engine_passes` is how many times the session took the one GPU seat — the number that says
+        what a feature cost the box, since a boot is the expensive serialised thing this host does.
+        A role session hands it over *measured* (the agent sampled `safety/gpu.py` around each call);
+        left None it is guessed from the call names, and the guess is only trusted for callers with no
+        agent to sample — because the guess is what was wrong here: `godot_cli_inspect` is offline and
+        `godot_cli_eval` is not, and both share the prefix.
 
         `tokens` is `None` when the endpoint never reported a usage figure. It is *not* 0: a session
         that asked the model four questions and was billed nothing is not a free session, it is an
@@ -127,13 +135,18 @@ class RunMetrics:
         calls = list(calls or [])
         if reads is None:
             reads = sum(1 for c in calls if c in OBSERVE_CALLS)
+        if engine_passes is None:
+            engine_passes = sum(1 for c in calls
+                                if c.startswith(("godot_cli_", "unity_cli_", "blender_cli_"))
+                                and c not in OBSERVE_CALLS)
         rec = {"ev": "role", "ts": round(self.clock(), 2), "feature": feature[:120],
                "role": role, "ok": bool(ok), "turns": int(turns),
                "tokens": None if tokens is None else int(tokens),
                "tool_calls": int(tool_calls), "reads": int(reads),
-               "engine_passes": sum(1 for c in calls
-                                    if c.startswith(("godot_cli_", "unity_cli_", "blender_cli_"))),
+               "engine_passes": int(engine_passes),
                "wall_s": round(float(wall_s), 2), "note": (note or "")[:200]}
+        if box_tools:
+            rec["heavy"] = {str(k): int(v) for k, v in box_tools.items()}
         self._append(rec)
         return rec
 
@@ -216,6 +229,10 @@ class RunMetrics:
                 "turns": sum(int(r.get("turns") or 0) for r in roles),
                 "tool_calls": sum(int(r.get("tool_calls") or 0) for r in roles),
                 "reads": sum(int(r.get("reads") or 0) for r in roles),
+                # The box's own bill: a boot is the expensive, serialised thing this host does, so
+                # "how many engine passes did today's features cost" is the number an operator on one
+                # GB10 is actually asking for.
+                "engine_passes": sum(int(r.get("engine_passes") or 0) for r in roles),
                 "tokens": run_tokens,
                 "by_role": by_role, "skips": skips}
 

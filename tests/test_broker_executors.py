@@ -384,6 +384,52 @@ class SchedulerWorkLaneTests(unittest.TestCase):
         self.assertTrue(any(r.get("reads", 0) >= 1 for r in billed),
                         f"a free instrument billed as a write: {billed}")
 
+    def test_an_engine_oracle_bills_the_seat_it_actually_took(self):
+        """The scheduler settles `boots` with a real Godot pass — so the box's bill must show a pass.
+
+        The broker billed an oracle step as `tool_calls=1` and nothing else, so the one lane whose whole
+        claim is that everything heavy queues for the single GPU seat reported that it never queued for
+        it. The count is sampled from `safety/gpu.py` around the executor, which means the seat itself
+        is the witness: an executor that really holds the seat is billed, and one that merely claims to
+        have run an engine is not.
+        """
+        from gamebuilder.core.metrics import RunMetrics
+        from gamebuilder.core.objective import ObjectiveBook
+        from gamebuilder.safety.gpu import GATE
+
+        ws = project()
+        art = ws / ".gamebuilder"
+        led, metrics = GapLedger(art), RunMetrics(art / "run_metrics.jsonl")
+        led.open("boots", "the project boots without engine errors", oracle="engine-verify")
+
+        def boot(gap):
+            with GATE.heavy("godot"):                       # the seat, really taken
+                log = art / "godot/logs/validate.log"
+                log.parent.mkdir(parents=True, exist_ok=True)
+                log.write_text("Godot Engine v4.7.2 — ok\n", encoding="utf-8")
+            return ExecResult(ok=True, evidence="godot/logs/validate.log", note="exit 0")
+
+        Broker(ledger=led, book=ObjectiveBook(art), plan=StubPlan(), index=lambda: GameIndex(),
+               executors={"engine-verify": boot}, metrics=metrics, sleep=lambda s: None,
+               max_steps=2).run()
+        lines = [r for r in metrics.events()
+                 if r.get("ev") == "role" and str(r.get("role", "")).startswith("oracle:")]
+        self.assertTrue(lines, "the scheduler ran an oracle and billed nothing for it")
+        self.assertEqual(lines[-1]["engine_passes"], 1,
+                         f"a boot the ledger cannot see is a boot nobody can account for: {lines[-1]}")
+
+        # and the free instrument must not be credited with a boot it did not take
+        led2 = GapLedger(art)
+        led2.open("structure", "no structural errors", oracle="offline-scan")
+        Broker(ledger=led2, book=ObjectiveBook(art), plan=StubPlan(), index=lambda: GameIndex(),
+               executors={"offline-scan": lambda g: ExecResult(ok=True, note="clean")},
+               metrics=metrics, sleep=lambda s: None, max_steps=2).run()
+        scans = [r for r in metrics.events()
+                 if r.get("ev") == "role" and str(r.get("role", "")).startswith("oracle:offline")]
+        self.assertTrue(scans)
+        self.assertEqual(scans[-1]["engine_passes"], 0,
+                         "a file read billed as an engine pass is the same bug, one door over")
+
     def test_an_unwired_oracle_is_a_named_refusal_not_a_silent_zero(self):
         ws = project()
         rc, out = self.run_cli("gaps", "--work", "--dir", str(ws), "--oracle", "judge", "--json")

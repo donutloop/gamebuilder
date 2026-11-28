@@ -25,6 +25,7 @@ from gamebuilder.core.session import Session
 from gamebuilder.harness import Harness
 from gamebuilder.llm.models import ChatResult, Message, ToolCall, Usage
 from gamebuilder.safety.guard import Guard, Tier
+from gamebuilder.safety.gpu import GATE
 from gamebuilder.safety.sandbox import SafetyViolation, WorkspaceJail
 from gamebuilder.tools.base import ToolError, ToolRegistry, ToolResult, ToolSpec
 
@@ -913,6 +914,91 @@ class ReadBeforeEditTests(unittest.TestCase):
         cb.observe("godot_cli_validate", bad, {})
         self.assertTrue(cb.halt.halted)
         self.assertIn("failed 2 consecutive times", cb.halt.reason)
+
+
+def _boot(label: str) -> ToolResult:
+    """A fake lane that really does take the seat."""
+    with GATE.heavy(label):
+        pass
+    return ToolResult(True, content="booted")
+
+
+def _boot_with_capture(label: str) -> ToolResult:
+    """An engine pass that screenshots inside itself: the seat is re-entered, not re-taken."""
+    with GATE.heavy(label):
+        with GATE.heavy(label):
+            pass
+    return ToolResult(True, content="booted once, captured inside")
+
+
+class BoxPassAccountingTests(unittest.TestCase):
+    """An engine pass is *what took the GPU seat*, not what the tool's name says it is.
+
+    The cost ledger used to answer "was this a boot?" with `name.startswith("godot_cli_")`, and the
+    run's own numbers show what that buys: `godot_cli_inspect` — an offline read that never touches
+    the GB10 — was billed as an engine pass, while `godot_cli_eval`, which genuinely starts Godot, was
+    not. So the single figure an operator on one GPU asks for ("how many boots did today cost?") was
+    wrong in both directions inside the same line. Sampling `safety/gpu.py` around the call cannot
+    drift that way, and it needs no table to keep updated: the seat is the ground truth precisely
+    because every heavy lane is required to take it (`tests/test_gpu.py`).
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.h = Harness.build(workspace=self.root, brief="test brief", mcp_enabled=False)
+        GATE.reset()
+        self.h.registry.extend([
+            # A boot wearing a non-engine name: the prefix table billed this as nothing.
+            ToolSpec("fs_deep_grep", "fake lane that boots Godot behind a filesystem name",
+                     {"type": "object", "properties": {}},
+                     handler=lambda: _boot("godot"), tier=Tier.READ, category="misc"),
+            # An offline read wearing an engine name: the prefix table billed this as a boot.
+            ToolSpec("godot_cli_fake_read", "fake scan that never touches the device",
+                     {"type": "object", "properties": {}},
+                     handler=lambda: ToolResult(True, content="no engine here"),
+                     tier=Tier.READ, category="misc"),
+            ToolSpec("gb_capture_pass", "fake engine pass that captures a frame inside itself",
+                     {"type": "object", "properties": {}},
+                     handler=lambda: _boot_with_capture("godot"), tier=Tier.READ, category="misc"),
+        ])
+
+    def tearDown(self):
+        self.h.shutdown()
+        self._tmp.cleanup()
+        GATE.reset()
+
+    def _run(self, tool: str):
+        res = self.h.agent.execute_tool(tool, {})
+        self.assertTrue(res.ok, res.error)
+        return res
+
+    def test_a_boot_is_billed_because_it_took_the_seat(self):
+        self._run("fs_deep_grep")
+        self._run("fs_deep_grep")
+        st = self.h.agent.stats
+        self.assertEqual(st["engine_passes"], 2,
+                         "two boots billed as zero is how a box gets burned unnoticed")
+        self.assertEqual(st["box_tools"], {"fs_deep_grep": 2},
+                         "the ledger must be able to name which tool held the box")
+
+    def test_an_offline_scan_named_like_an_engine_tool_bills_no_pass(self):
+        self._run("godot_cli_fake_read")
+        self._run("godot_cli_fake_read")
+        self.assertEqual(self.h.agent.stats["engine_passes"], 0,
+                         "the old prefix table called these two reads engine passes")
+
+    def test_a_pass_that_captures_inside_itself_is_one_pass(self):
+        """Re-entry is the same pass deeper (a screenshot inside an engine pass). Counting the
+        re-entry would inflate the box's bill and blame the wrong tool."""
+        self._run("gb_capture_pass")
+        self.assertEqual(self.h.agent.stats["engine_passes"], 1)
+
+    def test_a_refused_tool_call_bills_no_box_pass(self):
+        """A call that never reached the handler never held the device."""
+        res = self.h.agent.execute_tool("no_such_tool_at_all", {})
+        self.assertFalse(res.ok)
+        self.assertEqual(self.h.agent.stats["engine_passes"], 0)
 
 
 if __name__ == "__main__":
