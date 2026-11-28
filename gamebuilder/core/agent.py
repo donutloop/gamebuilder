@@ -33,6 +33,7 @@ from ..llm.client import ContextOverflow, LLMClient, LLMError
 from ..llm.models import Message, StreamEvent, ToolCall
 from ..llm.tokens import TokenEstimator
 from ..safety.guard import Tier
+from ..safety.gpu import GATE
 from ..safety.watchdog import MemoryWatchdog
 from ..tools.base import ToolRegistry, ToolResult, ToolScope
 from .activity import brief_args
@@ -135,7 +136,10 @@ class Agent:
         self.abort = threading.Event()
         self.stats = {"turns": 0, "tool_calls": 0, "prompt_tokens": 0,
                       "completion_tokens": 0, "reasoning_tokens": 0, "compactions": 0,
-                      "commits": 0, "refusals": 0, "blind_edits_blocked": 0}
+                      "commits": 0, "refusals": 0, "blind_edits_blocked": 0,
+                      # How many times a call took the GPU seat, and which tools did it. Counted by
+                      # sampling the gate, never by the tool's name — see `_note_box_pass`.
+                      "engine_passes": 0, "box_tools": {}}
 
     # ------------------------------------------------------------------ prep
     def _render_system_prompt(self) -> str:
@@ -290,7 +294,9 @@ class Agent:
             self.breaker.note_file_write(str(args.get("path") or args.get("key") or
                                              args.get("autoload") or "project.godot"))
 
+        before = GATE.acquisitions()
         res = self.tools.call(name, args, caps=self.caps)
+        self._note_box_pass(name, before)
         if res.ok:
             self._note_read(name, args)
 
@@ -310,6 +316,27 @@ class Agent:
         self.ctx.record_tool_result(name, res.ok, res.kind, res.fingerprint,
                                     res.content or res.error)
         return res
+
+    # ------------------------------------------------------------ box accounting
+    def _note_box_pass(self, name: str, before: int) -> None:
+        """Bill the call by what the box recorded, not by what the tool is called.
+
+        The ledger used to decide "was this an engine pass?" with `name.startswith("godot_cli_")`,
+        which billed `godot_cli_inspect` — a file read with no engine, no seat and no GPU — as a boot,
+        and did not bill `godot_cli_eval`, which really does start Godot. Sampling the seat counter
+        around the call cannot drift like that table, and it also catches a lane that boots something
+        indirectly (the camera capturing inside an engine pass, a vendor pull that then inspects the
+        GLB) because the seat does not care which module asked for it.
+        """
+        try:
+            after = GATE.acquisitions()
+        except Exception:                                       # noqa: BLE001 - telemetry never wins
+            return
+        took = after - before
+        if took > 0:
+            self.stats["engine_passes"] += took
+            box: dict[str, int] = self.stats["box_tools"]
+            box[name] = box.get(name, 0) + took
 
     # ------------------------------------------------------------ read-before-edit
     #: Success on these means the session has genuinely seen the file: `fs_read` returns its bytes,

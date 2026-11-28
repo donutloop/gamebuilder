@@ -30,18 +30,27 @@ from typing import Any, Callable
 
 from .util.term import Theme, display_width, human_dur, is_tty, make_theme, pad, term_width, truncate_to
 from . import chips
+from .core.circuit import REFUSAL_KINDS as CONTROL_REFUSALS
 
 log = logging.getLogger("gamebuilder.feed")
 
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
 HEAVY_PREFIXES = ("godot_cli_", "unity_cli_", "blender_cli_", "shell_run", "vision_")
 
-#: Instant, deterministic refusals — the harness saying "that call could never work for you".
-#: A scoped role is no longer even *shown* the tools it may not use, so one of these lines means
-#: the model invented a name: the first is a diagnosis, the tenth is wallpaper, and the role's own
-#: close line still carries the true count (`godot_cli_audit×7 ✗7 0s`). The JSON plane keeps every
-#: event either way — collapsing a human line must never collapse the record.
-REFUSAL_KINDS = frozenset({"role-scope", "unknown-tool", "needs-approval", "declined"})
+#: Instant, deterministic refusals — the harness saying "that call could never work for you", not the
+#: box breaking. A scoped role is no longer even *shown* the tools it may not use, so one of these lines
+#: means the model invented a name or tried to edit what it never read: the first is a diagnosis, the
+#: tenth is wallpaper, and the role's own close line still carries the true count
+#: (`godot_cli_audit×7 ✗7 0s`). The JSON plane keeps every event either way — collapsing a human line
+#: must never collapse the record.
+#:
+#: This is `core/circuit.py`'s set, not a second list of the same name. Control and display are asking
+#: one question — *is this a decision or a failure?* — and the last time this repo kept two answers to
+#: one question, `read-first` was added to the breaker and stayed out of the feed, so every session that
+#: hit the read-before-edit gate printed the same red line up to eight times. `unknown-tool` is the
+#: display-only addition: nothing can halt on it, but a name the model invented is still wallpaper the
+#: third time.
+REFUSAL_KINDS = frozenset(CONTROL_REFUSALS) | {"unknown-tool"}
 
 # --------------------------------------------------------------------------- the grid
 #

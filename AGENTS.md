@@ -31,11 +31,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1273 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1283 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
-   275s serial at the 1273-test shape**, and **198s wall / 286 worker-seconds** at the same shape,
-   box peak concurrency 1 (re-taken for the read-before-edit gate and the billing fix).
+   277s serial at the 1283-test shape**, and **198s wall / 286 worker-seconds** at the same shape,
+   box peak concurrency 1 (re-taken for the box-pass accounting; the read-before-edit/billing shape
+   before it measured 275s serial / 198s wall / 286s worker-seconds at 1273 tests).
    The floor
    left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
@@ -195,7 +196,10 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    a turn and a `✗ … [role-scope] 0.0s` log line for a call that could never work — while the shared
    briefing ordered all five roles to run the verify pass, the test lane and `git_milestone`, none of
    which any role holds (`tests/test_tool_scope.py` asserts all of it, against the whole shipped tool
-   table). A repeated identical refusal is one feed line, not ten (`factory_feed.REFUSAL_KINDS`);
+   table). A repeated identical refusal is one feed line, not ten — and the set of kinds that counts as
+   a refusal is `core/circuit.py`'s, imported by the feed rather than restated (`feed.REFUSAL_KINDS`),
+   because when `read-first` went into the breaker and not into the screen, the gate printed the same red
+   line eight times per session;
    the count still lands in the role's close line and every event stays on the JSON plane.
 3. **The commit is the factory's act.** Evidence is QA's machine-captured verdict, never the
    author's summary; the reviewer's `changes` (strict json_schema) stops a commit — and so does the
@@ -423,18 +427,30 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       `.corrupt` and restarted — a memory that can wedge a run is a new way to fail, not a memory.
     * **The run bills itself.** `.gamebuilder/run_metrics.jsonl` gets one line per role (turns, tool
       calls, how many of them were *reads* — the only number that says whether the shared brief
-      earned its keep, **and what the endpoint billed**) and one per feature (status, who ran, who was
-      skipped and why, the captured exit, the scorecard, the frame numbers, the feature's whole
-      inference figure). `metrics.billed`/`add_tokens` own the one rule the whole lane shares: an
+      earned its keep, **and what the endpoint billed**, **and how many times it held the one GPU
+      seat**) and one per feature (status, who ran, who was skipped and why, the captured exit, the
+      scorecard, the frame numbers, the feature's whole inference figure). `metrics.billed`/`add_tokens`
+      own the one rule the whole lane shares: an
       endpoint that reported no usage makes the figure **unknown**, never 0, and once anything in a
       total is unmeasured the total stays unknown — the terminal has always printed a live `N tok` and
       the team lane used to answer the same question with `0` in the file, which is the
       two-voices-one-fact bug `budget.spend` and the first `metrics.role` already taught here. The
       loop's own completions (the reviewer's strict-JSON verdict, QA's acceptance answer, ~a quarter of
       a feature's wall clock) are billed through `_bill_completion` too, since they belong to no role
-      session. `gamebuilder status` prints a `team` row and `gamebuilder factory` closes with a cost
-      block — `tokens unknown — the endpoint reported no usage` is a thing it will say rather than a
-      flattering zero (`LedgerBillingTests`). It is instrumentation, never a
+      session. Engine passes are billed the way they are adjudicated — by **sampling the seat around the
+      call** (`Agent._note_box_pass` reading `safety/gpu.py`), never by the tool's name: the
+      `startswith("godot_cli_")` table billed `godot_cli_inspect` (an offline read that never touches the
+      GB10) as a boot and let `godot_cli_eval` (a real Godot start) go unbilled, so the one figure an
+      operator on this box asks for — *how many boots did today cost* — was wrong in both directions
+      inside a single line, and the "everything heavy queues for the seat" story was unverifiable from
+      the ledger. A session that never sampled the gate leaves the figure unknown (`None`), which the
+      ledger derives from names as a last resort; it is never a silent measured 0. The scheduler lane
+      samples the same counter around each oracle (`core/broker.py`), because `gaps work` settling a
+      `boots` claim with a real validate pass used to bill `tool_calls=1` and no boot at all. `gamebuilder status`
+      prints a `team` row and `gamebuilder factory` closes with a cost block — `tokens unknown — the
+      endpoint reported no usage` is a thing it will say rather than a flattering zero, and the block
+      carries the boot count per role (`LedgerBillingTests`, `BoxPassLedgerTests`,
+      `BoxPassAccountingTests`). It is instrumentation, never a
       gate: a ledger that cannot be written is a debug line, and the perf trend (`.regression()`) is
       a flag note rather than a breach because fps measured through llvmpipe has no characterised
       noise floor yet — `TODO.md` keeps that honest instead of pretending it is measured.

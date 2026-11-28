@@ -305,7 +305,14 @@ class RoleRun:
     refused: list[str] = field(default_factory=list)
     captures: list = field(default_factory=list)        # core/evidence.py Records the engine produced
     acceptance: str = ""                                # the acceptance review's one-line tally
-    calls: list[str] = field(default_factory=list)      # tool ids actually called, in order (cost ledger)                                # the acceptance review's one-line tally
+    calls: list[str] = field(default_factory=list)      # tool ids actually called, in order (cost ledger)
+    #: How many times this session took the one GPU seat, and which tools did it. Measured by sampling
+    #: `safety/gpu.py` around each call (`Agent._note_box_pass`). `None` means nobody measured — a
+    #: doubled/fake session, or a lane that reports no seat activity at all — and the ledger then falls
+    #: back to the tool names, which is a guess and says so by being the only guess left. Never 0 by
+    #: default: an unmeasured figure is not a free one (`metrics.role`, `tokens` for the same lesson).
+    engine_passes: int | None = None
+    box_tools: dict[str, int] | None = None
 
 
 class GameFactory:
@@ -1278,6 +1285,14 @@ class GameFactory:
                 if res.error:
                     break
             run.captures = list(getattr(agent, "verifications", []) or [])
+            # Box passes come off the agent's own cumulative stats, not summed from each `res`: a
+            # steered continuation is the same session with more room, and the seat was held by both.
+            # A session that never sampled the gate leaves `None` — unknown, not zero — so the ledger
+            # can tell "nobody measured" from "measured and it was nothing".
+            st = getattr(agent, "stats", None) or {}
+            if "engine_passes" in st:
+                run.engine_passes = int(st.get("engine_passes") or 0)
+                run.box_tools = dict(st.get("box_tools") or {})
             if res.error:
                 run.note = res.error
             run.verdict = str(getattr(agent, "last_verify_verdict", "") or "")
@@ -1313,7 +1328,8 @@ class GameFactory:
             self._ran.append(role.name)
             self.metrics.role(feature=feature.id, role=role.name, ok=not run.note,
                               turns=run.turns, tool_calls=run.tool_calls, calls=list(run.calls),
-                              tokens=run.tokens,
+                              tokens=run.tokens, engine_passes=run.engine_passes,
+                              box_tools=run.box_tools,
                               wall_s=round(self.clock() - t_role, 2), note=run.note)
             if timer is not None:
                 timer.cancel()

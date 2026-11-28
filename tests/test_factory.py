@@ -52,6 +52,11 @@ class RoleAgent:
         self.last_verify_tool = ""
         self.verifications: list = []          # what a real Agent captures (core/evidence.py)
         self.briefs: list[str] = []
+        # The shape a real Agent exposes and the factory reads after the session: what the box cost.
+        # Deliberately *empty by default*: a double that never took a seat must not report a measured
+        # zero, or every faked session would silently claim "this run booted nothing". A behaviour
+        # spec's `box_passes` is how a test states a measured figure.
+        self.stats = {"turns": 0, "tool_calls": 0}
 
     def run(self, brief: str = "", max_turns: int = 60, abort: threading.Event | None = None,
             steering=None) -> TurnResult:
@@ -59,6 +64,10 @@ class RoleAgent:
         self.briefs.append(brief)
         self.harness.factory_seen_roles.append(role)
         spec = self.behaviour.get(role, {})
+        box = spec.get("box_passes")
+        if box is not None:
+            self.stats["engine_passes"] = sum(box.values())
+            self.stats["box_tools"] = dict(box)
         if spec.get("raise"):
             raise RuntimeError(spec["raise"])
         if spec.get("scope_try"):
@@ -1329,6 +1338,44 @@ class LedgerBillingTests(_TeamCase):
                           "one unmeasured contributor turned the whole feature into a zero")
         self.assertIsNone(gf.metrics.summary()["tokens"],
                           "the closing cost block reads the summary; it must not reintroduce the zero")
+
+
+class BoxPassLedgerTests(_TeamCase):
+    """What a session cost the box reaches the ledger — measured at the seat, not guessed from names.
+
+    A feature that booted Godot eight times and one that booted it once are different nights on a
+    single GB10, and this column used to be filled by pattern-matching tool names: it billed offline
+    `godot_cli_inspect` calls as boots (a reviewer reading the project looked like a lane burning the
+    device) and missed real `godot_cli_eval` boots. The role session now hands over what sampling
+    `safety/gpu.py` around every call actually recorded.
+    """
+
+    def _lines(self):
+        p = self.tmp / ".gamebuilder" / "run_metrics.jsonl"
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def _engineer(self, behaviour):
+        team = TeamFactory(behaviour=behaviour, git=FakeGit({}))
+        _, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("neon snake", max_features=1)
+        eng = [r for r in self._lines() if r.get("ev") == "role" and r.get("role") == "engineer"]
+        self.assertTrue(eng, "the engineer's session never reached the cost ledger")
+        return eng[0]
+
+    def test_a_session_that_held_the_box_twice_is_written_as_two_passes(self):
+        rec = self._engineer({"engineer": {"box_passes": {"godot_cli_test": 2}}})
+        self.assertEqual(rec["engine_passes"], 2)
+        self.assertEqual(rec.get("heavy"), {"godot_cli_test": 2},
+                         "a total nobody can attribute to a tool is a total nobody can act on")
+
+    def test_a_session_that_never_touched_the_device_is_written_as_zero(self):
+        """The name table invented passes here: a session of file reads with a `godot_cli_` call in
+        the list was billed a boot it never took."""
+        rec = self._engineer({"engineer": {"calls": 6, "box_passes": {}}})
+        self.assertEqual(rec["tool_calls"], 6)
+        self.assertEqual(rec["engine_passes"], 0,
+                         "a measured zero must not be quietly replaced by a guessed figure")
 
 
 if __name__ == "__main__":

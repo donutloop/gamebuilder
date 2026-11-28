@@ -657,7 +657,10 @@ class CostLedgerTests(_Case):
         rows = [r for r in RunMetrics(self.tmp / ".gamebuilder" / METRICS_FILE).events()
                 if r.get("ev") == "role" and r["role"] == "engineer"]
         self.assertEqual(rows[0]["reads"], 3, "three read-only calls out of five")
-        self.assertEqual(rows[0]["engine_passes"], 2)
+        # 1, not 2: `godot_cli_inspect` reads the project with no engine and never takes the seat,
+        # while `godot_cli_validate` boots it. The old name-prefix table billed both, which made a
+        # session that merely read the project look like one that burned the GB10 twice.
+        self.assertEqual(rows[0]["engine_passes"], 1)
 
     def test_a_frame_time_that_worsened_is_reported_rather_than_cheered(self):
         m = RunMetrics(self.tmp / ".gamebuilder" / METRICS_FILE)
@@ -780,6 +783,38 @@ class CostDisplayTests(_Case):
         block = "\n".join(report.cost_lines(gf))
         self.assertIn("tokens unknown — the endpoint reported no usage", block,
                       "an unmeasured figure was rounded into a number")
+
+    def test_an_engine_pass_is_what_took_the_seat_not_what_the_tool_is_called(self):
+        """The box's own bill, and the reason the count is measured where it is taken.
+
+        The derivation used to be `name.startswith("godot_cli_")`, which billed `godot_cli_inspect`
+        (an offline read, no engine, no seat) as a boot and left `godot_cli_eval` — a real Godot start
+        — unbilled. A role session passes the sampled figure; the name table is only the fallback for
+        a caller with no agent to ask, and even then it must not bill the offline scans.
+        """
+        m = self._m()
+        m.role(feature="f1", role="reviewer", tool_calls=13,
+               calls=["godot_cli_inspect"] * 13, engine_passes=0)      # measured: none of them booted
+        rec = [r for r in self._m().events() if r.get("role") == "reviewer"][0]
+        self.assertEqual(rec["engine_passes"], 0,
+                         "a reviewer reading the project was billed as burning the one GPU")
+
+        m.role(feature="f1", role="qa", tool_calls=3,
+               calls=["godot_cli_inspect", "godot_cli_test", "fs_read"])
+        rec = [r for r in self._m().events() if r.get("role") == "qa"][0]
+        self.assertEqual(rec["engine_passes"], 1, "inspect is a read, test is a boot")
+        self.assertEqual(rec["reads"], 2)
+
+    def test_the_block_reports_what_the_box_cost(self):
+        """One GB10, three claimants: "how many boots did today cost" is the question an operator on
+        this machine asks, so it is on the closing block and per role, not buried in a jsonl."""
+        m = self._m()
+        m.role(feature="f1", role="qa", tool_calls=4, calls=["godot_cli_test"], engine_passes=2,
+               tokens=1500)
+        cfg, ledger, gf = self._feat(title="Player can jump")
+        block = "\n".join(report.cost_lines(gf))
+        self.assertIn("2 engine pass(es)", block)
+        self.assertIn("2 boots", block)
 
     def test_an_interrupted_run_is_not_reported_as_an_idle_one(self):
         m = self._m()
