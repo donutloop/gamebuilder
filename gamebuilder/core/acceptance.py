@@ -217,11 +217,15 @@ def _extract(blob: str) -> dict[str, Any] | None:
 
 
 def ask(client, *, feature: Any, expected: list[str], verdict: str = "", diff: str = "",
-        frame_note: str = "", model: str = "") -> Report | None:
+        frame_note: str = "", model: str = "", bill: Any = None) -> Report | None:
     """One strict-schema completion: does the finished feature satisfy each criterion?
 
     Returns **None** when there is no answer to believe — no client, a transport fault, or output
     that will not parse. The caller turns that into breaches; it must never become a default pass.
+
+    `bill` is called with the raw response so the caller can put this completion in the cost ledger:
+    it is inference the *loop* asked for, outside any role session, and an unbilled question is a
+    cost figure that quietly reads as zero.
     """
     if client is None or not hasattr(client, "complete") or not expected:
         return None
@@ -239,6 +243,11 @@ def ask(client, *, feature: Any, expected: list[str], verdict: str = "", diff: s
                                   "type": "json_schema",
                                   "json_schema": {"name": "acceptance_review",
                                                   "schema": CRITERIA_SCHEMA, "strict": True}}})
+        if callable(bill):
+            try:
+                bill(res)
+            except Exception:                                    # noqa: BLE001 - billing never wins
+                log.debug("acceptance completion could not be billed", exc_info=True)
     except Exception as exc:                                    # noqa: BLE001 - no answer is an answer
         log.info("acceptance review unavailable: %s", exc)
         return None

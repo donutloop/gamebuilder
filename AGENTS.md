@@ -31,12 +31,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1262 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1273 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
-   275–278s serial at the 1262-test shape (two runs)**, and **198–200s wall / 286–288 worker-seconds
-   at that same shape, box peak concurrency 1** (re-taken for the engineer's test-lane and
-   rework-handoff changes, which replaced the last stale serial figure this sentence was carrying).
+   275s serial at the 1273-test shape**, and **198s wall / 286 worker-seconds** at the same shape,
+   box peak concurrency 1 (re-taken for the read-before-edit gate and the billing fix).
    The floor
    left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
@@ -116,6 +115,17 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
      correctly and the model was told "internal tool failure; try a different approach" for a refusal
      whose own sentence named the fix (`Godot passes must use --headless`). Refusals come back as
      `kind=refused` with the reason as the instruction and no traceback in `meta`.
+   * **An unread file is not editable, and being told so is not a broken box.** `Agent._blind_edit`
+     refuses `fs_edit` on a path this session has never seen (`kind=read-first`, hint naming the
+     `fs_read` that unlocks it); reading it — or writing it yourself — unlocks the edit, and a path
+     that does not exist gets the tool's own `not-found` rather than an unhirable "go read it". The
+     gate is friction, not safety, so it is a knob (`safety.read_before_edit`, GB_READ_BEFORE_EDIT=0)
+     unlike the jail, the watchdog and the evidence gate. And because the same-error halt exists for a
+     box that keeps breaking, `circuit.REFUSAL_KINDS` are counted separately and stop only at
+     `max_refusal_repeats`: halting a healthy feature because a guard said "no" twice is the sandbox
+     switching the loop off, while a session hammering one refused call forever is its own wedge and
+     does still stop. `tests/test_core.py::ReadBeforeEditTests` holds both halves (mutation-checked:
+     neuter the gate and it fails).
 4. **Whole-project rollback is reversible, never merely destructive** (`git_checkpoint` /
    `git_checkpoints` / `git_rollback`, `gamebuilder snapshot`). A checkpoint builds a commit object in a
    **scratch `GIT_INDEX_FILE`** (never the operator's index, never HEAD — both asserted against a real
@@ -413,9 +423,18 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       `.corrupt` and restarted — a memory that can wedge a run is a new way to fail, not a memory.
     * **The run bills itself.** `.gamebuilder/run_metrics.jsonl` gets one line per role (turns, tool
       calls, how many of them were *reads* — the only number that says whether the shared brief
-      earned its keep) and one per feature (status, who ran, who was skipped and why, the captured
-      exit, the scorecard, the frame numbers). `gamebuilder status` prints a `team` row and
-      `gamebuilder factory` closes with a cost block, both read-only. It is instrumentation, never a
+      earned its keep, **and what the endpoint billed**) and one per feature (status, who ran, who was
+      skipped and why, the captured exit, the scorecard, the frame numbers, the feature's whole
+      inference figure). `metrics.billed`/`add_tokens` own the one rule the whole lane shares: an
+      endpoint that reported no usage makes the figure **unknown**, never 0, and once anything in a
+      total is unmeasured the total stays unknown — the terminal has always printed a live `N tok` and
+      the team lane used to answer the same question with `0` in the file, which is the
+      two-voices-one-fact bug `budget.spend` and the first `metrics.role` already taught here. The
+      loop's own completions (the reviewer's strict-JSON verdict, QA's acceptance answer, ~a quarter of
+      a feature's wall clock) are billed through `_bill_completion` too, since they belong to no role
+      session. `gamebuilder status` prints a `team` row and `gamebuilder factory` closes with a cost
+      block — `tokens unknown — the endpoint reported no usage` is a thing it will say rather than a
+      flattering zero (`LedgerBillingTests`). It is instrumentation, never a
       gate: a ledger that cannot be written is a debug line, and the perf trend (`.regression()`) is
       a flag note rather than a breach because fps measured through llvmpipe has no characterised
       noise floor yet — `TODO.md` keeps that honest instead of pretending it is measured.

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .roadmap import BLOCKED, Feature, Roadmap
+from .metrics import billed
 from .steer import Note, SteerError, SteerInbox, turns_requested
 
 log = logging.getLogger("gamebuilder.autopilot")
@@ -122,7 +123,11 @@ class FeatureOutcome:
     verify_tool: str = ""
     turns: int = 0
     tool_calls: int = 0
-    tokens: int = 0
+    tokens: int | None = 0
+    #: What the endpoint billed for the whole feature: every role session plus the loop's own
+    #: completions (the reviewer's verdict, QA's acceptance answer). `None` means somebody in this
+    #: feature reported no usage — which the closing cost block prints as *unknown*. A zero here is
+    #: a claim about a measurement, and the loop may not make one it does not have.
     wall_s: float = 0.0
     pushed: str = ""
     error: str = ""
@@ -586,7 +591,7 @@ class Autopilot:
             verdict = str(getattr(harness.agent, "last_verify_verdict", "") or "")
             verify_tool = str(getattr(harness.agent, "last_verify_tool", "") or "")
             out.turns, out.tool_calls = res.turns, res.tool_calls
-            out.tokens = res.tokens_prompt + res.tokens_completion
+            out.tokens = billed(res)          # unknown when the endpoint reported no usage, never 0
             out.wall_s = res.wall_s
             out.commits = len(new_commits)
             out.added_features = max(0, len(self.roadmap.features) - before_features)
@@ -691,7 +696,9 @@ class Autopilot:
             out.error and f"why: {out.error}",
             out.flags and f"flags: {'; '.join(out.flags)}",
             f"verify: {out.verify_tool or 'none captured'} · turns {out.turns} · "
-            f"tool calls {out.tool_calls} · tokens {out.tokens}",
+            f"tool calls {out.tool_calls} · tokens "
+            + ("unknown (the endpoint reported no usage)" if out.tokens is None
+               else str(out.tokens)),
             f"backlog: {st['done']} done, {st['open']} open, {st['blocked']} blocked, "
             f"{st['failed']} failed",
             "next: " + (self.roadmap.next().label() if self.roadmap.next() else "(replan)"),

@@ -46,6 +46,20 @@ class Policy:
     max_tool_calls: int = 400
     max_repeated_writes: int = 12            # same file rewritten N times = thrash
     max_compile_attempts_per_fix: int = 4
+    #: How often the *same refusal* may be repeated before the loop is called a wedge. Separate from
+    #: `max_consecutive_identical` because a refusal is not the box breaking — see REFUSAL_KINDS.
+    max_refusal_repeats: int = 8
+
+
+#: Outcomes in which the harness said "no" rather than the box failing: the scope boundary, the
+#: guard, the approval gate, the evidence gate and the read-before-edit gate. The same-error halt
+#: exists for a broken box (AGENTS.md: same error twice ⇒ stop), and a refusal is the opposite fact
+#: — the guard is working and its own hint names the fix. Halting a healthy feature because a role
+#: was told "you have not read that file" twice is the sandbox switching the loop off. Repetition is
+#: still bounded, because a session hammering one refused call until the tool-call ceiling is its own
+#: shape of wedge, and it gets its own reason rather than an engine-failure fingerprint.
+REFUSAL_KINDS = frozenset({"role-scope", "refused", "needs-approval", "declined", "sandbox",
+                           "read-first", "no-evidence"})
 
 
 class CircuitBreaker:
@@ -53,6 +67,7 @@ class CircuitBreaker:
         self.journal = journal
         self.policy = policy or Policy()
         self._counts: dict[str, int] = {}
+        self._refusals: dict[str, int] = {}
         self._files: dict[str, int] = {}
         self.halt: Halt = Halt()
         self.strategy: str = ""
@@ -67,6 +82,7 @@ class CircuitBreaker:
 
     def reset(self, why: str = "") -> None:
         self._counts.clear()
+        self._refusals.clear()
         self.halt = Halt()
         self.strategy = ""
         self.turns = 0
@@ -88,17 +104,22 @@ class CircuitBreaker:
         if len(self.history) > 300:
             del self.history[:50]
 
+        refusal = (result.kind or "") in REFUSAL_KINDS
         if result.ok:
             # A success anywhere means the *loop* is progressing; clear counters for
             # that tool only, so an old failure cannot combine with a fresh one much later.
-            for k in [k for k in self._counts if k.startswith(f"{tool}|")]:
-                self._counts.pop(k, None)
+            for store in (self._counts, self._refusals):
+                for k in [k for k in store if k.startswith(f"{tool}|")]:
+                    store.pop(k, None)
             return self.halt
 
-        self._counts[key] = self._counts.get(key, 0) + 1
-        n = self._counts[key]
+        counts = self._refusals if refusal else self._counts
+        counts[key] = counts.get(key, 0) + 1
+        n = counts[key]
         self.history[-1]["count"] = n
-        if n < self.policy.max_consecutive_identical:
+        limit = (int(self.policy.max_refusal_repeats) if refusal
+                 else int(self.policy.max_consecutive_identical))
+        if n < limit:
             return self.halt
 
         suggestion = self._suggest(tool, result)
@@ -113,9 +134,12 @@ class CircuitBreaker:
                 errors_file = str(p)
             except Exception:                                     # noqa: BLE001
                 pass
+        reason = (f"{tool} was refused {n} consecutive times ({result.kind}) and the session keeps "
+                  f"asking — stop calling it this way" if refusal else
+                  f"{tool} failed {n} consecutive times with the same error "
+                  f"(fingerprint {fp})")
         self.halt = Halt(halted=True, tool=tool, fingerprint=fp, occurrences=n,
-                         reason=f"{tool} failed {n} consecutive times with the same error "
-                                f"(fingerprint {fp})",
+                         reason=reason,
                          detail=detail, suggestion=suggestion, errors_file=errors_file,
                          ts=time.time())
         return self.halt
