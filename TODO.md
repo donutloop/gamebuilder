@@ -442,15 +442,36 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         those bytes are identical. `PromptCacheShapeTests` pins byte-identity per role across sessions,
         sorted tool order, and no clock/pid/scratch-path in the prefix — mutation-checked, because the
         failure mode is silence plus a prefill bill.
-      * **still open, deliberately not built:** a within-session read memo (a second `fs_read` of an
-        unchanged file returning a pointer instead of the body). It is the remaining half of those 13.9
-        reads, and it is a *cache* — the one shape this codebase has been bitten by twice (a Godot
-        import cache that is "valid but stale", a replayed capability probe). It goes in only with a
-        sha+mtime comparison, a named refusal when either is unreadable, and a test that a file edited
-        between reads returns fresh bytes; until someone writes those, the reads stay honest and slow.
+      * **considered and rejected for now: a within-session read memo** (a second `fs_read` of an
+        unchanged file returning a pointer instead of the body). Not worth its risk here: the model is
+        local on the DGX Spark and **there is no per-token bill**, so a repeated read costs a file open
+        and some context pressure — not money — while the thing it would save is the cheapest thing the
+        loop does. It is also a *cache*, the one shape this codebase has been bitten by twice (a Godot
+        import cache that is "valid but stale", a replayed capability probe), and it would have to
+        invalidate on compaction or it would tell the model "that text is already in your transcript"
+        after the transcript had summarised it away. If a run ever shows compaction pressure from reads
+        (`reads` in the cost ledger plus `compactions`), it comes back with a sha check, a named refusal
+        when either hash is unreadable, and a test that an edit between two reads returns fresh bytes.
+      * **the read-before-edit gate instead** (`Agent._blind_edit`, `safety.read_before_edit`): an
+        agent editing bytes it never read writes `old_text` from memory, and that guess is what costs
+        an engine pass to discover. Refuses with `kind=read-first` and a hint naming the unlock; reading
+        or writing the file yourself unlocks it; a non-existent path still gets the tool's own answer so
+        the gate can never dead-end a run. Refusals are counted apart from failures
+        (`circuit.REFUSAL_KINDS`, `max_refusal_repeats`) so a guard saying no twice cannot halt a healthy
+        feature, while a session hammering one refused call still stops. → *verified*:
+        `tests/test_core.py::ReadBeforeEditTests` (7, mutation-checked).
+      * **the team now bills its own inference** (`metrics.billed`/`add_tokens`, `RoleRun.tokens`,
+        `FeatureOutcome.tokens`, `report.cost_lines`). The terminal has always printed a live `N tok`
+        while the ledger recorded `"tokens": 0` for every role in the team lane — `_run_role` read the
+        turn counts and dropped the token fields — and the reviewer's strict-JSON verdict and QA's
+        acceptance answer were billed nowhere at all. An endpoint that reports no usage now makes the
+        figure *unknown*, and one unknown contributor keeps the whole run's figure unknown; the closing
+        cost block says `tokens unknown — the endpoint reported no usage` instead of a flattering zero.
+        → *verified*: `tests/test_factory.py::LedgerBillingTests` (2), both lanes green at 1273 tests
+        (275s serial, 198s wall / 286 worker-seconds, box peak concurrency 1).
       → *verified*: `tests/test_factory.py::ReworkHandoffTests` (4), `tests/test_tool_scope.py::PromptCacheShapeTests`
         (3, mutation-checked), both suites green at 1262 tests (275s serial, 200s wall / 288 worker-seconds,
-        box peak concurrency 1).
+        box peak concurrency 1) — see the two follow-ups below.
 - [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
       Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
       (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**

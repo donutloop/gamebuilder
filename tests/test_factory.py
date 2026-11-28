@@ -1270,6 +1270,67 @@ class ReworkHandoffTests(_TeamCase):
                          "the rework pass changed shape: it is a fix pass, not a second team")
 
 
+class LedgerBillingTests(_TeamCase):
+    """The team bills its own inference, and an unmeasured figure stays **unknown** — never 0.
+
+    The terminal has always printed a live `N tok` for a session. The ledger on disk answered the same
+    question with `0` for every role in the team lane, because `_run_role` read `res.turns` and
+    `res.tool_calls` and dropped the token fields on the floor — the two-voices-one-fact bug this repo
+    has already been bitten by twice (`budget.spend`, the first `metrics.role`). The reviewer's
+    strict-JSON verdict and QA's acceptance answer were not billed anywhere at all, even though the
+    reviewer is ~a quarter of a feature's wall clock.
+    """
+
+    class Billed:
+        """A reviewer client that reports usage the way the real endpoint does."""
+
+        def __init__(self, verdict="approve", prompt=900, completion=60):
+            self.verdict, self.prompt, self.completion = verdict, prompt, completion
+            self.calls = 0
+
+        def complete(self, prompt, system="", thinking=None, max_tokens=None, extra=None):
+            from gamebuilder.llm.models import Usage
+            self.calls += 1
+            return type("R", (), {
+                "text": json.dumps({"verdict": self.verdict, "reason": "ship it"}),
+                "usage": Usage(prompt_tokens=self.prompt, completion_tokens=self.completion)})()
+
+    def _lines(self):
+        p = self.tmp / ".gamebuilder" / "run_metrics.jsonl"
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def test_every_role_session_bills_the_inference_it_asked_for(self):
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=FakeGit({}), client=self.Billed())
+        _, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("neon snake", max_features=1)
+        roles = [r for r in self._lines() if r.get("ev") == "role"]
+        self.assertTrue(roles, "the run wrote no cost ledger at all")
+        for r in roles:
+            # RoleAgent's fake returns the same figure the shipped fake has always returned: the
+            # ledger simply never received it
+            self.assertEqual(r["tokens"], 1500, f'{r["role"]}: the session\'s tokens never reached '
+                                                "the ledger")
+        feat = next(f for f in self._lines() if f.get("ev") == "feature")
+        self.assertEqual(feat["tokens"], sum(r["tokens"] for r in roles) + 960,
+                         "the reviewer's own completion is inference too, and was unbilled")
+
+    def test_an_endpoint_that_reports_no_usage_makes_the_figure_unknown_not_free(self):
+        """The default `ReviewClient` answers with text and no usage block. A feature that then
+        printed `tokens 0` would be claiming a measurement nobody took."""
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=FakeGit({}))
+        _, gf = self._feat()
+        gf.harness_factory = team
+        gf.run("neon snake", max_features=1)
+        roles = [r for r in self._lines() if r.get("ev") == "role"]
+        feat = next(f for f in self._lines() if f.get("ev") == "feature")
+        self.assertTrue(all(r["tokens"] == 1500 for r in roles))
+        self.assertIsNone(feat["tokens"],
+                          "one unmeasured contributor turned the whole feature into a zero")
+        self.assertIsNone(gf.metrics.summary()["tokens"],
+                          "the closing cost block reads the summary; it must not reintroduce the zero")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 class OverReachTests(_TeamCase):

@@ -761,6 +761,26 @@ class CostDisplayTests(_Case):
                       "who was left out and why is the number an optimisation is judged on")
         self.assertIn("memory", block)
 
+    def test_the_block_bills_inference_and_says_so_when_nobody_measured_it(self):
+        """The terminal has always shown a live `N tok`; the closing block used to print nothing, and
+        the ledger behind it said `0` for every team session. A figure nobody measured is said out
+        loud — `tokens unknown` — because a zero answers "what did this cost?" with a lie."""
+        m = self._m()
+        m.role(feature="f1", role="engineer", turns=6, tool_calls=4, wall_s=40.0, tokens=1500,
+               calls=["fs_read", "godot_cli_validate"])
+        m.feature(feature="f1", title="Player can jump", status="done", roles=["engineer"],
+                  turns=6, tool_calls=4, wall_s=40.0, tokens=1500)
+        cfg, ledger, gf = self._feat(title="Player can jump")
+        block = "\n".join(report.cost_lines(gf))
+        self.assertIn("1,500 tok", block)
+        self.assertNotIn("tokens unknown", block)
+
+        m.feature(feature="f2", title="Coins increment score", status="done",
+                  roles=["engineer"], turns=3, tool_calls=2, wall_s=20.0, tokens=None)
+        block = "\n".join(report.cost_lines(gf))
+        self.assertIn("tokens unknown — the endpoint reported no usage", block,
+                      "an unmeasured figure was rounded into a number")
+
     def test_an_interrupted_run_is_not_reported_as_an_idle_one(self):
         m = self._m()
         m.role(feature="f1", role="engineer", turns=14, tool_calls=11, wall_s=90.0,

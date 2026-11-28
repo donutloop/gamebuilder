@@ -40,7 +40,7 @@ from .autopilot import Autopilot, FeatureOutcome, Progress
 from .blackboard import Blackboard
 from .evidence import Artefact, EvidenceLedger
 from .lessons import LESSONS_FILE, LessonStore
-from .metrics import METRICS_FILE, RunMetrics
+from .metrics import METRICS_FILE, RunMetrics, add_tokens, billed
 from .prompts import named_in, scrub_names
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
 from .art_direction import ArtBible, BibleStore, BibleError            # noqa: E402
@@ -292,6 +292,10 @@ class RoleRun:
     ok: bool = False
     turns: int = 0
     tool_calls: int = 0
+    #: what the endpoint billed for this session. `None` means it reported no usage at all: an
+    #: unmeasured figure is recorded as unknown, never as the zero a reader would read as "free".
+    tokens: int | None = 0
+    reasoning_tokens: int = 0
     verdict: str = ""
     verify_tool: str = ""
     extra_turns: int = 0        # turns bought past the cap by the operator, and receipted
@@ -690,7 +694,8 @@ class GameFactory:
             q = out.quality or {}
             self.metrics.feature(feature=feature.id, title=feature.title, status=out.status,
                                  roles=list(self._ran), skipped=dict(self._skips),
-                                 turns=out.turns, tool_calls=out.tool_calls, wall_s=out.wall_s,
+                                 turns=out.turns, tool_calls=out.tool_calls,
+                                 tokens=out.tokens, wall_s=out.wall_s,
                                  verify_exit=out.verify_exit, sha=out.sha, bar=q.get("bar", ""),
                                  score=int(q.get("score", 0) or 0),
                                  possible=int(q.get("possible", 0) or 0),
@@ -1234,6 +1239,8 @@ class GameFactory:
             res = agent.run(brief, max_turns=budget, abort=ev,
                             steering=ap.steer_turn(role.name))
             run.turns, run.tool_calls = res.turns, res.tool_calls
+            run.tokens = self._billed(res)
+            run.reasoning_tokens = int(getattr(res, "reasoning_tokens", 0) or 0)
             # Which tools it actually called, so the cost ledger can tell a session that *read the
             # project* from one that shipped something — the only measurement that says whether the
             # shared brief is earning its keep.
@@ -1265,6 +1272,8 @@ class GameFactory:
                 # a 19-turn session.
                 run.turns += res.turns
                 run.tool_calls += res.tool_calls
+                run.tokens = self._billed(res)          # cumulative in the agent's own stats
+                run.reasoning_tokens = int(getattr(res, "reasoning_tokens", 0) or 0)
                 run.calls.extend(str(e.get("tool") or "") for e in (getattr(res, "events", None) or []))
                 if res.error:
                     break
@@ -1300,9 +1309,11 @@ class GameFactory:
             # four working sessions is a screen that contradicts itself.
             out.turns += run.turns
             out.tool_calls += run.tool_calls
+            out.tokens = add_tokens(out.tokens, run.tokens)
             self._ran.append(role.name)
             self.metrics.role(feature=feature.id, role=role.name, ok=not run.note,
                               turns=run.turns, tool_calls=run.tool_calls, calls=list(run.calls),
+                              tokens=run.tokens,
                               wall_s=round(self.clock() - t_role, 2), note=run.note)
             if timer is not None:
                 timer.cancel()
@@ -1314,6 +1325,34 @@ class GameFactory:
                 except Exception:                               # noqa: BLE001
                     log.debug("role harness shutdown raised", exc_info=True)
                 self._session_closed(role.name)
+
+    def _bill_completion(self, out: "FeatureOutcome", res: Any) -> None:
+        """Bill a completion the *loop* asked for, outside any role session.
+
+        The reviewer's strict-JSON verdict and QA's acceptance answer are ordinary inference — the
+        reviewer alone is roughly a quarter of a feature's wall clock on a real run — and they appeared
+        in no ledger at all, while the terminal printed a token figure for the team. A contributor that
+        reports no usage makes the feature's figure **unknown**, not merely low: a total that quietly
+        counts only the part somebody measured is the confident zero again (`budget.spend`, the first
+        `metrics.role`).
+        """
+        usage = getattr(res, "usage", None)
+        try:
+            if usage is None:
+                out.tokens = add_tokens(out.tokens, None)
+                return
+            n = int(getattr(usage, "total", 0) or getattr(usage, "total_tokens", 0) or 0)
+            if not n:
+                n = int(getattr(usage, "prompt_tokens", 0) or 0) + int(
+                    getattr(usage, "completion_tokens", 0) or 0)
+            out.tokens = add_tokens(out.tokens, n)
+        except (TypeError, ValueError):                            # noqa: BLE001 - an unreadable
+            out.tokens = add_tokens(out.tokens, None)              # figure is unknown, never a zero
+
+    @staticmethod
+    def _billed(res: Any) -> int | None:
+        """The session's inference figure — `core.metrics.billed` owns the unknown-vs-zero rule."""
+        return billed(res)
 
     @staticmethod
     def _role_note(run: RoleRun) -> str:
@@ -1413,6 +1452,7 @@ class GameFactory:
                                            "json_schema": {"name": "review",
                                                            "schema": REVIEW_SCHEMA,
                                                            "strict": True}}})
+            self._bill_completion(out, res)        # the reviewer's verdict is inference too
             import json as _json
             blob = (res.text or "").strip()
             start, end = blob.find("{"), blob.rfind("}")
@@ -1454,7 +1494,8 @@ class GameFactory:
         model = getattr(getattr(harness, "cfg", None), "llm", None)
         rep = ask_acceptance(client, feature=feature, expected=expected, verdict=run.verdict,
                              diff=diff, frame_note=frame_note,
-                             model=getattr(model, "model", "") or "")
+                             model=getattr(model, "model", "") or "",
+                             bill=lambda r: self._bill_completion(out, r))
         if rep is None:
             out.flags.append(f"acceptance: {len(expected)} criteria went unanswered"
                              + ("" if client is not None and hasattr(client, "complete")

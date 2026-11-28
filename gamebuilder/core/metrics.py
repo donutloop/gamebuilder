@@ -45,6 +45,42 @@ REGRESSION_TOLERANCE = 0.25
 _PERF = (("fps", "min"), ("frame_ms", "max"), ("draw_calls", "max"))
 
 
+def billed(res: Any) -> int | None:
+    """What the endpoint says one `TurnResult` cost, or `None` when it never said.
+
+    A session that asked the model questions and came back with zero tokens was not free — the server
+    sent no usage block. Recording 0 there is how a cost ledger starts telling lies, and this box has
+    been bitten by exactly that twice (`budget.spend`, the first `metrics.role`). Both lanes — the team
+    and the single-session autopilot — ask through here, so neither can define "unmeasured" as 0 in
+    its own words.
+    """
+    total = (int(getattr(res, "tokens_prompt", 0) or 0)
+             + int(getattr(res, "tokens_completion", 0) or 0))
+    if not total and int(getattr(res, "turns", 0) or 0) > 0:
+        return None
+    return total
+
+
+def add_tokens(total: int | None, *vals: Any) -> int | None:
+    """Sum token counts where `None` means *nobody measured it* and wins the argument.
+
+    One unbilled session in a run makes the run's inference figure unknown rather than "the billed
+    part". A total that quietly drops the unknown sessions is the confident zero this ledger has
+    produced twice before (`budget.spend`, the first `metrics.role`), and a reader cannot tell the
+    two apart after the fact.
+    """
+    if total is None:
+        # Once anything in this figure is unmeasured, the sum is unmeasured. Resuming the total from
+        # the sessions that *were* billed is precisely the confident zero this helper exists to stop.
+        return None
+    out: int | None = int(total or 0)
+    for v in vals:
+        if v is None:
+            return None
+        out = int(out) + int(v)
+    return out
+
+
 @dataclass
 class RunMetrics:
     """The run's cost ledger. Cheap, append-only, and never able to stop a feature."""
@@ -75,19 +111,25 @@ class RunMetrics:
 
     def role(self, *, feature: str = "", role: str = "", ok: bool = True, turns: int = 0,
              tool_calls: int = 0, calls: list[str] | None = None, wall_s: float = 0.0,
-             tokens: int = 0, reads: int | None = None,
+             tokens: int | None = 0, reads: int | None = None,
              note: str = "") -> dict[str, Any]:
         """One session's cost. `calls` are the tool ids it called, so reads are measurable.
 
         `reads` may be stated outright: an oracle step is one instrument reading the project, and
         counting its call ids against `OBSERVE_CALLS` would answer 0 for something that is nothing
         but a read. Left None, it is derived, which is what a role session wants.
+
+        `tokens` is `None` when the endpoint never reported a usage figure. It is *not* 0: a session
+        that asked the model four questions and was billed nothing is not a free session, it is an
+        unbilled one, and this ledger has already been burned twice by a counter that quietly never
+        moved (`budget.spend`, the first `metrics.role`). Absence prints as absence.
         """
         calls = list(calls or [])
         if reads is None:
             reads = sum(1 for c in calls if c in OBSERVE_CALLS)
         rec = {"ev": "role", "ts": round(self.clock(), 2), "feature": feature[:120],
-               "role": role, "ok": bool(ok), "turns": int(turns), "tokens": int(tokens),
+               "role": role, "ok": bool(ok), "turns": int(turns),
+               "tokens": None if tokens is None else int(tokens),
                "tool_calls": int(tool_calls), "reads": int(reads),
                "engine_passes": sum(1 for c in calls
                                     if c.startswith(("godot_cli_", "unity_cli_", "blender_cli_"))),
@@ -98,14 +140,20 @@ class RunMetrics:
     def feature(self, *, feature: str = "", title: str = "", status: str = "",
                 roles: list[str] | None = None, skipped: dict[str, str] | None = None,
                 turns: int = 0, tool_calls: int = 0, wall_s: float = 0.0,
+                tokens: int | None = 0,
                 verify_exit: int | None = None, sha: str = "", bar: str = "",
                 score: int = 0, possible: int = 0, metrics: dict[str, float] | None = None,
                 precheck: str = "", review_skipped: str = "") -> dict[str, Any]:
-        """One feature, everything it cost, and who was deliberately not called in."""
+        """One feature, everything it cost, and who was deliberately not called in.
+
+        `tokens` follows the same rule as the role line: `None` means the endpoint reported no usage,
+        which the closing cost block prints as *unknown* rather than as a flattering zero.
+        """
         rec = {"ev": "feature", "ts": round(self.clock(), 2), "feature": feature[:120],
                "title": title[:120], "status": status, "roles": list(roles or []),
                "skipped": {k: str(v)[:160] for k, v in (skipped or {}).items()},
                "turns": int(turns), "tool_calls": int(tool_calls),
+               "tokens": None if tokens is None else int(tokens),
                "wall_s": round(float(wall_s), 2), "verify_exit": verify_exit,
                "sha": (sha or "")[:12], "bar": bar, "score": int(score),
                "possible": int(possible), "precheck": (precheck or "")[:200],
@@ -145,21 +193,30 @@ class RunMetrics:
         for r in roles:
             row = by_role.setdefault(r.get("role") or "?",
                                      {"sessions": 0, "turns": 0, "tool_calls": 0, "reads": 0,
-                                      "engine_passes": 0, "wall_s": 0.0})
+                                      "engine_passes": 0, "wall_s": 0.0, "tokens": 0})
             row["sessions"] += 1
             for k in ("turns", "tool_calls", "reads", "engine_passes"):
                 row[k] += int(r.get(k) or 0)
+            row["tokens"] = add_tokens(row["tokens"], r.get("tokens"))
             row["wall_s"] = round(row["wall_s"] + float(r.get("wall_s") or 0.0), 1)
         skips: dict[str, int] = {}
         for f in feats:
             for role, why in (f.get("skipped") or {}).items():
                 skips[f"{role}: {why}"[:120]] = skips.get(f"{role}: {why}"[:120], 0) + 1
+        # The feature is the unit that holds the whole bill: role sessions *plus* the completions the
+        # loop asked for itself (the reviewer's verdict, QA's acceptance answer), which live in no role
+        # record. Summing the role lines instead would quietly bill only the measurable part — the
+        # confident zero again — so the run's figure comes from the feature lines, and the role lines
+        # only fill it in when no feature ran at all.
+        run_tokens = (add_tokens(0, *(f.get("tokens") for f in feats)) if feats
+                      else add_tokens(0, *(r.get("tokens") for r in roles)))
         return {"features": len(feats),
                 "done": sum(1 for f in feats if f.get("status") == "done"),
                 "sessions": len(roles),
                 "turns": sum(int(r.get("turns") or 0) for r in roles),
                 "tool_calls": sum(int(r.get("tool_calls") or 0) for r in roles),
                 "reads": sum(int(r.get("reads") or 0) for r in roles),
+                "tokens": run_tokens,
                 "by_role": by_role, "skips": skips}
 
     # ------------------------------------------------------------- perf trend

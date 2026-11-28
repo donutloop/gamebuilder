@@ -287,6 +287,14 @@ class SafetyConfig:
     """Static guard rails; see gamebuilder.safety."""
 
     allow_shell: bool = True
+    # Read-before-edit (see `Agent._blind_edit`). An agent that edits a file it has not read this
+    # session is writing from memory: the `old_text` is a guess, the guess costs an engine pass to
+    # discover, and on this box an engine pass costs the one GPU seat. Reads are not scarce here —
+    # the model is local and there is no per-token bill — so forcing one is close to free. It stays a
+    # knob because it is friction rather than safety: the refusal is a decision the model undoes by
+    # calling `fs_read`, unlike the jail, the watchdog admission and the evidence gate, which refuse
+    # whatever this says. Off with safety.read_before_edit=false or GB_READ_BEFORE_EDIT=0.
+    read_before_edit: bool = True
     # git subcommands that must never run, however the model phrases them.
     git_blocked_subcommands: list[str] = field(
         default_factory=lambda: ["push", "filter-branch", "gc --prune=now"]
@@ -385,7 +393,7 @@ _SECTIONS = {
     "safety": SafetyConfig, "paths": PathsConfig,
 }
 
-_BOOLS = {"allow_shell", "block_force_push", "block_hard_reset", "block_clean",
+_BOOLS = {"allow_shell", "read_before_edit", "block_force_push", "block_hard_reset", "block_clean",
           "require_approval_for_heavy", "require_approval_for_risk", "auto_approve",
           "allow_push", "enable_thinking", "verbose", "trace_llm",
           "push", "plan_from_transcript",
@@ -519,6 +527,7 @@ def _apply_env(cfg: AppConfig) -> None:
         "BLENDER": ("blender", "binary"),
         "COMPACTION_RATIO": ("ctx", "trigger_ratio"),
         "ALLOW_SHELL": ("safety", "allow_shell"),
+        "READ_BEFORE_EDIT": ("safety", "read_before_edit"),
         "AUTO_APPROVE": ("safety", "auto_approve"),
         "ALLOW_PUSH": ("safety", "allow_push"),
         "AUTOPILOT_PUSH": ("autopilot", "push"),

@@ -25,6 +25,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from ..caps import Caps
@@ -118,6 +119,12 @@ class Agent:
         self.tools: ToolScope = (registry if isinstance(registry, ToolScope)
                                  else parent.scope(None, owner="this"))
         self.scope_refusals: list[str] = []
+        # Which paths this session has actually looked at. An agent that edits a file it never read
+        # is the classic harness failure: the edit is a guess, the guess costs an engine pass, and
+        # the engine's answer costs a rework round. Reads are free on this box (the model is local,
+        # there is no per-token bill), so forcing one costs nothing and buys the difference between
+        # a surgical change and a hallucinated one. See `_blind_edit`.
+        self._read_paths: set[str] = set()
         self.system_prompt = ""
         self.last_verify_verdict: str = ""
         self.last_verify_tool: str = ""
@@ -128,7 +135,7 @@ class Agent:
         self.abort = threading.Event()
         self.stats = {"turns": 0, "tool_calls": 0, "prompt_tokens": 0,
                       "completion_tokens": 0, "reasoning_tokens": 0, "compactions": 0,
-                      "commits": 0, "refusals": 0}
+                      "commits": 0, "refusals": 0, "blind_edits_blocked": 0}
 
     # ------------------------------------------------------------------ prep
     def _render_system_prompt(self) -> str:
@@ -260,6 +267,20 @@ class Agent:
                     kind="no-evidence",
                     hint="call godot_cli_validate (or unity_cli_compile) first; the loop then "
                          "supplies its verdict as evidence automatically")
+        # Read-before-edit: a decision, not a failure. The session that cannot see the file cannot
+        # edit it intelligently, and the hint names the one call that unlocks it.
+        blind = self._blind_edit(name, args)
+        if blind is not None:
+            self.stats["blind_edits_blocked"] += 1
+            return ToolResult(
+                False,
+                error=f"{name} refused: this session has not read {blind} and cannot edit what it "
+                      f"has not seen",
+                kind="read-first",
+                hint=f"fs_read(\"{blind}\") (or godot_cli_inspect for a scene) and issue the edit "
+                     f"against those bytes; do not re-issue the same edit hoping for a different "
+                     f"answer — old_text was written from memory")
+
         if name in ("godot_cli_new_project", "fs_write", "fs_edit") and self.journal:
             self.breaker.note_file_write(str(args.get("path", "")))
         elif name in ("godot_cli_scene", "godot_cli_project_setting") and self.journal:
@@ -270,6 +291,8 @@ class Agent:
                                              args.get("autoload") or "project.godot"))
 
         res = self.tools.call(name, args, caps=self.caps)
+        if res.ok:
+            self._note_read(name, args)
 
         if name in VERIFY_TOOLS:
             if res.ok:
@@ -287,6 +310,63 @@ class Agent:
         self.ctx.record_tool_result(name, res.ok, res.kind, res.fingerprint,
                                     res.content or res.error)
         return res
+
+    # ------------------------------------------------------------ read-before-edit
+    #: Success on these means the session has genuinely seen the file: `fs_read` returns its bytes,
+    #: `docs_read` returns a doc, and `godot_cli_inspect` is the engine's own answer about a scene or
+    #: a script — which is what an edit to a `.tscn` has to be written against.
+    READ_TOOLS = ("fs_read", "docs_read", "godot_cli_inspect")
+    #: Edits the gate covers. `fs_write` of a *new* file is not blind — the model is authoring it,
+    #: and the tool itself already refuses to overwrite an unread file without `overwrite=true`.
+    EDIT_TOOLS = ("fs_edit",)
+
+    @staticmethod
+    def _path_key(args: dict[str, Any]) -> str:
+        # Only real path arguments. `target` is deliberately absent: on `godot_cli_inspect` it is an
+        # enum ("project", "scene", "script"), and letting it key the knowledge set would register a
+        # file called `script` and unlock an edit nobody had read.
+        for key in ("path", "file", "doc"):
+            v = args.get(key)
+            if isinstance(v, str) and v.strip():
+                p = v.strip().replace("\\", "/")
+                while p.startswith("./"):
+                    p = p[2:]
+                return p.lstrip("/")
+        return ""
+
+    def _read_before_edit_enabled(self) -> bool:
+        return bool(getattr(getattr(self.cfg, "safety", None), "read_before_edit", True))
+
+    def _blind_edit(self, name: str, args: dict[str, Any]) -> str | None:
+        """The path this edit would be written blind, or None to let it through.
+
+        Deliberately conservative in the direction that cannot wedge a run: if the file does not
+        exist, if the jail cannot answer, or if anything about the path is unusual, the gate stands
+        aside and the tool's own verdict (`not-found`, `no-match`, a sandbox refusal) speaks. The gate
+        exists to stop *confident* edits, not to invent a new failure mode.
+        """
+        if name not in self.EDIT_TOOLS or not self._read_before_edit_enabled():
+            return None
+        key = self._path_key(args or {})
+        if not key or key in self._read_paths:
+            return None
+        root = getattr(self.jail, "root", None)
+        base = Path(str(root)) if root else Path(str(self.cfg.paths.workspace))
+        try:
+            target = (base / key) if not Path(key).is_absolute() else Path(key)
+            if not target.is_file():
+                return None                       # nothing to have read; let the tool answer
+        except OSError:
+            return None                           # cannot prove it exists → do not refuse
+        return key
+
+    def _note_read(self, name: str, args: dict[str, Any]) -> None:
+        """Remember what the session has seen, including what it just wrote itself."""
+        if name not in self.READ_TOOLS and name not in ("fs_write", "fs_edit"):
+            return
+        key = self._path_key(args or {})
+        if key:
+            self._read_paths.add(key)
 
     # -------------------------------------------------------------- evidence
     def note_verification(self, name: str, res: ToolResult) -> None:

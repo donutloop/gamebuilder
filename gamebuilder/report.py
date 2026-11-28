@@ -180,12 +180,22 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
         return []
     if not s.get("features") and not s.get("sessions"):
         return []
+    tok = s.get("tokens")
+    # The screen and the ledger must not answer "what did this cost?" in two different currencies:
+    # the live line has always printed a token figure, and the closing block read a column the team
+    # lane never filled. Unknown is said out loud rather than as a flattering zero.
+    figure = (f"{tok:,} tok" if isinstance(tok, int) and tok else
+              ("tokens unknown — the endpoint reported no usage" if tok is None else "0 tok"))
     out = [f"  {t.bold}team cost{t.reset}{t.muted}  {s['sessions']} role sessions · "
            f"{s['turns']} turns · {s['tool_calls']} tool calls "
-           f"({s['reads']} of them reading the project){t.reset}"]
+           f"({s['reads']} of them reading the project) · {figure}{t.reset}"]
     for role, row in sorted(s.get("by_role", {}).items()):
+        rt = row.get("tokens")
+        rt_txt = (f"{rt:,} tok" if isinstance(rt, int) and rt else
+                  ("tok unknown" if rt is None else "0 tok"))
         out.append(f"    {t.cyan}{role:<9}{t.reset}{t.muted}{row['sessions']:>3} session(s) · "
-                   f"{row['turns']:>4}t{row['tool_calls']:>5}c{row['reads']:>5} reads{t.reset}")
+                   f"{row['turns']:>4}t{row['tool_calls']:>5}c{row['reads']:>5} reads · "
+                   f"{rt_txt:>12}{t.reset}")
     for why, n in sorted(s.get("skips", {}).items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
         out.append(f"    {t.yellow}not convened{t.reset}{t.muted}  {why} ×{n}{t.reset}")
     out.append(f"    {t.muted}memory      {lessons.get('lessons', 0)} lesson(s), "

@@ -813,5 +813,107 @@ class GddSeedingTests(unittest.TestCase):
             h.shutdown()
 
 
+class ReadBeforeEditTests(unittest.TestCase):
+    """A session may not edit bytes it has never seen — and being told so is not a broken box.
+
+    Two harness rules that look obvious and are not:
+
+    * an agent editing a file it never read writes `old_text` from memory, and the cost of that guess
+      is an engine pass to discover it (the one GPU seat); a read costs a file open — on this box the
+      model is local and there is no per-token bill, so the gate is nearly free and the failure it
+      prevents is expensive;
+    * the refusal is a **decision**, not a failure. The same-error halt exists for a box that keeps
+      breaking; a loop that halts because a guard said "read it first" twice has let the guard switch
+      the loop off (AGENTS.md rule 3, again).
+    """
+
+    SRC = "extends CharacterBody2D\nfunc _physics_process(d):\n\tpass\n"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        (self.root / "player.gd").write_text(self.SRC, encoding="utf-8")
+        self.h = Harness.build(workspace=self.root, brief="test brief", mcp_enabled=False)
+
+    def tearDown(self):
+        self.h.shutdown()
+        self._tmp.cleanup()
+
+    def _edit(self, path="player.gd", old="pass", new="pass  # touched"):
+        return self.h.agent.execute_tool("fs_edit",
+                                        {"path": path, "old_text": old, "new_text": new})
+
+    def test_an_edit_of_a_file_the_session_never_read_is_refused_and_names_the_fix(self):
+        res = self._edit()
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "read-first")
+        self.assertIn("player.gd", res.error)
+        self.assertIn("fs_read", res.hint, "a refusal whose hint does not name the unlock is retried")
+        self.assertEqual(self.h.agent.stats["blind_edits_blocked"], 1)
+        self.assertNotIn("touched", (self.root / "player.gd").read_text(),
+                         "the refusal refused, and then wrote anyway")
+
+    def test_reading_the_file_unlocks_the_edit(self):
+        r = self.h.agent.execute_tool("fs_read", {"path": "player.gd"})
+        self.assertTrue(r.ok, r.error)
+        res = self._edit()
+        self.assertTrue(res.ok, res.error)
+        self.assertIn("touched", (self.root / "player.gd").read_text())
+
+    def test_writing_a_file_counts_as_having_read_it(self):
+        self.h.agent.execute_tool("fs_write",
+                                 {"path": "hud.gd", "content": "extends CanvasLayer\n"})
+        res = self.h.agent.execute_tool("fs_edit",
+                                       {"path": "hud.gd", "old_text": "CanvasLayer",
+                                        "new_text": "Control"})
+        self.assertTrue(res.ok, res.error)
+
+    def test_a_file_that_does_not_exist_gets_the_tool_s_answer_not_a_dead_end(self):
+        """Refusing "read it first" for a file that cannot be read is a gate that wedges the run."""
+        res = self.h.agent.execute_tool("fs_edit",
+                                       {"path": "nope.gd", "old_text": "a", "new_text": "b"})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "not-found")
+
+    def test_the_gate_is_a_knob_because_it_is_friction_not_safety(self):
+        self.h.agent.cfg.safety.read_before_edit = False
+        res = self._edit()
+        self.assertTrue(res.ok, res.error)
+
+    def test_an_engine_read_of_the_file_counts_and_a_bare_target_does_not(self):
+        """`godot_cli_inspect(target="script", path=…)` is the sanctioned look at a script, so it must
+        unlock the edit the brief ordered; `target` alone ("project") is not a read of anything and
+        must not — a key of `"script"` would unlock an edit of a file nobody looked at."""
+        a = self.h.agent
+        a._note_read("godot_cli_inspect", {"target": "script", "path": "player.gd"})
+        self.assertTrue(self._edit().ok, "the brief orders inspect, and the gate then refused it")
+        a._read_paths.clear()
+        a._note_read("godot_cli_inspect", {"target": "project"})
+        self.assertEqual(self._edit().kind, "read-first")
+
+    def test_being_refused_is_not_the_box_breaking(self):
+        for _ in range(2):
+            self.h.breaker.observe("fs_edit", self._edit(), {"path": "player.gd"})
+        self.assertFalse(self.h.breaker.halt.halted,
+                         "the guard said no twice and the loop was stopped for it")
+        for _ in range(Policy().max_refusal_repeats):
+            self.h.breaker.observe("fs_edit", self._edit(), {"path": "player.gd"})
+        self.assertTrue(self.h.breaker.halt.halted,
+                        "a session hammering one refused call forever is its own kind of wedge")
+        self.assertIn("refused", self.h.breaker.halt.reason)
+
+    def test_a_real_engine_failure_still_halts_at_two(self):
+        """The exemption is for refusals only: the broken-box rule keeps its teeth."""
+        from gamebuilder.core.circuit import CircuitBreaker
+        from gamebuilder.tools.base import ToolResult
+        cb = CircuitBreaker(policy=Policy())
+        bad = ToolResult(False, error="SCRIPT ERROR: parse error", kind="compile_error")
+        cb.observe("godot_cli_validate", bad, {})
+        self.assertFalse(cb.halt.halted)
+        cb.observe("godot_cli_validate", bad, {})
+        self.assertTrue(cb.halt.halted)
+        self.assertIn("failed 2 consecutive times", cb.halt.reason)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
