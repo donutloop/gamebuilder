@@ -1,0 +1,374 @@
+"""The shell lane, exercised for real.
+
+`gamebuilder/ui/*` and the `shell` command were the only files in the package that no test
+ever constructed — and that is exactly where `Agent.run() got an unexpected keyword argument
+'on_event'` survived to the operator's terminal: the REPL passed a per-turn event handler that
+the agent's signature has never had, so *every* prompt died before the first token. Tests that
+only drive `agent.run()` cannot see that class of drift.
+
+Two nets here, deliberately different kinds:
+
+1. **Dynamic** — build a real Harness, install a streaming fake model, construct the real
+   `REPL`, and drive its chat lane. If the wiring between REPL and agent breaks, this fails.
+2. **Static** — resolve every `…agent.M(...) / …status.M(...) / …renderer.M(...)` call site in
+   the shell lane against the real signatures, so keyword drift on the composition seam is a
+   CI failure rather than a runtime `TypeError` in front of a human.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import inspect
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from gamebuilder.caps import Caps
+from gamebuilder.config import load_config
+from gamebuilder.core.agent import Agent
+from gamebuilder.harness import Harness
+from gamebuilder.llm.models import ChatResult, Message, StreamEvent, ToolCall, Usage
+from gamebuilder.util.term import Theme, term_width
+
+from .test_core import make_fixture
+from .test_llm import chunk, sse
+
+PKG = Path(__file__).resolve().parents[1] / "gamebuilder"
+
+
+class StreamingClient:
+    """Scripted model that streams like the real client does — deltas as they arrive.
+
+    The streaming path is the point: a fake that only returns a finished message would pass
+    even while the event sink was unwired, which is precisely the bug this file exists for.
+    """
+
+    def __init__(self, turns):
+        self.turns = list(turns)
+        self.calls: list[dict] = []
+        self.events: list[StreamEvent] = []
+        self.raise_exc: Exception | None = None
+        self.est = type("E", (), {"last_prompt_tokens": 1200})()
+        self.cfg = type("C", (), {"max_output_tokens": 4096, "enable_thinking": True})()
+
+    def health(self):
+        return True, "fake"
+
+    def close(self):
+        pass
+
+    def chat(self, messages=None, *, tools=None, on_event=None, abort=None, **kw):
+        self.calls.append({"messages": [m.to_wire() for m in messages], "tools": tools})
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        turn = self.turns.pop(0) if self.turns else {"text": "done"}
+        calls = []
+        for i, (name, args) in enumerate(turn.get("tools", [])):
+            raw = args if isinstance(args, str) else json.dumps(args)
+            calls.append(ToolCall(id=f"c{i}", name=name, arguments=raw))
+
+        def emit(ev: StreamEvent) -> None:
+            self.events.append(ev)
+            if on_event:
+                on_event(ev)
+
+        emit(StreamEvent("reasoning", text="planning the milestone"))
+        text = turn.get("text", "done")
+        for piece in text.split(" "):
+            emit(StreamEvent("delta", text=piece + " "))
+        emit(StreamEvent("usage", usage=Usage(prompt_tokens=1200, completion_tokens=40)))
+        msg = Message.assistant(text, tool_calls=calls or None, reasoning="planning",
+                                usage=Usage(prompt_tokens=1200, completion_tokens=40))
+        return ChatResult(message=msg, finish_reason="tool_calls" if calls else "stop",
+                          usage=Usage(prompt_tokens=1200, completion_tokens=40))
+
+
+# --------------------------------------------------------------------------- #
+# static net: the composition seam must match the real signatures
+# --------------------------------------------------------------------------- #
+# Receiver tail -> the class it is always an instance of. Narrow on purpose: guessing types
+# from an AST turns a net into a false-positive machine, so each entry is a name whose meaning
+# in the listed files is not in question. `h` is deliberately absent — `cli.py` also uses
+# `h = hashlib.sha256()`, and the agent/UI seam is where the drift actually happened.
+AGENT_RECEIVERS: dict[str, type] = {"agent": Agent}          # package-wide: always an Agent
+
+
+def _receiver_parts(expr: ast.AST) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    cur = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    return tuple(parts)
+
+
+class CallSiteSignatureTests(unittest.TestCase):
+    def test_agent_call_sites_match_the_real_signatures(self):
+        bad: list[str] = []
+        checked = 0
+        for f in sorted(PKG.rglob("*.py")):
+            rel = str(f.relative_to(PKG.parent))
+            # The deleted console/cockpit receivers are gone with the package; what remains is the
+            # one contract that mattered here — a call site must not name a method that the agent's
+            # classes do not have (`Agent.run(on_event=…)` reached an operator's terminal once).
+            receivers = dict(AGENT_RECEIVERS)
+            tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                parts = _receiver_parts(node.func.value)
+                if parts is None:
+                    continue
+                cls = receivers.get(parts[-1])
+                if cls is None:
+                    continue
+                method = getattr(cls, node.func.attr, None)
+                if method is None or not callable(method):
+                    bad.append(f"{rel}:{node.lineno}: {cls.__name__} has no "
+                               f"'{node.func.attr}'")
+                    continue
+                sig = inspect.signature(method)
+                checked += 1
+                params = list(sig.parameters.values())
+                accepts_kw = any(p.kind is p.VAR_KEYWORD for p in params)
+                for kw in node.keywords:
+                    if kw.arg is None:
+                        continue                            # **spread: cannot check statically
+                    if not accepts_kw and kw.arg not in sig.parameters:
+                        bad.append(f"{rel}:{node.lineno}: {cls.__name__}."
+                                   f"{node.func.attr}() got an unexpected keyword "
+                                   f"argument '{kw.arg}'")
+                pos_max = sum(1 for p in params
+                              if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
+                if len(node.args) > pos_max:
+                    bad.append(f"{rel}:{node.lineno}: {cls.__name__}.{node.func.attr}() "
+                               f"takes at most {pos_max} positional arguments, got "
+                               f"{len(node.args)}")
+        self.assertEqual(bad, [], "call sites the agent would reject at runtime:\n"
+                                  + "\n".join(bad))
+        self.assertGreater(checked, 3,
+                         "the scanner stopped working — it must see real call sites, and a check that "
+                         "checked nothing used to pass green")
+
+
+
+class TermPrimitiveTests(unittest.TestCase):
+    """The two `util/term.py` bugs the UI lane stepped on."""
+
+    def test_term_width_returns_the_default_without_a_tty(self):
+        import os
+        saved = os.environ.pop("COLUMNS", None)
+        try:
+            buf = io.StringIO()                     # no fileno() → no TTY to measure
+            with redirect_stdout(buf):
+                self.assertEqual(term_width(90, stream=buf), 90)
+                self.assertEqual(term_width(stream=buf), 100)      # documented default
+        finally:
+            if saved is not None:
+                os.environ["COLUMNS"] = saved
+
+    def test_term_width_reads_COLUMNS_when_there_is_no_tty(self):
+        import os
+        saved = os.environ.get("COLUMNS")
+        os.environ["COLUMNS"] = "133"
+        try:
+            self.assertEqual(term_width(stream=io.StringIO()), 133)
+        finally:
+            if saved is None:
+                os.environ.pop("COLUMNS", None)
+            else:
+                os.environ["COLUMNS"] = saved
+
+    def test_disabled_theme_emits_no_escapes_at_all(self):
+        t = Theme(enabled=False)
+        self.assertEqual(t.reset, "")
+        self.assertEqual(t.err("boom"), "boom")
+        self.assertEqual(t.label("m1"), "m1")
+        self.assertIn("\x1b[31m", Theme(enabled=True).err("boom"))
+
+
+# --------------------------------------------------------------------------- #
+# end to end: the real `gamebuilder shell`, a piped stdin, a stub endpoint
+# --------------------------------------------------------------------------- #
+ROOT = Path(__file__).resolve().parents[1]
+
+# This box idles just above the watchdog's 10 GiB floor while the inference server holds its
+# weights in unified memory, so a stub completion or a frame review could be refused for a reason
+# that has nothing to do with the lane under test. The guard's own refusal is asserted in
+# tests/test_llm.py (`host-memory`); these tests are about the command line, so they pin
+# the floor.
+LANE_HEADROOM = {"GB_CRITICAL_GIB": "1"}
+PAYLOADS: list[dict] = []
+
+
+class _StubVLM(BaseHTTPRequestHandler):
+    """Minimal OpenAI-compatible SSE server: streams a two-token answer, then stops."""
+
+    def log_message(self, *a) -> None:                # keep the test output clean
+        pass
+
+    def do_GET(self):  # noqa: N802
+        if self.path.endswith("/models"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"data": [{"id": "qwen3.8-flash-next"}]}).encode())
+            return
+        self.send_error(404)
+
+    def do_POST(self):  # noqa: N802
+        n = int(self.headers.get("Content-Length") or 0)
+        PAYLOADS.append(json.loads(self.rfile.read(n) or b"{}"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(sse([
+            chunk({"reasoning": "planning m1"}),
+            chunk({"content": "Milestone 1: the snake mesh. "}),
+            chunk({"content": "Core loop first."}),
+            chunk({}, finish="stop"),
+            chunk(usage={"prompt_tokens": 210, "completion_tokens": 12,
+                         "total_tokens": 222}),
+        ]))
+
+
+class UnattendedLaneEndToEndTests(unittest.TestCase):
+    """The unattended lanes as an operator types them, against the stub endpoint.
+
+    Every other factory test builds the loop object in-process, so the shipped command line —
+    argparse surface, the session decision, the feed injection, the banner — was executed by nobody.
+    That is how `gamebuilder autopilot "<seed>"` once died on a `NameError` in its own banner while
+    the whole suite stayed green. This is the invocation from the README, run for real.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        PAYLOADS.clear()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubVLM)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.shutdown)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, **LANE_HEADROOM)
+        env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
+                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "AUTOPILOT_IDLE_S": "1",
+                    "NO_COLOR": "1", "COLUMNS": "140"})
+        # Same two paths as the shell test: the checkout, or the *installed* console script, which
+        # is a separate tree and must import from site-packages rather than here.
+        forced = os.environ.get("GAMEBUILDER_BIN")
+        if forced:
+            cmd, _ = forced.split(), env.pop("PYTHONPATH", None)
+        else:
+            cmd = [sys.executable, "-m", "gamebuilder"]
+            env["PYTHONPATH"] = str(ROOT)
+        return subprocess.run([*cmd, *argv], capture_output=True, text=True,
+                              timeout=240, env=env, cwd=str(self.root))
+
+    def test_autodiscovery_narrates_each_role_and_reports_the_verdict_it_earned(self):
+        r = self._run("autodiscovery", "a neon snake with mesh enemies", "--dir", str(self.root),
+                      "--no-planner", "--features", "1", "--review-rounds", "0", "--turns", "2",
+                      "--no-input")
+        out = r.stdout
+        self.assertNotIn("Traceback", out + r.stderr)
+        self.assertIn("autodiscovery", out)
+        self.assertRegex(out, r"\[\d{2}:\d{2}:\d{2}\] ◆ feature 1")   # one glyph per event kind
+        self.assertIn("▶ designer", out)                              # who is up
+        self.assertIn("▶ qa", out)                                    # who is up
+        self.assertIn("0 feature(s) shipped", out)                    # the stub verifies nothing
+        self.assertNotIn("\x1b", out)                                # NO_COLOR really respected
+        self.assertEqual(r.returncode, 1, f"nothing was verified; the code must say so:\n{out}")
+
+    def test_a_real_run_opens_its_own_timeline_without_being_told_to(self):
+        # The cockpit is gone, but the beat is still what turns "no output for 4 minutes" into an
+        # answer. The deleted CLI used to open it; a cutover that forgot to re-attach it would leave
+        # every run claiming nothing while looking exactly like a run that had finished. So: run the
+        # command, then read what the *product* wrote — nothing attached by this test.
+        r = self._run("autodiscovery", "a neon snake", "--dir", str(self.root), "--no-planner",
+                      "--features", "1", "--turns", "2", "--no-input")
+        self.assertNotEqual(r.returncode, 2)
+        events = self.root / ".gamebuilder" / "live" / "events.jsonl"
+        self.assertTrue(events.is_file(),
+                        "the run wrote no timeline — the beat is attached by nobody")
+        rows = [json.loads(l) for l in events.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(rw.get("kind") == "run" for rw in rows),
+                        "a timeline with no opening claim cannot be checked for staleness")
+        self.assertTrue(any(rw.get("kind") == "run_end" for rw in rows),
+                        "the run is over and the timeline is still claiming it is working")
+
+    def test_the_run_writes_its_own_log_and_says_so(self):
+        """`--json-lines` silences stdout and the run log must still be readable afterwards."""
+        r = self._run("autodiscovery", "a neon snake", "--dir", str(self.root), "--no-planner",
+                      "--features", "1", "--turns", "2", "--no-input", "--json-lines")
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        logs = sorted((self.root / ".gamebuilder" / "runlog").glob("*.log"))
+        self.assertTrue(logs, f"the run left no log behind\n{r.stdout}\n{r.stderr}")
+        body = logs[-1].read_text(encoding="utf-8")
+        self.assertRegex(body, r"\[\d{2}:\d{2}:\d{2}\] \w+", "no timestamp + level per line")
+        self.assertIn("playable-prototype", body.lower(), "a line with no feature id cannot be filtered")
+        self.assertIn("designer", body)
+        self.assertIn("feature budget reached", body, "the log must describe the end, not the middle")
+        self.assertNotIn("\x1b", body, "escapes in a log file are corruption, not decoration")
+        jsonl = logs[-1].with_suffix(".log").with_name(logs[-1].stem + ".jsonl")
+        rows = [json.loads(l) for l in jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(all("level" in r and "event" in r for r in rows),
+                        "the machine plane must be filterable, not a transcript dump")
+        self.assertNotIn("note", [r["event"] for r in rows if r.get("text") == "seed: a neon snake"]
+                         and [r["event"] for r in rows if "backlog:" in r.get("text", "")],
+                         "a reported sentence recorded twice is two voices for one fact")
+
+    def test_a_posted_note_is_heard_once_by_the_running_loop(self):
+        """The steering door: posted → taken at a seam → receipted. Twice would be an operator shouting."""
+        from gamebuilder.core.steer import SteerInbox
+
+        inbox = SteerInbox(self.root)
+        posted = inbox.post("note", "make the neon trail shimmer", author="operator")
+        r = self._run("autodiscovery", "a neon snake", "--dir", str(self.root), "--no-planner",
+                      "--features", "1", "--turns", "2", "--no-input")
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertFalse(inbox.pending(), "a posted note was never taken by any seam")
+        delivered = self.root / ".gamebuilder" / "steer.jsonl.delivered"
+        self.assertTrue(delivered.is_file(), "the note was taken without a receipt")
+        seqs = [json.loads(l)["seq"] for l in delivered.read_text(encoding="utf-8").splitlines()
+                if l.strip()]
+        self.assertIn(posted.seq, seqs,
+                      "the receipt does not name the note that was heard — exactly-once unproven")
+        self.assertEqual(seqs.count(posted.seq), 1,
+                         "one note receipted twice is the operator saying it twice")
+
+    def test_a_live_session_in_the_directory_refuses_a_second_run(self):
+        """`max_concurrent_sessions == 1` is a product invariant, and the door is where it holds."""
+        from gamebuilder.core.runs import RunStore
+
+        store = RunStore(self.root)
+        store.begin("a neon snake", model="stub")                     # pid = this test process
+        self.addCleanup(lambda: store.close("finished"))
+        r = self._run("autodiscovery", "a different game", "--dir", str(self.root), "--no-input")
+        self.assertEqual(r.returncode, 1, "a second run started beside a live one")
+        self.assertIn("already building", (r.stdout + r.stderr).lower())
+        self.assertNotIn("◆ feature", r.stdout, "it started building anyway")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

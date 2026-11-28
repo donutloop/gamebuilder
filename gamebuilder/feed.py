@@ -28,10 +28,10 @@ import threading
 import time
 from typing import Any, Callable
 
-from ..util.term import Theme, display_width, human_dur, is_tty, make_theme, pad, term_width, truncate_to
+from .util.term import Theme, display_width, human_dur, is_tty, make_theme, pad, term_width, truncate_to
 from . import chips
 
-log = logging.getLogger("gamebuilder.ui.factory")
+log = logging.getLogger("gamebuilder.feed")
 
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
 HEAVY_PREFIXES = ("godot_cli_", "unity_cli_", "blender_cli_", "shell_run", "vision_")
@@ -53,6 +53,15 @@ REFUSAL_KINDS = frozenset({"role-scope", "unknown-tool", "needs-approval", "decl
 STAMP_W = 11            # "[12:34:56] "
 CHILD = "  "            # a fact *about* the line above: indent two columns past the marker
 ROLE_W = 10             # role names column-align on the open line, the live line and the close
+#: `RunLog.event`'s own parameter names. A journal keyword that shares one must never be splatted
+#: into the call (it raises `got multiple values for …`, which the old code threw away).
+#: Our own loggers: the feed attaches to `gamebuilder` at WARNING, and its own debug
+#: output must not come back out of the handler as a new line of the run it narrates.
+_SELF_LOGGERS = frozenset({"gamebuilder.feed", "gamebuilder.chips"})
+
+_RESERVED_KEYS = frozenset({"text", "head", "reason", "tool", "dur_s", "ok", "kind",
+                            "role", "feature", "session", "level", "event"})
+
 RAM_WARN_GIB = 10.0     # the watchdog's critical floor: 10-12 GiB free is this host being healthy,
                         # so the segment appears where memory becomes a problem, not beside it
 
@@ -120,7 +129,8 @@ class FactoryFeed:
                  machine: bool = False,
                  ram_warn_gib: float = RAM_WARN_GIB, wait_ttl_s: float = 5.0,
                  mem_probe: Callable[[], float] = _mem_available_gib,
-                 workspace: Any = None, journal: Any = None):
+                 workspace: Any = None, journal: Any = None,
+                 runlog: Any = None, input_lane: Any = None):
         self.stream = stream if stream is not None else sys.stdout
         self.enabled = is_tty(self.stream) if enabled is None else bool(enabled)
         self.t = theme or make_theme(self.enabled)
@@ -142,10 +152,18 @@ class FactoryFeed:
         self.journal = journal
         if journal is None and workspace is not None:
             try:
-                from ..core.activity import ActivityJournal
+                from .core.activity import ActivityJournal
                 self.journal = ActivityJournal(workspace, clock=clock)
             except Exception:                                   # noqa: BLE001 - a panel, not a fault line
                 self.journal = None
+        # The file plane (`runlog.RunLog`): the same events, appended to `.gamebuilder/logs/`, so a
+        # run nobody watched still leaves a record a person can read at 09:00. Written from `_jr`,
+        # which is the one structured choke point — the human `.log` is *rendered* from those
+        # records, so there is no second voice and no chance of the file and the screen disagreeing.
+        self.runlog = runlog
+        # The interactive steer lane (`input_lane.SteerPrompt`): asked, never obeyed — it can only
+        # ask the feed to repaint what the operator has typed so far.
+        self._input = input_lane
         # ---- volatile state: the beat thread and the agent thread both write, hence _lock
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -156,6 +174,8 @@ class FactoryFeed:
         self._broken = ""
         self._role = ""
         self._title = ""
+        self._fid = ""            # correlation for the run log: which feature a line belongs to
+        self._ftitle = ""
         self._turn_cap = 0
         self._limit_s = 0.0
         self._t0 = 0.0
@@ -191,19 +211,64 @@ class FactoryFeed:
         narration down with it. The journal swallows its own errors; this is the second belt.
         """
         journal = self.journal
-        if journal is None:
+        if journal is not None:
+            try:
+                getattr(journal, name)(**kw)
+            except Exception:                                       # noqa: BLE001
+                log.debug("live journal dropped an update", exc_info=True)
+        self._rl(name, **kw)
+
+    def _rl(self, name: str, **kw: Any) -> None:
+        """Append one structured event to the run's log file. Never a fault line, never a traceback.
+
+        Correlation (`session`/`feature`/`role`) is stamped here rather than by each call site, for
+        the reason every other cross-cutting field is: call sites forget, and a log line that cannot
+        be attributed to a feature is a log line nobody can filter on.
+
+        The reserved-keyword filter is load-bearing, and so is the drop counter. This lane had the
+        `got multiple values for keyword argument 'role'` shape twice in the project's history
+        (`budget.spend`, `metrics.role`): a keyword collision, a bare `except`, and a ledger that
+        silently never moved. A swallowed TypeError here would be "the log quietly stops".
+        """
+        rl = self.runlog
+        if rl is None:
             return
         try:
-            getattr(journal, name)(**kw)
-        except Exception:                                       # noqa: BLE001
-            log.debug("live journal dropped an update", exc_info=True)
+            with self._lock:
+                role, feature = self._role, self._fid
+            # The level is not computed here: `runlog.level_for` owns that policy, so every writer of
+            # this log tells the truth in the same way and a red pass never arrives as `info`.
+            rl.event(name,
+                     role=role, feature=feature,
+                     tool=str(kw.get("tool", "") or ""),
+                     ok=kw.get("ok") if kw.get("ok") is not None else None,
+                     kind=str(kw.get("kind", "") or ""),
+                     dur_s=kw.get("dur_s") if kw.get("dur_s") is not None else None,
+                     text=str(kw.get("text", "") or kw.get("head", "") or kw.get("reason", "") or ""),
+                     **{k: v for k, v in kw.items() if k not in _RESERVED_KEYS})
+        except Exception as exc:                                   # noqa: BLE001 - a log is not an outage
+            try:
+                rl.record_drop(exc)
+            except Exception:                                      # noqa: BLE001
+                pass
+            log.debug("run log dropped an event", exc_info=True)
+
+    def attach_runlog(self, runlog: Any) -> None:
+        """Start (or redirect) file capture mid-run — used by tests and by a resumed session."""
+        self.runlog = runlog
+
+    def attach_input(self, lane: Any) -> None:
+        """Tell the feed who is typing, so a committed line does not eat their sentence."""
+        self._input = lane
 
     # ------------------------------------------------------------- entry points
     @_fenced
     def line(self, text: str) -> None:
         """Plain chatter with a stamp — usable directly as the loop's `reporter`."""
+        # `_commit` mirrors the committed line into the journal and the run log once. Recording it
+        # again as a `note` here put every reported sentence in the file twice, in two wordings — the
+        # same "one voice per fact" rule, violated on the file plane rather than the terminal one.
         self._commit(text)
-        self._jr("note", text=text)
 
     def sink(self, outer: Callable[[Any], None] | None = None) -> Callable[[Any], None]:
         """An `on_event` handler for the role's agent: render here, then chain whatever was there.
@@ -238,6 +303,8 @@ class FactoryFeed:
         title = str(getattr(feature, "title", "")
                     or (feature.get("title") if isinstance(feature, dict) else "") or "?")
         self._jr("feature", seq=seq, feature_id=fid, title=title, team=list(roles))
+        with self._lock:
+            self._fid, self._ftitle = fid, title
         self._emit_json({"ev": "feature", "seq": seq, "feature": fid, "title": title,
                          "team": list(roles)})
         self._commit(f"{self.MARK_FEATURE} {t.bold}feature {seq}{t.reset} {t.muted}·{t.reset} "
@@ -548,13 +615,13 @@ class FactoryFeed:
         """
         if self._handler is None:
             self._attach_logging(name, level)
-        from ..llm.client import attach_wait_hook
+        from .llm.client import attach_wait_hook
         attach_wait_hook(self.waiting)
 
     def detach(self) -> None:
         self._detach_logging()
         try:
-            from ..llm.client import detach_wait_hook
+            from .llm.client import detach_wait_hook
             detach_wait_hook(self.waiting)
         except Exception:                                       # noqa: BLE001 - nothing to unwind onto
             pass
@@ -567,7 +634,7 @@ class FactoryFeed:
         class _FeedHandler(logging.Handler):
             def emit(self, record: logging.LogRecord) -> None:            # noqa: ANN001
                 try:
-                    if record.name.startswith("gamebuilder.ui"):          # never echo ourselves
+                    if record.name in _SELF_LOGGERS:                 # never echo our own chatter back
                         return
                     feed.warning(self.format(record))
                 except Exception:                                       # noqa: BLE001
@@ -696,7 +763,28 @@ class FactoryFeed:
             self.stream.write(body.rstrip("\n") + "\n")
             if self.enabled and self._live:
                 self._paint_locked()
+            self._repaint_input_locked()
             self.stream.flush()
+
+    def _typing_locked(self) -> bool:
+        """True when the operator has a half-finished sentence on the volatile line."""
+        lane = self._input
+        try:
+            return bool(lane is not None and lane.active and lane.redraw())
+        except Exception:                                          # noqa: BLE001
+            return False
+
+    def _repaint_input_locked(self) -> None:
+        """After a committed line, put the prompt and the typed-so-far text back on the last line."""
+        lane = self._input
+        if lane is None or not self.enabled:
+            return
+        try:
+            tail = lane.redraw()
+        except Exception:                                          # noqa: BLE001
+            return
+        if tail:
+            self.stream.write(tail)
 
     def _paint(self) -> None:
         with self._lock:
@@ -707,6 +795,11 @@ class FactoryFeed:
 
     def _paint_locked(self) -> None:
         if not self.enabled or not self._live or self._broken:
+            return
+        if self._typing_locked():
+            # The operator has a half-finished sentence on this line. The heartbeat can wait a few
+            # seconds; overwriting their input cannot be un-done, and a repaint that eats what they
+            # typed is the reason "just type into it" is usually a bad idea.
             return
         text = self._live_text_locked(stamp=True, frame=True, width=self._fit_width())
         if not text:

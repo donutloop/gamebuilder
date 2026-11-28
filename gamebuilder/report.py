@@ -1,0 +1,213 @@
+"""The unattended lane's own setup and words — config, feed wiring, cost block, closing summary.
+
+These helpers used to live in `cli.py` beside 23 other commands. They are not argument parsing:
+they are the part of a run that decides what to read, what to show and what to bill. With one command
+left, the CLI is a door and this is the room behind it — which also means these strings are now the
+*only* thing the operator reads, so they may not name a command that no longer exists. Two habits
+this module keeps:
+
+* **Colour only when a terminal is reading.** Stamped, coloured lines into a pipe or a `tee` log are
+  corruption, not decoration (`make_theme` is driven by the stream, never by optimism).
+* **A summary states facts, and absence is a named absence.** `cost_lines` prints nothing when the
+  ledger is empty rather than printing `0 role sessions`; a confident zero has been the bug in this
+  project more than once.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import load_config
+from .util.term import human_dur, make_theme, truncate_to
+
+__all__ = ["theme_for", "machine_plane", "autopilot_setup", "make_feed", "feed_hint",
+           "summary_lines", "cost_lines", "team_row"]
+
+
+def theme_for(args: Any = None, stream: Any = None) -> Any:
+    """A theme that matches the stream, honouring NO_COLOR/GB_NO_COLOR via `make_theme`."""
+    forced = str(getattr(args, "color", "") or "").strip().lower()
+    if forced in ("always", "on", "1", "true"):
+        return make_theme(True)
+    if forced in ("never", "off", "0", "false"):
+        return make_theme(False)
+    return make_theme(bool(stream is not None and stream.isatty()) if stream is not None
+                      else sys.stdout.isatty())
+
+
+def machine_plane(args: Any) -> bool:
+    """`--json-lines` or `GB_OUTPUT=json`: stdout becomes one JSON object per event, nothing else."""
+    return bool(getattr(args, "json_lines", False)) or \
+        os.environ.get("GB_OUTPUT", "").lower() in ("json", "jsonl")
+
+
+# --------------------------------------------------------------------------- #
+# setup: config, ledger, endpoint, planner — the four things a run cannot start without
+# --------------------------------------------------------------------------- #
+def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str) -> dict[str, Any]:
+    """Everything `GameFactory` needs, or the reason it cannot start. No engine, no tokens spent."""
+    from .caps import Caps
+    from .core.planner import caps_note_for, plan_features
+    from .core.roadmap import Roadmap
+    from .llm.client import LLMClient
+    from .llm.tokens import TokenEstimator
+
+    ws = Path(workspace).expanduser().resolve()
+    cfg = load_config(workspace=ws)                          # the workspace resolves *first* (rule 7)
+    if getattr(args, "turns", 0):
+        cfg.autopilot.max_turns_per_feature = int(args.turns)
+    cfg.ensure_dirs()
+
+    ledger = Roadmap(cfg.paths.artifacts_dir / "roadmap.json",
+                     cfg.paths.docs_dir / "ROADMAP.md",
+                     max_attempts=cfg.autopilot.max_feature_attempts)
+
+    client = LLMClient(cfg.llm, TokenEstimator(cfg.ctx.chars_per_token))
+    ok, msg = client.health()
+
+    # The 2026-process governors are opt-out, not opt-in: each removes sessions, engine passes or
+    # tokens, and none of them can remove a gate.
+    cfg.autopilot.share_context = not getattr(args, "no_shared_brief", False)
+    cfg.autopilot.precheck_before_qa = not getattr(args, "no_precheck", False)
+    if getattr(args, "no_lessons", False):
+        cfg.autopilot.lessons_in_brief = 0
+    cfg.autopilot.record_costs = not getattr(args, "no_cost_ledger", False)
+    cfg.autopilot.take_screenshots = not getattr(args, "no_shots", False)
+    if getattr(args, "shots_per_run", None) is not None:
+        cfg.autopilot.screenshots_per_run = max(0, int(args.shots_per_run))
+    if getattr(args, "shot_gap", None) is not None:
+        cfg.autopilot.screenshot_min_gap_s = max(0.0, float(args.shot_gap))
+
+    caps = Caps(cfg, ws)
+    planner: Callable[[str, Any], Any] | None = None
+    if not getattr(args, "no_planner", False):
+        def planner(sd: str, ledger_obj: Any) -> Any:        # noqa: ANN001 - injected callable
+            return plan_features(client, sd,
+                                 done_titles=ledger_obj.done_titles(30),
+                                 open_titles=[f.title for f in ledger_obj.open_features()],
+                                 caps_note=caps_note_for(caps))
+
+    return {"seed": seed, "ws": ws, "cfg": cfg, "ledger": ledger, "client": client, "caps": caps,
+            "planner": planner, "endpoint_ok": bool(ok), "endpoint_msg": str(msg)}
+
+
+# --------------------------------------------------------------------------- #
+# narration
+# --------------------------------------------------------------------------- #
+def make_feed(args: Any, *, theme: Any = None, workspace: Any = None, runlog: Any = None) -> Any:
+    """The narration object the run renders through: terminal + live journal + run log.
+
+    `--quiet` keeps every committed (stamped) line and drops only the volatile ones — the difference
+    between "I can read what it did" and "I can tell it is alive". `--json-lines` swaps the human
+    plane for the machine one and, with it, the input lane stays shut: a prompt in a JSON stream is
+    corruption.
+    """
+    from .feed import FactoryFeed
+
+    machine = machine_plane(args)
+    # The feed's contract is `None` = build one from `workspace`, `False` = off, an object = use it.
+    # Passing the *truthy* `True` here satisfied neither reading: `self.journal` became the literal,
+    # every journal call became `getattr(True, name)` inside a swallow-everything try, and a run wrote
+    # no timeline at all while looking healthy — the exact failure this lane exists to make visible.
+    journal = False if os.environ.get("GB_LIVE_TAIL", "").lower() in ("0", "false", "no") else None
+    if getattr(args, "quiet", False):
+        return FactoryFeed(theme=theme, enabled=False, quiet_s=0.0, tool_lines=False,
+                           machine=machine, workspace=workspace, journal=journal, runlog=runlog)
+    return FactoryFeed(theme=theme, machine=machine, workspace=workspace, journal=journal,
+                       runlog=runlog)
+
+
+def feed_hint(feed: Any, t: Any, *, quiet: bool = False) -> list[str]:
+    """What the operator is about to see, and what they just turned off. One or two lines, no more."""
+    if getattr(feed, "machine", False):
+        return []                                   # stdout belongs to the supervisor process
+    if quiet:
+        return [f"  {t.muted}--quiet: stamped ledger lines only, no live activity line{t.reset}"]
+    if not getattr(feed, "enabled", False):
+        return [f"  {t.muted}no TTY: plain stamped lines, no live repaint — correct for `| tee`; "
+                f"Ctrl-C finishes this feature then stops{t.reset}"]
+    return [f"  {t.muted}stamped clock on every line; the live line names the role and the tool "
+            f"holding the box right now{t.reset}"]
+
+
+# --------------------------------------------------------------------------- #
+# the closing block
+# --------------------------------------------------------------------------- #
+def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = False,
+                  session: str = "") -> list[str]:
+    """The block printed when the run stops. Same renderer as the live timeline, one column each."""
+    from .feed import outcome_row
+
+    t = theme or make_theme()
+    outcomes = list(getattr(rep, "outcomes", []) or [])
+    turns = getattr(rep, "turns", 0) or sum(o.turns for o in outcomes)
+    calls = getattr(rep, "tool_calls", 0) or sum(o.tool_calls for o in outcomes)
+    done = int(getattr(rep, "done", 0) or 0)
+    failed = int(getattr(rep, "failed", 0) or 0)
+    head = f"  {t.green}{done} feature(s) shipped{t.reset}, {failed} without a verified commit in " \
+           f"{human_dur(float(getattr(rep, 'wall_s', 0.0) or 0.0))}"
+    head += f" · {turns} turns · {calls} tool calls" if (turns or calls) else ""
+    if resumed:
+        head = f"  {t.cyan}continued{t.reset}{head[2:]}" if head.startswith("  ") else head
+    out = [head]
+    for o in outcomes:
+        out.append("  " + outcome_row(o, t))
+    try:
+        stats = ledger.stats()
+    except Exception:                                       # noqa: BLE001 - a ledger, not a fault line
+        stats = {}
+    nxt = ledger.next() if hasattr(ledger, "next") else None
+    out.append(f"  {t.muted}backlog{t.reset} {stats.get('open', 'not read')} open · next "
+               f"{truncate_to(nxt.title, 60) if nxt else '(nothing queued — the plan is finished)'}")
+    reason = str(getattr(rep, "stop_reason", "") or "")
+    if reason:
+        out.append(f"  {t.muted}stopped {t.reset}{t.yellow}{reason}{t.reset}")
+    if session:
+        out.append(f"  {t.muted}session{t.reset} {session}")
+    return out
+
+
+def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
+    """What the team cost, read back out of the ledger the run wrote. Silent when it is empty."""
+    t = theme or make_theme()
+    try:
+        s = gf.metrics.summary()
+        lessons = gf.lessons.stats()
+    except Exception:                                       # noqa: BLE001 - a summary never fails a run
+        return []
+    if not s.get("features") and not s.get("sessions"):
+        return []
+    out = [f"  {t.bold}team cost{t.reset}{t.muted}  {s['sessions']} role sessions · "
+           f"{s['turns']} turns · {s['tool_calls']} tool calls "
+           f"({s['reads']} of them reading the project){t.reset}"]
+    for role, row in sorted(s.get("by_role", {}).items()):
+        out.append(f"    {t.cyan}{role:<9}{t.reset}{t.muted}{row['sessions']:>3} session(s) · "
+                   f"{row['turns']:>4}t{row['tool_calls']:>5}c{row['reads']:>5} reads{t.reset}")
+    for why, n in sorted(s.get("skips", {}).items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
+        out.append(f"    {t.yellow}not convened{t.reset}{t.muted}  {why} ×{n}{t.reset}")
+    out.append(f"    {t.muted}memory      {lessons.get('lessons', 0)} lesson(s), "
+               f"{lessons.get('repeats', 0)} of them repeats{t.reset}")
+    return out
+
+
+def team_row(workspace: Path | str, *, theme: Any = None) -> str:
+    """One line about the team for a status-style print. Seeds nothing; `never ran` is the fact."""
+    t = theme or make_theme()
+    from .core.lessons import LESSONS_FILE, LessonStore
+    from .core.metrics import METRICS_FILE, RunMetrics
+
+    try:
+        m = RunMetrics(Path(workspace) / ".gamebuilder" / METRICS_FILE).summary()
+        l = LessonStore(Path(workspace) / ".gamebuilder" / LESSONS_FILE).stats()
+    except Exception:                                       # noqa: BLE001 - a diagnostic may not raise
+        return "no run recorded yet"
+    if not m.get("features") and not m.get("sessions"):
+        return "no run recorded yet — `gamebuilder autodiscovery \"<idea>\"`"
+    feats = (f"{m['done']}/{m['features']} features shipped" if m.get("features")
+             else "no feature finished — the last run stopped mid-feature")
+    plural = "" if m["sessions"] == 1 else "s"
+    return (f"{m['sessions']} role session{plural} · {m['turns']} turns · {m['tool_calls']} calls "
+            f"({m['reads']} reads) · {feats} · {l.get('lessons', 0)} lesson(s) remembered")

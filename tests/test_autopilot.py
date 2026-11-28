@@ -844,47 +844,50 @@ class RoadmapToolTests(unittest.TestCase):
 
 
 class CliSurfaceTests(unittest.TestCase):
-    """The loop is a product feature, so its CLI is part of the contract."""
+    """The loop is a product feature, so the command line that starts it is part of the contract."""
 
-    def test_dry_run_needs_no_endpoint_and_shows_the_session_its_next_brief(self):
+    def test_dry_run_needs_no_endpoint_and_shows_the_team_and_the_brief(self):
         """Zero-config check: plan a build in a bare directory with the server switched off."""
         tmp = Path(tempfile.mkdtemp(prefix="gb-ap-cli-dry-"))
-        env = dict(os.environ, GB_BASE_URL="http://127.0.0.1:1/v1",
-                          PYTHONPATH=str(ROOT))
-        r = subprocess.run([sys.executable, "-m", "gamebuilder", "autopilot",
+        env = dict(os.environ, GB_BASE_URL="http://127.001.0.1:1/v1", PYTHONPATH=str(ROOT))
+        env["GB_BASE_URL"] = "http://127.0.0.1:1/v1"
+        r = subprocess.run([sys.executable, "-m", "gamebuilder", "autodiscovery",
                             "a snake that eats the grid", "--dry-run", "--no-planner"],
                            cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("YOUR ONE FEATURE THIS SESSION", r.stdout)
-        self.assertIn("Playable prototype", r.stdout)
+        out = r.stdout
+        self.assertIn("team", out)
+        for role in ("designer", "engineer", "qa", "reviewer"):
+            self.assertIn(role, out, f"the roster must say who would be convened: {role}")
+        self.assertIn("PROJECT BRIEF", out, "the operator should see what the role is told")
+        self.assertIn("Bootstrap a playable project", out)
         self.assertTrue((tmp / ".gamebuilder" / "roadmap.json").is_file(),
                         "the fallback backlog must be written, not improvised per session")
+        self.assertNotIn("Traceback", out + r.stderr)
 
-    def test_roadmap_viewer_works_offline_and_emits_machine_readable_output(self):
+    def test_the_roadmap_ledger_is_offline_and_machine_readable(self):
+        """The plan a supervisor reads: same data, two renderings, neither needs the endpoint."""
+        from gamebuilder.core.roadmap import Roadmap
+
         tmp = Path(tempfile.mkdtemp(prefix="gb-ap-cli-rm-"))
-        env = dict(os.environ, GB_BASE_URL="http://127.0.0.1:1/v1",
-                          PYTHONPATH=str(ROOT))
-        subprocess.run([sys.executable, "-m", "gamebuilder", "roadmap", "--add", "Boss fight"],
-                       cwd=tmp, env=env, capture_output=True, text=True, timeout=120, check=True)
-        r = subprocess.run([sys.executable, "-m", "gamebuilder", "roadmap", "--json"],
-                           cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        doc = json.loads(r.stdout)
-        self.assertEqual(doc["features"][0]["title"], "Boss fight")
-        self.assertEqual(doc["features"][0]["origin"], "operator")
+        led = Roadmap(tmp / "roadmap.json", tmp / "ROADMAP.md")
+        led.add("Boss fight", origin="operator")
+        doc = [f.to_dict() for f in led.features]
+        self.assertEqual(doc[0]["title"], "Boss fight")
+        self.assertEqual(doc[0]["origin"], "operator")
+        self.assertIn("Boss fight", led.markdown(), "the human document and the ledger agree")
 
-    def test_parser_knows_the_commands_and_the_default_still_launches_shell(self):
-        from gamebuilder.cli import build_parser
-        p = build_parser()
-        a = p.parse_args(["autopilot", "a", "snake", "game", "--push", "--features", "3"])
-        self.assertEqual(a.func.__name__, "cmd_autopilot")
-        self.assertTrue(a.push)
+    def test_the_one_command_carries_the_operators_governors(self):
+        from gamebuilder.cli import COMMAND, build_parser
+
+        a = build_parser().parse_args([COMMAND, "a", "snake", "game", "--push", "--features", "3"])
+        self.assertEqual(a.push, True)
         self.assertEqual(a.features, 3)
-        b = p.parse_args(["roadmap", "--replan"])
-        self.assertEqual(b.func.__name__, "cmd_roadmap")
+        self.assertEqual(" ".join(a.description), "a snake game")
 
     def test_summary_lines_report_ship_versus_unverified_and_the_next_feature(self):
-        from gamebuilder.cli import summary_lines
+        from gamebuilder.report import summary_lines
+
         tmp = Path(tempfile.mkdtemp(prefix="gb-ap-cli-"))
         ledger = make_ledger(tmp)
         ledger.set_seed("s")
@@ -902,8 +905,7 @@ class CliSurfaceTests(unittest.TestCase):
         self.assertIn("Score UI", out)
         self.assertIn("Queued next", out)
         self.assertIn("feature budget", out)
-
-
+        self.assertIn("1 feature(s) shipped", out)
 _LIVE = os.environ.get("GAMERBUILDER_LIVE", "") == "1"
 
 

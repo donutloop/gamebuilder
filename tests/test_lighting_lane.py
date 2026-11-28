@@ -34,7 +34,7 @@ from gamebuilder.safety.sandbox import WorkspaceJail                        # no
 from gamebuilder.safety.watchdog import MemoryWatchdog                      # noqa: E402
 from gamebuilder.tools import godot_cli                                     # noqa: E402
 from gamebuilder.tools.godot_cli import GodotCLI                            # noqa: E402
-from gamebuilder.ui.chips import chip                                       # noqa: E402
+from gamebuilder.chips import chip                                       # noqa: E402
 
 GODOT, _SOURCE = find_godot_binary(Path.home())
 need_godot = unittest.skipUnless(bool(GODOT), "no Godot 4 binary on this host")

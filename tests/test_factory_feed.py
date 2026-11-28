@@ -42,12 +42,12 @@ from gamebuilder.core.agent import TurnResult                                # n
 from gamebuilder.core.factory import GameFactory                             # noqa: E402
 from gamebuilder.harness import Harness                                      # noqa: E402
 from gamebuilder.llm.models import StreamEvent                               # noqa: E402
-from gamebuilder.ui.factory_feed import FactoryFeed                          # noqa: E402
+from gamebuilder.feed import FactoryFeed                          # noqa: E402
 from gamebuilder.util.term import Theme                                      # noqa: E402
 
 from .test_core import make_fixture                                          # noqa: E402
 from .test_factory import GOOD_QA, FakeGit, RoleAgent, RoleHarness, TeamFactory, make  # noqa: E402
-from .test_ui_lane import StreamingClient                                    # noqa: E402
+from .test_cli_lane import StreamingClient                                    # noqa: E402
 
 STAMP = re.compile(r"\[\d{2}:\d{2}:\d{2}\]")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -622,33 +622,36 @@ class _Rep:
 
 
 class CliNarrationTests(unittest.TestCase):
-    """`gamebuilder factory` as typed, with everything below the CLI replaced.
+    """The one shipped command as typed, with the endpoint and the loop replaced.
 
-    The lane above `Autopilot`/`GameFactory` had no test at all, and that is where an
-    `NameError: ws` in the autopilot banner lived — every autopilot test constructs the loop
-    object directly, so the one function an operator actually runs was never executed.
+    The lane above `GameFactory` had no test at all, and that is where an `NameError: ws` in a
+    banner once lived — every factory test constructs the loop object directly, so the one function
+    an operator actually runs was never executed.
     """
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-feed-cli-"))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         NOW[0] = 1_700_000_000.0
-        from gamebuilder import cli
+        from gamebuilder import cli, report
         self.cli = cli
         self.cfg, self.ledger, _ = make(self.tmp)
         self.ledger.add("Player can jump")
-        self._setup = cli._autopilot_setup
-        cli._autopilot_setup = lambda args, t, **kw: {
-            "seed": "neon snake", "ws": self.tmp, "cfg": self.cfg, "ledger": self.ledger,
-            "client": None, "caps": None, "planner": None,
+        # The seam is the lane's setup, not a CLI private: below `GameFactory` everything is real,
+        # and above it the endpoint/caps/planner are stubbed so this stays a narration test.
+        self._setup = report.autopilot_setup
+        report.autopilot_setup = lambda args, t, *, workspace, seed: {
+            "seed": seed, "ws": self.tmp, "cfg": self.cfg, "ledger": self.ledger,
+            "client": None, "caps": None, "planner": None if getattr(args, "no_planner", False)
+            else (lambda s, l: []),
             "endpoint_ok": True, "endpoint_msg": "fake"}
-        self.addCleanup(lambda: setattr(cli, "_autopilot_setup", self._setup))
+        self.addCleanup(lambda: setattr(report, "autopilot_setup", self._setup))
 
     def _args(self, argv):
         return self.cli.build_parser().parse_args(argv)
 
     def _run_factory(self, argv, done=0):
-        from gamebuilder import cli
+        from gamebuilder import autodiscovery, cli
         captured = {}
         feature = self.ledger.features[0]
 
@@ -676,17 +679,17 @@ class CliNarrationTests(unittest.TestCase):
         buf = io.StringIO()
         try:
             with redirect_stdout(buf):
-                rc = cli.cmd_factory(self._args(argv))
+                rc = autodiscovery.run(self._args(argv))
         finally:
             F.GameFactory = real
         return rc, buf.getvalue(), captured
 
     def test_the_command_narrates_the_team_and_stays_honest_about_the_result(self):
-        rc, out, captured = self._run_factory(["factory", "neon", "snake", "--dir", str(self.tmp),
+        rc, out, captured = self._run_factory(["autodiscovery", "neon", "snake", "--dir", str(self.tmp),
                                                "--no-planner", "--features", "1"])
         self.assertIsNone(captured["kw"]["planner"])      # --no-planner reached the loop
         self.assertIsInstance(captured["kw"]["progress"], FactoryFeed)
-        self.assertIn("gamebuilder factory", out)
+        self.assertIn("autodiscovery", out)
         self.assertIn("feature 1", out)
         self.assertIn("qa", out)
         self.assertIn("godot_cli_test", out)
@@ -697,7 +700,7 @@ class CliNarrationTests(unittest.TestCase):
         self.assertEqual(rc, 1, "nothing verified: the exit code must say so")
 
     def test_quiet_still_prints_a_stamped_timeline(self):
-        rc, out, captured = self._run_factory(["factory", "neon", "snake", "--dir", str(self.tmp),
+        rc, out, captured = self._run_factory(["autodiscovery", "neon", "snake", "--dir", str(self.tmp),
                                                "--no-planner", "--features", "1", "--quiet"])
         self.assertFalse(captured["kw"]["progress"].enabled)
         self.assertFalse(captured["kw"]["progress"].tool_lines)
@@ -705,48 +708,16 @@ class CliNarrationTests(unittest.TestCase):
         self.assertTrue(STAMP.search(out), f"--quiet must keep the timeline:\n{out}")
         self.assertIn("feature 1", out)
 
-    def test_json_report_is_still_parseable_after_the_narration(self):
-        rc, out, captured = self._run_factory(["factory", "neon", "snake", "--dir", str(self.tmp),
-                                               "--no-planner", "--features", "1", "--json"])
-        blob = out[out.index("{"):]
-        data = json.loads(blob)
-        self.assertEqual(data["stop_reason"], "feature budget reached (1)")
-        self.assertEqual(data["outcomes"][0]["status"], "unverified")
+    def test_the_machine_plane_is_still_parseable_after_the_narration(self):
+        rc, out, captured = self._run_factory(["autodiscovery", "neon", "snake", "--dir", str(self.tmp),
+                                               "--no-planner", "--features", "1", "--json-lines",
+                                               "--no-input"])
+        rows = [json.loads(l) for l in out.splitlines() if l.strip().startswith("{")]
+        report_row = next(r for r in rows if r.get("ev") == "report")
+        self.assertEqual(report_row["stop_reason"], "feature budget reached (1)")
+        self.assertIn("session", report_row, "the machine plane must name the session it describes")
+        self.assertIn("log", report_row, "a supervisor needs to know where the readable log is")
 
-    def test_the_autopilot_banner_does_not_raise(self):
-        """Regression: the banner referenced a local (`ws`) that this function does not define."""
-        from gamebuilder import cli
-        import gamebuilder.core.autopilot as A
-        real = A.Autopilot
-        seen = {}
-
-        class FakeAutopilot:
-            def __init__(self, cfg, ledger, **kw):
-                seen["kw"] = kw
-                self.abort = threading.Event()
-                self.stop_reason = ""
-
-            def run(self, seed, max_features=0, max_minutes=0.0, push=None):
-                self.kw_progress = seen["kw"]["progress"]
-                seen["kw"]["progress"].line("backlog: 1 open features")
-                return _Rep(done=1)
-
-        A.Autopilot = FakeAutopilot
-        buf = io.StringIO()
-        try:
-            with redirect_stdout(buf):
-                rc = cli.cmd_autopilot(self._args(["autopilot", "neon", "snake", "--dir",
-                                                   str(self.tmp), "--no-planner", "--features",
-                                                   "1"]))
-        finally:
-            A.Autopilot = real
-        out = buf.getvalue()
-        self.assertNotIn("Traceback", out)
-        self.assertNotIn("NameError", out)
-        self.assertIn("gamebuilder autopilot", out)
-        self.assertIn("backlog: 1 open features", out)
-        self.assertIsInstance(seen["kw"]["progress"], FactoryFeed)
-        self.assertEqual(rc, 0)
 
 
 
@@ -830,7 +801,7 @@ class ScreenOwnershipTests(unittest.TestCase):
         self.assertEqual(warned, [], "the operator already reads that on the live line")
 
     def test_the_timeline_row_and_the_summary_row_are_the_same_row(self):
-        from gamebuilder.ui.factory_feed import outcome_row
+        from gamebuilder.feed import outcome_row
 
         class O:
             ok, seq, sha, title, turns, tool_calls, wall_s = False, 3, "", "Add coins", 9, 21, 88.4

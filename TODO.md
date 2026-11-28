@@ -809,3 +809,23 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       asserted with measured estimates but never validated against a real day; the learning pass has
       not been fed by a live run (its `Facts` are constructed in tests); and `judge` /
       `vendor-decide` have no schema-bound call behind them yet.
+
+## Since the one-command cutover (unverified on purpose — these are gaps, not work-in-progress)
+
+- [ ] **The scheduler's `work` door has no operator.** `gamebuilder gaps work` used to be the only
+      command that ran the broker's wired oracles (`offline-scan`, `measure`, `asset-audit`,
+      `engine-verify`). It is `core/broker_lanes.work()` now: the loop calls it, a human cannot. The
+      claim queue therefore advances only when the loop decides to, and `gamebuilder objective` /
+      `gamebuilder gaps` / `gamebuilder host` are gone with it, so an operator reading the queue has
+      no instrument for *why* a claim is open. Fix is one flag on the one command (something like
+      `--work-claims N`, running the lane under the same seat/admission/guard rules), not a new verb —
+      and it needs the tests that `tests/test_broker_lane.py` (rules) cannot give it.
+      *Verified when*: a test drives `autodiscovery` and shows a claim closing through a real oracle,
+      with the artefact path checked by the ledger and the day's ration moved.
+- [x] **`gamebuilder/ui/` deleted** (console, cockpit, web read model, guided wizard, REPL, status
+      board) together with `tests/test_ui_console.py`, `test_ui_web.py`, and the UI half of
+      `test_ui_lane.py`. What the screens genuinely *did* — narration, liveness, the cost block — is
+      asserted in `tests/test_cli_lane.py`, `tests/test_activity_lane.py`, `tests/test_runlog.py`,
+      `tests/test_input_lane.py` and `tests/test_session_lane.py`.
+      → *verified*: `make test` green, and `tests/test_cli_surface.py` proves no removed verb can be
+      reached and that a bare invocation writes nothing it reports on.

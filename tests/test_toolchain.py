@@ -564,9 +564,9 @@ class ManifestTests(unittest.TestCase):
 
     def test_doctor_only_counts_what_init_can_install(self):
         from gamebuilder import cli
-        self.assertEqual(cli.COUNTED, {"godot", "git-lfs", "xvfb", "blender"})
-        self.assertNotIn("unity", cli.COUNTED)
-        self.assertNotIn("godot-templates", cli.COUNTED)
+        self.assertEqual(tc.COUNTED, {"godot", "git-lfs", "xvfb", "blender"})
+        self.assertNotIn("unity", tc.COUNTED)
+        self.assertNotIn("godot-templates", tc.COUNTED)
 
     def test_every_download_dep_is_verified_after_install(self):
         """Binary lanes run the binary; data lanes (export templates) prove the files landed."""

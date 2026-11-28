@@ -38,7 +38,7 @@ from gamebuilder.core.assets import AssetBudget                                 
 from gamebuilder.core.quality import Evidence, QualityBar                          # noqa: E402
 from gamebuilder.core.vision import VisionReviewer, target_stamp                    # noqa: E402
 from gamebuilder.harness import Harness                                             # noqa: E402
-from gamebuilder.ui.chips import chip                                                # noqa: E402
+from gamebuilder.chips import chip                                                # noqa: E402
 
 from .test_assets import PBR_MAT, glb_bytes, png_bytes                             # noqa: E402
 from .test_factory import GOOD_QA, TeamFactory, make                               # noqa: E402
@@ -378,73 +378,43 @@ class VerdictStampingTests(LaneHeadroom):
 
 # ---------------------------------------------------------------------- the CLI --
 class ArtCliTests(unittest.TestCase):
+    """The look target's own door. It used to be `gamebuilder art`; the lane is `BibleStore`, and
+    what matters is unchanged: an absent target is a named absence, and a seeded one is written in
+    two truths — the machine file and the human doc beside it, never one without the other."""
+
     def setUp(self):
-        from gamebuilder import cli
-        self.cli = cli
         self.ws = Path(tempfile.mkdtemp(prefix="gb-aaa-cli-"))
+        (self.ws / "docs").mkdir()
 
-    def _run(self, argv) -> tuple[int, str, str]:
-        from gamebuilder.cli import build_parser
-        args = build_parser().parse_args(argv + ["--dir", str(self.ws)])
-        out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            code = int(args.func(args) or 0)
-        return code, out.getvalue(), err.getvalue()
+    def _store(self):
+        from gamebuilder.core.art_direction import BibleStore
 
-    def test_no_target_is_not_an_error_until_something_claims_a_look(self):
-        code, out, _ = self._run(["art"])
-        self.assertEqual(code, 0)
-        self.assertIn("no look target", out)
-        self.assertIn("next:", out, "the operator is told how to open the gates")
+        return BibleStore(self.ws)
 
-    def test_seeding_writes_both_truths_and_prints_the_numbers(self):
-        code, out, _ = self._run(["art", "--seed", "a neon snake", "--title", "Neon Snake"])
-        self.assertEqual(code, 0)
-        self.assertIn("look target set", out)
-        self.assertIn("key:fill", out)
-        self.assertTrue((self.ws / ".gamebuilder" / "art_bible.json").is_file())
-        self.assertTrue((self.ws / "docs" / "ART_BIBLE.md").is_file())
+    def test_no_target_is_a_named_absence_not_a_zero(self):
+        """Nobody may invent a look target so that a screen has something to show.
 
-    def test_a_flat_lit_setting_is_refused_with_an_exit_code_that_means_it(self):
-        code, _, err = self._run(["art", "--set", "lighting=key_to_fill=1.0"])
-        self.assertEqual(code, 1)
-        self.assertIn("flat-lit", err)
-        self.assertIn("next:", err)
+        `store.load()` stays None, and no `docs/ART_BIBLE.md` is written to look official: the doc is
+        generated from the JSON, so fabricating the doc would be fabricating the gate (`quality`
+        refuses on the missing target itself, which `QualityBarTests` in this file covers).
+        """
+        store = self._store()
+        self.assertIsNone(store.load(), "an absent target was filled in rather than reported")
+        self.assertFalse(store.doc_path.exists(),
+                         "a human-facing bible was written for a look nobody chose")
 
-    def test_the_json_plane_carries_the_fingerprint_and_the_problems(self):
-        self._run(["art", "--seed", "x"])
-        code, out, _ = self._run(["art", "--json"])
-        data = json.loads(out)
-        self.assertEqual(code, 0)
-        self.assertTrue(data["ok"])
-        self.assertEqual(len(data["bible"]["fingerprint"]), 12)
+    def test_seeding_writes_both_truths(self):
+        from gamebuilder.core.art_direction import ArtBible
 
-    def test_assets_exits_one_when_the_budget_is_breached_and_zero_when_it_is_not(self):
-        _mesh(self.ws, "small.glb", 300)
-        code, out, _ = self._run(["assets"])
-        self.assertEqual(code, 0, out)
-        self.assertIn("budget ok", out)
-        _mesh(self.ws, "fat.glb", 400_000)
-        code, out, err = self._run(["assets"])
-        self.assertEqual(code, 1)
-        self.assertIn("BUDGET BREACHED", out)
-        self.assertIn("next:", err)
+        b = ArtBible(title="Neon Snake", seed="a neon snake")
+        path = self._store().save(b, note="seeded for the test")
+        self.assertTrue(path.is_file(), "the machine truth is what the gate reads")
+        doc = self.ws / "docs" / "ART_BIBLE.md"
+        self.assertTrue(doc.is_file() and "Neon Snake" in doc.read_text(encoding="utf-8"),
+                        "docs/ART_BIBLE.md is generated from the JSON, never hand-written")
+        import json
 
-    def test_a_budget_the_operator_can_type_is_a_real_knob(self):
-        _mesh(self.ws, "prop.glb", 300_000)
-        code, out, _ = self._run(["assets", "--budget", "max_tris_per_asset=1000"])
-        self.assertEqual(code, 1)
-        self.assertIn("prop.glb", out)
-        code, out, _ = self._run(["assets", "--budget", "max_tris_per_asset=999999",
-                                 "--budget", "max_tris_total=999999", "--budget",
-                                 "require_pbr=false"])
-        self.assertEqual(code, 0, out)
-
-    def test_an_unparseable_budget_is_a_two_not_a_panic(self):
-        code, _, err = self._run(["assets", "--budget", "max_tris_per_asset=lots"])
-        self.assertEqual(code, 2)
-        self.assertIn("next:", err)
-
-
+        blob = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIn("neon", json.dumps(blob).lower())
 if __name__ == "__main__":
     unittest.main(verbosity=2)

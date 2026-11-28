@@ -215,3 +215,49 @@ class PackageListTests(unittest.TestCase):
     def test_no_packaging_entry_points_at_a_directory_that_is_gone(self):
         stale = self._declared() - self._on_disk()
         self.assertEqual(stale, set(), f"{sorted(stale)} listed but not on disk")
+
+
+class AuditListTests(unittest.TestCase):
+    """`scripts/verify_install.py` is the last gate of `make install`, and it checked a *list*.
+
+    The one-command cutover deleted `gamebuilder/ui/`, and the audit still demanded
+    `gamebuilder.ui.repl` — every test in this file stayed green because none of them read the list
+    against the tree. An audit that names a deleted module fails every install on a box where
+    nothing is wrong, which is worse than no audit: it teaches the operator to ignore it.
+    """
+
+    def _script_text(self) -> str:
+        return (ROOT / "scripts" / "verify_install.py").read_text(encoding="utf-8")
+
+    def _need(self) -> list[str]:
+        import ast
+        tree = ast.parse(self._script_text())
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "NEED_MODULES":
+                return [e.value for e in node.value.elts if isinstance(e, ast.Constant)]
+        self.fail("verify_install.py no longer declares NEED_MODULES — the audit stopped checking")
+        return []                                              # pragma: no cover
+
+    def test_every_module_the_audit_demands_exists_in_the_tree(self):
+        bad = []
+        for dotted in self._need():
+            rel = dotted.replace("gamebuilder.", "").replace("gamebuilder/", "")
+            parts = dotted.split(".")
+            mod = ROOT.joinpath(*parts).with_suffix(".py")
+            pkg = ROOT.joinpath(*parts) / "__init__.py"
+            if not (mod.is_file() or pkg.is_file()):
+                bad.append(dotted)
+        self.assertEqual(bad, [], f"the install audit demands modules that do not exist: {bad}")
+
+    def test_the_one_command_lanes_are_demanded(self):
+        # A wheel that shipped the loop without its session record, log or input lane installs a
+        # `gamebuilder` nobody can resume, read or steer — and nothing else would notice.
+        need = set(self._need())
+        for dotted in ("gamebuilder.autodiscovery", "gamebuilder.core.runs", "gamebuilder.feed",
+                       "gamebuilder.runlog", "gamebuilder.input_lane"):
+            self.assertIn(dotted, need, f"{dotted} is not audited: an incomplete wheel would pass")
+
+    def test_the_deleted_surfaces_stay_out_of_the_audit(self):
+        text = self._script_text()
+        for gone in ("gamebuilder.ui", "ui.repl", "ui.console", "ui.web"):
+            self.assertNotIn(gone, text, f"{gone} is in the audit but the package was deleted")

@@ -250,7 +250,7 @@ class EngineVerifyExecutorTests(unittest.TestCase):
             os.environ["GB_CRITICAL_GIB"] = self._saved_floor
 
     def _lane(self, ws: Path):
-        from gamebuilder.cli import _engine_lane
+        from gamebuilder.core.broker_lanes import engine_lane as _engine_lane
         lane = _engine_lane(ws)
         if lane is not None:
             self.addCleanup(lane.close)
@@ -301,16 +301,33 @@ class EngineVerifyExecutorTests(unittest.TestCase):
         self.assertIn("no engine lane", res.note)
 
 
-class GapsWorkCliTests(unittest.TestCase):
-    """`gamebuilder gaps work` is the one door the scheduler has. It must run the real lanes,
-    respect `--steps` as a bound, and refuse an unwired oracle by name instead of quietly doing
-    nothing (a no-op that exits 0 is how a capability gets invented)."""
+class SchedulerWorkLaneTests(unittest.TestCase):
+    """The scheduler's one door: the oracle lane must run the real instruments, respect `steps` as a
+    bound, and refuse an unwired oracle by name instead of quietly doing nothing (a no-op that exits
+    0 is how a capability gets invented).
+
+    It used to be reached by `gamebuilder gaps work`. The CLI is one command now, so the door is
+    `core.broker_lanes.work()` itself — the same object the loop calls, with nothing argparse-shaped
+    in the way.
+    """
 
     def run_cli(self, *argv: str) -> tuple[int, str]:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = cli.main(list(argv))
-        return rc, buf.getvalue()
+        from gamebuilder.core.broker_lanes import work
+
+        argv = list(argv)
+        steps, oracles = 0, []
+        for i, a in enumerate(argv):
+            if a == "--steps":
+                steps = int(argv[i + 1])
+            elif a == "--oracle":
+                oracles.append(argv[i + 1])
+        ws = Path(argv[argv.index("--dir") + 1])
+        res = work(ws, oracles=oracles, steps=steps)
+        if "--json" in argv:
+            # The lane returns facts; the machine rendering is the caller's, and it is rendered from
+            # the same dict the human lines were rendered from — one voice, two planes.
+            return res.code, json.dumps(res.report, sort_keys=True)
+        return res.code, "\n".join(res.lines)
 
     def test_a_clean_project_leaves_no_free_claim_open(self):
         """Free claims about a clean project must converge: the spine's offline-proved rungs are

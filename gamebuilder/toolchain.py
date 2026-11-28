@@ -695,6 +695,11 @@ TIERS: dict[str, str] = {"godot": "required", "git-lfs": "recommended", "xvfb": 
                          # is checked the same way everything else here is — by asking the endpoint.
                          "asset-library": "optional"}
 
+#: What a capability audit counts as "the toolchain", i.e. what `init` can actually install here.
+#: It used to live beside `doctor`; with one command left, the set belongs to the lane that owns the
+#: tiers, so an install audit and an installer can never disagree about what counts as missing.
+COUNTED = {n for n, tier in TIERS.items() if tier in ("required", "recommended")}
+
 #: Lanes with **no supported install path on this host** — deliberately absent from the manifest
 #: rather than planned as "manual" noise. `init` will not fetch a random binary for them and
 #: `doctor` must not count them as missing; the probes stay in `caps` so a hand-provided editor

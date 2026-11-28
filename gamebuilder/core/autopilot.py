@@ -76,7 +76,7 @@ class Progress:
     """The narration contract for the unattended lanes — and its no-op implementation.
 
     Lives in the core lane so the loop never has to import the UI to say nothing; the CLI injects
-    `gamebuilder.ui.factory_feed.FactoryFeed`, which implements exactly these methods. Two rules
+    `gamebuilder.feed.FactoryFeed`, which implements exactly these methods. Two rules
     for any implementation: callable from any thread, and never raise. A terminal that cannot be
     written to is a reason to stop narrating, never a reason to lose a feature.
     """

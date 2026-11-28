@@ -1,0 +1,364 @@
+"""`gamebuilder autodiscovery "<idea>"` — the one door: build the game, and steer it while it runs.
+
+One command, one mode. It resolves the session in this directory, works out whether the operator
+means *start* or *continue*, runs the team, and keeps the terminal open as the steering input
+(:class:`gamebuilder.input_lane.SteerPrompt`). There is no `steer` subcommand to lose, and no second
+process that has to guess what this one is doing.
+
+The decisions it makes before a single token is spent, and why each is a refusal rather than a guess:
+
+* **A live run owns the directory.** `state() == running` (record says running *and* the pid is in
+  `/proc`) means a second loop may not start — `GameFactory.max_concurrent_sessions == 1` is a product
+  invariant, and two `autodiscovery` processes in one project would launder it away. The refusal names
+  the pid and says where to type.
+* **A dead run is continued, not restarted.** `--new` is the only way to start fresh, and it archives
+  rather than deletes. Continuing keeps the brief the plan was made from; re-typing a different
+  description against an existing session is refused rather than silently dropped, because the worst
+  possible behaviour is to keep building the old game while appearing to hear the new sentence.
+* **An unusable endpoint is exit 3, not a fiction.** The planners, reviewers and role sessions all
+  need the local model; starting a build that cannot think would burn the GPU seat on nothing
+  (AGENTS.md rule 1: a failure with no text is not a failure, and `--dry-run` is the exception).
+* **Steering is data.** The input lane posts into the same receipted inbox the loop drains at its
+  seams. No typed sentence — whatever it says — reaches `Agent.allow_only`
+  (`tests/test_steer.py` holds that literally, and it does not care where the note came from).
+
+Everything expensive stays behind the lane that owns it: the guard, the jail, memory admission and
+the single GPU seat live inside the registry calls `GameFactory` makes, not in this module.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .config import load_config
+from .core.runs import RunStore
+from .util.term import make_theme
+
+__all__ = ["run", "plan_session", "SessionDecision"]
+
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_ENDPOINT = 0, 1, 2, 3
+
+
+class SessionDecision:
+    """What the directory says the command should do. Rendered by `plan_session`, never hand-made."""
+
+    def __init__(self, action: str, description: str, *, reason: str = "", hint: str = "",
+                 code: int = EXIT_OK, record: Any = None) -> None:
+        self.action = action                    # start | continue | refuse | archive-and-start
+        self.description = description
+        self.reason = reason
+        self.hint = hint
+        self.code = code
+        self.record = record
+
+    @property
+    def ok(self) -> bool:
+        return self.action in ("start", "continue", "archive-and-start")
+
+
+def plan_session(store: RunStore, description: str, *, new: bool = False,
+                 resume_flag: bool = False) -> SessionDecision:
+    """Decide what this invocation means. Pure: no config, no endpoint, no writes.
+
+    `resume_flag` is the operator explicitly asking to continue; `new` is the explicit fresh start.
+    Silence is resolved by the state of the directory, never by inventing a brief — a run whose
+    description nobody wrote is a fiction with a sha on it (AGENTS.md rule 8).
+    """
+    state = store.state()
+    rec = store.load()
+    typed = str(description or "").strip()
+
+    if state == "running":
+        pid = int(getattr(rec, "pid", 0) or 0)
+        return SessionDecision(
+            "refuse", typed, reason=f"a run is already building here (process {pid})",
+            hint="type into that terminal to steer it — that process owns this project; "
+                 "if it is a zombie, remove the claim with `--new` (it archives the record first)",
+            code=EXIT_FAIL, record=rec)
+
+    if new:
+        if not typed:
+            # `--new` with no idea: the previous brief is not the new brief. Asking is cheaper than
+            # rebuilding the same game and calling it a fresh start.
+            prior = str(getattr(rec, "description", "") or "").strip()
+            if prior:
+                return SessionDecision(
+                    "refuse", "", reason="--new needs a description: what should the game be?",
+                    hint=f'the session that was here last said "{prior[:70]}" — to continue *that*, '
+                         f"drop --new; to start over, name the new idea",
+                    code=EXIT_USAGE, record=rec)
+            return SessionDecision("refuse", "", reason="what should the game be?",
+                                   hint='give it a sentence: gamebuilder autodiscovery "a ..." ',
+                                   code=EXIT_USAGE)
+        return SessionDecision("archive-and-start", typed, record=rec)
+
+    if resume_flag:
+        if rec is None:
+            return SessionDecision("refuse", "", reason="there is no session to continue here",
+                                   hint="name the idea to start one: "
+                                        'gamebuilder autodiscovery "a newsroom sim…"',
+                                   code=EXIT_USAGE)
+        return SessionDecision("continue", str(rec.description or ""), record=rec)
+
+    if typed and rec is not None and str(rec.description or "").strip() not in ("", typed) \
+            and state != "absent":
+        # The dangerous case, and the reason this is a refusal: the sentence was typed by a human and
+        # silently discarding it would keep building a different game than the one they asked for.
+        return SessionDecision(
+            "refuse", typed,
+            reason=f"this directory is already building something else ({rec.id})",
+            hint=f'continue it with --resume, or start the new one deliberately with --new '
+                 f'(the old record is archived, never deleted): '
+                 f'gamebuilder autodiscovery "{typed[:60]}" --new',
+            code=EXIT_USAGE, record=rec)
+
+    if rec is not None and state in ("stale", "finished", "failed", "stopped"):
+        return SessionDecision("continue", typed or str(rec.description or ""), record=rec)
+
+    if typed:
+        return SessionDecision("start", typed, record=rec)
+
+    # Nothing on disk and nothing typed: the plan's own seed is the only honest thing left to offer.
+    seed = _continuation_seed_from(ledger=None, record=rec)
+    if seed:
+        return SessionDecision("continue", seed, record=rec)
+    return SessionDecision("refuse", "", reason="nothing is planned here yet",
+                           hint='say what to build: gamebuilder autodiscovery "a newsroom sim '
+                                'where the story must ship before the deadline"',
+                           code=EXIT_USAGE)
+
+
+def _continuation_seed_from(ledger: Any = None, record: Any = None) -> str:
+    """The brief an already-planned project can continue from, or "" when there is none."""
+    for source in (ledger, record):
+        seed = str(getattr(source, "seed", "") or getattr(source, "description", "") or "").strip()
+        if seed:
+            return seed
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# the command
+# --------------------------------------------------------------------------- #
+def run(args) -> int:                                            # noqa: ANN001 - argparse.Namespace
+    """`gamebuilder autodiscovery`. Returns the process exit code; never raises into a traceback."""
+    import signal
+
+    from .report import (autopilot_setup, cost_lines, feed_hint, make_feed, summary_lines)
+    from .core.factory import GameFactory, ROLES
+    from .core.steer import SteerInbox
+    from .input_lane import SteerPrompt, usage_lines
+    from .runlog import RunLog
+
+    t = getattr(args, "_theme", None) or make_theme(sys.stdout.isatty())
+    ws = Path(args.dir or os.getcwd()).expanduser().resolve()
+    store = RunStore(ws)
+    typed = " ".join(getattr(args, "description", []) or []).strip()
+
+    decision = plan_session(store, typed, new=bool(getattr(args, "new", False)),
+                            resume_flag=bool(getattr(args, "resume", False)))
+    if not decision.ok:
+        print(f"{t.red}cannot start here:{t.reset} {decision.reason}", file=sys.stderr)
+        if decision.hint:
+            print(f"  {t.muted}{decision.hint}{t.reset}", file=sys.stderr)
+        return decision.code
+
+    parts = autopilot_setup(args, t, workspace=ws, seed=decision.description)
+    cfg, ledger = parts["cfg"], parts["ledger"]
+
+    if not parts["endpoint_ok"] and not getattr(args, "dry_run", False):
+        print(f"{t.red}endpoint not usable:{t.reset} {parts['endpoint_msg']}", file=sys.stderr)
+        print(f"  {t.muted}the local model is at {cfg.llm.base_url} — nothing was built{t.reset}",
+              file=sys.stderr)
+        return EXIT_ENDPOINT
+
+    # ---- the session: continue in place, or archive the old record and open a new one -----------
+    resumed = decision.action == "continue"
+    archived = ""
+    if decision.action == "archive-and-start":
+        archived = store.archive()
+    log = RunLog(ws, session=_slug(decision.description) or time.strftime("%Y%m%d-%H%M%S"),
+                 min_level=str(getattr(args, "log_level", "") or "info"))
+    if decision.action == "start" or decision.action == "archive-and-start":
+        rec = store.begin(decision.description, model=cfg.llm.model, log_path=str(log.paths.human))
+    else:
+        rec = store.resume() or store.begin(decision.description, model=cfg.llm.model,
+                                            log_path=str(log.paths.human))
+    session_id = getattr(rec, "id", "") or "run"
+
+    feed = make_feed(args, theme=t, workspace=ws, runlog=log)
+    inbox = SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),
+                       max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)))
+    gf = None                                                          # bound before the handler can fire
+
+    lane = SteerPrompt(ws, inbox, feed=feed, theme=t, author="operator")
+
+    def request_stop(why: str = "Ctrl-C") -> None:
+        """One path for Ctrl-C, `/stop` and the AUTOSTOP file: ask the loop to finish and stop."""
+        if gf is not None and getattr(gf, "autopilot", None) is not None:
+            gf.autopilot.stop(why)
+
+    lane.on_stop = lambda why: request_stop(why)
+
+    def on_sigint(signum, frame):                                   # noqa: ANN001
+        nonlocal gf
+        if gf is not None and getattr(gf.autopilot, "abort", None) is not None \
+                and gf.autopilot.abort.is_set():
+            feed.stopped("hard stop requested — not waiting for the role session")
+            raise SystemExit(130)
+        request_stop("interrupted")
+        feed.stopped("finishing this feature, then stopping (Ctrl-C again to quit now)")
+
+    if hasattr(signal, "SIGINT"):
+        try:
+            signal.signal(signal.SIGINT, on_sigint)
+        except (ValueError, OSError):                                # pragma: no cover
+            pass
+
+    def banner() -> None:
+        if getattr(feed, "machine", False):
+            return
+        state = "continued" if resumed else "new session"
+        print(f"{t.bold}autodiscovery{t.reset} {t.muted}{ws.name} · {state} · {cfg.llm.model}"
+              f"{t.reset}")
+        print(f"  {t.muted}building:{t.reset} {decision.description[:96]}")
+        if archived:
+            print(f"  {t.muted}previous session archived:{t.reset} {archived}")
+        if log.enabled:
+            print(f"  {t.muted}log:{t.reset} {log.paths.human}")
+        for line in feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))):
+            print(line)
+        if lane.active:
+            for line in usage_lines():
+                print(line)
+        elif lane.reason:
+            print(f"  {t.muted}{lane.reason}{t.reset}")
+
+    gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=ws,
+                     reporter=lambda m: feed.line(m),
+                     review_rounds=int(getattr(args, "review_rounds", 1) or 1),
+                     bar=getattr(args, "bar", "") or None, progress=feed, steer=inbox,
+                     rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)))
+
+    if getattr(args, "dry_run", False):
+        return _dry_run(gf, ledger, decision, t)
+
+    banner()                                                   # the operator's own words, printed once
+    feed.attach()
+    if lane.start():
+        feed.attach_input(lane)
+    # The live journal (the timeline `report.read_journal` and the cost block read) is built by the
+    # feed itself from `workspace` — see `report.make_feed`, whose `journal=` sentinel was the bug
+    # that made this invisible. One builder, one voice.
+    journal = getattr(feed, "journal", None)
+    _live_run_opened(feed, decision.description, ws, features=int(getattr(args, "features", 0) or 0))
+    store.heartbeat(features=int(getattr(args, "features", 0) or 0))
+
+    rep = None
+    code = EXIT_FAIL
+    try:
+        rep = gf.run(decision.description, max_features=getattr(args, "features", 0),
+                     max_minutes=float(getattr(args, "minutes", 0) or 0.0),
+                     push=True if getattr(args, "push", False) else None)
+        code = rep.exit_code()
+    except KeyboardInterrupt:                                        # pragma: no cover - racing Ctrl-C
+        rep = type("R", (), {"stop_reason": "interrupted", "done": 0, "failed": 0, "outcomes": [],
+                             "seed": decision.description, "wall_s": 0.0})()
+        code = 130
+    finally:
+        lane.stop()
+        feed.detach()
+        feed.stop_role()
+        reason = str(getattr(rep, "stop_reason", "") or "the run ended")
+        store.close(_run_status(rep, code), reason=reason,
+                    done=int(getattr(rep, "done", 0) or 0),
+                    failed=int(getattr(rep, "failed", 0) or 0))
+        log.close(reason=reason, done=int(getattr(rep, "done", 0) or 0),
+                  failed=int(getattr(rep, "failed", 0) or 0))
+        _live_run_closed(feed, rep, journal=journal)
+
+    if getattr(feed, "machine", False):
+        feed._emit_json({"ev": "report", "session": session_id,
+                         "seed": getattr(rep, "seed", decision.description),
+                         "stop_reason": getattr(rep, "stop_reason", ""),
+                         "done": int(getattr(rep, "done", 0) or 0),
+                         "failed": int(getattr(rep, "failed", 0) or 0),
+                         "log": str(log.paths.human) if log.enabled else ""})
+    else:
+        print()
+        for line in summary_lines(rep, ledger, theme=t, resumed=resumed, session=session_id):
+            print(line)
+        for line in cost_lines(gf, theme=t):
+            print(line)
+        if log.enabled:
+            st = log.status()
+            print(f"  {t.muted}log{t.reset} {st['path']} ({st.get('bytes', 0)} bytes)"
+                  + (f" {t.yellow}· {st['dropped']} event(s) could not be logged: "
+                     f"{st.get('drop_reason', '')}{t.reset}" if st.get("dropped") else ""))
+    return code
+
+
+# --------------------------------------------------------------------------- #
+# small pieces the command needs, kept here so they are testable without a terminal
+# --------------------------------------------------------------------------- #
+def _slug(text: str) -> str:
+    import re
+    return re.sub(r"[^A-Za-z0-9]+", "-", str(text or "")).strip("-").lower()[:40]
+
+
+def _run_status(rep: Any, code: int) -> str:
+    reason = str(getattr(rep, "stop_reason", "") or "").lower()
+    if code == 130 or "interrupt" in reason or "stop" in reason:
+        return "stopped"
+    if int(getattr(rep, "failed", 0) or 0) and not int(getattr(rep, "done", 0) or 0):
+        return "failed"
+    return "finished"
+
+
+def _dry_run(gf, ledger, decision: SessionDecision, t) -> int:      # noqa: ANN001
+    """Say what would run, run nothing. No engine, no completion, no writes beyond the record."""
+    from .core.factory import ROLES
+
+    nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
+    roster = gf.roles_for(nxt)
+    print(f"{t.bold}team{t.reset}  " + " → ".join(roster))
+    for name, why in gf.role_skips(nxt).items():
+        print(f"  {t.muted}{name:<9}not convened — {why}{t.reset}")
+    for name in roster:
+        role = ROLES[name]
+        print(f"  {t.cyan}{name:<9}{t.reset}{t.muted}{role.title}{t.reset}")
+        # Printed, not assumed: a role's toolkit is a data structure, and an operator should be able
+        # to see that QA holds no editor and the artist holds no `fs_edit` before the run starts.
+        print(f"           {t.muted}{len(role.allow)} scoped tools: "
+              f"{', '.join(role.allow[:6])}…{t.reset}")
+    print()
+    print(gf._role_brief(ROLES["engineer"], nxt, decision.description,
+                         pack=gf._pack_for(nxt),
+                         lessons=gf._lessons_block(ROLES["engineer"], nxt)))
+    return EXIT_OK
+
+
+def _live_run_opened(feed, description: str, ws: Path, *, features: int = 0) -> None:
+    journal = getattr(feed, "journal", None)
+    if journal is None:
+        return
+    try:
+        journal.run_opened(mode="autodiscovery", seed=description, workspace=ws, features=features)
+    except Exception:                                                # noqa: BLE001 - never a fault line
+        pass
+
+
+def _live_run_closed(feed, rep, *, journal=None) -> None:
+    journal = journal or getattr(feed, "journal", None)
+    if journal is None:
+        return
+    try:
+        reason = str(getattr(rep, "stop_reason", "") or "the run ended")
+        journal.run_closed(reason=reason, done=int(getattr(rep, "done", 0) or 0),
+                           failed=int(getattr(rep, "failed", 0) or 0), stop_reason=reason)
+    except Exception:                                                # noqa: BLE001
+        pass

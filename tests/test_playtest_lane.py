@@ -37,7 +37,7 @@ from gamebuilder.core.art_direction import ArtBible, BibleStore               # 
 from gamebuilder.core import factory as Fct                                   # noqa: E402
 from gamebuilder.core.quality import Evidence, QualityBar                     # noqa: E402
 from gamebuilder.tools import godot_cli                                       # noqa: E402
-from gamebuilder.ui.chips import chip                                         # noqa: E402
+from gamebuilder.chips import chip                                         # noqa: E402
 from tests.test_godot_lane import GODOT, make_cli, need_godot                 # noqa: E402
 
 PROJECT_GODOT = """config_version=5
@@ -386,9 +386,16 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual(Tier.HEAVY, specs["godot_cli_playtest"].tier)
         self.assertEqual("godot", specs["godot_cli_playtest"].category)
 
-    def test_the_human_verb_reaches_the_lane_and_not_the_shell(self):
-        from gamebuilder.cli import GODOT_WORDS
-        self.assertIn("playtest", GODOT_WORDS)
+    def test_the_playtest_lane_is_reachable_as_a_tool_not_as_a_shell_word(self):
+        """There is no `gamebuilder godot playtest` any more — one command ships, so the lane has to
+        be reachable the way the loop reaches it: a registered tool, going through the registry."""
+        from .test_tool_scope import universe
+
+        self.assertIn("godot_cli_playtest", universe().names())
+        from gamebuilder import cli
+
+        self.assertEqual(cli.main(["godot", "playtest", "--dir", "/tmp"]), 2,
+                         "the deleted verb must be refused, not reinterpreted")
 
 
 # --------------------------------------------------------------- real engine ---

@@ -44,7 +44,7 @@ from gamebuilder.tools import (art, blender_cli, docs, fs, git_manager,       # 
                                godot_cli, library, roadmap, shell, unity_cli, vision)
 from gamebuilder.tools.base import ToolRegistry                                # noqa: E402
 
-from .test_ui_lane import StreamingClient                                     # noqa: E402
+from .test_cli_lane import StreamingClient                                     # noqa: E402
 
 
 class _Lane:
