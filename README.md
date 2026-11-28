@@ -89,6 +89,24 @@ Exit codes, because these runs get supervised by other processes: `0` finished /
 the question · `1` it ran and did not get there, or a live run already owns the directory · `2` what
 was asked cannot be asked · `3` the box is not ready (the local model did not answer) · `130` Ctrl-C.
 
+### What `autodiscovery` actually does
+
+One sentence in, and the first thing it does is **design the game** — not start writing scripts.
+Style, palette, the perf and feel budgets, what gets made versus borrowed (and under which licence),
+the scene/system/input architecture, and the milestone order with acceptance criteria and a verifier
+per milestone. It is one strict-schema call whose answer is validated field by field, and a field
+that no instrument can fail is **refused** (`plan-invalid`, naming the field) rather than softened:
+"cinematic and AAA" cannot be checked, so it cannot be a target. Every number in the plan has an
+existing instrument attached to it — the quality bar, the asset audit, the instrumented playtest, the
+licence allowlist, the parsed `[input]` section, the acceptance lane.
+
+It is written to `.gamebuilder/production.json` (fingerprinted) and rendered to `docs/PRODUCTION.md`
+(generated — never hand-written beside the data), and the shared brief hands the same bytes to all
+five roles, fenced as data that grants nothing. A resumed session keeps the design it is mid-way
+through building; `--new` asks for another one. If the model returns prose instead of a design, the
+loop falls back to an enforceable default **and says so**, both in the artefact and on screen — a
+half-validated plan is the fail-open this lane replaced.
+
 ### Where the other 23 commands went
 
 They were operator conveniences that kept growing into second implementations of the harness — a

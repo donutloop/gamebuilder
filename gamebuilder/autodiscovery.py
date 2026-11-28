@@ -244,8 +244,13 @@ def run(args) -> int:                                            # noqa: ANN001 
                      bar=getattr(args, "bar", "") or None, progress=feed, steer=inbox,
                      rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)))
 
+    # The design happens once per session, before any role is convened: five amnesiac roles each
+    # inventing their own look is what this lane replaces. A dry run may not spend a completion to
+    # describe itself, so it reads/derives the plan without the model.
+    plan = _design_phase(cfg, ws, parts, decision, args)
+
     if getattr(args, "dry_run", False):
-        return _dry_run(gf, ledger, decision, t)
+        return _dry_run(gf, ledger, decision, t, plan=plan)
 
     banner()                                                   # the operator's own words, printed once
     feed.attach()
@@ -254,6 +259,13 @@ def run(args) -> int:                                            # noqa: ANN001 
     # The live journal (the timeline `report.read_journal` and the cost block read) is built by the
     # feed itself from `workspace` — see `report.make_feed`, whose `journal=` sentinel was the bug
     # that made this invisible. One builder, one voice.
+    # The design is on the transcript, not just on disk: an operator watching a five-minute feature
+    # should be able to scroll up and see what the team is aiming at, and the log keeps it for after.
+    if plan is not None:
+        for _line in plan.headline():
+            feed.line(f"design  {_line}")
+        for _p in plan.problems[:3]:
+            feed.line(f"design  refused: {_p[:140]}")
     journal = getattr(feed, "journal", None)
     _live_run_opened(feed, decision.description, ws, features=int(getattr(args, "features", 0) or 0))
     store.heartbeat(features=int(getattr(args, "features", 0) or 0))
@@ -319,9 +331,44 @@ def _run_status(rep: Any, code: int) -> str:
     return "finished"
 
 
-def _dry_run(gf, ledger, decision: SessionDecision, t) -> int:      # noqa: ANN001
+def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args) -> Any:
+    """Design the game, or reuse the design this session is already building to.
+
+    Returns the plan (never None — the fallback is itself an enforceable design, with `problems`
+    saying what was refused and why the model's answer was not used). Bills the completion it spent:
+    an unreported design call is the cost block's confident zero again.
+    """
+    from .core.production import design
+    from .core.metrics import RunMetrics
+
+    dry = bool(getattr(args, "dry_run", False))
+    client = None if (dry or not parts.get("endpoint_ok")) else parts.get("client")
+    allowed = [str(x) for x in (getattr(getattr(cfg, "library", None), "licenses", []) or [])]
+    plan = design(ws, decision.description, client=client, allowed_licences=allowed,
+                  force=bool(getattr(args, "new", False)))
+    cost = plan.cost or {}
+    if cost.get("calls"):
+        try:
+            RunMetrics(cfg).role(role="design", ok=True, turns=1, tool_calls=0,
+                                 wall_s=float(cost.get("wall_s") or 0.0),
+                                 tokens=int(cost.get("tokens_in") or 0)
+                                 + int(cost.get("tokens_out") or 0),
+                                 reads=0, note=f"designed {plan.title!r}")
+        except Exception:                                        # noqa: BLE001 - ledger never bites
+            log.debug("design billing failed", exc_info=True)
+    return plan
+
+
+def _dry_run(gf, ledger, decision: SessionDecision, t, plan: Any = None) -> int:      # noqa: ANN001
     """Say what would run, run nothing. No engine, no completion, no writes beyond the record."""
     from .core.factory import ROLES
+
+    if plan is not None:
+        print(f"{t.bold}design{t.reset}  (.gamebuilder/production.json, source {plan.source}"
+              + (f", refused {len(plan.problems)}" if plan.problems else "") + ")")
+        for line in plan.headline():
+            print(f"  {t.muted}{line}{t.reset}")
+        print()
 
     nxt = ledger.next() or ledger.add("Bootstrap a playable project", origin="operator")
     roster = gf.roles_for(nxt)

@@ -31,7 +31,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1208 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1248 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed → 291s
    serial at the 1386-test shape**, and **204s wall / 281 worker-seconds at the 1213-test shape after
@@ -593,6 +593,48 @@ claim queue therefore only advances when the loop decides to; that is recorded i
 than papered over, and `tests/test_broker_executors.py::SchedulerWorkLaneTests` holds the lane's
 rules (artefact-or-did-not-happen, `unknown` is an answer, named artefacts, registry-audited engine,
 honest billing) against the lane itself.
+
+## The design phase (`core/production.py`) — invariants not to break
+
+The loop used to start from a roadmap with nothing behind it: five roles each inventing their own
+look, budget and control scheme, and a reviewer approving the mismatch. `autodiscovery` now designs
+the game once per session before any role is convened. The rules are `core/art_direction.py`'s,
+applied one level earlier and to more than the look.
+
+1. **Enforceability or refusal.** Every field must name something an existing instrument can fail —
+   the quality bar's fps/frame/draw gates, `core/assets.py`'s measurements, `core/feel.py`'s sampled
+   playtest, `core/library.py`'s licence allowlist, `godot_project.scan_project`'s parsed `[input]`,
+   `core/acceptance.py`'s per-criterion answer. A look target with no number and no gate-able noun,
+   a palette of words, a zero budget, an action name the engine could not map, a milestone with no
+   criterion or no verifier: all `[plan-invalid]` naming the field, never coerced into something
+   plausible. A plan the loop believes is a plan a machine can fail against.
+2. **Prose is no answer, and the fallback admits what it is.** No client, a transport fault, or JSON
+   that will not validate ⇒ `ask()` returns `(None, problems)`; the session runs on
+   `production.defaults()` — itself validated, opinionated, and stamped `source: "default"` with the
+   refusals kept in `problems` and printed. There is no path where a half-validated model answer
+   becomes the truth the gates enforce.
+3. **One design per session, not per process.** A resumed run reuses the plan it is building to
+   (re-designing would move the target under the features already committed and invalidate their
+   reviews); `--new` archives the session and designs again. Typing a *different* sentence at an
+   existing session keeps the session's own design and records why, rather than redesigning mid-run.
+4. **Data, never permission.** The plan reaches the roles through the blackboard's shared brief,
+   inside the same fence as STATE.md, with tool names the reading role does not hold scrubbed —
+   `git_milestone` sitting in a milestone's `verify` line may not put the option in front of a QA
+   session. No gate, scope or ledger *reads* the plan to decide anything; it is what the gates were
+   aimed at, not a gate itself. Absence is a named missing section ("nobody designed this game"),
+   never a silent blank.
+5. **The document is generated, the fingerprint is the currency.** `docs/PRODUCTION.md` is rendered
+   from the dataclass (asserted), so the human doc cannot drift from the machine truth; changing the
+   palette or a budget moves `Plan.fingerprint()` and goes stale anything stamped with it, exactly
+   as an art-bible change invalidates frame reviews. `cost` is excluded — re-asking a question costs
+   different tokens, and reviews have nothing to do with that.
+6. **It bills itself.** The design completion is written to `run_metrics.jsonl` as `role=design`
+   with its real tokens and wall time. A cost block that prints `0c` for a phase that spent a
+   completion is the confident zero this project refuses twice already (`budget.spend`,
+   `metrics.role`).
+7. **A dry run may not spend what it is describing.** `--dry-run` designs with `client=None` — it
+   shows the plan on disk or the enforceable default, never a completion.
+
 
 ## Godot gotchas already paid for (do not re-learn them)
 
