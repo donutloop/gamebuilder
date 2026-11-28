@@ -145,6 +145,21 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       No role may commit or push — the factory
       does it, with QA's captured verdict as evidence and the reviewer's strict-JSON `approve|changes` in
       the path. Endless: an empty queue triggers a replan, not an exit.
+      * **The implementer runs the suite it wrote** (`godot_cli_test` in `ROLES["engineer"].allow`).
+        It authors `tests/test_*.gd` with `fs_write` and used to be handed every engine pass *except*
+        that one, so a brand-new test file was executed for the first time in QA's session: a typo in
+        a test arrived as a gameplay failure, was filed in the lesson store as `verify-fail` against
+        the mechanic, and cost a rework round (engineer + QA + reviewer = three sessions, three engine
+        passes, three completions) to fix a character. `Role.deny` exists so that a withheld tool is a
+        *decision* somebody recorded; this one was nobody's decision, it was drift. What keeps author
+        ≠ verifier intact is the commit gate, not blindness — `_run_feature_rounds` takes a capture
+        only from `r.role == "qa" and r.verify_tool`, so the author's green or red reaches neither the
+        bar, the evidence ledger nor the sha, while `godot_cli_screenshot`/`vision_inspect` stay on
+        QA's side of the line (a self-captured, self-reviewed frame is the hole that actually launders
+        a verdict). → *verified*: `AuthorSelfTestLaneTests` (self-run ships nothing, the committed
+        claim is hashed from QA's log, an author's verdict decides nothing in either direction) and
+        `AuthorSelfTestScopeTests` (the dispatch is real, the withheld half is still withheld, and a
+        role that never wrote the code is still refused the lane).
       → *verified*: `tests/test_factory.py` (72 tests) and `tests/test_tool_scope.py` (20 tests) —
       scope refusals, role ordering, session disposal,
       sequential execution, QA-without-verdict and review-blocked commits, the artist genuinely absent
@@ -409,6 +424,33 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         open toolbox (Poly Haven, ambientCG, Kenney, SimReady) and the bar re-hashes them. What one
         GB10 still will not do is mocap and a baked-GI farm: the target stays a coherent, well-lit,
         well-optimised style held to on every feature.
+- [x] **M-REWORK** **The fix pass gets the diagnosis it was convened for (P1), and the cached prompt
+      prefix is pinned.** Both came out of the run's own billing rather than out of a hunch
+      (`.gamebuilder/run_metrics.jsonl` on a real build, 7 features):
+      * *before*: the rework engineer averaged **6.9 turns / 15.3 tool calls — 13.9 of them reads — /
+        373 s**, longer than the implementation pass it was meant to repair (4.1 / 9.0 / 8.6 / 202 s),
+        7/7 such sessions >70% reads, because `_run_role` handed it the identical brief while the
+        reviewer's `file:line` and QA's captured exit code were sitting in memory;
+      * *after*: `factory._rework_brief` puts both in its brief — the machine facts from the captured
+        Record (and a tally nobody measured says *unknown*, not `0 passed, 0 failed`), the reviewer's
+        sentence fenced as data and `scrub_names`-ed, and the instruction to prove it with the
+        unfiltered test lane (which is what the engineer's `godot_cli_test` grant is for).
+        `ReworkHandoffTests` holds it, including `git_milestone` in the reviewer's prose coming back
+        scrubbed with `allow_only` unmoved, and the rework staying engineer → QA → reviewer.
+      * *the expensive thing nobody was watching*: every turn re-sends the role's system prompt plus
+        its schemas (~10k tokens, ~500k per feature), which the resident server may only reuse while
+        those bytes are identical. `PromptCacheShapeTests` pins byte-identity per role across sessions,
+        sorted tool order, and no clock/pid/scratch-path in the prefix — mutation-checked, because the
+        failure mode is silence plus a prefill bill.
+      * **still open, deliberately not built:** a within-session read memo (a second `fs_read` of an
+        unchanged file returning a pointer instead of the body). It is the remaining half of those 13.9
+        reads, and it is a *cache* — the one shape this codebase has been bitten by twice (a Godot
+        import cache that is "valid but stale", a replayed capability probe). It goes in only with a
+        sha+mtime comparison, a named refusal when either is unreadable, and a test that a file edited
+        between reads returns fresh bytes; until someone writes those, the reads stay honest and slow.
+      → *verified*: `tests/test_factory.py::ReworkHandoffTests` (4), `tests/test_tool_scope.py::PromptCacheShapeTests`
+        (3, mutation-checked), both suites green at 1262 tests (275s serial, 200s wall / 288 worker-seconds,
+        box peak concurrency 1).
 - [x] **M-STRUCTURED** **Strict `response_format` json_schema everywhere the model answers a question (P1).**
       Four lanes now ask rather than scrape: the planner (`feature_plan`), the factory reviewer
       (`review`), the vision critique (`frame_review`) and — new — **acceptance criteria**

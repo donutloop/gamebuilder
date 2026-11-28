@@ -323,5 +323,112 @@ class BriefHonestyTests(unittest.TestCase):
                 self.assertIn(tool, role.allow, f"{name} was told to run {tool}")
 
 
+class AuthorSelfTestScopeTests(unittest.TestCase):
+    """The implementer may **run** the suite; only QA's capture may **certify** the feature.
+
+    Why this is a boundary test and not a line in a config: the tests are `tests/test_*.gd` files
+    the engineer *authors* with `fs_write`, so withholding `godot_cli_test` meant a brand-new test
+    file was executed for the first time in QA's session. A typo in a *test* — the exact class of bug
+    AGENTS.md's Godot gotchas is full of — arrived as a *gameplay* failure and cost a whole rework
+    round (engineer + QA + reviewer: three sessions, three engine passes, three completions). Handing
+    the lane to the author is only safe while both halves below hold; each is the way a naive grant
+    would reopen the hole AGENTS.md rule 5 closes.
+    """
+
+    def setUp(self):
+        self.reg = universe()
+
+    def test_the_implementer_holds_the_lane_for_the_tests_it_writes(self):
+        self.assertIn("godot_cli_test", ROLES["engineer"].allow,
+                      "an author that cannot run the tests it wrote ships them blind")
+        self.assertIn("godot_cli_test", ROLES["engineer"].brief,
+                      "the toolkit grants it, so the brief must order it — otherwise the role "
+                      "still does not know it may check its own work")
+        scope = self.reg.scope(list(ROLES["engineer"].allow), owner="engineer")
+        self.assertIn("godot_cli_test", scope.names())
+        self.assertIsNone(scope.problem("godot_cli_test"))
+
+    def test_running_the_lane_is_a_dispatch_not_a_verdict(self):
+        # The grant is real: the call reaches the handler, and the ledger of the run records it. A
+        # scope that merely *listed* the tool would satisfy the test above and change nothing.
+        reg = universe()
+        scope = reg.scope(list(ROLES["engineer"].allow), owner="engineer")
+        res = scope.call("godot_cli_test", {})
+        self.assertTrue(res.ok)
+        self.assertEqual([c["tool"] for c in reg.calls], ["godot_cli_test"],
+                         "the engineer's call went through the shared registry, as every pass must")
+
+    def test_running_the_suite_did_not_make_the_engineer_the_verifier(self):
+        allow = set(ROLES["engineer"].allow)
+        for forbidden in ("git_commit", "git_milestone", "git_push", "git_rollback",
+                          # a self-captured, self-reviewed frame is the real self-certification
+                          # hole; the test lane is not, so the screenshot half stays shut.
+                          "godot_cli_screenshot", "vision_inspect"):
+            self.assertNotIn(forbidden, allow, f"{forbidden} reached the implementer's toolkit")
+        for held in ("godot_cli_screenshot", "vision_inspect"):
+            self.assertIn(held, ROLES["qa"].allow,
+                          f"{held} belongs to QA — moving it to the author is the laundering this "
+                          "feature must not smuggle in behind the test lane")
+
+    def test_a_role_that_never_touched_the_code_still_cannot_run_it_as_its_own_check(self):
+        # The grant is to the *author*, because the author can fix what the lane reports. The
+        # designer has no write tools, so a red suite in its session would be a second refusal.
+        for name in ("designer", "reviewer"):
+            scope = self.reg.scope(list(ROLES[name].allow), owner=name)
+            res = scope.call("godot_cli_test", {})
+            self.assertFalse(res.ok)
+            self.assertEqual(res.kind, "role-scope")
+        self.assertEqual(self.reg.calls, [],
+                         "a refusal at the view must never enter another role's handler")
+
+
+class PromptCacheShapeTests(unittest.TestCase):
+    """The fixed prefix is the cached prefix, so its shape is a performance contract.
+
+    On this box a feature costs ~49 model turns (measured: `Workspace/snake/.gamebuilder/run_metrics
+    .jsonl`), and every one of them re-sends the role's system prompt plus its tool schemas — for the
+    engineer that is 16.5 KB of briefing and 18.8 KB of schemas, ~10k tokens per turn, ~500k tokens
+    per feature, all of which the resident server can reuse from its prefix cache *only* while those
+    bytes are identical. A `{now}`, a pid, a tmp path or an unordered schema dict turns that reuse into
+    a full prefill on every turn of every session, and nothing fails when it happens. So it is pinned.
+    """
+
+    def _prefix(self, role):
+        import hashlib
+        import json
+        a = _agent(ROLES[role].allow, role, registry=universe())
+        return (hashlib.sha256(a.system_prompt.encode("utf-8")).hexdigest(),
+                hashlib.sha256(json.dumps(a.tools.schemas(), sort_keys=True,
+                                          ensure_ascii=False).encode("utf-8")).hexdigest(),
+                a.system_prompt)
+
+    def test_the_same_role_s_prefix_is_byte_identical_across_sessions(self):
+        for role in ROLES:
+            one = self._prefix(role)
+            two = self._prefix(role)                       # a fresh Agent in a fresh workspace
+            self.assertEqual(one[0], two[0], f"{role}: the system prompt moved between sessions")
+            self.assertEqual(one[1], two[1], f"{role}: the schemas on the wire moved between sessions")
+
+    def test_the_schemas_arrive_in_a_stable_order(self):
+        # An unordered tool table is the quiet way to invalidate every cached prefix.
+        reg = universe()
+        first = [s["function"]["name"] for s in reg.scope(list(ROLES["engineer"].allow)).schemas()]
+        again = [s["function"]["name"] for s in universe().scope(
+            list(ROLES["engineer"].allow)).schemas()]
+        self.assertEqual(first, again)
+        self.assertEqual(first, sorted(first))
+
+    def test_the_fixed_prefix_carries_no_clock_no_pid_and_no_scratch_path(self):
+        import re
+        volatile = re.compile(r"/tmp/|/dev/shm|\bpid\b|\b\d{1,7}\.sock\b"
+                              r"|\b\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}\b|gb-(fac|scope|ap)-[0-9a-f]{6,}")
+        for role in ROLES:
+            prompt = self._prefix(role)[2]
+            hit = volatile.search(prompt)
+            if hit:
+                self.fail(f"{role}: the cached prefix contains {hit.group(0)!r}, so every turn of "
+                          "every session now pays a full prefill for it")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

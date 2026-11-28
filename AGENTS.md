@@ -31,12 +31,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1248 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1262 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **584s serial → 281s once the duplicated engine work was removed → 291s
-   serial at the 1386-test shape**, and **204s wall / 281 worker-seconds at the 1213-test shape after
-   the one-command cutover** (the serial figure has not been re-taken since the UI suites were deleted;
-   when it is, put the number here rather than leaving this sentence doing the measuring). The floor
+   Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
+   275–278s serial at the 1262-test shape (two runs)**, and **198–200s wall / 286–288 worker-seconds
+   at that same shape, box peak concurrency 1** (re-taken for the engineer's test-lane and
+   rework-handoff changes, which replaced the last stale serial figure this sentence was carrying).
+   The floor
    left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
    `box` (one at a time) when it **acquires the device seat even once** (`SEAT_LIMIT = 1`),
@@ -170,8 +171,12 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    handed a `ToolScope` over the registry (`Agent.allow_only`, enforced in `execute_tool` as
    `kind=role-scope`): the schemas on the wire, the tool catalogue in the system prompt and every
    dispatch go through it, so a role cannot see, be told about, or call another role's tools — QA
-   physically cannot edit what it judges, the artist has no `fs_edit`, and **no role may commit or
-   push** (`tests/test_factory.py`). The prose is held to the same rule as the schemas, because a
+   physically cannot edit what it judges, the artist has no `fs_edit`, the implementer holds
+   `godot_cli_test` so it can run the `tests/test_*.gd` files it just authored (withholding it meant
+   a brand-new test was first executed in QA's session, so a typo in a *test* arrived as a gameplay
+   failure and was bought with a rework round: three sessions, three engine passes), and **no role
+   may commit or push** (`tests/test_factory.py`). Running is not certifying — see rule 3 for why
+   that grant cannot launder a verdict. The prose is held to the same rule as the schemas, because a
    name in front of a model is an option in front of a model: briefing units that order a call the
    role cannot make are dropped (`prompts.for_role`), a withheld tool's name is scrubbed even out of
    another tool's own description (`prompts.scrub`), and `Role.deny` exists so a brief may name a
@@ -186,7 +191,13 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    author's summary; the reviewer's `changes` (strict json_schema) stops a commit — and so does the
    reviewer's *silence*. A dead endpoint, an exception or prose instead of JSON must never read as
    `approve` (`ReviewerConsentTests`): refusing costs a feature, approving on nothing ships a lie
-   with a sha on it. There is no fail-open path out of a review that was asked for.
+   with a sha on it. There is no fail-open path out of a review that was asked for. The engineer may
+   run the test lane over its own work and still decides nothing by it: `_run_feature_rounds` takes a
+   capture only from a run whose role is `qa` (`r.role == "qa" and r.verify_tool`), so an author's
+   green — or red — reaches neither the bar, nor the evidence ledger, nor the sha
+   (`AuthorSelfTestLaneTests`, both directions). The half that would actually launder a verdict stays
+   withheld from the author: no `godot_cli_screenshot`, no `vision_inspect` — a self-captured,
+   self-reviewed frame is the hole, not the test lane (`AuthorSelfTestScopeTests`).
 4. **A feature is done only with a sha + a captured verdict.** Same-error repeats halt the loop
    (a broken box); different failures back off and try the next feature. Do not turn that into
    "retry forever" or "halt on any streak" — both were wrong in earlier drafts. The plan's own
@@ -328,10 +339,10 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     (`core/blackboard.py`, `core/lessons.py`, `core/metrics.py`, `tests/test_process_lane.py`). Five
     disposable sessions per feature used to start with the same handful of tool calls — read
     `docs/STATE.md`, read the git log, list the project, ask what the input map holds — because each
-    session was amnesiac and nothing handed the answers over. Three governors close that, and each is
+    session was amnesiac and nothing handed the answers over. Five governors close that, and each is
     a *cost* governor: they remove sessions, engine passes and tokens, and none of them can remove a
-    gate (all four are opt-out on the CLI: `--no-shared-brief`, `--no-precheck`, `--no-lessons`,
-    `--no-cost-ledger`).
+    gate (four are opt-out on the CLI: `--no-shared-brief`, `--no-precheck`, `--no-lessons`,
+    `--no-cost-ledger`; the fifth has no flag because it adds nothing to switch off — see below).
 
     * **One read, five roles.** `Blackboard.pack(feature)` reads the project offline
       (`godot_project.scan_project` — no engine, no GPU seat, no tokens) plus `docs/STATE.md`, the
@@ -372,6 +383,27 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       DiffEvidenceTests`). The pack names the artefact paths QA's claim was hashed from and the path of
       the last acceptance answer for the same reason: on a live run the reviewer spent eight tool calls
       *looking for* files the supervisor could have pointed at.
+    * **The fix pass is handed the diagnosis, not another investigation.** When the reviewer asks for
+      changes, the rework engineer's brief carries the reviewer's named fix and QA's *captured* exit
+      code and tally (`factory._rework_brief`): machine facts from the Record, the reviewer's one
+      sentence fenced as data and scrubbed of tools the role does not hold. It used to get the same
+      brief as the first pass, and the box paid to find out again what the last two sessions had just
+      said — measured on a real build (`Workspace/snake/.gamebuilder/run_metrics.jsonl`, 7 features),
+      the rework engineer averaged **6.9 turns / 15.3 tool calls — of which 13.9 were reads — /
+      373 s**, a *longer* session than the implementation pass it existed to repair (4.1 / 9.0 / 8.6 /
+      202 s), with 7 of 7 such sessions spending >70% of their calls on reads. No flag for this one:
+      it buys no session and no engine pass, so the only thing to disable would be telling the fixer
+      what to fix. `tests/test_factory.py::ReworkHandoffTests` holds the shape — the diagnosis arrives,
+      a tally nobody measured reads as *unknown* rather than zero, a reviewer's prose naming
+      `git_milestone` comes back scrubbed with `allow_only` unmoved, and a rework round is still
+      engineer → QA → reviewer and not a second team.
+    * **The cached prefix is a contract.** Every turn re-sends the role's system prompt (16.5 KB for
+      the engineer) plus its tool schemas (18.8 KB) — ~10k tokens a turn, ~500k per feature at the
+      measured ~49 turns — and the resident server can reuse them only while those bytes are
+      identical. `tests/test_tool_scope.py::PromptCacheShapeTests` fails if a role's prefix moves
+      between sessions, if a clock/pid/scratch-path reaches it, or if the tool table stops arriving
+      sorted; all three were mutation-checked, so the guard is not decoration. Nobody will notice the
+      regression when it happens — nothing fails except the prefill bill.
     * **Memory is data.** `.gamebuilder/lessons.json` records what the machine said — a captured
       failing exit, a named quality breach, an acceptance defect, a scope refusal, a precheck error —
       and `relevant()` ranks retrieval by *this role's tools*, role, kind, repeat count and recency.

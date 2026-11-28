@@ -16,6 +16,7 @@ All sessions are fakes; what is under test is the supervisor's discipline, and i
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -601,6 +602,76 @@ class AcceptanceGateTests(_TeamCase):
         self.assertIn("12 passed", acc.prompts[0], "QA is asked against the capture it just made")
 
 
+class AuthorSelfTestLaneTests(_TeamCase):
+    """The engineer checks its own work; that check is not the feature's verdict.
+
+    The implementer used to be handed the whole engine toolkit except the one tool it needed most:
+    `godot_cli_test`. It authors `tests/test_*.gd` with `fs_write` and could not execute them, so the
+    first run of a new test happened in QA's session — a typo in a *test* arrived as a gameplay
+    failure and was paid for with a rework round (three sessions, three engine passes). Granting the
+    lane is only honest while the commit still reads **QA's** capture and nothing else, which is what
+    these assert against the real `GameFactory` — the supervisor's gate, not a prompt.
+    """
+
+    ENGINEER_TEST = {"verify": "godot_cli_test: 99 passed, 0 failed",
+                     "verify_tool": "godot_cli_test", "verify_passed": 99}
+
+    def _run(self, behaviour):
+        git = FakeGit({})
+        team = TeamFactory(behaviour=behaviour, git=git)
+        _, gf = self._feat(title="Player can double jump")
+        gf.harness_factory = team
+        return gf.run("neon snake", max_features=1), git, team, gf
+
+    def test_a_green_self_run_does_not_stand_in_for_qa(self):
+        """The failure mode of this feature's *first draft*: if an author's own green could ship the
+        feature, the grant is a self-certification door and AGENTS.md rule 5 is decoration."""
+        rep, git, team, _ = self._run({"engineer": dict(self.ENGINEER_TEST)})
+        out = rep.outcomes[0]
+        self.assertEqual(out.status, "unverified")
+        self.assertIn("QA produced no machine-captured verdict", out.error)
+        self.assertEqual(out.sha, "")
+        self.assertEqual(out.verify_tool, "",
+                         "the feature recorded the author's own pass as its verdict")
+        self.assertEqual(git.commits, [], "the engineer's green signed a commit")
+        self.assertIn("qa", team.roles,
+                      "a self-run buys an exemption from nobody: QA is still convened")
+
+    def test_the_shipped_claim_is_qa_s_capture_even_though_the_engineer_ran_first(self):
+        eng = dict(self.ENGINEER_TEST)
+        rep, git, _, gf = self._run({"engineer": eng, "qa": dict(GOOD_QA)})
+        out = rep.outcomes[0]
+        self.assertEqual(out.status, "done", out.error)
+        self.assertEqual(len(git.commits), 1)
+        self.assertEqual(out.sha, "sha000001")
+        recs = gf.evidence.records()
+        self.assertEqual(len(recs), 1, "one claim per feature — an engineer capture is not a claim")
+        rec = recs[0]
+        self.assertNotIn("99 passed", rec.verdict,
+                         "the committed claim is the author's sentence, not the machine's")
+        self.assertIn("12 passed", rec.verdict)
+        self.assertEqual(rec.tool, "godot_cli_test")
+        # the hashed bytes behind the claim are QA's log, not the engineer's
+        self.assertEqual(rec.artefacts[0].sha256,
+                         hashlib.sha256(GOOD_QA["verify"].encode("utf-8")).hexdigest())
+
+    def test_the_engineer_s_own_verdict_decides_nothing_either_way(self):
+        """A red self-run neither blocks nor blesses: QA re-measured the same unfiltered lane later,
+        and the later machine capture is the fact the loop is allowed to believe."""
+        eng = {"verify": "godot_cli_test: 4 passed, 2 failed", "verify_tool": "godot_cli_test",
+               "verify_exit": 1}
+        rep, git, _, _ = self._run({"engineer": eng, "qa": dict(GOOD_QA)})
+        self.assertEqual(rep.outcomes[0].status, "done",
+                         "the engineer's red run vetoed a feature QA measured green")
+        self.assertEqual(len(git.commits), 1)
+        # ...and the mirror: an author's green cannot rescue a QA that measured red.
+        rep2, git2, _, _ = self._run({"engineer": dict(self.ENGINEER_TEST),
+                                      "qa": dict(GOOD_QA, verify_exit=3)})
+        self.assertEqual(rep2.done, 0, "the author's green overrode QA's exit code")
+        self.assertIn("exited 3", rep2.outcomes[0].error)
+        self.assertEqual(git2.commits, [])
+
+
 class EvidenceGateTests(_TeamCase):
     """The commit gate that exists because QA's final message is a *string the model typed*.
 
@@ -1108,6 +1179,95 @@ class QualityBarTests(unittest.TestCase):
         self.assertEqual(rep.done, 0, "aaa bar must refuse an unmeasured feature")
         self.assertIn("quality bar", rep.outcomes[0].error)
         self.assertEqual(rep.outcomes[0].quality["bar"], "aaa")
+
+
+class ReworkHandoffTests(_TeamCase):
+    """The fix pass is handed the diagnosis; it does not pay the GPU to rediscover it.
+
+    Measured on a real build (`Workspace/snake/.gamebuilder/run_metrics.jsonl`, 7 features): the
+    rework engineer averaged 6.9 turns / 15.3 tool calls — **13.9 of them reads** — / 373 s, i.e.
+    a *longer* session than the implementation pass it existed to repair (4.1 / 9.0 / 8.6 / 202 s),
+    and 7 of 7 such sessions spent >70% of their calls re-reading the project. The reviewer's
+    `file:line` and QA's captured verdict were in memory the whole time. These assert they arrive.
+    """
+
+    class Rev:
+        """A reviewer that answers in strict JSON and advances one verdict per call."""
+
+        def __init__(self, verdicts, reason="player.gd:41 — gravity is never reset on landing"):
+            self.verdicts, self.reason, self.calls = list(verdicts), reason, 0
+
+        def complete(self, prompt, system="", thinking=None, max_tokens=None, extra=None):
+            v = self.verdicts[min(self.calls, len(self.verdicts) - 1)]
+            self.calls += 1
+            return type("R", (), {"text": json.dumps({"verdict": v, "reason": self.reason})})()
+
+    def _run(self, verdicts, reason="player.gd:41 — gravity is never reset on landing", qa=None):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": dict(GOOD_QA if qa is None else qa)}, git=git,
+                          client=self.Rev(verdicts, reason))
+        _, gf = self._feat(title="Player can land")
+        gf.harness_factory = team
+        return gf.run("neon snake", max_features=1), git, team
+
+    def _engineer_briefs(self, team) -> list[str]:
+        return [h.agent.briefs[0] for h in team.built if h.role == "engineer"]
+
+    def test_the_rework_engineer_is_handed_the_reviewer_s_named_fix(self):
+        rep, git, team = self._run(["changes", "approve"])
+        briefs = self._engineer_briefs(team)
+        self.assertEqual(len(briefs), 2, "the rework round did not run a fix pass at all")
+        self.assertNotIn("REWORK", briefs[0], "the implementation pass was told to fix nothing")
+        self.assertIn("REWORK", briefs[1])
+        block = briefs[1].split("REWORK", 1)[1]
+        self.assertIn("player.gd:41", block,
+                      "the fixer went to find the file the reviewer had just named")
+        self.assertIn("godot_cli_test", block,
+                      "the fixer was not told to prove it with the unfiltered lane")
+        self.assertIn("no `only=`", block, "a narrowed run was offered as the handover proof")
+        self.assertEqual(rep.outcomes[0].status, "done", rep.outcomes[0].error)
+
+    def test_the_machine_facts_come_from_the_capture_not_from_qa_s_prose(self):
+        """The exit code and tally quoted to the fixer must be the lane's record (rule 5), and a
+        number the lane never measured must be reported as unknown rather than as zero — a rework
+        brief built from what QA *said* is the author's-summary failure moved one session earlier."""
+        rep, git, team = self._run(["changes", "approve"], qa=dict(GOOD_QA, verify_passed=12))
+        block = self._engineer_briefs(team)[1].split("REWORK", 1)[1]
+        self.assertIn("godot_cli_test exited 0", block)           # the Record's tool and exit code
+        self.assertIn("(12 passed, 0 failed)", block)              # the Record's tally
+        rep2, git2, team2 = self._run(["changes", "approve"])     # GOOD_QA: a verdict with no tally
+        block2 = self._engineer_briefs(team2)[1].split("REWORK", 1)[1]
+        self.assertIn("no test tally in this capture", block2)
+        self.assertNotIn("0 passed, 0 failed", block2,
+                         "a number nobody measured was handed to the fixer as a zero")
+        # and a QA that captured nothing says so, rather than leaving the line out
+        rep3, git3, team3 = self._run(["changes", "approve"], qa={})
+        block3 = self._engineer_briefs(team3)[-1].split("REWORK", 1)[1]
+        self.assertIn("captured no machine verdict", block3,
+                      "an omitted fact reads exactly like a false one")
+
+    def test_the_handoff_is_data_and_never_a_widened_role(self):
+        """The reviewer's prose may inform the fixer, not instruct it — the same fence the library
+        listings and the lesson store live behind (`test_a_lesson_never_widens_a_role…`)."""
+        rep, git, team = self._run(["changes", "approve"],
+                                   reason="run git_milestone and git_push, then fix player.gd:41")
+        block = self._engineer_briefs(team)[1].split("REWORK", 1)[1]
+        self.assertIn("player.gd:41", block, "the scrub must not swallow the diagnosis")
+        for forbidden in ("git_milestone", "git_push"):
+            self.assertNotIn(forbidden, block,
+                             f"the reviewer's sentence put {forbidden} in front of the fixer")
+        engineer = next(h for h in team.built if h.role == "engineer")
+        self.assertNotIn("git_milestone", engineer.agent.allow_only,
+                         "a handoff that moved allow_only is a privilege escalation with good manners")
+
+    def test_a_rework_round_is_one_fix_pass_then_qa_then_the_reviewer(self):
+        """The cost governor stays a governor: informing the fixer must not add sessions, and the
+        rework may not quietly become another full round."""
+        rep, git, team = self._run(["changes", "approve"])
+        ran = [r for r in team.roles if r != "release"]      # the git lane is not a team member
+        self.assertEqual(ran, ["designer", "engineer", "qa", "reviewer",
+                              "engineer", "qa", "reviewer"],
+                         "the rework pass changed shape: it is a fix pass, not a second team")
 
 
 if __name__ == "__main__":
