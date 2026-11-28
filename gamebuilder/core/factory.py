@@ -103,13 +103,28 @@ ROLES: dict[str, Role] = {
         "visual gates are shut without it, and vague words are refused by the tool itself.",
         deny=("fs_write", "fs_edit", "godot_cli_scene", "git_add"),
         ),
+    # The engineer may **run** the suite it just wrote; it may not **certify** anything.
+    # `godot_cli_test` belongs here for the cheapest reason on this box: the tests are
+    # `tests/test_*.gd` files this role authors with `fs_write`, and until now the first execution of
+    # a brand-new test file was QA's session. A typo in a *test* — the class of bug AGENTS.md's Godot
+    # gotchas is full of — therefore arrived as a *gameplay* failure and was bought with a whole
+    # rework round (`factory._run_feature_rounds`: engineer + QA + reviewer, three sessions, three
+    # engine passes, three completions), and was filed in the lesson store as `verify-fail` against
+    # the mechanic. Author ≠ verifier was never about *running*: it is about who gets believed, and
+    # the commit gate is what enforces that — `_run_feature_rounds` only accepts a capture from a run
+    # whose role is `qa` (`r.role == "qa" and r.verify_tool`), so an engineer's green suite cannot
+    # sign a commit, feed the quality bar or reach the evidence ledger. That is also why `git_*` and
+    # `vision_inspect` stay withheld: a self-captured, self-reviewed frame is the real
+    # self-certification hole, and `run_tests` stamps a narrowed run as narrowed so `only=` can never
+    # be presented as a suite green.
     "engineer": Role(
         "engineer", "implements the feature",
         OBSERVE + ("fs_write", "fs_edit", "fs_mkdir",
                    "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
                    "godot_cli_audit", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
                    "godot_cli_project_setting", "godot_cli_environment", "godot_cli_playtest",
-                   "godot_cli_validate", "godot_cli_import", "godot_cli_smoke", "godot_cli_status",
+                   "godot_cli_validate", "godot_cli_test", "godot_cli_import", "godot_cli_smoke",
+                   "godot_cli_status",
                    "unity_cli_compile", "unity_cli_status",
                    "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
         "You are the **gameplay engineer**. Implement {title!r} exactly as designed: read the "
@@ -121,7 +136,15 @@ ROLES: dict[str, Role] = {
         "it writes the bible's tonemapper, glow/SSAO/sky and a key/fill/rim rig, then re-reads the "
         "saved file and names any property the engine would not hold — believe that report over your "
         "own intent, and do not call a scene lit because you meant to light it. Fix "
-        "the first reported error at the reported line. Do NOT commit — QA and the reviewer go "
+        "the first reported error at the reported line. Then run the test lane over your own work "
+        "before you hand it over: `godot_cli_test(only=\"…\")` is the fast inner loop while one "
+        "assertion is red, and ONE unfiltered `godot_cli_test` goes before you stop — a "
+        "`tests/test_*.gd` file nobody has ever executed is a guess about the game *and* a guess "
+        "about the test, and QA's session is the most expensive place on this box to discover a typo. "
+        "Failing tests are yours to fix now, not to pass along. Your own green ships nothing: QA "
+        "re-runs the lane and the loop commits on **their** capture, so a narrowed run is an inner "
+        "loop and never a suite green, and never a licence to report that the feature passes. Do NOT "
+        "commit — QA and the reviewer go "
         "next, and the loop commits. If the design is not implementable as written, `roadmap_skip` "
         "with the reason instead of improvising scope.",
         deny=("git_commit", "git_milestone", "git_push", "blender_cli_generate", "vision_inspect"),
@@ -729,6 +752,7 @@ class GameFactory:
         self._last_capture: Any = None
         qa_runs: list[RoleRun] = []
         declined_by: list[str] = []
+        review_ask = ""                                  # the reviewer's own sentence about the fix
 
         for round_no in range(self.review_rounds + 1):
             order = list(roles)
@@ -758,7 +782,9 @@ class GameFactory:
                         self._skips["reviewer"] = wasted
                         self.progress.role_skipped("reviewer", f"not convened — {wasted}")
                         continue
-                run = self._run_role(ap, feature, seed, role, out)
+                extra = (self._rework_brief(review_ask, qa_runs) if round_no and name == "engineer"
+                         else "")
+                run = self._run_role(ap, feature, seed, role, out, extra=extra)
                 qa_runs.append(run)
                 # A role that called `roadmap_skip` has said the feature cannot be done. That ends
                 # the feature immediately: sending QA to "verify" something nobody built wastes a
@@ -769,6 +795,7 @@ class GameFactory:
                 if run.role == "reviewer":
                     if run.review == "changes" and round_no < self.review_rounds:
                         out.flags.append("reviewer requested changes → one rework pass")
+                        review_ask = run.note or ""       # carried into the fixer's brief below
                         self.lessons.note(kind="review-changes", role="reviewer",
                                           tool="git_diff", summary=run.note or "changes requested",
                                           feature=feature.title)
@@ -960,6 +987,64 @@ class GameFactory:
             self.lessons.note(kind="precheck", tool="godot_cli_audit", role="engineer",
                               summary=problems[0], feature=feature.title)
             self._run_role(ap, feature, seed, engineer, out, extra=self._repair_brief(problems))
+
+    def _rework_brief(self, review_note: str, qa_runs: list[RoleRun]) -> str:
+        """What the rework engineer is told, so it fixes the named thing instead of re-measuring it.
+
+        The rework round used to hand the fixer the *same* brief it got on the first pass. Measured on
+        a real project (`Workspace/snake/.gamebuilder/run_metrics.jsonl`, 7 features): the rework
+        engineer averaged **6.9 turns / 15.3 tool calls — of which 13.9 were reads — / 373 s**, a
+        *longer* session than the implementation pass it was supposed to be repairing (4.1 / 9.0 /
+        8.6 / 202 s), and **7 of 7** such sessions spent >70% of their calls re-reading the project to
+        rediscover a defect somebody had already named. The reviewer's `file:line` and QA's captured
+        failing assertion were already in memory and were dropped on the floor: the most expensive way
+        to be informed is to go and find out again what the last two sessions just said.
+
+        Two rules keep this inside the honesty discipline rather than a prompt shortcut:
+
+        * the machine facts come from the **captured Record** (exit code, tally, the verdict the lane
+          printed), never from QA's closing prose — AGENTS.md rule 5; only the reviewer's sentence is
+          model text, and it is fenced as something *someone said*;
+        * it is **data, not permission**: the whole block is scrubbed of tools this role does not hold
+          (the same rule the blackboard and the lesson store obey), and `Agent.allow_only` is
+          untouched by it — a handoff may inform the fixer, it may never widen it.
+        """
+        role = self.roles.get("engineer")
+        allow = set(role.allow) if role is not None else None
+        lines = ["", "REWORK — this is a fix pass, not a fresh look. Two measurements already named "
+                 "what is wrong; start there instead of re-interviewing files you read minutes ago."]
+        if review_note.strip():
+            lines.append("The staff engineer reviewing a diff you did not write asked for exactly one "
+                         f"fix: {review_note.strip()[:900]}")
+        else:
+            lines.append("The reviewer named no fix and QA captured nothing: whatever you change, say "
+                         "precisely what you expect the next measurement to show, because nothing in "
+                         "hand says what is broken.")
+        cap = None
+        for r in reversed(qa_runs or []):
+            if r.role == "qa" and (r.captures or []):
+                cap = (r.captures or [])[-1]
+                break
+        if cap is not None:
+            passed = int(getattr(cap, "tests_passed", 0) or 0)
+            failed = int(getattr(cap, "tests_failed", 0) or 0)
+            # Absence is unknown, never zero: a lane that parsed no tally must not be handed to the
+            # fixer as "0 passed, 0 failed", which reads as a suite that ran and found nothing.
+            tally = f" ({passed} passed, {failed} failed)" if (passed or failed) \
+                else " (no test tally in this capture)"
+            verdict = str(getattr(cap, "verdict", "") or "").strip()
+            if len(verdict) > 700:
+                verdict = verdict[:700] + " […named log below holds the rest]"
+            lines.append(f"QA's machine capture for this feature: "
+                         f"{getattr(cap, 'tool', 'verify')} exited "
+                         f"{getattr(cap, 'exit_code', '?')}{tally}.\n{verdict}")
+        else:
+            lines.append("QA captured no machine verdict for this feature — nothing here is being "
+                         "quoted from a pass that ran.")
+        lines.append("Fix the named thing, then run the unfiltered test lane yourself before handing "
+                     "over (`godot_cli_test` with no `only=`/`suite=`): QA re-runs it and the loop "
+                     "commits on their capture, never yours.")
+        return scrub_names("\n".join(lines), allow)
 
     def _repair_brief(self, problems: list[str]) -> str:
         return ("\n\nPRE-QA GATE — the engine-free structural scan already proved these defects, "
