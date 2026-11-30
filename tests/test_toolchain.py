@@ -19,6 +19,7 @@ import io
 import importlib.util
 import os
 import socket
+import contextlib
 import subprocess
 import tarfile
 import unittest
@@ -546,12 +547,60 @@ class FakeBlenderContractTests(unittest.TestCase):
         self.assertIn("numpy", detail2)
 
 
+class _QuietCaps:
+    """`Caps` without booting an engine: the installer only asks what is present."""
+
+    def __init__(self, cfg, workspace=None, **kw):
+        self.cfg, self.workspace = cfg, workspace
+
+    def refresh(self, spawn=None):
+        return self
+
+    def all(self):
+        from gamebuilder.caps import CapInfo
+        import time
+        return [CapInfo(name=n, present=False, detail="not probed", probed_at=time.time())
+                for n in ("godot", "git-lfs", "xvfb", "blender")]
+
+    def get(self, name):
+        from gamebuilder.caps import CapInfo
+        import time
+        return CapInfo(name=name, present=False, detail="not probed", probed_at=time.time())
+
+
 class ManifestTests(unittest.TestCase):
-    def test_unsupported_lanes_are_not_planned(self):
-        self.assertIn("unity", tc.UNSUPPORTED)
-        steps = tc.plan(["unity"], arch="aarch64", env=lambda n: "")
-        self.assertEqual([s.name for s in steps if s.runnable], [],
-                         "init must never offer to fetch a binary it cannot verify")
+    def setUp(self):
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-manifest-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+    def test_unsupported_lanes_are_said_and_never_planned(self):
+        """A lane with no verifiable build is *said*, not offered — and the map being empty today
+        is not a licence for the installer to plan whatever it is handed."""
+        from unittest import mock
+        from gamebuilder import install
+        with mock.patch.dict(tc.UNSUPPORTED, {"fancy-engine": "no verified build for aarch64 here"}):
+            with mock.patch.object(install, "Caps", _QuietCaps):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = install.run(["--only", "fancy-engine,git-lfs", "--dir", str(self.tmp)],
+                                        cwd=self.tmp)
+            out = buf.getvalue()
+        self.assertIn("fancy-engine", out)
+        self.assertIn("not supported on this host", out)
+        self.assertIn("no verified build for aarch64 here", out)
+        self.assertNotIn("fancy-engine: download", out.replace("\n", " "),
+                         "an unverifiable lane must never become a download step")
+        self.assertEqual(code, 0, "a lane nobody can install is not the installer failing")
+
+    def test_the_unsupported_map_is_the_place_a_lane_is_retired(self):
+        """Empty today (Unity left the product entirely); the mechanism must survive so the next
+        lane without a verifiable build is recorded rather than quietly dropped from DEPS."""
+        self.assertIsInstance(tc.UNSUPPORTED, dict)
+        self.assertTrue(hasattr(tc, "INSTALL_DOOR") and tc.INSTALL_DOOR,
+                        "the install door is one constant, not a string per hint site")
 
     def test_audit_tiers_and_the_manifest_agree(self):
         """The audit and the installer keep separate copies (the script runs standalone);
@@ -560,12 +609,11 @@ class ManifestTests(unittest.TestCase):
         recommended = {n for n, t in tc.TIERS.items() if t == "recommended"}
         self.assertEqual(set(verify_install.REQUIRED), required)
         self.assertEqual(set(verify_install.RECOMMENDED), recommended)
-        self.assertTrue(set(verify_install.OPTIONAL) <= set(tc.DEPS) | {"unity"})
+        self.assertTrue(set(verify_install.OPTIONAL) <= set(tc.DEPS),
+                        "an audited optional lane the installer cannot install is a lie")
 
-    def test_doctor_only_counts_what_init_can_install(self):
-        from gamebuilder import cli
+    def test_doctor_only_counts_what_the_installer_can_install(self):
         self.assertEqual(tc.COUNTED, {"godot", "git-lfs", "xvfb", "blender"})
-        self.assertNotIn("unity", tc.COUNTED)
         self.assertNotIn("godot-templates", tc.COUNTED)
 
     def test_every_download_dep_is_verified_after_install(self):
@@ -611,10 +659,10 @@ class SummaryTests(unittest.TestCase):
         steps = [tc.Step("git-lfs", "apt: git-lfs", kind="apt", packages=["git-lfs"], ok=False,
                         result="dns: Temporary failure resolving", fault=tc.Fault(tc.K_DNS, "x")),
                  tc.Step("xvfb", "skip (already installed)", ok=True)]
-        self.assertIn("gamebuilder init --apply --only git-lfs", tc.retry_command(steps))
+        self.assertIn(f"{tc.INSTALL_DOOR} --only git-lfs --apply", tc.retry_command(steps))
         self.assertIn("1 FAILED", tc.summary(steps))
         self.assertEqual(3 if any(s.fault.kind == tc.K_DNS for s in steps if s.failed) else 1, 3,
-                         "3 means 'the network was the problem', per init's contract")
+                         "3 means 'the network was the problem', per the installer's contract")
 
 
 class MakefileBootstrapTests(unittest.TestCase):
@@ -632,14 +680,17 @@ class MakefileBootstrapTests(unittest.TestCase):
 
     def test_network_is_probed_before_the_apply_step(self):
         out = self._dry("install")
-        self.assertTrue(self._recipes(out, "init --net-check"),
+        self.assertTrue(self._recipes(out, "install --net-check"),
                         "a box with no DNS must be told before it is asked for a sudo password")
-        self.assertLess(out.index("init --net-check"), out.index("init --apply"))
+        self.assertLess(out.index("install --net-check"), out.index("install --apply"))
 
     def test_apply_carries_a_retry_budget(self):
         out = self._dry("install", "RETRIES=5")
-        recipes = self._recipes(out, "init --apply")
+        recipes = self._recipes(out, "install --apply")
         self.assertTrue(any("--retries 5" in r for r in recipes), recipes)
+        self.assertTrue(all("gamebuilder.install" in r for r in recipes),
+                        "the bootstrap must run the installer module, not a deleted product verb "
+                        "(it once did: three `no such command: 'init'` lines and no engine)")
 
     def test_strict_mode_reaches_the_audit(self):
         out = self._dry("verify", "TOOLCHAIN_STRICT=1")
@@ -649,7 +700,7 @@ class MakefileBootstrapTests(unittest.TestCase):
 
     def test_toolchain_target_does_not_swallow_the_exit_code(self):
         out = self._dry("toolchain")
-        recipes = self._recipes(out, "init --apply")
+        recipes = self._recipes(out, "install --apply")
         self.assertTrue(recipes)
         self.assertFalse(any(r.rstrip().endswith("|| true") for r in recipes),
                          "`make toolchain` is the CI/resume entry point, so it must fail loudly")

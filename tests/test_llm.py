@@ -110,12 +110,12 @@ class _Handler(BaseHTTPRequestHandler):
             # Tool arguments arrive in ragged fragments, ids may repeat — this is the
             # shape that breaks naive clients.
             payload = sse([
-                chunk({"reasoning": "I should call spawn_unity."}),
+                chunk({"reasoning": "I should run the test lane."}),
                 chunk({"tool_calls": [{"index": 0, "id": "call_a", "type": "function",
-                                       "function": {"name": "unity_", "arguments": ""}}]}),
-                chunk({"tool_calls": [{"index": 0, "function": {"name": "compile",
-                                                                "arguments": '{"project"'}}]}),
-                chunk({"tool_calls": [{"index": 0, "function": {"arguments": ': "Assets", '}}]}),
+                                       "function": {"name": "godot_", "arguments": ""}}]}),
+                chunk({"tool_calls": [{"index": 0, "function": {"name": "cli_test",
+                                                                "arguments": '{"only"'}}]}),
+                chunk({"tool_calls": [{"index": 0, "function": {"arguments": ': "res://tests", '}}]}),
                 chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"mode": "tests"}'}}]}),
                 chunk({"tool_calls": [{"index": 1, "id": "call_b", "function":
                                        {"name": "git_commit", "arguments": '{"milestone": "M0"}'}}]}),
@@ -233,9 +233,9 @@ class ToolCallReassemblyTest(unittest.TestCase):
         self.assertEqual(res.finish_reason, "tool_calls")
         self.assertEqual(len(res.tool_calls), 2)
         first, second = res.tool_calls
-        self.assertEqual(first.name, "unity_compile")
+        self.assertEqual(first.name, "godot_cli_test")
         self.assertEqual(first.id, "call_a")
-        self.assertEqual(first.args_dict(), {"project": "Assets", "mode": "tests"})
+        self.assertEqual(first.args_dict(), {"only": "res://tests", "mode": "tests"})
         self.assertEqual(second.name, "git_commit")
         self.assertEqual(second.args_dict(), {"milestone": "M0"})
 
@@ -249,7 +249,7 @@ class ToolCallReassemblyTest(unittest.TestCase):
         self.client.chat([Message.user("go")], tools=[{"type": "function"}],
                          on_event=seen.append)
         names = {e.tool_name for e in seen if e.kind == "tool_delta"}
-        self.assertIn("unity_compile", names)
+        self.assertIn("godot_cli_test", names)
         self.assertIn("git_commit", names)
 
 

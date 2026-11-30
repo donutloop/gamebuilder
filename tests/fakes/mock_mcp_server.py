@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Mock MCP server standing in for the Blender / Unity MCP bridges.
+"""Mock MCP server standing in for the Blender / live-editor MCP bridges.
 
-Neither Blender nor the Unity Editor is installed on this node, so the MCP wiring is
+Neither Blender nor a live editor sits on this node, so the MCP wiring is
 verified against this fixture instead: it speaks newline-delimited JSON-RPC 2.0,
 performs the real `initialize` / `tools/list` / `tools/call` handshake, and can be
 made to misbehave (hang, error, exit) so the client's failure paths are exercised too.
 
 Usage:
-    python3 mock_mcp_server.py [--domain unity] [--fail-call] [--hang] [--die]
+    python3 mock_mcp_server.py [--domain editor] [--fail-call] [--hang] [--die]
 """
 
 from __future__ import annotations
@@ -18,17 +18,17 @@ import sys
 import time
 
 TOOLS = {
-    "unity": [
-        {"name": "recompile_scripts",
-         "description": "Force a script recompile in the open Editor and return compiler diagnostics",
+    "editor": [
+        {"name": "reimport_scripts",
+         "description": "Force a script reimport in the open editor and return compiler diagnostics",
          "inputSchema": {"type": "object", "properties": {}, "required": []}},
         {"name": "run_tests",
-         "description": "Run EditMode or PlayMode tests in the live Editor",
+         "description": "Run unit or play-mode tests in the live editor",
          "inputSchema": {"type": "object", "properties": {
-             "mode": {"type": "string", "enum": ["EditMode", "PlayMode"]},
+             "mode": {"type": "string", "enum": ["unit", "play"]},
              "filter": {"type": "string"}}, "required": ["mode"]}},
         {"name": "read_console",
-         "description": "Read recent Editor console lines",
+         "description": "Read recent editor console lines",
          "inputSchema": {"type": "object", "properties": {
              "count": {"type": "integer"}}, "required": []}},
         {"name": "create_script",
@@ -54,7 +54,7 @@ TOOLS = {
 
 
 def result(tool: str, args: dict) -> dict:
-    if tool == "recompile_scripts":
+    if tool == "reimport_scripts":
         return {"content": [{"type": "text",
                              "text": "Compilation succeeded - 0 error(s), 0 warning(s)"}],
                 "structuredContent": {"errors": 0, "warnings": 0}, "isError": False}
@@ -83,7 +83,7 @@ def result(tool: str, args: dict) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--domain", default="blender", choices=["blender", "unity"])
+    ap.add_argument("--domain", default="blender", choices=["blender", "editor"])
     ap.add_argument("--fail-init", action="store_true")
     ap.add_argument("--fail-call", action="store_true")
     ap.add_argument("--hang", action="store_true")

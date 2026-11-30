@@ -46,7 +46,7 @@ from .session import Session
 log = logging.getLogger("gamebuilder.agent")
 
 VERIFY_TOOLS = {"godot_cli_validate", "godot_cli_lint", "godot_cli_test", "godot_cli_smoke",
-                "godot_cli_profile", "unity_cli_compile", "unity_cli_test"}
+                "godot_cli_profile"}
 COMMIT_TOOLS = {"git_commit", "git_milestone"}
 
 
@@ -244,8 +244,8 @@ class Agent:
                 # that `--yes` clears a RISK gate is how an unattended run loops forever on a
                 # refusal it was told to ignore.
                 if tier >= Tier.RISK:
-                    hint = (f"{name} is {tier.name}-tier and is never automatic: approve it in "
-                            f"`gamebuilder shell`, or do without this step")
+                    hint = (f"{name} is {tier.name}-tier and is never automatic: a human approves it in the "
+                            f"run's prompt, or you do without this step")
                 else:
                     hint = (f"{name} is a heavy pass held for approval: `/auto on` in the "
                             f"shell, or --yes / safety.auto_approve=true, when you accept it "
@@ -269,7 +269,7 @@ class Agent:
                     False,
                     error=f"{name} refused: no verification has been captured this session",
                     kind="no-evidence",
-                    hint="call godot_cli_validate (or unity_cli_compile) first; the loop then "
+                    hint="call godot_cli_validate first; the loop then "
                          "supplies its verdict as evidence automatically")
         # Read-before-edit: a decision, not a failure. The session that cannot see the file cannot
         # edit it intelligently, and the hint names the one call that unlocks it.

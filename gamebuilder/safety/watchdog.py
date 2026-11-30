@@ -13,7 +13,7 @@ is not telemetry, it is an interlock:
     otherwise — never more than a few hundred bytes of RSS),
   * four tiers gate every heavyweight spawn through :meth:`MemoryWatchdog.admission`,
   * crossing CRITICAL pauses non-critical work and asks the agent loop to compact,
-  * EMERGENCY refuses to spawn anything at all, including our own Unity pass.
+  * EMERGENCY refuses to spawn anything at all, including our own engine pass.
 
 Measured on this host while inference was hot: MemAvailable drifted 11.6 -> 14.0 GiB,
 so the thresholds below are live policy, not decoration.
@@ -242,7 +242,7 @@ class MemoryWatchdog:
         """May we spend `need_gib` on a child process right now?
 
         HEAVY spawns must leave the *warn* line intact after they are done, because
-        their peak is a lie — Unity and Blender both allocate well past what they
+        their peak is a lie — DCC binaries allocate well past what they
         report. Anything below CRITICAL is a hard 'no' for non-critical work.
         """
         s = self.sample()

@@ -3,12 +3,12 @@
 Why a second lane exists
 ------------------------
 The official Blender MCP server (`blender.org/lab/mcp-server`) is an *addon inside a
-running Blender*, and Unity's `com.unity.ai.assistant` MCP bridge likewise needs a live
+running Blender* needs a live
 Editor. Both therefore need the app's event loop — which `-b` / `-batchmode` do not
 give you. So `gamebuilder` keeps two lanes and uses each for what it is good at:
 
-  lane A — **batch CLI** (`unity_cli`, `blender_cli`)
-      `blender -b -P gen.py -- --out …`, `xvfb-run Unity -batchmode -nographics …`
+  lane A — **batch CLI** (`godot_cli`, `blender_cli`)
+      `blender -b -P gen.py -- --out …`, `godot --headless --script …`
       The autonomous, unattended path. Needs nothing running, survives crashes, and is
       the only lane that may run unattended on this box.
 
@@ -101,7 +101,7 @@ class MCPServerSpec:
     enabled: bool = True
     description: str = ""
     # Which lane this server belongs to; drives safety tier + fallback messaging.
-    domain: str = "generic"          # unity | blender | generic
+    domain: str = "generic"          # blender | godot | generic
     autostart: bool = True
     source: str = ""
 
@@ -517,7 +517,7 @@ def load_server_specs(workspace: Path, trusted: bool = False) -> list[MCPServerS
                 enabled=bool(raw.get("enabled", True)),
                 description=str(raw.get("description") or ""),
                 domain=str(raw.get("domain") or (
-                    "unity" if "unity" in str(name).lower() else
+                    "godot" if "godot" in str(name).lower() else
                     "blender" if "blender" in str(name).lower() else "generic")),
                 autostart=bool(raw.get("autostart", True)),
                 source=str(path))

@@ -126,7 +126,7 @@ class SteerInbox:
         text = " ".join(str(text or "").split())
         if not text:
             raise SteerError(f"{kind} needs some text", kind="empty",
-                             hint='gamebuilder steer "prefer fewer shaders"')
+                             hint="type the sentence into the running build, e.g. `prefer fewer shaders`")
         if len(text) > self.max_note_chars:
             raise SteerError(f"{kind} is {len(text)} chars, the cap is {self.max_note_chars}",
                              kind="too-long",
@@ -137,7 +137,7 @@ class SteerInbox:
             n = turns_requested(text)
             if n <= 0:
                 raise SteerError("extend needs a number of turns", kind="bad-extend",
-                                 hint='gamebuilder steer --extend 10 --to engineer')
+                                 hint="type `extend 10 turns` into the running build (it is heard at the next seam)")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         note = Note(seq=int(self.clock() * 1000) % 10**15, ts=self.clock(), kind=kind, text=text,
                     to=(to or "*").strip().lower() or "*", author=author or _whoami(), meta=dict(meta))

@@ -68,14 +68,14 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
     d = {k: v for (k, v) in (data or {}).items() if k in CHIP_KEYS}
     text = head or ""
 
-    if name in ("godot_cli_validate", "godot_cli_lint", "unity_cli_compile"):
+    if name in ("godot_cli_validate", "godot_cli_lint"):
         n = _first([_ERRORS], text)
-        short = {"godot_cli_lint": "lint", "unity_cli_compile": "compile"}.get(name, "validate")
+        short = {"godot_cli_lint": "lint"}.get(name, "validate")
         if n is None:
             return f"{short} {'✓' if ok else '✗'} ? errors"           # absence, not a zero
         return f"{short} {'✓' if n == 0 else '✗'} {n} errors"
 
-    if name in ("godot_cli_test", "unity_cli_test"):
+    if name == "godot_cli_test":
         p, f = _first(_TALLY_PASSED, text), _first(_TALLY_FAILED, text)
         p = p if p is not None else int(d.get("tests_passed") or 0)
         f = f if f is not None else int(d.get("tests_failed") or 0)

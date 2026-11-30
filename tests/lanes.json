@@ -1,6 +1,6 @@
 {
  "host": "spark-453b",
- "measured_utc": "2026-11-30T12:30:58+00:00",
+ "measured_utc": "2026-11-30T15:56:08+00:00",
  "modules": {
   "tests.test_aaa_lane": {
    "engine": 3,
@@ -225,6 +225,14 @@
    "seat": 0,
    "seconds": 0.09,
    "tests": 14
+  },
+  "tests.test_installer": {
+   "engine": 0,
+   "live": 0,
+   "measured_utc": "2026-11-30T15:56:08+00:00",
+   "seat": 0,
+   "seconds": 0.08,
+   "tests": 7
   },
   "tests.test_learn_lane": {
    "engine": 0,

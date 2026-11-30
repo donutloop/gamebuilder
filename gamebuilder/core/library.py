@@ -88,7 +88,7 @@ SAFE_LICENSES = ("CC0-1.0", "CC-BY-4.0", "MIT")
 CREDIT_DUTIES = ("attribute", "link-license", "include-license-text", "indicate-changes")
 
 #: Extensions the engine can actually open. `capabilities`/`content_type` are the library's words;
-#: what matters is whether Godot/Unity can load the file afterwards.
+#: what matters is whether the engine can load the file afterwards.
 LOADABLE_EXTS = {".glb", ".gltf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga",
                  ".hdr", ".exr", ".ogg", ".wav", ".mp3", ".flac", ".obj", ".gltf"}
 #: Where each library type lands in the project. The server's own `path` field is used only for its
@@ -1100,8 +1100,9 @@ class Vendor:
             doc.parent.mkdir(parents=True, exist_ok=True)
             doc.write_text("# Credits — third-party assets\n\n"
                            "One line per borrowed asset, with the licence and its duties. Written by "
-                           "`gamebuilder assets vendor`; the quality bar refuses a vendored asset "
-                           "whose credit line is missing here.\n\n", encoding="utf-8")
+                           "the vendoring lane (core/library.py) appends one per receipt; the "
+                           "quality bar refuses a vendored asset whose credit line is missing "
+                           "here.\n\n", encoding="utf-8")
         duties = f" duties: {', '.join(got.duties)}" if got.duties else ""
         with doc.open("a", encoding="utf-8") as fh:
             fh.write(f"- `[{got.id}]` {got.credit or quoted(got.title)} — {got.license}"

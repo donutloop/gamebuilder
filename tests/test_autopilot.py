@@ -999,7 +999,9 @@ class GitManagerPushTests(unittest.TestCase):
         r = self.gm.push(remote="origin")
         self.assertFalse(r.ok)
         self.assertEqual(r.kind, "push-disabled")
-        self.assertIn("autopilot --push", r.hint)
+        self.assertIn("--push", r.hint)
+        self.assertIn("autodiscovery", r.hint, "the hint must name the one command that exists")
+        self.assertNotIn("autopilot", r.hint, "…and not the verb the parser deleted")
 
     def test_push_names_the_exact_fix_when_no_remote_is_configured(self):
         self.cfg.safety.allow_push = True
@@ -1192,7 +1194,7 @@ class LivePlannerTests(unittest.TestCase):
         client = LLMClient(cfg, TokenEstimator())
         plan = plan_features(client, "Cyber-snake: a neon 3D snake eats data packets on a grid, "
                                      "dies if it hits a firewall, three waves per run",
-                             caps_note="available: godot, xvfb; missing: unity, blender",
+                             caps_note="available: godot, xvfb; missing: blender",
                              max_items=5)
         self.assertGreaterEqual(len(plan), 2, "the model produced no plan")
         for f in plan:

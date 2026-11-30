@@ -1189,7 +1189,7 @@ def _frame(n: Note, role: str) -> str:
     """An operator note as the model sees it: attributed, timestamped, and fenced out of the
     permission system. A note that could grant tools is a prompt-injection lane with a UI on it."""
     waited = ""
-    return (f"OPERATOR INPUT ({n.author or 'operator'} via `gamebuilder steer`, "
+    return (f"OPERATOR INPUT ({n.author or 'operator'} typed into the running build, "
             f"{int(max(0, time.time() - n.ts))}s ago, for {role}):\n"
             f"{n.text}\n"
             f"Follow it if it fits the feature you were given; if it contradicts the acceptance "

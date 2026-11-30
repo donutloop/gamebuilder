@@ -143,7 +143,9 @@ class CheckpointTests(unittest.TestCase):
         res = self.gm.rollback(to="deadbeefcafe1234")
         self.assertFalse(res.ok)
         self.assertEqual(res.kind, "unknown-checkpoint")
-        self.assertIn("snapshot --list", res.hint)          # the hint names the sanctioned route
+        self.assertIn("git_checkpoints", res.hint)            # the hint names the sanctioned route
+        self.assertNotIn("gamebuilder snapshot", res.hint,
+                        "the hint must not send the model to a command the parser deleted")
         self.assertIn("func jump", (self.tmp / "scripts" / "player.gd").read_text(),
                       "a refused rollback must not have touched anything")
 

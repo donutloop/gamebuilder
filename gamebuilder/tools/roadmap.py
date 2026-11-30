@@ -99,7 +99,7 @@ class RoadmapTools:
         if len(reason) < 8:
             raise ToolError("skipping a feature needs a real reason",
                             hint="name the obstacle and the fix, e.g. 'needs export templates; "
-                                 "run gamebuilder init --only godot-templates'")
+                                 "run python -m gamebuilder.install --only godot-templates --apply'")
         f = self.roadmap.mark_failed(target.id, reason, blocked=blocked)
         if f is None:
             return ToolResult(False, error=f"unknown feature {feature_id}", kind="bad-arguments")

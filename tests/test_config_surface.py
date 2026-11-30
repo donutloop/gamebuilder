@@ -35,7 +35,7 @@ IGNORE: set[str] = {
 
 
 def _dotted(expr: ast.AST) -> list[str] | None:
-    """`self.cfg.unity` -> ['self','cfg','unity'], or None if it is not a plain name chain."""
+    """`self.cfg.godot` -> ['self','cfg','godot'], or None if it is not a plain name chain."""
     parts: list[str] = []
     cur: ast.AST = expr
     while isinstance(cur, ast.Attribute):
@@ -49,12 +49,12 @@ def _dotted(expr: ast.AST) -> list[str] | None:
 
 
 def _local_sections(tree: ast.AST) -> dict[str, list[list[str]]]:
-    """Local aliases: `cfg = self.cfg.unity` binds `cfg` to the **unity section**.
+    """Local aliases: `cfg = self.cfg.godot` binds `cfg` to the **godot section**.
 
-    Without this the scanner reads a bare `cfg.editor_path` in `caps.py`, assumes `AppConfig`,
-    and reports a field that has existed all along — which is how this net went red on code that
-    was fine. An alias may bind several sections in one module (unity, then blender): the chain
-    is accepted if *any* binding resolves, so a mistyped attribute is still caught."""
+    Without this the scanner reads a bare `cfg.binary` in `caps.py`, assumes `AppConfig`, and
+    reports a field that has existed all along — which is how this net went red on code that was
+    fine. An alias may bind several sections in one module (godot, then blender): the chain is
+    accepted if *any* binding resolves, so a mistyped attribute is still caught."""
     out: dict[str, list[list[str]]] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
@@ -110,7 +110,7 @@ def _hints(cls: type) -> dict:
     """Real annotation objects.
 
     `gamebuilder/config.py` uses `from __future__ import annotations`, so
-    `cls.__annotations__` holds *strings* ('UnityConfig') and the naive check stopped at the
+    `cls.__annotations__` holds *strings* ('GodotConfig') and the naive check stopped at the
     first step — `cfg.llm.base_url`, `cfg.paths.docs_dir` and every other section field was
     waved through as "cannot prove it wrong". Resolving the strings is what gives the net depth.
     """
@@ -174,22 +174,22 @@ class ConfigSurfaceTests(unittest.TestCase):
     def test_local_section_alias_still_catches_a_wrong_attribute(self):
         """The alias rule must not become a get-out-of-jail card for typos.
 
-        `caps.py` binds `cfg = self.cfg.unity` / `self.cfg.blender` and then writes
-        `cfg.editor_path`, `cfg.binary` — real fields the old scanner called missing. A name
-        that exists on *neither* section has to stay a failure."""
+        `caps.py` binds `cfg = self.cfg.godot` / `self.cfg.blender` and then writes
+        `cfg.xvfb_path`, `cfg.binary` — real fields the old scanner called missing. A name that
+        exists on *neither* section has to stay a failure."""
         src = ("class C:\n"
                "    def probe(self):\n"
-               "        cfg = self.cfg.unity\n"
-               "        a = cfg.editor_path\n"
+               "        cfg = self.cfg.godot\n"
+               "        a = cfg.xvfb_path\n"
                "        cfg = self.cfg.blender\n"
                "        b = cfg.binary\n"
                "        c = cfg.editor_binary\n")
         tree = ast.parse(src)
         chains = {d: (lineno, cands) for d, lineno, cands in _chains(tree)}
-        self.assertIn("cfg.editor_path", chains)
+        self.assertIn("cfg.xvfb_path", chains)
         self.assertIn("cfg.binary", chains)
         self.assertIn("cfg.editor_binary", chains)
-        for dotted in ("cfg.editor_path", "cfg.binary"):
+        for dotted in ("cfg.xvfb_path", "cfg.binary"):
             lineno, cands = chains[dotted]
             self.assertTrue(any(_resolve(p, AppConfig) is None for p in cands),
                             f"{dotted} must resolve against a real section")

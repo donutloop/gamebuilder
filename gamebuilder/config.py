@@ -99,12 +99,9 @@ class HostSafetyConfig:
     # refused — bounded, because a gate that hangs is worse than a gate that says no.
     gpu_admission: bool = True
     gpu_wait_s: float = 45.0
-    # Per-child address-space/data caps (GiB). 0 = unlimited.
-    # Unity/Mono likes to reserve enormous virtual address space, so its AS cap is
-    # off by default and only `data` is bounded; blender is safe to cap tightly.
+    # Per-child address-space/data caps (GiB). 0 = unlimited. DCC binaries (blender) allocate
+    # far past what they need, so the AS cap is generous and `data` does the bounding.
     blender_as_cap_gib: float = 24.0
-    unity_as_cap_gib: float = 0.0
-    unity_data_cap_gib: float = 48.0
     shell_as_cap_gib: float = 8.0
     # Kill the whole process group if it exceeds this much wall-clock time.
     hard_timeout_s: float = 1_800.0
@@ -114,22 +111,6 @@ class HostSafetyConfig:
     gpu_poll_interval_s: float = 5.0
 
 
-@dataclass
-class UnityConfig:
-    """Headless Unity Editor wiring. `-batchmode -nographics` is non-negotiable."""
-
-    editor_path: str = ""                  # empty -> probe PATH / common install dirs
-    project_path: str = ""                 # empty -> <workspace>/UnityProject
-    xvfb_path: str = "xvfb-run"
-    license_location: str = ""             # .ulf directory, if manual licensing is used
-    serial: str = ""
-    username: str = ""
-    password_env: str = "UNITY_PASSWORD"
-    compile_timeout_s: float = 900.0
-    test_timeout_s: float = 1_200.0
-    # Batchmode passes are expensive (domain reload). The agent batches edits and we
-    # additionally de-duplicate a compile requested twice within this window.
-    compile_dedupe_window_s: float = 20.0
     extra_args: list[str] = field(default_factory=list)
 
 
@@ -148,6 +129,10 @@ class GodotConfig:
 
     binary: str = ""                       # empty -> auto-detect (PATH, ~/.local/bin, bounded ~ search)
     project_path: str = ""                 # empty -> auto-detect from the workspace
+    #: The GL/`xvfb-run` wrapper for passes that need a display (screenshots). It used to live on
+    #: the deleted Unity section, which the Godot lane read across — a lane reaching through a
+    #: neighbouring engine's config is how removing one breaks the other.
+    xvfb_path: str = "xvfb-run"
     validate_timeout_s: float = 180.0
     import_timeout_s: float = 300.0
     test_timeout_s: float = 300.0
@@ -343,7 +328,7 @@ class SafetyConfig:
     extra_deny: list[str] = field(default_factory=list)
     require_approval_for_heavy: bool = True
     # An interactive session is **full-permission** by default: a headless engine pass (godot
-    # validate/import/test/screenshot, unity compile, blender generate) is what this box exists
+    # validate/import/test/screenshot, blender generate) is what this box exists
     # for, and stopping a human 40 times a session to type `y` trains them to approve without
     # reading. What is *not* config: the deny-list, the workspace jail, watchdog admission,
     # the evidence gate and RISK-tier actions — those still refuse or still ask, see
@@ -393,7 +378,6 @@ class AppConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     ctx: ContextConfig = field(default_factory=ContextConfig)
     host: HostSafetyConfig = field(default_factory=HostSafetyConfig)
-    unity: UnityConfig = field(default_factory=UnityConfig)
     godot: GodotConfig = field(default_factory=GodotConfig)
     blender: BlenderConfig = field(default_factory=BlenderConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
@@ -423,7 +407,7 @@ class AppConfig:
 # --------------------------------------------------------------------------- #
 _SECTIONS = {
     "llm": LLMConfig, "ctx": ContextConfig, "host": HostSafetyConfig,
-    "unity": UnityConfig, "godot": GodotConfig, "blender": BlenderConfig,
+    "godot": GodotConfig, "blender": BlenderConfig,
     "autopilot": AutopilotConfig,
     "library": AssetLibraryConfig,
     "quality": QualityConfig,
@@ -438,7 +422,7 @@ _BOOLS = {"allow_shell", "read_before_edit", "block_force_push", "block_hard_res
 _INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retries",
          "keep_recent_tokens", "reserve_tokens", "summary_max_tokens",
          "max_tool_result_chars", "max_file_read_chars", "top_k", "seed",
-         "samples", "compile_timeout_s", "test_timeout_s",
+         "samples", "test_timeout_s",
          "max_turns_per_feature", "max_feature_attempts", "halt_after_failures",
          "stop_after_failures", "escalate_after_failures", "stuck_repair_caps",
          "stuck_decompose_caps", "stuck_breakout_caps", "stuck_revive_extra", "stuck_revive_max",
@@ -447,10 +431,10 @@ _INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retr
          "attempts", "max_items", "max_searches_per_session"}
 _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "critical_gib", "emergency_gib", "poll_interval_s", "blender_as_cap_gib",
-           "unity_as_cap_gib", "unity_data_cap_gib", "shell_as_cap_gib",
+           "shell_as_cap_gib",
            "hard_timeout_s", "gpu_poll_interval_s", "request_timeout_s",
            "first_token_timeout_s", "retry_base_delay_s", "retry_max_delay_s",
-           "compile_dedupe_window_s", "timeout_s", "temperature", "top_p",
+           "timeout_s", "temperature", "top_p",
            "presence_penalty", "frequency_penalty", "validate_timeout_s",
            "import_timeout_s", "test_timeout_s", "smoke_timeout_s", "export_timeout_s",
            "min_fps", "minutes_per_feature", "idle_sleep_s", "idle_replan_s",
@@ -594,10 +578,6 @@ ALIASES: dict[str, tuple[str, str]] = {
         "EMERGENCY_GIB": ("host", "emergency_gib"),
         "PROJECT": ("paths", "workspace"),
         "WORKSPACE": ("paths", "workspace"),
-        "UNITY_EDITOR": ("unity", "editor_path"),
-        "UNITY_PROJECT": ("unity", "project_path"),
-        "UNITY_SERIAL": ("unity", "serial"),
-        "UNITY_LICENSE_DIR": ("unity", "license_location"),
         "GODOT_BIN": ("godot", "binary"),
         "GODOT_PATH": ("godot", "binary"),
         "GODOT_PROJECT": ("godot", "project_path"),

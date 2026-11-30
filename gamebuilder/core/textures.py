@@ -267,7 +267,7 @@ def generate_set(out_dir: str | Path, name: str, kind: str = "metal", size: int 
     if not cols:
         raise TextureError("no-palette", "no palette given: a texture with no agreed colours is a "
                                          "placeholder with extra steps",
-                           hint="pass the art bible's palette, or `gamebuilder art --set palette=…`")
+                           hint="pass the palette the design phase agreed (the art bible's `look`)")
     if len(cols) > 8:
         raise TextureError("bad-palette", f"{len(cols)} colours is a mood board, not a palette",
                            hint="3–8: dominant, mid, accent (+ the value ramp)")

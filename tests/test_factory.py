@@ -844,7 +844,10 @@ class FactoryPipelineTests(_TeamCase):
         self.assertEqual(out.status, "unverified")
         self.assertFalse(any("pre-rollback" in c["label"] for c in git.checkpoints),
                          "nothing proved the tree is worse — reverting here would destroy the work")
-        self.assertTrue(any("snapshot --rollback" in f for f in out.flags), out.flags)
+        self.assertTrue(any("git_rollback" in f and out.checkpoint in f for f in out.flags),
+                        out.flags)
+        self.assertFalse(any("gamebuilder snapshot" in f for f in out.flags),
+                         "the flag must not send anyone to a command the parser deleted")
 
     def test_the_commit_path_still_closes_its_git_lane(self):
         git = FakeGit({})

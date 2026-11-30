@@ -871,7 +871,9 @@ class CapabilityStampTests(unittest.TestCase):
         row = self._row()
         self.assertFalse(row.present, "a 40-day-old stamp still read as installed")
         self.assertIn("days ago", row.detail)
-        self.assertIn("init --only asset-library", row.note or "")
+        self.assertIn("install --only asset-library", row.note or "")
+        self.assertNotIn("gamebuilder init", row.note or "",
+                        "a stamp hint may not send anyone to a deleted verb")
 
     def test_no_stamp_never_reads_as_installed(self):
         row = self._row()

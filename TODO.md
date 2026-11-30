@@ -1,5 +1,13 @@
 # gamebuilder — TODO (live)
 
+> **Removed, not deferred:** the Unity lane (tools, `caps` probe, config section, role
+> grants, prompt rules, `.gitignore`/LFS patterns, guard policy) left the product — no
+> official Linux arm64 Editor exists, there is no fake in `tests/fakes`, and nothing on
+> this box could ever fail it, which is the same class of claim this register refuses
+> elsewhere. The installer is `python -m gamebuilder.install` (`make install`,
+> `make toolchain`, `make doctor`); the old `gamebuilder init`/`doctor` verbs died with
+> the one-command cutover and their hints are now built from `toolchain.INSTALL_DOOR`.
+
 Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
 
 - [x] **M0** Scaffolding: package layout, `pyproject`, config layer, CLI parser, `doctor` host probe
@@ -30,13 +38,12 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       → *verified*: `ui/repl.py` (readline history + completion), `ui/status.py` (tiered row that keeps
       the clock at 48 columns), `tests/test_ui_lane.py` spawns the real `gamebuilder shell`, and
       `tests/test_ui_planes.py` asserts what the row is allowed to claim.
-- [~] **M7** Templates (blender/unity), stdlib unit tests, README, end-to-end verification
+- [x] **M7** Templates (blender/godot), stdlib unit tests, README, end-to-end verification
       → *partly*: `templates/godot/` (`gb_lint.gd`, `gb_assert.gd`, `gb_harness.gd`) and
       `templates/blender/` (`generate_mesh.py`, `generate_batch.py`) exist and are exercised by the real
-      lanes; the unit-test/README/end-to-end parts are green. **Open:** there is no `templates/unity/`
-      — no C# harness ships, so `unity_cli` can compile a project but cannot assert on one. Unity is in
-      `toolchain.UNSUPPORTED` on arm64, so this stays open honestly rather than closing on a lane that
-      cannot be run here.
+      lanes; the unit-test/README/end-to-end parts are green. The Unity half of this item was **dropped
+      with the lane**: a template set for an engine that cannot be installed, faked or failed on this box
+      is not an open item, it is fiction waiting to be believed.
 - [x] **M-GODOT** **`godot_cli` — the engine that actually works on this box (P0, highest value).**
       → *verified*: 21 tests in `tests/test_godot_lane.py` against real Godot 4.7.2 arm64, incl. import,
       script-coverage lint, boot validate, assertion harness, perf monitors, PNG frame capture, guard.
@@ -112,7 +119,7 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       `tests/test_live_endpoint.py::test_i` against the real `qwen3.8-flash-next` — captured verdict on
       a 160×160 pseudo-random card: "random multicolored static noise … no discernible shapes",
       `matches_brief=false`, severity `blocking`, 494 tokens in 4.4 s.
-      *Still open:* a capture primitive for the Unity lane (Godot's `screenshot` is the one in use), and
+      *Still open:*
       reading `blank` back into the artist's own loop rather than only QA's. Not yet captured on this box:
       one real `godot_cli_screenshot` → `vision_inspect` pass on `cybersnake3d` — the watchdog refused the
       3 GiB engine pass at ~11.5 GiB MemAvailable (correctly, per the host floor), so the on-project frame
@@ -542,8 +549,8 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       commit** stops the release (the tamper case), exit 3 is not green, the shipped claim is bound
       to its sha; `tests/test_ui_lane.py` (9) drives the shipped `gamebuilder evidence` in a
       subprocess — including `--verify` exiting 1 — and the status row's four states.
-      *Still open:* test-XML/artefact hashing beyond the single verify log (Unity's compile log and
-      the Blender export-lane token are captured as logs, not yet as parsed artefacts), and a
+      *Still open:* test-XML/artefact hashing beyond the single verify log (the Blender export-lane
+      token is captured as a log, not yet as a parsed artefact), and a
       `git_note` so the ledger id survives a rewrite of history.
 - [ ] **M-PLAYTEST** **Deterministic bot playtests as the acceptance gate (P1).**
       Fixed seed + tick-stepped input injection + scripted playthrough + invariant assertions (score, deaths,
@@ -617,12 +624,12 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       + VLM frame critique + a running game) now **serialises** with inference instead of stacking on
       the GB10. `safety/gpu.py` tracks exactly two facts — completions in flight (the client reports
       its own, around every stream) and one **seat** for a heavy device pass — and the lanes that use
-      the device take it: `godot_cli._run`, `blender_cli._run`, `unity_cli._run`, and the vision pass.
+      the device take it: `godot_cli._run`, `blender_cli._run`, and the vision pass.
       Three properties are the feature, not the API:
       * **Every wait is bounded** (default 45 s, `GB_HOST_GPU_WAIT_S`) and ends in a *named* refusal —
         `godot:screenshot refused; GPU pass 'blender:generate' has held the seat for 12.4s` — because a
         gate that blocks forever turns one wedged sibling into a hung factory. The godot lane returns
-        it as a verdict note naming the knob; blender/unity raise `ToolError(kind=gpu-busy)`; vision
+        it as a verdict note naming the knob; blender raises `ToolError(kind=gpu-busy)`; vision
         returns `kind="gpu-busy"` and never calls the endpoint.
       * **The seat survives blindness.** No `nvidia-smi`, or a probe that explodes, costs visibility
         and never the serialisation — the seat is the point and needs no probe.
@@ -642,8 +649,8 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
 - [ ] **M-ZERO** **Zero-config, out-of-the-box, no learning curve (P0 — this is the product).**
       After `pip install gamebuilder`, bare `gamebuilder` must immediately work in any game folder with
       **no config file, no env vars, no flags, and no reading the README**. That means:
-      1. **Auto-detect the engine** — `project.godot` → Godot lane; `Assets/`+`ProjectSettings/` → Unity lane;
-         both → both. Never ask the user which engine they use.
+      1. **Auto-detect the engine** — `project.godot` → the Godot lane. Never ask the user which engine
+         they use; the box decides, and the box has one engine it can actually verify.
       2. **Auto-find the toolchain** — PATH + bounded home search (`~/.local/bin/godot`, `~/Godot_v*`,
          `~/**/Godot_v*_linux.arm64` at depth≤3 with a timeout), `/opt`, and the endpoint on :8888.
          Found-in-a-weird-place must just work (Godot here lives under `~/Workspace/Playground/…`).
@@ -663,7 +670,7 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       so the docs described controls that did not exist. Now the model is explicit, and the operator's
       call is that a session runs **full-permission**:
       * `safety.auto_approve` defaults to **`True`** → headless engine passes (godot validate/import/test/
-        screenshot, unity compile, blender generate) never stall behind a `y` prompt;
+        screenshot, blender generate) never stall behind a `y` prompt;
       * `safety.allow_shell` ships **`True`** (the lane is on), while the `Guard` **class** still defaults
         to `False` and the deny-list applies either way;
       * RISK-tier tools are **never automatic** — the key `require_approval_for_risk` was deleted so it
@@ -678,15 +685,15 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
 > middleware and petabytes of hand-authored art. One GB10 node and an agent cannot ship AAA. What this
 > plan *can* deliver is a complete, polished, small-scope game — a vertical slice — built with AAA-*technique*
 > hygiene (PBR + baked maps, compressed textures, R128 audio, perf budgets, deterministic tests, provenance).
-> Unity is not even certain to be usable here: Epic and Unity publish no official Linux **arm64** Editor, so
-> the Unity lane stays capability-gated and Godot is the primary engine until an arm64 Unity is proven.
+> Unity was never provable here — no official Linux **arm64** Editor exists, no fake existed in
+> `tests/fakes`, and no test could fail against it — so the lane has been **removed from the product**
+> (tools, caps probe, config section, role grants, prompt rules). Godot is the engine, not the default.
 
-- [ ] **M9** **Game-dev system prompt at turn zero.** The moment the shell/tools start, the injected system
+- [x] **M9** **Game-dev system prompt at turn zero.** The moment the shell/tools start, the injected system
       prompt must make the agent *a game developer on a DGX Spark* — not a generic coder. It must state up
       front: the Observe→Plan→Act→Verify loop, the mandatory `docs/` artefacts (GDD/STATE/ERRORS/ASSETS),
-      the exact tool catalogue it has (`unity_cli.compile/test`, `blender_cli.generate`, `git_manager.commit`,
-      `fs.*`, `shell`, `memory.status`), that Unity/Blender are **headless-only** (`-batchmode -nographics`,
-      `blender -b`), that edits must be **batched** before a compile (domain reload is the cost), that the
+      the exact tool catalogue it has (`godot_cli.validate/test`, `blender_cli.generate`, `git_manager.commit`,
+      `fs.*`, `shell`, `memory.status`), that Blender is **headless-only** (`blender -b`), that edits must be **batched** before a compile (domain reload is the cost), that the
       host has no OOM-killer, and the loop must **verify with a build/test pass before claiming success**.
       Acceptance: `gamebuilder shell` on a cold start shows a prompt where the model can name its own tools
       and the verify-before-commit rule without being told.
@@ -716,10 +723,10 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       stopped, so a fresh box had a shell whose first engine pass died on `[unavailable] godot`. The
       bootstrap already existed in `cmd_init` + `DEPS`; nothing called it.
       Now `install: $(EXE) check-link link bootstrap verify` — the `bootstrap` step runs
-      `gamebuilder init --only $(TOOLCHAIN)` (plan) then `init --apply --only $(TOOLCHAIN)`, defaulting
+      `python -m gamebuilder.install --only $(TOOLCHAIN)` (plan) then `--apply`, defaulting
       to `godot,git-lfs,xvfb,blender`; `TOOLCHAIN=` chooses, `SKIP_TOOLCHAIN=1` keeps the old offline/CI
-      behaviour, a failed download never aborts the install, and `godot-templates` (1.2 GiB) and `unity`
-      (no official arm64 Editor) stay explicitly manual instead of being silently fetched.
+      behaviour, a failed download never aborts the install, and `godot-templates` (1.2 GiB) stays
+      explicitly opt-in instead of being silently fetched.
       `scripts/verify_install.py` gained `audit_toolchain()`: engines are reported **by version**, a
       missing *required* engine (godot) fails the audit with the exact fix command, recommended lanes are
       notes, and `GB_ENGINE_OPTIONAL=1` (set automatically when `SKIP_TOOLCHAIN=1`) downgrades the engine
@@ -970,9 +977,9 @@ and the escalation test fails; neuter the ladder and both escalation tests fail)
 ## Observed on the live 2026-11-30 run (what the doubles could not tell us)
 
 `autodiscovery "make a 3D neon snake…"` against the real stuck `~/Workspace/snake`, 3 features / 45 minutes,
-working tree via `PYTHONPATH` (the console script still runs the **Nov-28 installed copy** — the audit in
-`scripts/verify_install.py` is the only thing standing between an operator and a stale build; worth a
-`gamebuilder --version`-versus-repo check). What the run showed, and what is now fixed and asserted:
+working tree via `PYTHONPATH` (the console script was then still a **Nov-28 installed copy**; `make install`
+has since reinstalled it from this tree — the hazard stands, and `scripts/verify_install.py` is what reports
+the copy an operator is actually running). What the run showed, and what is now fixed and asserted:
 
 - the pre-QA repair pass read the project for 7 minutes and wrote nothing (now judged by its calls, tasked,
   and clock-bounded);
@@ -981,6 +988,31 @@ working tree via `PYTHONPATH` (the console script still runs the **Nov-28 instal
   counted as a decision);
 - the insight lane fired twice for real — `Find out: engine api used by reviewer` / `…used by qa` — from
   sessions with 27 and 24 calls dominated by `godot_cli_inspect`/`godot_cli_eval` probes.
+
+## Observed on the 2026-11-30 install lane (the wheel was fine; the box had no engine)
+
+`make install` printed `gamebuilder: no such command: 'init'` three times, installed **no toolchain**, and
+still ended `ok: isolated prefix, all modules import`. The bootstrap had been orphaned by the one-command
+cutover: `cmd_init` was deleted, `make install` kept calling it, and nobody had ever run the target after
+the deletion. Fixed and asserted:
+
+- the bootstrap is a module door the Makefile owns (`gamebuilder/install.py`, `python -m gamebuilder.install`)
+  so `make install` / `make toolchain` / `make doctor` work while the product keeps **one** subcommand;
+  `tests/test_installer.py` pins plan-does-nothing, the 0/1/3 exit contract and "not a product verb", and
+  `MakefileBootstrapTests` (both audit files) pins the recipes against `make -n`;
+- **a hint may not name a command that does not exist** (`HintHonestyTests`): the cutover left 12 live
+  model-facing strings telling the agent to run `gamebuilder init|snapshot|steer|shell|autopilot`, each of
+  which costs a turn and teaches the model that this harness lies about its own toolbox. Two tiers — a
+  deleted verb anywhere in a said string, and an invented verb in an actionable context — both
+  mutation-checked;
+- the **Unity lane is removed** rather than deferred: `tools/unity_cli.py`, `tools/unity_log.py`, the `caps`
+  probe and `unity`/`unity-mcp` rows, the config section and its four aliases, the guard's `-batchmode`/
+  `-nographics` policy, the role grants, the prompt rules, the LFS/gitignore entries and the audit row are
+  gone. It could not be installed, faked or failed on this box, which is the same claim the register
+  refuses elsewhere. `toolchain.UNSUPPORTED` stays as the place a lane is *retired*; `xvfb_path` moved to
+  `GodotConfig`, where its only reader lives.
+- `make doctor` is a measured plan again (the target used to call `-m gamebuilder doctor` and print the
+  usage error in colour), and every lane row — including `asset-library` — now prints the door that works.
 
 Still open:
 

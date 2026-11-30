@@ -19,6 +19,7 @@ import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -170,6 +171,88 @@ class DoorDoesNotWriteTests(unittest.TestCase):
         r = self._run(cwd)
         self.assertIn("--resume", r.stdout)
         self.assertNotIn("◆ feature", r.stdout, "reading the state must not start building")
+
+
+class HintHonestyTests(unittest.TestCase):
+    """A hint is an instruction the model obeys, so it may only name a command that exists.
+
+    The one-command cutover deleted `init`, `doctor`, `status`, `assets` and `art` from the parser and
+    left ~20 strings behind — tool hints, quality-bar refusals, capability install lines — telling the
+    agent to run verbs that exit 2. Cost: a turn per hint, plus a model that learns this harness lies
+    about its own toolbox. Two tiers, because a plain word after "gamebuilder" is often English:
+
+    * a **deleted verb anywhere** in a string is a failure (that command can only exit 2);
+    * an **unknown verb in an actionable context** (`run ``, `` / `fix:` / a flag) is a failure too,
+      which is what catches a hint invented tomorrow rather than only the ones deleted yesterday.
+    """
+
+    #: an actionable context: the string is telling someone (or the model) to type something
+    ACTIONABLE = ("run ", "fix:", "install", "--only", "--apply", "then ", "first")
+
+    def _verbs(self) -> set[str]:
+        parser = cli.build_parser()
+        names: set[str] = set()
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                names |= set(action.choices or {})
+        return names
+
+    def _strings(self):
+        """String literals that the harness *says*: docstrings are exempt.
+
+        A docstring is a note to a maintainer and may say "this used to be `gamebuilder init`"; a tool
+        hint or a refusal is a line the model obeys, and that is the surface that may not lie.
+        """
+        for path in (ROOT / "gamebuilder").rglob("*.py"):
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+            except SyntaxError:                                        # pragma: no cover
+                continue
+            docs = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    body = getattr(node, "body", None)
+                    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                            and isinstance(body[0].value.value, str):
+                        docs.add(id(body[0].value))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                        and id(node) not in docs:
+                    yield path, node.lineno, node.value
+
+    def test_no_string_names_a_deleted_command(self):
+        bad = []
+        for path, lineno, text in self._strings():
+            for verb in REMOVED:
+                if re.search(rf"\bgamebuilder\s+{re.escape(verb)}\b", text):
+                    bad.append(f"{path.name}:{lineno}: gamebuilder {verb} — {text.strip()[:70]!r}")
+        self.assertEqual(bad, [], "hints name verbs the parser rejected long ago:\n  " + "\n  ".join(bad))
+
+    def test_no_hint_invents_a_verb_the_parser_does_not_have(self):
+        verbs = self._verbs()
+        bad = []
+        for path, lineno, text in self._strings():
+            for mo in re.finditer(r"\bgamebuilder\s+([a-z][a-z0-9_-]{2,})\b", text):
+                word = mo.group(1)
+                if word in verbs or word in REMOVED:
+                    continue                                            # real, or caught by tier one
+                window = text[max(0, mo.start() - 24):mo.end() + 24].lower()
+                if any(k in window for k in self.ACTIONABLE):
+                    bad.append(f"{path.name}:{lineno}: gamebuilder {word} — {text.strip()[:70]!r}")
+        self.assertEqual(bad, [], "an actionable hint names a command `main()` does not accept "
+                                  "(the model will run it and get exit 2):\n  " + "\n  ".join(bad))
+
+    def test_the_installer_door_is_one_constant(self):
+        """Every install hint is built from `toolchain.INSTALL_DOOR`, so renaming the module is one
+        edit and not a hunt for 20 strings — and none of them may fall back to a made-up verb."""
+        from gamebuilder import toolchain
+        self.assertEqual(toolchain.INSTALL_DOOR, "python -m gamebuilder.install")
+        offenders = []
+        for path, lineno, text in self._strings():
+            if "--only" in text and "gamebuilder" in text and toolchain.INSTALL_DOOR not in text:
+                offenders.append(f"{path.name}:{lineno}: {text.strip()[:80]!r}")
+        self.assertEqual(offenders, [], "a `--only` hint must be built from the one door constant\n  "
+                                        + "\n  ".join(offenders))
 
 
 class SourceHygieneTests(unittest.TestCase):

@@ -125,8 +125,7 @@ ROLES: dict[str, Role] = {
                    "godot_cli_project_setting", "godot_cli_environment", "godot_cli_playtest",
                    "godot_cli_validate", "godot_cli_test", "godot_cli_import", "godot_cli_smoke",
                    "godot_cli_status",
-                   "unity_cli_compile", "unity_cli_status",
-                   "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
+                                      "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
         "You are the **gameplay engineer**. Implement {title!r} exactly as designed: read the "
         "files you are about to change with `godot_cli_inspect` first, then batch all your edits "
         "(`fs_write`/`fs_edit`) and run ONE `godot_cli_validate` (plus `godot_cli_import` first if "
@@ -190,7 +189,7 @@ ROLES: dict[str, Role] = {
             "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
             "godot_cli_environment", "godot_cli_playtest", "vision_inspect",
             "assets_audit", "art_status",
-            "unity_cli_test", "blender_cli_status", "roadmap_skip",
+            "blender_cli_status", "roadmap_skip",
             # borrowed assets are part of the verdict: the receipt must still hash, the licence must
             # still be allowed, and the credit line must still be on disk
             "assets_search", "assets_library"),
@@ -691,13 +690,13 @@ class GameFactory:
             # Nothing proved the tree is worse, so nothing gets thrown away. The operator still has
             # the id, which is the difference between a net and a hair trigger.
             out.flags.append(f"left as-is (nothing proved a regression); rollback available: "
-                             f"gamebuilder snapshot --rollback {out.checkpoint}")
+                             f"`git_rollback(to=\"{out.checkpoint}\")` from a human session")
             return
         git = self._git_lane()
         try:
             if git is None or not hasattr(git, "rollback"):
-                out.flags.append(f"no rollback lane; restore with: gamebuilder snapshot --rollback "
-                                 f"{out.checkpoint}")
+                out.flags.append(f"no rollback lane in this build; the checkpoint id is {out.checkpoint} — "
+                                 f"a human can restore it with the release lane")
                 return
             res = git.rollback(to=out.checkpoint,
                                reason=f"feature {feature.id} left the verify pass failing "

@@ -1,5 +1,10 @@
 # gamebuilder — Execution Plan & Verified Host Facts
 
+> *Historical.* Written while the repo still shipped a Unity driver; that lane has
+> since been removed (nothing on this box could install, fake or fail it), and the
+> installer moved from `gamebuilder init` to `python -m gamebuilder.install`. Read the
+> decisions as history; read `AGENTS.md` and `README.md` for what is true today.
+
 ## Verified host facts (probed 2026-11-05, `spark-453b`)
 
 | Probe | Result |
