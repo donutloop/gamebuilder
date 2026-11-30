@@ -31,10 +31,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1309 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1339 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
-   279s serial at the 1309-test shape**, and **200s wall / 290 worker-seconds** at the same shape,
+   278s serial at the 1339-test shape**, and **199s wall / 287 worker-seconds** at the same shape,
    box peak concurrency 1 (re-taken for the escape ladder; the box-pass-accounting shape before it
    measured 277s serial / 198s wall / 286 worker-seconds at 1283 tests).
    The floor
@@ -548,6 +548,51 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     The knob a human *can* turn is `stop_after_failures` (`GB_AUTOPILOT_STOP_AFTER_FAILURES`,
     `--stop-after-failures`); when it fires, the run says it was armed rather than claiming it ran out
     of ideas. `halt_after_failures` survives as the streak *trigger* the ladder reads, not a stop.
+
+    Four more things had to be true before "runs for a day" meant anything, each asserted where it lives:
+
+    * **An empty backlog is produced, not mourned** (`core/generate.py`). The offline scan
+      (`godot_project.scan_project` — no engine, no seat, no tokens) names measured absences — no `[input]`
+      section, no `tests/test_*.gd`, no `GBFeel`, no `SceneTree.paused`, no `user://`, no `type="Label"`, no
+      key light, unreachable files — and each becomes a priority feature carrying the verify command that
+      will decide it. With nothing missing it proposes **nothing** (the fixture that proves the generator is
+      not a wish machine), the same absence is never re-queued, and an item without an instrument is refused
+      rather than queued. `max_idle_cycles` now bounds how often the *model* is asked for ideas; no code path
+      ends the loop for having none. Against the real stuck project it named `missing-main-scene` and
+      `tests: total=0` — the two facts that had been reported all night and never staffed.
+    * **Retirement is a budget, not a verdict** (`Roadmap.revive(fid, why=…)`). `next()` skipping every
+      feature that spent its attempts is what made "never stops" a fiction on the snake project (8 features
+      retired at 3 attempts each). A revive requires a `why`, stores it in `feature.revivals` with the extra
+      attempts it bought, is capped (`stuck_revive_max`), never resurrects `DONE`, and never touches `BLOCKED`
+      — that status means a human has to decide something. `attempts` is never reset: history the next pass
+      needs is not a counter to zero out.
+    * **An exception is an incident, not an exit** (`Autopilot.run` supervising `_run_cycle`). A traceback
+      goes to the log, a record to the cost ledger (`{"ev":"stuck","move":"incident"}`), a line to the feed,
+      and the cycle is re-entered with the same budgets — the budgets belong to the human and the human did
+      not stop the run. `KeyboardInterrupt`/`SystemExit` are a person and pass straight through; consecutive
+      incidents back off to `incident_backoff_cap_s` so a reproducible crash is a loud slow spin, never a hot
+      one and never a death. The net paid for itself the hour it landed: it caught a `NameError` on the
+      empty-backlog path that would otherwise have surfaced forty minutes into an unattended run, and
+      `ImportIntegrityTests` in `tests/test_core.py` now scans every sibling import in the package for
+      exactly that class of bug (a module imports fine and the `NameError` waits for the one path nobody
+      exercised).
+    * **What a phase learned becomes the next item** (`core/insights.py`). Harvest reads the machine facts a
+      role session leaves behind — the tools it called, the refusals it collected, what its captured pass
+      reported — and never its prose: a role that could add backlog items by describing them would have the
+      run busy on fiction, paid for in sessions and engine boots. Three probes in one session is archaeology,
+      so it queues a *knowledge session*: a `Find out: …` feature whose deliverable is
+      `.gamebuilder/knowledge/<topic>.json` written from `godot_cli_eval`'s own answer, with the engine build
+      named — an obtained fact, not the model's memory. A `role-scope` refusal is a note for a maintainer and
+      never a grant. `.gamebuilder/insights.jsonl` aggregates repeats into a count, is bounded, quarantines a
+      torn file as `.corrupt`, and compacts stale singletons **with a receipt line saying what it forgot**.
+
+    **And a documented override may not be a rumour.** Sweeping every one of the 132 config fields found two
+    live bugs in `config._coerce`: a field missing from the name lists arrived as the raw string, so
+    `GB_AUTOPILOT_RECORD_COSTS=0` set a governor to truthy `"0"` (the variable that names a switch could not
+    switch it off), and a name in the wrong list truncated values (`GB_GODOT_TEST_TIMEOUT_S=3.5` → 3). The
+    type already in the config is now the authority, an unparseable value keeps the default *and is named in
+    the log*, and `tests/test_config_surface.py` proves every `GB_<SECTION>_<FIELD>` and every alias in
+    `config.ALIASES` arrives with the right type. `ALIASES` is module-level for exactly that reason.
 
 ## The scheduler lane (`gaps` / `objective` / `broker`) — invariants not to break
 

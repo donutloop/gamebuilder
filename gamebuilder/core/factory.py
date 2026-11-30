@@ -802,6 +802,12 @@ class GameFactory:
                          else "")
                 run = self._run_role(ap, feature, seed, role, out, extra=extra)
                 qa_runs.append(run)
+                # What the phase just taught the loop: recorded, and turned into the next item when
+                # the machine facts support one (core/insights.py reads measurements, never prose).
+                try:
+                    ap.note_insights([run], feature.id)
+                except Exception:                                  # noqa: BLE001 - a lane, not a gate
+                    log.debug("insight harvest failed", exc_info=True)
                 # A role that called `roadmap_skip` has said the feature cannot be done. That ends
                 # the feature immediately: sending QA to "verify" something nobody built wastes a
                 # session and produces a verdict nobody asked for.

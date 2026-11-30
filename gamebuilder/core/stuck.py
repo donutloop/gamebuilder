@@ -50,6 +50,17 @@ DECOMPOSE = "decompose"
 ROTATE = "rotate"
 BREAKOUT = "breakout"
 REST = "rest"
+#: Not a rung for a stuck feature: the answer to *the queue itself* being empty. Kept out of LADDER
+#: because there is no feature to climb a ladder on — see StuckSignal.kind.
+PRODUCE = "produce"
+REVIVE = "revive"
+
+#: The ladder's own key when what is stuck is the backlog rather than one feature.
+QUEUE_KEY = "(queue)"
+
+#: StuckSignal.kind: what is actually stuck.
+STUCK_FEATURE = "feature"
+STUCK_QUEUE = "queue"
 
 #: The order the ladder climbs. A stuck feature walks this list and never goes backwards, so the
 #: loop cannot oscillate between two strategies all night.
@@ -66,7 +77,11 @@ _STUCK_ENTRY = 1
 #: ``0`` disables the rung, ``-1`` is unbounded, ``n`` is at most n per feature. `rotate` and `rest`
 #: are unbounded on purpose: rotating is not a retry (it works on something else) and resting is not
 #: a stop (it keeps the run alive).
-DEFAULT_CAPS: dict[str, int] = {RETRY: 1, REPAIR: 2, DECOMPOSE: 2, ROTATE: -1, BREAKOUT: 2, REST: -1}
+DEFAULT_CAPS: dict[str, int] = {RETRY: 1, REPAIR: 2, DECOMPOSE: 2, ROTATE: -1, BREAKOUT: 2, REST: -1,
+                                # Bounded by measurement, not by a count: produce may run as long as the
+                                # project keeps *changing* (see BacklogGenerator.fingerprint), and revive
+                                # is bounded per feature by the roadmap's own receipts.
+                                PRODUCE: -1, REVIVE: -1}
 
 #: A stuck feature may not be the next thing run. Two attempts in a row on one feature is what the
 #: old policy mistook for persistence.
@@ -87,6 +102,17 @@ class StuckSignal:
     queue_open: int = 0                    # open features left to work on
     wall_s: float = 0.0                    # how long the run has been going
     host: str = ""                         # a host-gate refusal ("MemAvailable 8.1 GiB …"), if any
+    #: "feature" (one feature is stuck) or "queue" (nothing is pickable at all). The empty queue is a
+    #: different illness and gets a different prescription; treating it as a stuck feature is how a
+    #: factory runs out of ideas and exits at 4 a.m.
+    kind: str = STUCK_FEATURE
+    #: ids retired at the attempt ceiling, ranked the way Roadmap.next() ranks — supplied by the loop,
+    #: because the ladder must not know what a roadmap is
+    exhausted: tuple[str, ...] = ()
+    #: proposals from the backlog generator (measured absences), when the queue is what is stuck
+    proposals: list[dict[str, str]] = field(default_factory=list)
+    #: why the generator has nothing to say, when it doesn't — shown, never swallowed
+    silence: str = ""
 
     @property
     def fingerprint(self) -> str:
@@ -108,6 +134,8 @@ class Move:
     new_features: list[dict[str, str]] = field(default_factory=list)
     #: text to carry into the next session's brief (breakout names every failed attempt)
     hint: str = ""
+    #: for revive: the feature id whose retirement is being bought back
+    target: str = ""
     #: for rest: how long to sleep before looking again (the loop stays alive)
     sleep_s: float = 0.0
     #: the ladder position, for the feed and the cost ledger
@@ -281,6 +309,8 @@ class StuckCabinet:
                                  "why": mv.why[:200], "level": mv.level})
             self.reporter(f"  ↷ {mv.why}")
             return mv
+        if sig.kind == STUCK_QUEUE:
+            return self._queue_move(sig)
         if sig.failures < self.escalate_after:
             return Move(name=RETRY, why=f"{sig.failures} failed feature(s) so far — the team's own "
                                         f"rounds handle this", level=0)
@@ -314,6 +344,50 @@ class StuckCabinet:
         self._rest_streak += 1
         self.history.append({"at": round(self.clock(), 2), "feature": fid[:60], "move": REST,
                              "why": mv.why[:200], "level": len(LADDER) - 1})
+        self.reporter(f"  ↷ {mv.why}")
+        return mv
+
+    def _queue_move(self, sig: StuckSignal) -> Move:
+        """Nothing is pickable. Buy new work from the measurement, then retired work, then wait.
+
+        This is the rung that makes an unattended factory unattended. `Roadmap.next()` returning None used
+        to be reported as "backlog exhausted" and the process exited at 4 a.m. with a nice stop_reason;
+        a factory that waits for someone to feed it a TODO list is not a factory. The order is deliberate:
+        work an instrument says is missing > work the loop walked away from > waiting for a human.
+
+        `produce` is bounded by measurement rather than by a counter — the caller only asks again once the
+        project has *changed* (`BacklogGenerator.fingerprint`), so the same absence cannot be re-queued
+        every spin, and the generator returns nothing at all when nothing is missing.
+        """
+        key = QUEUE_KEY
+        if sig.proposals:
+            mv = Move(name=PRODUCE, level=1, target=key,
+                      why=(f"nothing is queued; the offline measurement names "
+                           f"{len(sig.proposals)} absence(s) nobody has been assigned to"),
+                      new_features=[dict(p) for p in sig.proposals])
+        elif sig.exhausted:
+            n = self.tries(key, REVIVE) + 1
+            self._tries[(key, REVIVE)] = n
+            cand = sig.exhausted[(n - 1) % len(sig.exhausted)]
+            mv = Move(name=REVIVE, level=2, target=cand,
+                      why=(f"nothing new is measurable and {len(sig.exhausted)} feature(s) sit retired at "
+                           f"the attempt ceiling; {cand} buys another pass with a different approach"),
+                      hint=(f"{cand} was retired after burning its attempts without a verified commit. "
+                            "The previous pass failed; doing the same thing again is not progress, so "
+                            "name what you will do differently in the first sentence and prove it with "
+                            "the feature's own verify command before handing over."))
+        else:
+            mv = self._rest_move(sig, level=len(LADDER) - 1)
+            mv.why = ("nothing is queued, nothing is retired and the measurement finds no absence"
+                      + (f" ({sig.silence})" if sig.silence else "")
+                      + f"; waiting {mv.sleep_s:.0f}s for the planner, the endpoint or a human")
+        self._tries[(key, mv.name)] = self.tries(key, mv.name) + 1
+        self.history.append({"at": round(self.clock(), 2), "feature": key, "move": mv.name,
+                             "why": mv.why[:200], "level": mv.level})
+        if mv.name == REST:
+            self._rest_streak += 1
+        else:
+            self._rest_streak = 0
         self.reporter(f"  ↷ {mv.why}")
         return mv
 

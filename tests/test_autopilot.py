@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 
@@ -279,6 +280,156 @@ class RoadmapLedgerTests(unittest.TestCase):
         md = r.mirror.read_text(encoding="utf-8")
         self.assertIn("- [ ] **Snake moves**", md)
         self.assertIn("a snake that eats the grid", md)
+
+
+class RobotFactoryLaneTests(unittest.TestCase):
+    """The 24-hour requirements, from the run that failed them.
+
+    The 2026-11-28 `snake` run retired 8 features at the attempt ceiling, then ended itself with
+    `backlog exhausted … nothing left to build` — 88 minutes, 190 engine boots, zero commits, no crash.
+    A factory that waits for someone to feed it a TODO list, or that exits when its own budget of
+    attempts runs out, is not unattended. These assert the three replacements: an empty queue produces
+    work, a retired feature can be bought back with a receipt, and an exception is an incident rather
+    than a dead process.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-ap-robot-"))
+        self.cfg = make_cfg(self.tmp)
+        (self.tmp / "project.godot").write_text(
+            '[application]\n\nrun/main_scene="res://scenes/main.tscn"\n\n', encoding="utf-8")
+        (self.tmp / "scripts").mkdir(exist_ok=True)
+        (self.tmp / "scripts" / "game.gd").write_text("extends Node3D\n", encoding="utf-8")
+        self.ledger = make_ledger(self.tmp)
+        self.ledger.set_seed("cyber-snake: a snake that eats the grid", "cyber-snake")
+        self.ledger.add("Playable prototype", priority=10)
+        self.ledger.add("Score UI", priority=20)
+        # burn the whole queue: this is the state the old loop called "nothing left to build"
+        for f in list(self.ledger.features):
+            for _ in range(self.ledger.max_attempts):
+                self.ledger.mark_active(f.id)
+        self.assertEqual(self.ledger.next(), None, "the fixture must reproduce the drained queue")
+
+    def _loop(self, factory, **kw):
+        lines: list[str] = []
+        loop = Autopilot(self.cfg, self.ledger, harness_factory=factory,
+                         reporter=lines.append, sleep=lambda s: None, **kw)
+        loop._plan_more = lambda seed: False        # no planner: the offline measurement is on its own
+        loop.roadmap.seed_fallback = lambda: False
+        return loop, lines
+
+    def test_an_empty_queue_produces_work_and_keeps_building(self):
+        f = HarnessFactory(behaviour="commit")
+        loop, lines = self._loop(f)
+        rep = loop.run("cyber-snake", max_features=1)
+        robot = [x for x in self.ledger.features if x.origin == "robot"]
+        self.assertTrue(robot, "the queue drained and nothing new was ever invented")
+        self.assertTrue(any("godot_cli" in (x.verify or "") for x in robot),
+                        "a produced feature must carry the command that decides it")
+        self.assertEqual(rep.done, 1, "the produced work was queued but never built")
+        self.assertNotIn("exhausted", (rep.stop_reason or "").lower(),
+                         "it gave up and dressed the give-up up as a budget")
+        self.assertTrue(any("measurement" in l for l in lines), "new work must be said out loud")
+
+    def test_a_retired_feature_is_bought_back_with_a_receipt(self):
+        """With the generator off, the only honest new work is the work the loop walked away from."""
+        self.cfg.autopilot.auto_backlog = False
+        f = HarnessFactory(behaviour="commit")
+        loop, lines = self._loop(f)
+        rep = loop.run("cyber-snake", max_features=1)
+        revived = [x for x in self.ledger.features if x.revivals]
+        self.assertEqual(len(revived), 1, "a retired feature should have been bought back")
+        self.assertIn("attempt", revived[0].revivals[-1]["why"].lower())
+        self.assertGreater(revived[0].extra_attempts, 0)
+        self.assertEqual(rep.done, 1, "the revived feature was queued but not built")
+        self.assertTrue(any("another pass" in l for l in lines))
+
+    def test_revival_refuses_an_unexplained_retry(self):
+        """'Run it again' is what burned the 88 minutes; a receipt is not a formality."""
+        f = self.ledger.features[0]
+        self.assertIsNone(self.ledger.revive(f.id, why=""))
+        self.assertEqual(f.extra_attempts, 0)
+        self.assertIsNotNone(self.ledger.revive(f.id, why="last pass failed on the missing main scene"))
+        self.assertEqual(f.extra_attempts, 1)
+
+    def test_revival_is_capped_and_never_resurrects_finished_work(self):
+        f = self.ledger.features[0]
+        for n in range(5):
+            self.ledger.revive(f.id, why=f"attempt {n} named a different approach")
+        self.assertLessEqual(len(f.revivals), 2, "buying back the same feature forever is a retry loop")
+        done = self.ledger.add("Shipped thing")
+        self.ledger.mark_done(done.id, "abc123def456", "green capture", "godot_cli_test")
+        self.assertIsNone(self.ledger.revive(done.id, why="let's do it again"),
+                         "a committed feature is not work the loop gets to reconsider")
+
+    def test_an_exception_is_an_incident_and_the_build_continues(self):
+        """The bug that used to be a dead process.
+
+        The supervisor in `Autopilot.run` is what stands between an unexpected exception and an ended
+        build — the shape of an engine binary vanishing mid-run, a KeyError three layers under a tool
+        call, a ledger that will not parse. Two crashes must be caught, counted, said out loud, and the
+        cycle re-entered with the same budgets; only the operator's `--features` ends the run.
+        """
+        loop, lines = self._loop(HarnessFactory(behaviour="commit"))
+        real_cycle = loop._run_cycle
+        state = {"n": 0}
+
+        def flaky_cycle(*a, **kw):
+            state["n"] += 1
+            if state["n"] <= 2:
+                raise RuntimeError("godot binary vanished")
+            return real_cycle(*a, **kw)
+
+        loop._run_cycle = flaky_cycle
+        self.cfg.autopilot.incident_backoff_cap_s = 0.0
+        rep = loop.run("cyber-snake", max_features=1)
+        self.assertEqual(len(loop.incidents), 2, "both crashes should have been caught and counted")
+        self.assertEqual(loop.incidents[0]["type"], "RuntimeError")
+        self.assertTrue(any("incident" in l for l in lines), "an incident must be visible, not swallowed")
+        self.assertEqual(rep.done, 1, "the run ended on the bug instead of on the operator's budget")
+
+    def test_a_person_still_means_what_they_say(self):
+        """Ctrl-C is not an incident. The net must not eat the only stop button that works."""
+        loop, _ = self._loop(HarnessFactory(behaviour="commit"))
+
+        def interrupted(*a, **kw):
+            raise KeyboardInterrupt
+
+        loop._run_cycle = interrupted
+        self.cfg.autopilot.incident_backoff_cap_s = 0.0
+        with self.assertRaises(KeyboardInterrupt):
+            loop.run("cyber-snake", max_features=1)
+        self.assertEqual(loop.incidents, [], "a person is not a bug")
+
+    def test_learned_facts_become_the_next_item(self):
+        """The phase closes with something it did not know when it started — and the loop acts on it."""
+        loop, _ = self._loop(HarnessFactory(behaviour="commit"))
+        before = len(self.ledger.features)
+        probe_run = types.SimpleNamespace(
+            role="engineer", ok=True,
+            calls=["fs_read", "godot_cli_eval", "godot_cli_eval", "godot_cli_inspect", "fs_edit"],
+            refused=[], captures=[])
+        added = loop.note_insights([probe_run], "f1")
+        self.assertEqual(added, 1, "a knowledge gap was found and nothing was queued")
+        new = self.ledger.features[before]
+        self.assertTrue(new.title.startswith("Find out:"), new.title)
+        self.assertEqual(new.verify, "godot_cli_eval")
+        self.assertIn("knowledge", new.detail, "the deliverable is a written-down answer, named in the brief")
+        self.assertEqual(loop.note_insights([probe_run], "f1"), 0,
+                         "the same discovery twice must not queue the same item twice")
+        self.assertTrue(Path(self.tmp, ".gamebuilder", "insights.jsonl").is_file(),
+                        "what the run learned has to outlive it")
+
+    def test_wishes_do_not_become_work(self):
+        loop, _ = self._loop(HarnessFactory(behaviour="commit"))
+        before = len(self.ledger.features)
+        chat = types.SimpleNamespace(role="engineer", ok=True, calls=["fs_edit"], refused=[],
+                                     captures=[],
+                                     note="we should add multiplayer, a shop and 4K textures next",
+                                     verdict="approve", review="add achievements", acceptance="")
+        self.assertEqual(loop.note_insights([chat], "f1"), 0,
+                         "the model's summary reached the backlog as an obligation")
+        self.assertEqual(len(self.ledger.features), before)
 
 
 class AutopilotLoopTests(unittest.TestCase):

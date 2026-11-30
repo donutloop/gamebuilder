@@ -936,13 +936,32 @@ and the escalation test fails; neuter the ladder and both escalation tests fail)
       ledger — so a breakout that repeats the failed attempt's tool shape is detectable.
       → *verified when*: the ledger can answer "did the breakout change anything?" and a breakout whose
       tool-call fingerprint matches the failed attempt at ≥90% is counted as the same failure.
-- [ ] **A genuinely dead box now waits forever.** That is the intended trade (a memory dip on a box
-      shared with the inference server is weather, not a reason to lose a two-hour run), and the wait is
-      bounded per cycle with a floor so it can never hot-poll. But a box that is *permanently* below the
-      floor now runs until `--minutes` or Ctrl-C. The operator needs a named signal for "unusable for
-      N minutes" — a feed line and a log level, not a stop.
-      → *verified when*: a test with a permanently-hostile probe shows the run still alive at the budget,
-      each wait named, and one loud `host has been unusable for …` line instead of silent repetition.
+- [x] **A genuinely dead box now waits — and keeps the queue alive.** A memory dip on a box shared with
+      the inference server is weather, not a reason to lose a two-hour run; the wait is bounded per cycle
+      with a floor so it can never hot-poll (`stuck_rest_s`/`stuck_rest_cap_s`, `min 1s/2s`). The
+      "backlog exhausted" exit is gone: `core/generate.py` produces work from the offline scan, and
+      `Roadmap.revive` buys retired features back with a receipt. Still open: a box that is *permanently*
+      below the floor runs until `--minutes` or Ctrl-C with no loud "unusable for N minutes" signal — a
+      feed line and a log level, not a stop.
+      → *verified when*: a permanently-hostile probe shows the run alive at the budget, every wait named,
+      and one escalating `host has been unusable for …` line instead of silent repetition.
+- [ ] **The idea machine has only ever been read, never watched.** `propose()` produced the right items
+      against the real stuck project (main scene, zero tests, feel, pause, save, HUD, key light, 2 orphans)
+      and the finished-fixture test proves it stays silent when nothing is missing — but nobody has seen
+      whether a day of produced features is *progress* or churn.
+      → *verified when*: a 24-hour run's cost ledger shows produced (`origin=robot`/`insight`) features
+      closing at the same rate as planned ones, and no produced item appears twice.
+- [ ] **Knowledge sessions are graded on the file existing, not on the answer being right.**
+      `core/insights.py` turns "the engine said `add_segment` does not exist" into a `Find out:` feature
+      whose deliverable is `.gamebuilder/knowledge/<topic>.json` written from `godot_cli_eval`'s own
+      output — the instrument, not the model's memory. What is *not* checked is whether the recorded
+      answer matches what the instrument printed; a session could paraphrase. Nothing may read those
+      files as truth yet.
+      → *verified when*: the knowledge artefact carries the instrument's raw output (hash or captured
+      line) and a gate refuses a file whose answer is not traceable to a run in the same feature.
+- [ ] **Insights are harvested but not yet taught.** The store is read by nobody but the backlog lane;
+      `core/lessons.py` still owns what reaches a brief. Two memories, one voice — fold or cross-link
+      before either grows a second consumer.
 - [ ] **The repairs are a table, not a mind.** `REPAIRS` covers the blockers that have actually been
       observed. Anything else falls through to `decompose`/`rotate`, which is better than stopping but
       will not fix an unfamiliar problem; the register grows from real `{"ev":"stuck"}` lines, never from

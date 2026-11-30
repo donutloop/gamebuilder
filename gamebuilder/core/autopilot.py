@@ -34,13 +34,16 @@ import re
 import textwrap
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from .roadmap import BLOCKED, Feature, Roadmap
 from .metrics import billed
-from .stuck import (BREAKOUT, DECOMPOSE, REPAIR, REST, ROTATE, Move, StuckCabinet, StuckSignal)
+from .stuck import (BREAKOUT, DECOMPOSE, PRODUCE, QUEUE_KEY, REPAIR, REST, ROTATE, REVIVE,
+                     STUCK_QUEUE, Move, StuckCabinet, StuckSignal)
+from .generate import BacklogGenerator
 from .steer import Note, SteerError, SteerInbox, turns_requested
 
 log = logging.getLogger("gamebuilder.autopilot")
@@ -221,6 +224,16 @@ class Autopilot:
                                           BREAKOUT: int(getattr(self.cfg.autopilot, "stuck_breakout_caps", 2))},
                                     decomposer=self._decompose_with_planner)
         self.stuck_hint: str = ""
+        # the empty-backlog lane's own memory: what the generator last saw, and how often it may look
+        self._generator_cache: Any = None
+        # incidents caught by the supervisor in `run`: every entry is a bug that used to be a dead process
+        self.incidents: list[dict[str, Any]] = []
+        # what the phases taught the loop (core/insights.py): built lazily, so a reader that never
+        # runs a feature never creates the file
+        self._insight_cache: Any = None
+        self._produce_fp: str = ""
+        self._produce_t: float = float('-inf')
+        self._idle_planner_calls: int = 0
         self.stuck_hint_for: str = ""
         self._current_feature_id: str = ""
         self._exclude_next: tuple[str, ...] = ()
@@ -409,6 +422,64 @@ class Autopilot:
     # ------------------------------------------------------------------ loop
     def run(self, seed: str, max_features: int = 0, max_minutes: float = 0.0,
             push: bool | None = None) -> AutopilotReport:
+        """Run the factory — and come back after anything that would have killed it.
+
+        A build left running for a day meets exceptions it was not written for: a ledger that will not
+        parse, an engine binary that vanished mid-run, a KeyError in a formatter three layers under a
+        role's tool call. Each of those used to end the process, and an ended process is the one failure
+        mode an operator cannot recover from remotely — the whole point of an unattended factory is that
+        nobody is there.
+
+        So an unexpected exception is an **incident**: its traceback goes to the log and a record to the
+        cost ledger, the feed says what happened and that the build is continuing, and the cycle is
+        entered again with the same budgets. The budgets belong to the human and the human did not stop
+        the run, so nothing here returns a stop_reason of its own. Consecutive incidents back off to a
+        ceiling (`incident_backoff_cap_s`) so a reproducible crash cannot spin the box; `KeyboardInterrupt`
+        and `SystemExit` are a person and pass straight through.
+        """
+        attempts = 0
+        while True:
+            try:
+                return self._run_cycle(seed, max_features=max_features, max_minutes=max_minutes, push=push)
+            except (KeyboardInterrupt, SystemExit):                       # a person, not an incident
+                raise
+            except BaseException as exc:                            # noqa: BLE001 - the process outranks the bug
+                attempts += 1
+                log.exception("factory cycle crashed — recovering and continuing")
+                self.incidents.append({"at": round(self.clock(), 1), "type": type(exc).__name__,
+                                        "msg": str(exc)[:400], "attempt": attempts})
+                self._note_incident(exc, attempts)
+                try:
+                    self.reporter(f"  ✗ incident {attempts}: {type(exc).__name__}: {str(exc)[:140]} "
+                                  f"— the build is continuing")
+                except Exception:                                       # noqa: BLE001 - a sink never raises
+                    log.debug("incident line could not be reported", exc_info=True)
+                cap = float(getattr(self.cfg.autopilot, "incident_backoff_cap_s", 120.0))
+                wait = min(max(0.0, cap), 1.0 * (2 ** min(6, attempts - 1)))
+                if self._interruptible_sleep(wait):
+                    self.stop_reason = self.stop_reason or "stopped"
+                    rep = AutopilotReport(seed=(seed or "").strip())
+                    rep.stop_reason = self.stop_reason
+                    return rep
+
+    def _note_incident(self, exc: BaseException, attempt: int) -> None:
+        """The ledger keeps the incident, not just the sentence about it.
+
+        Instrumentation only: nothing reads this back to decide anything, and a ledger that cannot be
+        written is a debug line (the same rule the escalation records and the run log follow).
+        """
+        if self.metrics is None:
+            return
+        try:
+            tb = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+            self.metrics.stuck(feature=self._current_feature_id or "(run)", move="incident",
+                               why=f"{type(exc).__name__}: {tb or exc}"[:300], level=99,
+                               sleep_s=0.0, added=0)
+        except Exception:                                            # noqa: BLE001 - the ledger never wins
+            log.debug("incident record failed", exc_info=True)
+
+    def _run_cycle(self, seed: str, max_features: int = 0, max_minutes: float = 0.0,
+             push: bool | None = None) -> AutopilotReport:
         seed = (seed or "").strip()
         rep = AutopilotReport(seed=seed)
         if not seed:
@@ -447,28 +518,13 @@ class Autopilot:
             exclude, self._exclude_next = self._exclude_next, ()
             feature = self.roadmap.next(exclude=exclude)
             if feature is None:
-                # The queue drained. A human team would ask "what's next?" — so does this one. Only
-                # when the producer comes back empty do we idle, and idling is a sleep, not an exit:
-                # `gamebuilder factory` is meant to be still running tomorrow.
-                if not (self._plan_more(seed) or self.roadmap.seed_fallback()):
-                    idle_cycles += 1
-                    limit = int(self.cfg.autopilot.max_idle_cycles)
-                    if limit and idle_cycles > limit:
-                        rep.stop_reason = (f"backlog exhausted after {limit} empty replans — nothing "
-                                           f"left to build (or all blocked)")
-                        break
-                    self.reporter(f"  nothing queued — replanning in "
-                                  f"{self.cfg.autopilot.idle_replan_s:.0f}s "
-                                  f"(idle cycle {idle_cycles})")
-                    if self._interruptible_sleep(float(self.cfg.autopilot.idle_replan_s)):
-                        rep.stop_reason = self.stop_reason or "stopped"
-                        break
-                    continue
-                idle_cycles = 0
-                exclude, self._exclude_next = self._exclude_next, ()
-                feature = self.roadmap.next(exclude=exclude)
+                # The queue drained. The old loop called this "backlog exhausted" and exited; a factory
+                # that waits for someone to hand it a TODO list is not a factory, so it asks for work
+                # instead — planner ideas, then measured absences, then retired features, then a wait.
+                feature = self._empty_backlog(seed, consecutive_failures)
                 if feature is None:
                     continue
+                idle_cycles = 0
 
             gate = self._host_gate()
             if gate:
@@ -548,6 +604,100 @@ class Autopilot:
         return rep
 
     # ------------------------------------------------------------ escape ladder
+    def _generator(self) -> Any:
+        """The backlog generator, built once per run. It re-reads the project on every call, so holding
+        the object costs nothing and a stale fact is impossible (AGENTS: no cache without measurement)."""
+        if not bool(getattr(self.cfg.autopilot, "auto_backlog", True)):
+            return None
+        ws = getattr(self.cfg.paths, "workspace", None)
+        if not ws:
+            return None
+        if self._generator_cache is None:
+            try:
+                self._generator_cache = BacklogGenerator(workspace=Path(ws))
+            except Exception:                                       # noqa: BLE001 - no ideas beats a crash
+                log.exception("backlog generator could not be built")
+                return None
+        return self._generator_cache
+
+    def _empty_backlog(self, seed: str, failures: int) -> Feature | None:
+        """Nothing is pickable: go and get work, or wait. **This never ends the run.**
+
+        Four sources, cheapest first, in the order a good team would use them — the planner's own new
+        ideas (a completion, when a model is answering), the offline measurement naming absences nobody
+        has been assigned to, work the loop retired at the attempt ceiling, and last a bounded wait with a
+        named reason. The old code exited here with `backlog exhausted after N empty replans`, which is
+        precisely the failure this method exists to make impossible: a factory that runs out of ideas at
+        4 a.m. was never unattended. Only a human stops it now (`_stop_reason`).
+        """
+        cap = int(self.cfg.autopilot.max_idle_cycles)
+        if cap <= 0 or self._idle_planner_calls < cap:
+            self._idle_planner_calls += 1
+            if self._plan_more(seed) or self.roadmap.seed_fallback():
+                got = self.roadmap.next(exclude=self._exclude_next or ())
+                self._exclude_next = ()
+                if got is not None:
+                    return got
+
+        proposals: list[dict[str, str]] = []
+        silence = ""
+        gen = self._generator()
+        now = self.clock()
+        every = float(getattr(self.cfg.autopilot, "stuck_produce_every_s", 30.0))
+        if gen is not None and (now - self._produce_t) >= every:
+            try:
+                fp = gen.fingerprint()
+                if fp != self._produce_fp:
+                    proposals = gen.propose(existing=[f.title for f in self.roadmap.features],
+                                            limit=int(getattr(self.cfg.autopilot, "stuck_produce_batch", 4)))
+                    if proposals:
+                        self._produce_fp, self._produce_t = fp, now
+                else:
+                    silence = "the project has not changed since the last batch"
+            except Exception as exc:                                # noqa: BLE001 - no ideas beats a crash
+                log.exception("backlog generator failed")
+                silence = f"the generator raised {type(exc).__name__}"
+        elif gen is not None:
+            silence = f"produced {now - self._produce_t:.0f}s ago (every {every:.0f}s)"
+
+        sig = StuckSignal(kind=STUCK_QUEUE, error="backlog empty", queue_open=0, failures=failures,
+                          wall_s=max(0.0, now - getattr(self, "_t0", now)),
+                          exhausted=tuple(f.id for f in self.roadmap.exhausted()),
+                          proposals=proposals, silence=silence)
+        try:
+            mv = self.cabinet.decide(sig)
+        except Exception as exc:                                # noqa: BLE001 - being stuck may not crash
+            log.exception("the queue ladder failed")
+            mv = Move(name=REST, sleep_s=5.0,
+                      why=f"the ladder itself failed ({type(exc).__name__}: {exc}); waiting and continuing")
+
+        if mv.name == PRODUCE and mv.new_features:
+            before = len(self.roadmap.features)
+            self._add_queued(mv.new_features)
+            self._note_stuck(mv, QUEUE_KEY)
+            titles = ", ".join(str(x.get("title") or "")[:44] for x in mv.new_features[:3])
+            self.reporter(f"  + {len(self.roadmap.features) - before} new feature(s) from the "
+                          f"measurement: {titles}")
+            got = self.roadmap.next(exclude=self._exclude_next or ())
+            self._exclude_next = ()
+            return got
+        if mv.name == REVIVE and mv.target:
+            got = self.roadmap.revive(mv.target, why=mv.why,
+                                      extra=int(getattr(self.cfg.autopilot, "stuck_revive_extra", 1)),
+                                      max_revivals=int(getattr(self.cfg.autopilot, "stuck_revive_max", 2)))
+            if got is not None:
+                self.stuck_hint, self.stuck_hint_for = mv.hint, got.id
+                self._note_stuck(mv, got.id)
+                self.reporter(f"  ↻ {got.id} was retired at {got.attempts} attempts; bought another pass "
+                              f"with a different approach")
+                return got
+            # Refused (capped, or waiting on a human): fall through to the wait rather than forcing it.
+        self._note_stuck(mv, QUEUE_KEY)
+        wait = float(mv.sleep_s or 0.0) or max(2.0, float(self.cfg.autopilot.idle_replan_s))
+        if self._interruptible_sleep(wait):
+            self.stop_reason = self.stop_reason or "stopped"
+        return None
+
     def _escape(self, feature: Feature, outcome: FeatureOutcome, failures: int) -> Move:
         """Ask the ladder what to do about a failed feature, and record the answer.
 
@@ -568,6 +718,65 @@ class Autopilot:
                                        f"resting and continuing rather than stopping", sleep_s=5.0)
         self._note_stuck(move, feature.id)
         return move
+
+    def _insight_store(self) -> Any:
+        if self._insight_cache is None:
+            try:
+                from .insights import InsightStore
+                root = getattr(self.cfg.paths, "artifacts_dir", None) or (Path(self.cfg.paths.workspace) / ".gamebuilder")
+                self._insight_cache = InsightStore(Path(root) / "insights.jsonl")
+            except Exception:                                          # noqa: BLE001 - a memory is not a gate
+                log.debug("insight store could not be built", exc_info=True)
+                return None
+        return self._insight_cache
+
+    def note_insights(self, runs: Any, feature_id: str) -> int:
+        """What the phase taught the loop, turned into the next piece of work.
+
+        Harvest reads the machine facts a role session left behind — the calls it made, the refusals it
+        collected, what its captured pass actually reported — and never the session's prose. Prose is data
+        for the brief, not a source of obligations: a role that could add backlog items by describing them
+        would have the run busy on fiction, and the loop would pay role sessions and engine passes for it.
+
+        Returns how many features were queued. Already-known insights come back as a repeat count and
+        queue nothing, so the same discovery forty times is one item and a count.
+        """
+        try:
+            from . import insights as IN
+        except Exception:                                              # noqa: BLE001 - a lane, not a gate
+            return 0
+        store = self._insight_store()
+        if store is None:
+            return 0
+        try:
+            found = IN.harvest(runs, feature=feature_id)
+        except Exception:                                              # noqa: BLE001 - never stop a build
+            log.exception("insight harvest failed")
+            return 0
+        fresh = [i for i in found if not store.know(i)]
+        added = 0
+        if fresh:
+            items = IN.work_items(fresh)
+            before = len(self.roadmap.features)
+            self._add_queued(items)
+            added = len(self.roadmap.features) - before
+            titles = ", ".join(str(it.get("title") or "")[:44] for it in items[:2])
+            if items:
+                try:
+                    self.reporter(f"  \u2726 learned {len(fresh)} thing(s) from {feature_id}; queued "
+                                  f"{added}: {titles}")
+                except Exception:                                      # noqa: BLE001 - a sink never raises
+                    log.debug("insight line could not be reported", exc_info=True)
+                self._note_stuck(Move(name="insight", level=0,
+                                      why=f"{len(fresh)} new insight(s) from {feature_id}"), feature_id)
+        try:
+            store.flush()
+            if store.size() > 120:
+                store.compact(keep=120)
+                store.flush()
+        except Exception:                                              # noqa: BLE001 - instrumentation
+            log.debug("insight store could not be written", exc_info=True)
+        return added
 
     def _note_stuck(self, move: Move, feature_id: str) -> None:
         """One record per change of tack. Instrumentation, never a gate: a ledger that cannot be
