@@ -914,3 +914,36 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       `tests/test_input_lane.py` and `tests/test_session_lane.py`.
       → *verified*: `make test` green, and `tests/test_cli_surface.py` proves no removed verb can be
       reached and that a bare invocation writes nothing it reports on.
+
+## The escape ladder (`core/stuck.py`) — what is proven, and what is not yet
+
+The 2026-11-28 `snake` run is the reason this exists: 88 minutes, 150 turns, 190 engine boots, **zero
+features shipped and no crash** — the loop stopped itself on a streak while a named blocker
+(`application/run/main_scene` points at a scene that does not exist) went unowned on every feature.
+The ladder and the "only a human stops it" policy are asserted in `tests/test_stuck.py`,
+`tests/test_autopilot.py` and `tests/test_factory.py`, and mutation-checked (put the give-up rule back
+and the escalation test fails; neuter the ladder and both escalation tests fail). What is *not* proven:
+
+- [ ] **Nobody has watched it rescue a real build.** Every assertion runs against the doubles in
+      `tests/doubles.py`, which prove the *policy* and nothing about whether a repair feature actually
+      unblocks a stuck project. The snake run is still sitting in `~/Workspace/snake` — the same brief,
+      restarted, is the test.
+      → *verified when*: a real run reaches ≥1 committed feature, and `run_metrics.jsonl` shows a
+      `{"ev":"stuck","move":"repair"}` line whose feature then closes the `missing-main-scene` claim.
+- [ ] **`breakout` might mean "try the same thing, louder".** The rung forbids re-running the identical
+      brief and demands something *materially* different, but "materially" is the model's word, not a
+      measurement. The honest instrument already exists — role/tool/read counts per feature in the cost
+      ledger — so a breakout that repeats the failed attempt's tool shape is detectable.
+      → *verified when*: the ledger can answer "did the breakout change anything?" and a breakout whose
+      tool-call fingerprint matches the failed attempt at ≥90% is counted as the same failure.
+- [ ] **A genuinely dead box now waits forever.** That is the intended trade (a memory dip on a box
+      shared with the inference server is weather, not a reason to lose a two-hour run), and the wait is
+      bounded per cycle with a floor so it can never hot-poll. But a box that is *permanently* below the
+      floor now runs until `--minutes` or Ctrl-C. The operator needs a named signal for "unusable for
+      N minutes" — a feed line and a log level, not a stop.
+      → *verified when*: a test with a permanently-hostile probe shows the run still alive at the budget,
+      each wait named, and one loud `host has been unusable for …` line instead of silent repetition.
+- [ ] **The repairs are a table, not a mind.** `REPAIRS` covers the blockers that have actually been
+      observed. Anything else falls through to `decompose`/`rotate`, which is better than stopping but
+      will not fix an unfamiliar problem; the register grows from real `{"ev":"stuck"}` lines, never from
+      guesses about errors nobody has seen.

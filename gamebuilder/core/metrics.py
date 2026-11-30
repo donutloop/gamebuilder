@@ -109,6 +109,21 @@ class RunMetrics:
         except OSError as exc:                                # noqa: BLE001 - instrumentation never wins
             log.debug("metrics append failed: %s", exc)
 
+    def stuck(self, *, feature: str = "", move: str = "", why: str = "", level: int = 0,
+              sleep_s: float = 0.0, added: int = 0) -> dict[str, Any]:
+        """One change of tack by the loop (see :mod:`gamebuilder.core.stuck`).
+
+        The record exists because a run that silently rewrites its own plan is indistinguishable from a
+        run that is quietly stuck. Afterwards the operator can ask what it tried, in what order, and
+        whether the ladder was ever the thing that got it moving — which is also how a bad escalation
+        policy gets *found*, rather than defended. Instrumentation only: nothing reads this to decide.
+        """
+        rec = {"ev": "stuck", "ts": round(self.clock(), 2), "feature": feature[:120],
+               "move": move, "why": (why or "")[:240], "level": int(level),
+               "sleep_s": round(float(sleep_s or 0.0), 1), "added": int(added or 0)}
+        self._append(rec)
+        return rec
+
     def role(self, *, feature: str = "", role: str = "", ok: bool = True, turns: int = 0,
              tool_calls: int = 0, calls: list[str] | None = None, wall_s: float = 0.0,
              tokens: int | None = 0, reads: int | None = None,
@@ -199,9 +214,15 @@ class RunMetrics:
         return out[-limit:] if limit else out
 
     def summary(self) -> dict[str, Any]:
-        """The whole recorded run in one dict: sessions by role, cost by role, skips by reason."""
-        feats = [r for r in self.events() if r.get("ev") == "feature"]
-        roles = [r for r in self.events() if r.get("ev") == "role"]
+        """The whole recorded run in one dict: sessions by role, cost by role, skips by reason.
+
+        One read of the file, then derived. It used to call `events()` once per projection, and a
+        screen that polls this against a long ledger re-read the same megabytes three times a tick.
+        """
+        all_events = self.events()
+        feats = [r for r in all_events if r.get("ev") == "feature"]
+        roles = [r for r in all_events if r.get("ev") == "role"]
+        stuck = [r for r in all_events if r.get("ev") == "stuck"]
         by_role: dict[str, dict[str, Any]] = {}
         for r in roles:
             row = by_role.setdefault(r.get("role") or "?",
@@ -233,6 +254,11 @@ class RunMetrics:
                 # "how many engine passes did today's features cost" is the number an operator on one
                 # GB10 is actually asking for.
                 "engine_passes": sum(int(r.get("engine_passes") or 0) for r in roles),
+                # How often the loop had to change tack, by move. A run that needed 12 escalations to
+                # ship three features is a run worth reading the log of, and that is only askable if
+                # the escalations are records rather than terminal lines that scrolled past.
+                "moves": {mv: sum(1 for s in stuck if s.get("move") == mv)
+                          for mv in sorted({s.get("move", "") for s in stuck if s.get("move")})},
                 "tokens": run_tokens,
                 "by_role": by_role, "skips": skips}
 

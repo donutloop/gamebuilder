@@ -31,12 +31,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1283 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1309 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
-   277s serial at the 1283-test shape**, and **198s wall / 286 worker-seconds** at the same shape,
-   box peak concurrency 1 (re-taken for the box-pass accounting; the read-before-edit/billing shape
-   before it measured 275s serial / 198s wall / 286s worker-seconds at 1273 tests).
+   279s serial at the 1309-test shape**, and **200s wall / 290 worker-seconds** at the same shape,
+   box peak concurrency 1 (re-taken for the escape ladder; the box-pass-accounting shape before it
+   measured 277s serial / 198s wall / 286 worker-seconds at 1283 tests).
    The floor
    left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
@@ -510,6 +510,44 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       when `core/vision.review_is_current` matches those exact bytes.
     * **It can never decide anything**: no gate, ledger or scope reads the manifest; a camera that
       raises costs a feature nothing, and an empty strip always says why.
+
+18. **The loop does not stop itself; a human stops it** (`core/stuck.py`, `Autopilot._stop_reason`).
+    The evidence is a real run on this box: 88 minutes, 150 turns, 373 tool calls, 190 engine boots,
+    **0 features shipped and zero tracebacks in the log** — nothing crashed. It ended because
+    `halt_after_failures=3` decided on the operator's behalf, while the same named blocker
+    (`application/run/main_scene` points at a scene that does not exist) was reported by the pre-QA gate
+    on every single feature and nobody was ever assigned to it. Two rules, both asserted:
+
+    * **Every stop is a person's.** Aborting, the `AUTOSTOP` file, `--features`, `--minutes` and
+      `--stop-after-failures N` (default **0 = the loop never quits on failures**) are the only exits.
+      The host gate now *waits* rather than quitting — a memory dip on a box shared with the inference
+      server is weather, and the old loop threw away long runs over it — while still refusing to
+      **start** a feature onto a box at the floor; that half is load-bearing and is asserted by
+      ordering (no build may exist while the probe is below the floor), not by hope.
+    * **A failure buys a move, not an exit.** The ladder is `retry → repair → decompose → rotate →
+      breakout → rest`, and a stuck feature enters it at `repair`: the team already ran its rounds and
+      its repair passes inside the feature, so a loop-level "same brief again" is precisely what burned
+      those 88 minutes. Every rung is bounded per target (`stuck_*_caps`; 0 disables a rung, -1 is
+      unbounded), a stuck feature is never the very next thing run (`rotate` goes through
+      `roadmap.next(exclude=…)`), a host refusal goes straight to `rest` (re-planning cannot fix a box
+      that is hurting, and the wait has a floor so "wait" can never become a hot poll), and `decide()`
+      has no `stop` answer for any signal shape — which is a test, not a comment.
+    * **A named blocker becomes the next feature.** `REPAIRS` maps the machine's own error kinds
+      (`missing-main-scene`, `missing-ext-resource`, `tests: total=0`, `produced no machine-captured
+      verdict`, …) to a priority-0 feature naming the file, the fix and the verify command that must
+      stop reporting it. With nothing named, the rung is *skipped*: inventing a repair job to look busy
+      is the same failure wearing a productive costume.
+    * **Escalation changes the work or it is spinning.** `note_progress()` drops the ladder the moment
+      anything ships (a healthy project must not get "creative" sessions), every move is one feed line
+      and one `run_metrics.jsonl` record (`{"ev": "stuck"}`), and the closing cost block prints
+      `escalated repair×2 · rotate×1` only when there were moves to print. The breakout brief is data
+      like every other injected fact: authoring roles only (`stuck_breakout_roles`), bound to the
+      feature that earned it, naming no tool the role may not hold, and `Agent.allow_only` untouched —
+      being stuck is not a way to widen a role.
+
+    The knob a human *can* turn is `stop_after_failures` (`GB_AUTOPILOT_STOP_AFTER_FAILURES`,
+    `--stop-after-failures`); when it fires, the run says it was armed rather than claiming it ran out
+    of ideas. `halt_after_failures` survives as the streak *trigger* the ladder reads, not a stop.
 
 ## The scheduler lane (`gaps` / `objective` / `broker`) — invariants not to break
 
