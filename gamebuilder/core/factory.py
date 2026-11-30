@@ -286,6 +286,34 @@ class TeamProgress(Progress):
         self.reporter(f"      {score.line()}")
 
 
+#: Tools that leave the project different. A session that calls none of these did not repair
+#: anything: it read the project, thought about it, and reported back. Measured on a live run
+#: (Workspace/snake, 2026-11-30): the pre-QA repair pass spent its whole wall clock on 15 calls —
+#: 13 reads, 0 writes — and the structural defect it was sent to fix was still there for QA to fail
+#: on. That is not a second attempt, it is the same seven minutes twice, so the loop now checks for
+#: it instead of hoping.
+MUTATING_TOOLS = frozenset({
+    "fs_write", "fs_edit", "fs_mv", "fs_cp", "fs_delete", "fs_mkdir", "fs_touch",
+    "docs_write", "docs_append", "docs_edit",
+    "godot_cli_scene", "godot_cli_project_setting", "godot_cli_environment", "godot_cli_import",
+    "godot_cli_new_project", "godot_cli_resource",
+    "blender_cli_generate", "asset_vendor", "asset_download", "asset_library_vendor",
+})
+
+
+def run_made_change(run: Any) -> bool | None:
+    """Did this session touch anything? Judged by the calls it made, never by what it said.
+
+    `None` means nobody measured — a session that recorded no calls at all (a double, a run that died
+    before its first tool) is *unknown*, and calling it "wrote nothing" would be an accusation with no
+    instrument behind it. Absence is unknown here, exactly as it is in the cost ledger.
+    """
+    calls = [str(c).split(".")[-1] for c in (getattr(run, "calls", []) or [])]
+    if not calls:
+        return None
+    return any(c in MUTATING_TOOLS for c in calls)
+
+
 @dataclass
 class RoleRun:
     role: str
@@ -387,6 +415,7 @@ class GameFactory:
         self._recent_commits: list[str] = []
         self._skips: dict[str, str] = {}
         self._repairs = 0
+        self._repair_was_hollow = False
         self._precheck_note: str = ""
         self._ran: list[str] = []
         self._refusals: list[tuple[str, list[str]]] = []
@@ -779,6 +808,15 @@ class GameFactory:
                 role = self.roles.get(name)
                 if role is None:
                     continue
+                if ap.should_stop_soon():
+                    # The operator's stop, heard at the seam rather than at the end of the feature. The
+                    # session already running keeps its verdict; the one that has not started does not
+                    # start. Nothing here commits, and nothing here pretends the feature finished.
+                    out.flags.append(f"stopped at the role seam before {name}: "
+                                     f"{self._why_stopping(ap)}")
+                    self.progress.line(f"  \u25a0 not convening {name}: the operator asked the run to stop "
+                                       f"({self._why_stopping(ap)})")
+                    break
                 if role.needs and not self._caps_present(role.needs):
                     out.flags.append(f"{name} skipped: needs {', '.join(role.needs)}")
                     self._skips.setdefault(name, f"needs {', '.join(role.needs)} on this box")
@@ -802,6 +840,12 @@ class GameFactory:
                          else "")
                 run = self._run_role(ap, feature, seed, role, out, extra=extra)
                 qa_runs.append(run)
+                # What the phase just taught the loop: recorded, and turned into the next item when
+                # the machine facts support one (core/insights.py reads measurements, never prose).
+                try:
+                    ap.note_insights([run], feature.id)
+                except Exception:                                  # noqa: BLE001 - a lane, not a gate
+                    log.debug("insight harvest failed", exc_info=True)
                 # A role that called `roadmap_skip` has said the feature cannot be done. That ends
                 # the feature immediately: sending QA to "verify" something nobody built wastes a
                 # session and produces a verdict nobody asked for.
@@ -1002,7 +1046,25 @@ class GameFactory:
             self.progress.line(f"  pre-QA gate: {problems[0][:150]}")
             self.lessons.note(kind="precheck", tool="godot_cli_audit", role="engineer",
                               summary=problems[0], feature=feature.title)
-            self._run_role(ap, feature, seed, engineer, out, extra=self._repair_brief(problems))
+            run = self._run_role(ap, feature, seed, engineer, out,
+                                 extra=self._repair_brief(problems, strict=self._repair_was_hollow),
+                                 minutes=float(getattr(self.cfg.autopilot, "repair_minutes", 3.0)),
+                                 turns=int(getattr(self.cfg.autopilot, "repair_turns", 0) or 0) or None)
+            try:
+                ap.note_insights([run], feature.id)
+            except Exception:                                  # noqa: BLE001 - a lane, not a gate
+                log.debug("insight harvest failed", exc_info=True)
+            if run_made_change(run) is False:
+                reads = sum(1 for c in (run.calls or []) if str(c).split(".")[-1] in
+                            ("fs_read", "fs_ls", "docs_read", "godot_cli_inspect", "roadmap_status"))
+                self._repair_was_hollow = True
+                out.flags.append(f"repair pass wrote nothing ({len(run.calls or [])} calls, "
+                                 f"{reads} of them reads) — the next pass is tasked, not told")
+                self.progress.line("  pre-QA gate: the repair pass read the project and changed no "
+                                   "file; the next attempt names the tool and forbids the tour")
+                self.lessons.note(kind="precheck", tool="repair-pass", role="engineer",
+                                  summary=(f"a repair pass made no change to fix: {problems[0][:140]}"),
+                                  feature=feature.title)
 
     def _rework_brief(self, review_note: str, qa_runs: list[RoleRun]) -> str:
         """What the rework engineer is told, so it fixes the named thing instead of re-measuring it.
@@ -1062,13 +1124,31 @@ class GameFactory:
                      "commits on their capture, never yours.")
         return scrub_names("\n".join(lines), allow)
 
-    def _repair_brief(self, problems: list[str]) -> str:
-        return ("\n\nPRE-QA GATE — the engine-free structural scan already proved these defects, "
+    def _repair_brief(self, problems: list[str], *, strict: bool = False) -> str:
+        """What the fixer is told. `strict` is the second attempt, and it is a *task*, not a reminder.
+
+        The first pass gets the diagnosis and the freedom to orient itself. When that pass came back
+        having written nothing, repeating the same paragraph is how a loop spends fourteen minutes on
+        two identical read-marathons: the second pass is told which tool answers the defect, told not
+        to re-read the project, and offered the honest exit (`roadmap_skip`) so a session that cannot
+        do the fix says so instead of browsing.
+        """
+        head = ("\n\nPRE-QA GATE — the engine-free structural scan already proved these defects, "
                 "with no engine and no GPU seat, before anyone paid for a verify pass:\n"
-                + "\n".join(f"  - {p}" for p in problems[:8])
-                + "\nFix exactly these, at the file and line named. Do not re-scope the feature, do "
-                "not refactor around them, and do not mark anything done: QA runs next either way "
-                "and its pass is the only verdict that counts.")
+                + "\n".join(f"  - {p}" for p in problems[:8]))
+        if not strict:
+            return (head + "\nFix exactly these, at the file and line named. Do not re-scope the "
+                           "feature, do not refactor around them, and do not mark anything done: QA "
+                           "runs next either way and its pass is the only verdict that counts.")
+        return (head + "\n\nYOU ARE HERE TO MAKE ONE CHANGE, NOT TO STUDY THE PROJECT. The previous "
+                       "pass read the files and wrote nothing, and the defect is unchanged. Open only "
+                       "the file named above, apply the fix with the tool the hint names "
+                       "(`godot_cli_project_setting` for a setting, `godot_cli_scene` for a scene), "
+                       "run the one verify command that decides it, and stop. Do not list the project, "
+                       "do not re-read scripts you are not editing. If the named fix is not the right "
+                       "one, say so in one sentence and call `roadmap_skip` with the reason — an "
+                       "honest skip costs a feature; another reading session costs the run's time "
+                       "and changes nothing.")
 
     def _structural_blockers(self) -> list[str]:
         """What the engine-free scan still proves about the tree, for the commit gate.
@@ -1193,8 +1273,17 @@ class GameFactory:
         return scrub_names(text, set(role.allow)) + "\n"
 
     # ----------------------------------------------------------- role runner
+    def _why_stopping(self, ap: Autopilot) -> str:
+        """The reason the operator's stop fired, in the loop's own words (never the model's)."""
+        if getattr(ap, "stop_reason", ""):
+            return str(ap.stop_reason)
+        if ap.abort.is_set():
+            return "interrupt received"
+        return f"stop file {self.cfg.autopilot.stop_file} present"
+
     def _run_role(self, ap: Autopilot, feature: Feature, seed: str, role: Role,
-                  out: FeatureOutcome, extra: str = "") -> RoleRun:
+                  out: FeatureOutcome, extra: str = "", minutes: float | None = None,
+                  turns: int | None = None) -> RoleRun:
         run = RoleRun(role=role.name)
         ev = threading.Event()
         ap._current = ev
@@ -1234,8 +1323,13 @@ class GameFactory:
                                       lessons=self._lessons_block(role, feature))
                      + (self._bible().brief_block(role.name) if self._bible() else "")
                      + ap.guidance_block(role.name))
-            budget = ap.turn_cap(role.turns)
-            limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
+            budget = ap.turn_cap(turns if turns and turns > 0 else role.turns)
+            if minutes and minutes > 0:
+                # A named repair pass has one file to change; giving it the whole feature's wall clock
+                # is what let it turn a fix into a reading session.
+                limit = float(minutes) * 60.0
+            else:
+                limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
             # The operator's only view of a minutes-long role session is this line and the beat that
             # keeps it moving: without it "running Blender" and "wedged" are the same terminal.
             self.progress.role_start(role.name, role.title, turns=budget, limit_s=limit,

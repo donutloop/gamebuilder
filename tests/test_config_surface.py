@@ -245,6 +245,52 @@ class EnvironmentAliasTests(unittest.TestCase):
             return "/tmp/gb-alias-probe", Path("/tmp/gb-alias-probe")
         return "alias-probe-value", "alias-probe-value"
 
+    def test_every_field_is_overridable_by_its_generic_name(self):
+        """`GB_<SECTION>_<FIELD>` must arrive with the *right type*, for every field on the config object.
+
+        The names-list coercion (`_INTS`/`_FLOATS`/`_BOOLS`) used to be the only path, and any field
+        missing from those lists arrived as the raw string — so `GB_AUTOPILOT_RECORD_COSTS=0` set the
+        cost-ledger governor to the truthy string "0" and the operator's "off" read as "on". A governor
+        that cannot be switched off by the variable naming it is worse than no knob, because it is
+        believed. Every field is checked, including the ones nobody thought to list.
+        """
+        from gamebuilder.config import _SECTIONS
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "probe"
+            base = load_config(workspace=ws)
+            checked = 0
+            for sec, cls in _SECTIONS.items():
+                for f in dataclasses.fields(cls):
+                    current = getattr(getattr(base, sec), f.name)
+                    if isinstance(current, (int, float, bool, str)) or isinstance(current, (list, tuple)):
+                        pass
+                    else:
+                        continue                              # paths and friends: covered by the alias test
+                    if f.name == "workspace" or f.name.endswith("_dir"):
+                        continue
+                    raw, want = self._probe(current)
+                    name = f"GB_{sec.upper()}_{f.name.upper()}"
+                    with self.subTest(name=name):
+                        previous = os.environ.get(name)
+                        os.environ[name] = raw
+                        try:
+                            got = getattr(getattr(load_config(workspace=ws), sec), f.name)
+                        finally:
+                            if previous is None:
+                                os.environ.pop(name, None)
+                            else:
+                                os.environ[name] = previous
+                        self.assertEqual(got, want,
+                                         f"{name}={raw!r} left {sec}.{f.name} as {got!r} "
+                                         f"({type(got).__name__}) — the override did not land as a "
+                                         f"{type(current).__name__}")
+                        self.assertEqual(type(got), type(current),
+                                         f"{name} changed the type of {sec}.{f.name}; a truthy string "
+                                         f"standing in for a bool is how an 'off' becomes an 'on'")
+                        checked += 1
+            self.assertGreater(checked, 100, "the sweep found almost nothing to check")
+
+
     def test_every_documented_env_alias_arrives(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "probe"

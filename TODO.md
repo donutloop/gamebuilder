@@ -936,14 +936,69 @@ and the escalation test fails; neuter the ladder and both escalation tests fail)
       ledger — so a breakout that repeats the failed attempt's tool shape is detectable.
       → *verified when*: the ledger can answer "did the breakout change anything?" and a breakout whose
       tool-call fingerprint matches the failed attempt at ≥90% is counted as the same failure.
-- [ ] **A genuinely dead box now waits forever.** That is the intended trade (a memory dip on a box
-      shared with the inference server is weather, not a reason to lose a two-hour run), and the wait is
-      bounded per cycle with a floor so it can never hot-poll. But a box that is *permanently* below the
-      floor now runs until `--minutes` or Ctrl-C. The operator needs a named signal for "unusable for
-      N minutes" — a feed line and a log level, not a stop.
-      → *verified when*: a test with a permanently-hostile probe shows the run still alive at the budget,
-      each wait named, and one loud `host has been unusable for …` line instead of silent repetition.
+- [x] **A genuinely dead box now waits — and keeps the queue alive.** A memory dip on a box shared with
+      the inference server is weather, not a reason to lose a two-hour run; the wait is bounded per cycle
+      with a floor so it can never hot-poll (`stuck_rest_s`/`stuck_rest_cap_s`, `min 1s/2s`). The
+      "backlog exhausted" exit is gone: `core/generate.py` produces work from the offline scan, and
+      `Roadmap.revive` buys retired features back with a receipt. Still open: a box that is *permanently*
+      below the floor runs until `--minutes` or Ctrl-C with no loud "unusable for N minutes" signal — a
+      feed line and a log level, not a stop.
+      → *verified when*: a permanently-hostile probe shows the run alive at the budget, every wait named,
+      and one escalating `host has been unusable for …` line instead of silent repetition.
+- [ ] **The idea machine has only ever been read, never watched.** `propose()` produced the right items
+      against the real stuck project (main scene, zero tests, feel, pause, save, HUD, key light, 2 orphans)
+      and the finished-fixture test proves it stays silent when nothing is missing — but nobody has seen
+      whether a day of produced features is *progress* or churn.
+      → *verified when*: a 24-hour run's cost ledger shows produced (`origin=robot`/`insight`) features
+      closing at the same rate as planned ones, and no produced item appears twice.
+- [ ] **Knowledge sessions are graded on the file existing, not on the answer being right.**
+      `core/insights.py` turns "the engine said `add_segment` does not exist" into a `Find out:` feature
+      whose deliverable is `.gamebuilder/knowledge/<topic>.json` written from `godot_cli_eval`'s own
+      output — the instrument, not the model's memory. What is *not* checked is whether the recorded
+      answer matches what the instrument printed; a session could paraphrase. Nothing may read those
+      files as truth yet.
+      → *verified when*: the knowledge artefact carries the instrument's raw output (hash or captured
+      line) and a gate refuses a file whose answer is not traceable to a run in the same feature.
+- [ ] **Insights are harvested but not yet taught.** The store is read by nobody but the backlog lane;
+      `core/lessons.py` still owns what reaches a brief. Two memories, one voice — fold or cross-link
+      before either grows a second consumer.
 - [ ] **The repairs are a table, not a mind.** `REPAIRS` covers the blockers that have actually been
       observed. Anything else falls through to `decompose`/`rotate`, which is better than stopping but
       will not fix an unfamiliar problem; the register grows from real `{"ev":"stuck"}` lines, never from
       guesses about errors nobody has seen.
+
+## Observed on the live 2026-11-30 run (what the doubles could not tell us)
+
+`autodiscovery "make a 3D neon snake…"` against the real stuck `~/Workspace/snake`, 3 features / 45 minutes,
+working tree via `PYTHONPATH` (the console script still runs the **Nov-28 installed copy** — the audit in
+`scripts/verify_install.py` is the only thing standing between an operator and a stale build; worth a
+`gamebuilder --version`-versus-repo check). What the run showed, and what is now fixed and asserted:
+
+- the pre-QA repair pass read the project for 7 minutes and wrote nothing (now judged by its calls, tasked,
+  and clock-bounded);
+- every role burned a call opening `docs/STATE.md`, which has never existed (now an `ABSENT` block);
+- a role mis-called `docs_read` repeatedly and was halted for it (the refusal now teaches the call, and is
+  counted as a decision);
+- the insight lane fired twice for real — `Find out: engine api used by reviewer` / `…used by qa` — from
+  sessions with 27 and 24 calls dominated by `godot_cli_inspect`/`godot_cli_eval` probes.
+
+Still open:
+
+- [ ] **Nobody has landed `scenes/main.tscn`.** Four sessions were told the setting points at a file that
+      does not exist and the hint names the two fixes (`godot_cli_project_setting` — `scenes/arena.tscn` is
+      right there — or `godot_cli_scene`). Strict-task repair passes should close it; if the next live run
+      still does not, the hint is not the problem and the repair lane needs a tool-level look.
+      → *verified when*: the run's evidence ledger holds a `godot_cli_smoke` pass whose main scene resolves,
+      and `run_metrics.jsonl` shows the structural claim go from error to clean between features.
+- [ ] **`godot_cli_eval` refused a QA snippet** (`var out: Dictionary = {} … out["main_scene_exists"] =
+      ResourceLoader…`, reported as `[godot-eval] ran: …` and `ok=False`). What the log gives is the echoed
+      snippet, not the engine's own line, so the *cause is unproven* — my read is that top-level `var`
+      declarations are the problem, and `build_eval_source` already splits `top_level` out, so it is a
+      wrapper question rather than a model question. Noted as a knowledge item by the insight lane either
+      way, which is the wrong answer: the loop should stop harvesting the same confusion as a discovery.
+      → *verified when*: a snippet with top-level `var` declarations is run on this box, the refusal (or
+      success) is reproduced in a test, and if it is the wrapper, the fix is there — not in the knowledge
+      store.
+- [ ] **A role session reads ~60–100% of its calls.** The blackboard removed the worst of it; the remaining
+      reads (`fs_read×13`, `godot_cli_inspect×4` per session) are the next thing worth measuring, not the
+      tokens — the reads are what make a 5-minute session out of a 30-second fix.

@@ -6,6 +6,7 @@ with no endpoint — the same tests must pass on a laptop and on the Spark node.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -1003,3 +1004,118 @@ class BoxPassAccountingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class BadArgumentsTests(unittest.TestCase):
+    """A mis-called tool must teach the call, and must not be treated as a broken box.
+
+    Seen live on 2026-11-30: a role called `docs_read` with a key the handler never had and was told to
+    "re-issue the call matching the declared JSON schema" — which a model cannot do from memory. It tried
+    another shape, then another, until the same-error breaker halted the session for a mistake the
+    harness could have corrected in one sentence. Two rules, both asserted here.
+    """
+
+    def _reg(self) -> ToolRegistry:
+        reg = ToolRegistry()
+
+        def read(kind: str = "gdd"):
+            return ToolResult(True, content="ok " + kind)
+
+        reg.register(ToolSpec("docs_read", "read one doc",
+                              {"type": "object", "properties": {"kind": {"type": "string"}},
+                               "required": ["kind"], "additionalProperties": False}, read))
+        return reg
+
+    def test_the_refusal_names_the_arguments_that_would_work(self):
+        r = self._reg().call("docs_read", {"kind": "state", "tail": 40})
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "bad-arguments")
+        self.assertIn("kind", r.error, "the message must name the argument that is actually accepted")
+        self.assertIn("tail", r.error, "and the one that is not")
+        self.assertIn("remove tail", r.hint, "the hint must say what to do differently")
+        self.assertNotIn("Traceback", str(getattr(r, "meta", {}) or {}))
+
+    def test_a_model_mis_calling_a_tool_is_a_decision_not_a_broken_box(self):
+        """Two identical refusals must not halt a healthy session (AGENTS rule 3)."""
+        from gamebuilder.core import circuit
+        self.assertIn("bad-arguments", circuit.REFUSAL_KINDS,
+                      "a refusal is the harness saying no, not the box failing; the same-error halt is "
+                      "for a broken box")
+
+
+class ImportIntegrityTests(unittest.TestCase):
+    """Every name a package module imports from a sibling must exist there.
+
+    Twice in one day a `from .stuck import QUEUE_KEY` shipped before the constant existed: nothing
+    fails at import, the module loads, the CLI runs, and the bug appears forty minutes into an
+    unattended run on the one path nobody exercised — here, the empty-backlog wait. The interpreter
+    cannot catch it before the line executes, so this does it statically over the whole package.
+    """
+
+    PKG = Path(__file__).resolve().parents[1] / "gamebuilder"
+
+    @staticmethod
+    def _target_names(t: ast.expr) -> set[str]:
+        """Names bound by an assignment target — including `A, B = ...`, which is how the status and
+        cost vocabularies are actually written in roadmap.py and gaps.py."""
+        if isinstance(t, ast.Name):
+            return {t.id}
+        if isinstance(t, (ast.Tuple, ast.List)):
+            return {e.id for e in t.elts if isinstance(e, ast.Name)}
+        return set()
+
+    def _top_level_names(self, path: Path) -> set[str]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        names: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    names |= self._target_names(t)
+            elif isinstance(node, (ast.AnnAssign,)) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+            elif isinstance(node, ast.Import):
+                names |= {a.asname or a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                names |= {a.asname or a.name for a in node.names}
+        return names
+
+    def test_sibling_imports_resolve(self):
+        checked = 0
+        for path in sorted(self.PKG.rglob("*.py")):
+            if "build" in path.parts:
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+            except SyntaxError as exc:
+                self.fail(f"{path} does not parse: {exc}")
+            pkg_parts = path.relative_to(self.PKG).parts
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ImportFrom) or node.level != 1:
+                    continue
+                if not node.module:
+                    continue
+                target = (self.PKG / (pkg_parts[0] if len(pkg_parts) > 1 else "")
+                          / f"{node.module.replace('.', '/')}.py")
+                if not target.is_file():
+                    target = self.PKG / (pkg_parts[0] if len(pkg_parts) > 1 else "") / node.module.replace(
+                        ".", "/") / "__init__.py"
+                if not target.is_file():
+                    continue                                   # a real ImportError, and tests catch that
+                have = self._top_level_names(target)
+                pkg_dir = target.parent
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                # `from .tools import library` imports a *submodule*, which an __init__ name scan
+                # cannot see; the file existing next to it is the fact that matters.
+                    if (pkg_dir / f"{alias.name}.py").is_file() or (pkg_dir / alias.name / "__init__.py").is_file():
+                        checked += 1
+                        continue
+                    with self.subTest(module=str(path.relative_to(self.PKG)), imports=alias.name):
+                        self.assertIn(alias.name, have,
+                                      f"{node.module} never defines {alias.name}; the module still "
+                                      f"imports and the NameError waits for the one path that uses it")
+                        checked += 1
+        self.assertGreater(checked, 50, "the scan found almost nothing to check — is the package layout right?")

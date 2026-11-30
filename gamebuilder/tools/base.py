@@ -288,9 +288,22 @@ class ToolRegistry:
             res.fingerprint = fingerprint(name, str(exc), exc.kind)
             self.note_failure(res.fingerprint)
         except TypeError as exc:                       # bad tool args from the model
-            msg = f"invalid arguments for {name}: {exc}"
+            # The message has to teach the call, not just refuse it (AGENTS rule 3: the model reads
+            # the hint). Observed live: a role called `docs_read` with a key the handler never had,
+            # was told to "match the declared JSON schema" — which it cannot do from memory — and
+            # retried shapes until the same-error breaker took the session. Naming the accepted keys
+            # and the offending one is what makes the second attempt a different attempt.
+            spec = self.get(name)
+            props = sorted(((getattr(spec, "parameters", None) or {}).get("properties") or {}).keys()) \
+                if spec is not None else []
+            sent = sorted((args or {}).keys())
+            accepts = ", ".join(props) or "(no arguments)"
+            msg = (f"invalid arguments for {name}: {exc}. {name} accepts: {accepts}"
+                   + (f"; you sent: {', '.join(sent)}" if sent else ""))
             res = ToolResult(False, error=msg, kind="bad-arguments",
-                             hint="Re-issue the call matching the declared JSON schema.",
+                             hint=(f"re-issue `{name}` with only these arguments: {accepts}"
+                                   + (f" (remove {', '.join(sorted(set(sent) - set(props)))})"
+                                      if props and sent else "")),
                              duration_s=time.time() - t0)
             res.fingerprint = fingerprint(name, msg, "bad-arguments")
             self.note_failure(res.fingerprint)

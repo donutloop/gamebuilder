@@ -59,7 +59,7 @@ class Policy:
 #: still bounded, because a session hammering one refused call until the tool-call ceiling is its own
 #: shape of wedge, and it gets its own reason rather than an engine-failure fingerprint.
 REFUSAL_KINDS = frozenset({"role-scope", "refused", "needs-approval", "declined", "sandbox",
-                           "read-first", "no-evidence"})
+                           "read-first", "no-evidence", "bad-arguments"})
 
 
 class CircuitBreaker:

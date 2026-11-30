@@ -19,7 +19,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 # --------------------------------------------------------------------------- #
@@ -248,11 +248,24 @@ class AutopilotConfig:
     #: which roles may be handed the breakout brief. Authors only: a QA session told to get creative
     #: about architecture starts writing the code it is meant to be judging.
     stuck_breakout_roles: str = "engineer"
+    #: The robot factory's idea machine (core/generate.py): when the queue is empty, the offline scan
+    #: names the absences nobody has been assigned to and they become features. Off = only the planner
+    #: may add work, which is how a run ends up with "nothing left to do" while the scan lists faults.
+    auto_backlog: bool = True
+    stuck_produce_every_s: float = 30.0     # minimum seconds between two looks at the measurement
+    stuck_produce_batch: int = 4            # features queued per produced batch
+    stuck_revive_extra: int = 1             # attempts bought when a retired feature gets another pass
+    #: How many times one feature may be bought back from retirement. The receipts (why + when) are
+    #: stored on the feature, because "run it again" is what burned 88 minutes and zero commits.
+    stuck_revive_max: int = 2
+    #: Ceiling on the supervisor's backoff between recovered crashes (core/autopilot.py:run). A bug that
+    #: fires every cycle must not become a hot loop, and must not become an exit either.
+    incident_backoff_cap_s: float = 120.0
     idle_sleep_s: float = 2.0               # breathing room between sessions (watchdog, disk, git)
-    # When the queue drains the factory does not exit: a producer pass re-plans and the team keeps
-    # working. These two numbers make that safe to leave running unattended — how long to sit
-    # between replans, and how many empty replans in a row before it admits it has nothing left
-    # (0 = never, i.e. truly endless, which is `gamebuilder factory`'s default mode).
+    # When the queue drains the factory does not exit: ideas come from the planner, then from the
+    # measurement, then from work retired at the attempt ceiling, and only then from waiting. These two
+    # numbers keep that safe to leave running — how long to sit between replans, and how many replans to
+    # *ask the model* for before relying on the offline generator alone (0 = ask every time).
     idle_replan_s: float = 240.0
     max_idle_cycles: int = 0
     # Failure pressure relief: back off and try the next feature instead of halting on the first
@@ -287,6 +300,10 @@ class AutopilotConfig:
     skip_reviewer_when_qa_failed: bool = True    # a reviewer can only block; QA already did
     precheck_before_qa: bool = True        # engine-free structural gate before QA buys GPU time
     repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
+    #: A named repair pass has one file to change. Giving it the feature's whole wall clock is
+    #: what let a live run spend seven minutes on 13 reads and 0 writes; these bound the pass.
+    repair_minutes: float = 3.0
+    repair_turns: int = 0                   # 0 = whatever the role's own turn policy allows
     record_costs: bool = True              # .gamebuilder/run_metrics.jsonl (per role, per feature)
     lessons_in_brief: int = 5              # past failures retrieved into a role's brief (0 = none)
     # ---- the loop's own camera (core/shots.py). The pictures go to the panel and to nothing else:
@@ -424,7 +441,8 @@ _INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retr
          "samples", "compile_timeout_s", "test_timeout_s",
          "max_turns_per_feature", "max_feature_attempts", "halt_after_failures",
          "stop_after_failures", "escalate_after_failures", "stuck_repair_caps",
-         "stuck_decompose_caps", "stuck_breakout_caps",
+         "stuck_decompose_caps", "stuck_breakout_caps", "stuck_revive_extra", "stuck_revive_max",
+         "stuck_produce_batch",
          "max_idle_cycles",
          "attempts", "max_items", "max_searches_per_session"}
 _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
@@ -438,7 +456,8 @@ _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "min_fps", "minutes_per_feature", "idle_sleep_s", "idle_replan_s",
            "failure_backoff_base_s", "failure_backoff_cap_s", "min_available_gib",
            "max_psi_some_avg10", "max_mb_per_asset", "max_mb_per_feature",
-           "stuck_rest_s", "stuck_rest_cap_s"}
+           "stuck_rest_s", "stuck_rest_cap_s", "stuck_produce_every_s",
+           "incident_backoff_cap_s"}
 
 
 def _default_state_dir() -> Path:
@@ -470,17 +489,52 @@ def _env(name: str) -> str | None:
 
 
 def _coerce(section: str, key: str, raw: str, current: Any) -> Any:
+    """Apply an operator's string to a typed field. The type already in the config is the authority.
+
+    Two bugs lived here, both silent, both found by sweeping **every** field rather than the listed ones:
+
+    * a field missing from the name lists arrived as the raw **string**, so `GB_AUTOPILOT_RECORD_COSTS=0`
+      set the cost-ledger governor to truthy "0" — the variable that names a governor could not switch it
+      off, and a wrong knob is worse than no knob because it gets believed;
+    * a name in the wrong list truncated the value: `godot.test_timeout_s` is a float while its name sits
+      in `_INTS`, so `GB_GODOT_TEST_TIMEOUT_S=3.5` quietly became 3 seconds of patience.
+
+    The lists still decide fields whose default carries no type to infer from. A value that cannot be
+    parsed keeps the default and is named in the log: a config load never raises, because a mistyped
+    variable must not take down a run nobody is watching — and silence is the failure this removes.
+    """
+    if isinstance(current, bool):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(current, int) and not isinstance(current, bool):
+        return _number(section, key, raw, lambda s: int(float(s)), current)
+    if isinstance(current, float):
+        return _number(section, key, raw, float, current)
+    if key.endswith("_dir") or key in ("workspace",):
+        return Path(raw).expanduser()
+    if isinstance(current, (list, tuple)):
+        parts = [s.strip() for s in str(raw).replace(";", ",").split(",") if s.strip()]
+        return tuple(parts) if isinstance(current, tuple) else parts
     if key in _BOOLS:
         return raw.strip().lower() in ("1", "true", "yes", "on")
     if key in _INTS:
-        return int(float(raw))
+        return _number(section, key, raw, lambda s: int(float(s)), current)
     if key in _FLOATS:
-        return float(raw)
-    if key.endswith("_dir") or key in ("workspace",):
-        return Path(raw).expanduser()
-    if isinstance(current, list):
-        return [s.strip() for s in raw.split(",") if s.strip()]
+        return _number(section, key, raw, float, current)
     return raw
+
+
+def _number(section: str, key: str, raw: str, cast: Callable[[str], Any], current: Any) -> Any:
+    """A number the operator typed, or the value that was already there — with the failure named.
+
+    A config load never raises: a mistyped environment variable is not a reason to take down a run that
+    nobody is watching, and silently keeping the default would be the same silence this lane exists to
+    remove. So it keeps the default *and* says which variable it is talking about.
+    """
+    try:
+        return cast(str(raw).strip())
+    except (TypeError, ValueError):
+        log.warning("%s.%s: ignoring %r — not a number, keeping %r", section, key, raw, current)
+        return current
 
 
 def _apply_json(cfg: AppConfig, data: dict[str, Any]) -> None:

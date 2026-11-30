@@ -93,6 +93,11 @@ class Feature:
     ts: float = 0.0
     done_ts: float = 0.0
     session: str = ""
+    #: Extra attempts bought by the escape ladder, and the receipts that justify them. `attempts` is
+    #: never reset: how many times a feature failed is history the next pass needs, not a counter to
+    #: zero out.
+    extra_attempts: int = 0
+    revivals: list = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -115,6 +120,10 @@ class Feature:
         f.ts = float(raw.get("ts") or 0.0) or time.time()
         f.done_ts = float(raw.get("done_ts") or 0.0)
         f.session = str(raw.get("session") or "")
+        f.extra_attempts = max(0, int(raw.get("extra_attempts") or 0))
+        revs = raw.get("revivals")
+        f.revivals = [dict(r) for r in revs if isinstance(r, dict) and str(r.get("why") or "").strip()][-6:] \
+            if isinstance(revs, list) else []
         if f.status not in ALL_STATUSES:
             f.status = PLANNED
         return f
@@ -270,21 +279,58 @@ class Roadmap:
         return candidate
 
     # ------------------------------------------------------------- selection
+    def _ceiling(self, f: Feature) -> int:
+        """How many attempts this feature may have. The base ceiling is a budget, not a verdict:
+        `extra_attempts` is what the escape ladder bought, receipt by receipt."""
+        return self.max_attempts + max(0, int(f.extra_attempts or 0))
+
     def open_features(self) -> list[Feature]:
         return sorted([f for f in self.features if f.open], key=lambda f: (f.priority, f.seq))
+
+    def exhausted(self) -> list[Feature]:
+        """Open features that have spent their whole attempt budget — the work the loop walked away from.
+
+        Ranked the way `next()` ranks, so the ladder revives what it would have built next rather than
+        whatever the dict remembered last. `blocked` is deliberately absent: that status means a human
+        has to decide something, and a loop that revives it is deciding on their behalf.
+        """
+        return [f for f in self.open_features() if f.attempts >= self.max_attempts]
+
+    def revive(self, fid: str, why: str, extra: int = 1, max_revivals: int = 2) -> Feature | None:
+        """Buy a retired feature more attempts, and put the reason on the record. Returns None when refused.
+
+        The loop may not revive by itself: `why` is required and stored, because "run it again" is what
+        burned 88 minutes and zero features on the snake project. Reviving is the ladder's answer to an
+        empty queue, and the receipts are what makes it auditable afterwards. `attempts` is never reset —
+        a feature that failed four times does not become a feature that never failed.
+        """
+        f = self.get(fid)
+        if f is None or not f.open or f.status == DONE:
+            return None                                    # not there, done, or waiting on a human
+        if not (why or "").strip():
+            return None                                    # an unexplained revive is a retry loop
+        if len(f.revivals) >= max(0, int(max_revivals)):
+            return None                                    # earned its rest
+        f.revivals.append({"why": str(why).strip()[:300], "at": time.time(),
+                           "extra": max(1, int(extra))})
+        f.extra_attempts += max(1, int(extra))
+        f.status = PLANNED                                 # back in the queue, note kept as history
+        f.ts = time.time()
+        self.save()
+        return f
 
     def next(self, exclude: tuple[str, ...] = ()) -> Feature | None:
         """The next feature to attempt, or None when the loop genuinely has nothing left."""
         for f in self.open_features():
             if f.id in exclude:
                 continue
-            if f.attempts >= self.max_attempts:
+            if f.attempts >= self._ceiling(f):
                 continue
             return f
         # A feature that burned its attempts is not silently skipped forever: it is retired
         # loudly so `status` can show why the loop stopped having ideas.
         for f in self.open_features():
-            if f.attempts >= self.max_attempts and f.status != FAILED:
+            if f.attempts >= self._ceiling(f) and f.status != FAILED:
                 f.status, f.note = FAILED, f"retired after {f.attempts} attempts without a verified commit"
                 self.save()
                 log.warning("feature %s retired: %s", f.id, f.note)
@@ -321,7 +367,7 @@ class Roadmap:
         f.status = BLOCKED if blocked else PLANNED
         f.note = (reason or "unverified").strip()[:400]
         f.ts = time.time()
-        if f.attempts >= self.max_attempts and not blocked:
+        if f.attempts >= self._ceiling(f) and not blocked:
             f.status, f.note = FAILED, f"retired after {f.attempts} attempts: {f.note}"
         self.save()
         return f
@@ -332,7 +378,8 @@ class Roadmap:
             c[f.status] = c.get(f.status, 0) + 1
         return {"total": len(self.features), "open": sum(c[s] for s in OPEN_STATUSES),
                 "retriable": sum(1 for f in self.features
-                                 if f.open and f.attempts < self.max_attempts),
+                                 if f.open and f.attempts < self._ceiling(f)),
+                "retired": len(self.exhausted()),
                 **c}
 
     def done_titles(self, n: int = 12) -> list[str]:
