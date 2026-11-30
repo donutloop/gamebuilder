@@ -38,14 +38,17 @@ NEED_MODULES = ["gamebuilder.caps", "gamebuilder.cli", "gamebuilder.config", "ga
                 "gamebuilder.core.library", "gamebuilder.tools.library",
                 # the design phase: without it the loop still builds, and builds the same grey boxes it
                 # built before anything was decided — which is the failure this whole lane exists to stop
-                "gamebuilder.core.production"]
+                "gamebuilder.core.production",
+                # the installer lane: `make install` drives the bootstrap through it, so a wheel
+                # without it installs a product whose own installer cannot run
+                "gamebuilder.install"]
 NEED_TEMPLATES = [("templates/godot", ["gb_harness.gd", "gb_lint.gd", "gb_assert.gd"]),
                   ("templates/blender", ["generate_mesh.py", "generate_batch.py"])]
 
 # What "installed" has to mean. A wheel can be perfect and the machine still useless.
 REQUIRED = ("godot",)                          # the primary engine lane: no engine, no verification
 RECOMMENDED = ("git-lfs", "xvfb", "blender")   # asset/versioning lanes: warn when absent
-OPTIONAL = ("godot-templates", "unity", "asset-library")
+OPTIONAL = ("godot-templates", "asset-library")
 # export templates / no official arm64 editor / the open asset library — a network lane: absent
 # offline, and an offline box is not a failed install
 
@@ -75,6 +78,7 @@ def _support() -> tuple[set[str], dict[str, str]]:
 def audit_toolchain(caps=None, engine_optional: bool | None = None,
                     toolchain_strict: bool | None = None,
                     workspace: Path | None = None) -> tuple[list[str], list[str], list[str]]:
+    from gamebuilder import toolchain                # noqa: PLC0415 - the door is one constant
     """Return ``(fails, warns, lines)`` for the toolchain the wheel cannot ship.
 
     ``caps`` is injectable so the failure mode is testable without uninstalling an engine — the
@@ -90,7 +94,7 @@ def audit_toolchain(caps=None, engine_optional: bool | None = None,
     if toolchain_strict is None:
         toolchain_strict = _env_flag("GB_TOOLCHAIN_STRICT")
     if caps is None:
-        from gamebuilder.caps import Caps            # noqa: PLC0415 - only when auditing live
+        from gamebuilder.caps import Caps
         from gamebuilder.config import load_config   # noqa: PLC0415
         ws = Path(workspace or os.getcwd())
         caps = Caps(load_config(workspace=ws), ws).refresh()
@@ -116,12 +120,12 @@ def audit_toolchain(caps=None, engine_optional: bool | None = None,
                 ver = (getattr(info, "version", "") or getattr(info, "path", ""))[:70]
                 lines.append(f"      {t_ok}{name:<15}{t_off} {ver}")
                 continue
-            fix = getattr(info, "install", "") or f"gamebuilder init --apply --only {name}"
+            fix = getattr(info, "install", "") or f"{toolchain.INSTALL_DOOR} --only {name} --apply"
             note = getattr(info, "note", "") if info else ""
             if name not in installable:
-                # A lane `init` cannot install (Unity on arm64) must not be handed a command that
-                # does nothing. Say what is true, once, and only when there is something to say:
-                # the probe's own caveat, or the manifest's reason for leaving it out.
+                # A lane the installer cannot install must not be handed a command that does
+                # nothing. Say what is true, once, and only when there is something to say: the
+                # probe's own caveat, or the manifest's reason for leaving it out.
                 why = note or (unsupported.get(name, "") if group != "optional" else "")
                 if why:
                     warns.append(f"{name} is missing ({group}) — not installable on this host"
@@ -142,7 +146,7 @@ def audit_toolchain(caps=None, engine_optional: bool | None = None,
             elif group in ("required", "recommended") or note:
                 # `required` lands here when the operator opted out (offline CI): still said
                 # out loud, no longer fatal. Optional deps stay quiet unless the probe has
-                # something true worth saying (unity's “no official Linux arm64 Editor”, say).
+                # something true worth saying (a lane's own caveat, say).
                 warns.append(msg)
                 lines.append(f"      {t_warn}— {name:<15}{t_off} missing — {fix}")
             else:
@@ -193,7 +197,7 @@ def main() -> int:
         tool_fails = []
         tool_warns = []
         tool_lines = [f"  toolchain   : probe failed ({type(exc).__name__}: {exc}) "
-                      f"— run `gamebuilder doctor`"]
+                      f"— run `make doctor`"]
     for line in tool_lines:
         print(line)
     fails.extend(tool_fails)

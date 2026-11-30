@@ -30,7 +30,7 @@ _DEFAULT_DENY = (
 _SENSITIVE = re.compile(r"(^|/)(\.ssh|\.aws|\.config/gcloud|\.gnupg|\.azure|"
                         r"\.config/gh|\.docker|\.nv|\.colab|\.mozilla)(/|$)")
 # Files whose loss or tampering is either unrecoverable or a security incident. A game agent
-# has no legitimate reason to overwrite a keystore or a private key, and Unity's keystore is
+# has no legitimate reason to overwrite a keystore or a private key, and a signing keystore is
 # the one file that makes an Android release permanently un-updatable if it goes.
 _SENSITIVE_FILES = re.compile(
     r"(^|/)(\.env(\..*)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|credentials\.json"

@@ -35,15 +35,15 @@ class StdioTest(unittest.TestCase):
         return c
 
     def test_handshake_and_tools(self):
-        c = self._start("unity")
+        c = self._start("editor")
         self.assertTrue(c.connected)
-        self.assertEqual(c.server_info["name"], "mock-unity-mcp")
-        self.assertEqual(c.instructions, "mock unity bridge")
+        self.assertEqual(c.server_info["name"], "mock-editor-mcp")
+        self.assertEqual(c.instructions, "mock editor bridge")
         names = {t.name for t in c.tools}
         self.assertIn("run_tests", names)
-        self.assertIn("recompile_scripts", names)
+        self.assertIn("reimport_scripts", names)
         # pi-style namespaced tool naming
-        self.assertEqual(safe_tool_name("unity", "run_tests"), "mcp__unity__run_tests")
+        self.assertEqual(safe_tool_name("editor", "run_tests"), "mcp__editor__run_tests")
 
     def test_blender_domain_tools(self):
         c = self._start("blender")
@@ -52,13 +52,13 @@ class StdioTest(unittest.TestCase):
                           "execute_blender_code"} - names, set())
 
     def test_tool_call_text_and_structured(self):
-        c = self._start("unity")
+        c = self._start("editor")
         r = c.call_tool("run_tests", {"mode": "EditMode"})
         self.assertTrue(r["ok"])
         self.assertIn("Failed: 0, Passed: 7", r["text"])
 
     def test_error_is_error_flag(self):
-        c = self._start("unity")
+        c = self._start("editor")
         r = c.call_tool("no_such_tool", {})
         self.assertFalse(r["ok"])
         self.assertTrue(r["is_error"])
@@ -69,25 +69,25 @@ class StdioTest(unittest.TestCase):
         self.assertTrue(c.tools, "junk line must not desync the reader")
 
     def test_initialize_failure_is_reported_not_hung(self):
-        c = StdioMCPClient(spec("unity", "--fail-init", timeout=6.0))
+        c = StdioMCPClient(spec("editor", "--fail-init", timeout=6.0))
         self.addCleanup(c.stop)
         self.assertFalse(c.start())
         self.assertIn("addon not enabled", c.last_error)
 
     def test_tool_call_rpc_error_raises(self):
-        c = self._start("unity", "--fail-call")
+        c = self._start("editor", "--fail-call")
         with self.assertRaises(MCPError) as cm:
             c.call_tool("run_tests", {"mode": "EditMode"})
         self.assertIn("no live Editor session", str(cm.exception))
 
     def test_hang_times_out(self):
-        c = self._start("unity", "--hang", timeout=1.5)
+        c = self._start("editor", "--hang", timeout=1.5)
         with self.assertRaises(MCPError) as cm:
             c.call_tool("run_tests", {"mode": "EditMode"})
         self.assertIn("timeout", str(cm.exception).lower())
 
     def test_dead_server_marks_unavailable(self):
-        c = self._start("unity", "--die")
+        c = self._start("editor", "--die")
         # server exits right after initialized
         deadline = __import__("time").time() + 5
         while c.alive() and __import__("time").time() < deadline:
@@ -99,18 +99,18 @@ class StdioTest(unittest.TestCase):
 
 class ManagerTest(unittest.TestCase):
     def test_manager_connects_and_dispatches(self):
-        mgr = MCPManager([spec("unity"), spec("blender")])
+        mgr = MCPManager([spec("editor"), spec("blender")])
         self.addCleanup(mgr.shutdown)
         report = mgr.connect_all()
-        self.assertEqual(report.get("unity"), "ok", report)
+        self.assertEqual(report.get("editor"), "ok", report)
         self.assertEqual(report.get("blender"), "ok", report)
         tools = mgr.all_tools()
-        self.assertIn("mcp__unity__run_tests", [t.agent_name for t, _ in tools])
-        out = mgr.call("unity", "recompile_scripts", {})
+        self.assertIn("mcp__editor__run_tests", [t.agent_name for t, _ in tools])
+        out = mgr.call("editor", "reimport_scripts", {})
         self.assertIn("Compilation succeeded", out["text"])
 
     def test_unconfigured_server_raises(self):
-        mgr = MCPManager([spec("unity")])
+        mgr = MCPManager([spec("editor")])
         self.addCleanup(mgr.shutdown)
         with self.assertRaises(MCPError):
             mgr.call("nope", "x", {})
@@ -125,11 +125,11 @@ class ManagerTest(unittest.TestCase):
         self.assertGreater(rows[0]["tools"], 0)
 
     def test_disabled_server_is_skipped(self):
-        s = spec("unity")
+        s = spec("editor")
         s.enabled = False
         mgr = MCPManager([s])
         self.addCleanup(mgr.shutdown)
-        self.assertEqual(mgr.connect_all().get("unity"), "disabled")
+        self.assertEqual(mgr.connect_all().get("editor"), "disabled")
         self.assertEqual(mgr.all_tools(), [])
 
 
@@ -150,7 +150,7 @@ class _HTTPHandler(BaseHTTPRequestHandler):
         method, mid = msg.get("method"), msg.get("id")
         if method == "initialize":
             res = {"protocolVersion": "2025-06-18",
-                   "serverInfo": {"name": "mock-unity-http", "version": "1"},
+                   "serverInfo": {"name": "mock-editor-http", "version": "1"},
                    "capabilities": {"tools": {}}}
         elif method == "tools/list":
             res = {"tools": TOOLS_HTTP}
@@ -193,15 +193,15 @@ class HttpTransportTest(unittest.TestCase):
         cls.srv.server_close()
 
     def _client(self) -> HttpMCPClient:
-        c = HttpMCPClient(MCPServerSpec(name="unity", url=self.url, timeout_s=8.0,
-                                        domain="unity"))
+        c = HttpMCPClient(MCPServerSpec(name="editor", url=self.url, timeout_s=8.0,
+                                        domain="editor"))
         self.addCleanup(c.stop)
         self.assertTrue(c.start(), c.last_error)
         return c
 
     def test_json_transport(self):
         c = self._client()
-        self.assertEqual(c.server_info["name"], "mock-unity-http")
+        self.assertEqual(c.server_info["name"], "mock-editor-http")
         self.assertEqual(len(c.tools), 2)
         out = c.call_tool("json_tool", {})
         self.assertIn("Passed: 3", out["text"])
@@ -212,16 +212,16 @@ class HttpTransportTest(unittest.TestCase):
         self.assertIn("Passed: 3", out["text"], "SSE frames must be unwrapped")
 
     def test_unreachable_is_clean_error(self):
-        c = HttpMCPClient(MCPServerSpec(name="unity", url="http://127.0.0.1:1/mcp",
-                                        timeout_s=3.0, domain="unity"))
+        c = HttpMCPClient(MCPServerSpec(name="editor", url="http://127.0.0.1:1/mcp",
+                                        timeout_s=3.0, domain="editor"))
         self.assertFalse(c.start())
         self.assertIn("unreachable", c.last_error)
 
     def test_http_500_is_clean_error(self):
         _HTTPHandler.state["fail"] = True
         try:
-            c = HttpMCPClient(MCPServerSpec(name="unity", url=self.url, timeout_s=5.0,
-                                            domain="unity"))
+            c = HttpMCPClient(MCPServerSpec(name="editor", url=self.url, timeout_s=5.0,
+                                            domain="editor"))
             self.addCleanup(c.stop)
             self.assertFalse(c.start())
             self.assertIn("HTTP 500", c.last_error)
@@ -238,9 +238,9 @@ class SpecLoadingTest(unittest.TestCase):
     def _write_project(self):
         (self.tmp / ".gamebuilder" / "mcp.json").write_text(json.dumps({
             "mcpServers": {
-                "unity": {"command": "unity-mcp", "args": ["--stdio"],
-                          "env": {"UNITY_SERIAL": "${UNITY_SERIAL}"},
-                          "description": "live Unity Editor bridge"},
+                "godot-editor": {"command": "godot-mcp", "args": ["--stdio"],
+                          "env": {"GODOT_HOME": "${GODOT_HOME}"},
+                          "description": "live editor bridge"},
                 "bad name!": {"command": "x"},
             }}))
 
@@ -249,8 +249,8 @@ class SpecLoadingTest(unittest.TestCase):
         self.assertEqual(load_server_specs(self.tmp, trusted=False), [],
                          "project-supplied MCP command is code execution; needs trust")
         specs = load_server_specs(self.tmp, trusted=True)
-        self.assertEqual([s.name for s in specs], ["unity"])
-        self.assertEqual(specs[0].domain, "unity", "domain inferred from name")
+        self.assertEqual([s.name for s in specs], ["godot-editor"])
+        self.assertEqual(specs[0].domain, "godot", "domain inferred from name")
         self.assertEqual(specs[0].transport, "stdio")
 
     def test_invalid_names_skipped(self):

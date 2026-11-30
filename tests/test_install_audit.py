@@ -51,7 +51,7 @@ class FakeCaps:
                     install=self.installs.get(name, ""), note=self.notes.get(name, ""))
 
 
-ALL = ("godot", "git-lfs", "xvfb", "blender", "godot-templates", "unity")
+ALL = ("godot", "git-lfs", "xvfb", "blender", "godot-templates", "asset-library")
 
 
 def audit(caps, **kw):
@@ -71,7 +71,9 @@ class ToolchainAuditTests(unittest.TestCase):
         fails, warns, lines = audit(caps)
         self.assertEqual(len(fails), 1, fails)
         self.assertIn("godot", fails[0])
-        self.assertIn("gamebuilder init --apply --only godot", fails[0])
+        from gamebuilder import toolchain
+        self.assertIn(f"{toolchain.INSTALL_DOOR} --only godot --apply", fails[0],
+                      "the fix the audit prints must be the door that exists")
         self.assertIn("✗ godot", "\n".join(lines))
         self.assertEqual(warns, [], "a lone missing engine must not be drowned in notes")
 
@@ -114,17 +116,21 @@ class ToolchainAuditTests(unittest.TestCase):
         self.assertIn("GB_GODOT_BIN=/path/to/Godot", fails[0])
 
     def test_optional_deps_stay_quiet_unless_they_have_a_real_caveat(self):
-        """`unity` has no official Linux arm64 Editor — that must be said, not listed as noise."""
-        missing = set(ALL) - {"unity"}
+        """An optional lane is said when the probe has a caveat, and silent when it does not.
+
+        The old case was Unity's "no official Linux arm64 Editor"; the lane is gone from the product,
+        and what stays under test is the rule: absence is wallpaper, a caveat is news.
+        """
+        missing = set(ALL) - {"asset-library"}
         _f, w_silent, _l = audit(FakeCaps(missing))
         self.assertEqual(w_silent, [], "an absent optional dep with nothing to say stays silent")
 
         _f2, w_note, lines = audit(FakeCaps(
-            missing, notes={"unity": "no official Linux arm64 Editor; "
-                                      "export GB_UNITY_EDITOR=/path/Unity if you have one"}))
+            missing, notes={"asset-library": "a network lane: absent offline, and the cached "
+                                              "licence texts expire — not a failed install"}))
         self.assertEqual(len(w_note), 1, w_note)
-        self.assertIn("arm64", w_note[0])
-        self.assertIn("unity", "".join(lines))
+        self.assertIn("network lane", w_note[0])
+        self.assertIn("asset-library", "".join(lines))
 
     def test_a_broken_probe_is_reported_not_swallowed(self):
         class Boom:
@@ -152,18 +158,18 @@ class MakefileBootstrapTests(unittest.TestCase):
 
     def test_install_chains_the_bootstrap_before_the_audit(self):
         out = self._dry_run("install")
-        apply_recipes = self._recipes(out, "init --apply")
+        apply_recipes = self._recipes(out, "install --apply")
         self.assertTrue(apply_recipes, "install must run the toolchain bootstrap")
         self.assertTrue(any("--only" in r for r in apply_recipes),
                         "…for the requested deps (`--retries` sits between the two flags)")
-        self.assertTrue(self._recipes(out, "init --only"),
+        self.assertTrue(self._recipes(out, "install --only"),
                         "and it must print the plan before applying it")
-        self.assertLess(out.index("init --apply"), out.index("verify_install.py"),
+        self.assertLess(out.index("install --apply"), out.index("verify_install.py"),
                         "audit after bootstrap, or it reports the old state")
 
     def test_skip_toolchain_keeps_the_offline_behaviour(self):
         out = self._dry_run("install", "SKIP_TOOLCHAIN=1")
-        self.assertEqual(self._recipes(out, "init --apply"), [],
+        self.assertEqual(self._recipes(out, "install --apply"), [],
                          "nothing may be downloaded when the operator opted out")
         self.assertIn("GB_ENGINE_OPTIONAL=1", out, "the audit must not fail CI for a missing engine")
 
@@ -171,7 +177,7 @@ class MakefileBootstrapTests(unittest.TestCase):
         import re
         out = self._dry_run("install", "TOOLCHAIN=godot")
         recipes = [re.sub(r"\s*\|\|\s*true\s*$", "", r).strip()
-                   for r in self._recipes(out, "init --apply")]
+                   for r in self._recipes(out, "install --apply")]
         self.assertTrue(any(r.endswith("--only godot") for r in recipes), recipes)
 
     def test_help_documents_the_new_switches(self):

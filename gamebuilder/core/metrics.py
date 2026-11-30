@@ -152,7 +152,7 @@ class RunMetrics:
             reads = sum(1 for c in calls if c in OBSERVE_CALLS)
         if engine_passes is None:
             engine_passes = sum(1 for c in calls
-                                if c.startswith(("godot_cli_", "unity_cli_", "blender_cli_"))
+                                if c.startswith(("godot_cli_", "blender_cli_"))
                                 and c not in OBSERVE_CALLS)
         rec = {"ev": "role", "ts": round(self.clock(), 2), "feature": feature[:120],
                "role": role, "ok": bool(ok), "turns": int(turns),

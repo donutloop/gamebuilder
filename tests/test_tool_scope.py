@@ -41,7 +41,7 @@ from gamebuilder.core.prompts import named_tools, volatile_context            # 
 from gamebuilder.core.session import Session                                  # noqa: E402
 from gamebuilder.safety.guard import Guard, Tier                              # noqa: E402
 from gamebuilder.tools import (art, blender_cli, docs, fs, git_manager,       # noqa: E402
-                               godot_cli, library, roadmap, shell, unity_cli, vision)
+                               godot_cli, library, roadmap, shell, vision)
 from gamebuilder.tools.base import ToolRegistry                                # noqa: E402
 
 from .test_cli_lane import StreamingClient                                     # noqa: E402
@@ -74,7 +74,6 @@ def universe() -> ToolRegistry:
     reg.extend(git_manager.specs(_Lane()))            # `_Lane().cfg.safety.allow_push` is truthy
     reg.extend(roadmap.specs(_Lane()))
     reg.extend(godot_cli.specs(_Lane()))
-    reg.extend(unity_cli.specs(_Lane()))
     reg.extend(blender_cli.specs(_Lane()))
     reg.extend(vision.specs(_Lane()))
     reg.extend(art.specs(_Lane()))
@@ -149,8 +148,8 @@ class ToolScopeViewTests(unittest.TestCase):
                          "the refusal happened at the view; no handler was entered")
 
     def test_an_unwired_tool_from_a_role_s_own_list_reports_its_own_menu(self):
-        # The common real case: `unity_cli_test` is in QA's toolkit, and the Unity lane is not
-        # wired on this box. "unknown tool" must list what *this* role may call, not the team's.
+        # The common real case: a tool is in QA's toolkit and its lane is not wired on this box.
+        # "unknown tool" must list what *this* role may call, not the team's.
         reg = universe()
         reg.unregister("godot_cli_test")
         scope = reg.scope(list(ROLES["qa"].allow), owner="qa")

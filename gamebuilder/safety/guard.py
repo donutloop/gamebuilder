@@ -4,7 +4,7 @@ Three questions get answered here, for every action the model proposes:
 
 1. **Is this destructive?**  Regex deny-list, tuned for a box that must stay alive.
 2. **Is it actually headless?**  AGENTS.md forbids GUI editors, Blender viewports and
-   ComfyUI containers; a `-batchmode`-less Unity call or a viewport-mode Blender call
+   ComfyUI containers; a viewport-mode Blender call or a `--editor` Godot call
    is rejected *as a class of bug*, not warned about.
 3. **How much trust does it need?**  read / write / heavy / risk tiers drive approval.
 """
@@ -22,7 +22,7 @@ from .sandbox import SafetyViolation
 class Tier(IntEnum):
     READ = 0      # pure observation -> auto-approve
     WRITE = 1     # jailed file mutation -> auto-approve
-    HEAVY = 2     # Unity/Blender/long shell -> ask unless /auto on
+    HEAVY = 2     # engine/Blender/long shell -> ask unless /auto on
     RISK = 3      # git-history / process / memory danger -> always ask
 
 
@@ -158,34 +158,12 @@ class Guard:
             return Tier.READ
         if head in ("echo", "printf", "mkdir", "touch"):
             return Tier.WRITE
-        if head in ("unity", "unity-editor", "Unity", "blender", "xvfb-run", "make",
+        if head in ("blender", "xvfb-run", "make",
                     "dotnet", "msbuild", "mono", "pip", "pip3", "uv", "npm", "apt", "apt-get"):
             return Tier.HEAVY
         return Tier.HEAVY
 
     # ------------------------------------------------------ toolchain argv
-    def check_unity(self, argv: list[str]) -> Decision:
-        d = self.scan_text(" ".join(argv))
-        if not d.allowed:
-            return d
-        joined = " ".join(argv)
-        if not _contains_flag(argv, "-batchmode", "--batchmode"):
-            return Decision(False, Tier.HEAVY,
-                            "Unity must run -batchmode (AGENTS.md: no interactive editor windows)")
-        if _contains_flag(argv, "-gui", "--gui"):
-            return Decision(False, Tier.HEAVY, "-gui is forbidden on this host")
-        if not _contains_flag(argv, "-nographics", "--nographics") and \
-                not _contains_flag(argv, "-runTests", "--runTests"):
-            # -nographics is required for every pass we drive; the test runner is the
-            # one documented exception and is itself headless.
-            return Decision(False, Tier.HEAVY,
-                            "Unity must run -nographics (no editor window / no display)")
-        if _contains_flag(argv, "-adb2Batch", "-freeForm", "-appleLogin"):
-            return Decision(False, Tier.RISK, "unsupported interactive Unity mode")
-        if re.search(r"-projectPath(\s|=)[^\s]*\.git(\s|$)", joined):
-            return Decision(False, Tier.RISK, "projectPath must not be a .git directory")
-        return Decision(True, Tier.HEAVY, "", "")
-
     def check_blender(self, argv: list[str]) -> Decision:
         d = self.scan_text(" ".join(argv))
         if not d.allowed:

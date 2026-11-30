@@ -71,7 +71,7 @@ GDD_TEMPLATE = """# Game Design Document — {title}
 <!-- Micro-milestones the agent commits to; each must be verifiable by a build or test. -->
 | # | Milestone | Verify command | Status |
 |---|---|---|---|
-| 1 | Bootstrap project + compiling entry scene | `unity_cli.compile` | pending |
+| 1 | Bootstrap project + parsing entry scene | `godot_cli_validate` | pending |
 
 ## Performance Budget
 <!-- Hard numbers the slice must hit on this node, measured not guessed:

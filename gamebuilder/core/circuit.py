@@ -3,7 +3,7 @@
 Why "twice" and not "give it another go": a language model inside a build loop is a
 *generator of plausible retries*. When the failure is genuinely structural — a licensing
 wall, an absent toolchain, a budget the box cannot satisfy — its next attempt is a
-rearrangement of the same idea, and each attempt costs a Unity domain reload or a
+rearrangement of the same idea, and each attempt costs an engine boot or a
 container-sized Blender run on a box that is also serving inference. Two identical
 failures is therefore treated as proof of a stuck strategy, not bad luck.
 
@@ -170,14 +170,11 @@ class CircuitBreaker:
         k = result.kind
         blob = (result.error or "").lower()
         if k == "unavailable":
-            return ("the toolchain is not installed — run `gamebuilder init` (or the printed "
-                    "install hint), then /retry")
+            return ("the toolchain is not installed — run the printed install hint "
+                    "(the installer module), then retry")
         if k == "host-memory":
             return ("stop launching heavy passes; wait for MemAvailable to recover "
                     "(`/watch`) or lower batch sizes. Do not retry in place.")
-        if "licen" in blob:
-            return ("Unity licensing cannot complete headlessly — set GB_UNITY_SERIAL or "
-                    "activate once as this user, or switch the verify lane to Godot")
         if "timeout" in blob:
             return ("the pass is too big for its deadline: shrink the input (fewer assets/tests) "
                     "rather than raising the timeout blindly")

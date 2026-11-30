@@ -3,7 +3,7 @@
 Two rules shape this file:
 
 1. **Teach the job before the first token.** The model must already know it is shipping a
-   game on a co-tenant DGX Spark, which lanes it has (`godot_cli_*`, `unity_cli_*`,
+   game on a co-tenant DGX Spark, which lanes it has (`godot_cli_*`,
    `blender_cli_*`, `git_*`, `fs_*`, `shell_run`, `docs_*`, `memory_*`), that the engine is
    headless-only, and that a milestone is not "done" until a verify pass says so. Everything
    it would otherwise have to discover by trial and error costs a build cycle.
@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from ..caps import Caps
+from .. import toolchain
 from ..tools.base import ToolRegistry, ToolScope
 
 # Distilled from the operator's own prototype_omega/AGENTS.md — these are the traps that
@@ -72,18 +73,6 @@ The verify gate, and why the obvious shortcut is not one:
   prove the engine can parse it. Do not hand-edit `project.godot`.
 """
 
-UNITY_RULES = """
-Unity rules (when the Unity lane is available):
-- Batch every edit, then ONE `unity_cli_compile`; a compile per edit is a domain reload
-  per edit, and this box cannot afford it.
-- Compiler errors are `Assets/…cs(line,col): error CSxxxx` — fix the FIRST one; the rest
-  are usually cascades.
-- New assembly problems are almost always `.asmdef` references; Editor-only code goes in an
-  Editor folder with an Editor `.asmdef`.
-- Green means `unity_cli_test` returned a tally with Failed: 0 — an absent tally is a
-  failure, not a pass.
-"""
-
 LOOP_RULES = """
 Work loop — every turn is one of Observe, Plan, Act, Verify. Do not skip Verify.
 
@@ -97,7 +86,7 @@ Work loop — every turn is one of Observe, Plan, Act, Verify. Do not skip Verif
    then trigger exactly ONE compile/validate. Generate art with `blender_cli_generate_many`
    (one Blender process, not one per asset) and let the triangle budget decimate for you.
 4. VERIFY — `godot_cli_audit` first because it is free, then `godot_cli_validate` (or
-   `unity_cli_compile`), then the test lane (`godot_cli_test` / `unity_cli_test`). Only a
+   `godot_cli_validate`), then the test lane (`godot_cli_test`). Only a
    parsed verdict counts. `godot_cli_test(only=…)` narrows a run while you iterate — but a
    narrowed green is not a suite green, and the commit needs the unfiltered one. On failure,
    read the reported file at the reported line and fix the first error; do not guess-patch.
@@ -234,7 +223,7 @@ NOT_YOURS = "a tool you do not have"
 #: The whole vocabulary of tool ids, by lane prefix. One place, because three places (a role's
 #: brief, the blackboard's shared block, the gate posture line) all have to answer the same
 #: question — "does this sentence order a call?" — and two vocabularies drift.
-TOOL_RX = re.compile(r"\b((?:fs|docs|git|godot_cli|unity_cli|blender_cli|assets|art|vision"
+TOOL_RX = re.compile(r"\b((?:fs|docs|git|godot_cli|blender_cli|assets|art|vision"
                      r"|roadmap|memory|shell)_[a-z0-9_]+)\b")
 
 
@@ -288,10 +277,10 @@ def tool_catalogue(tools: ToolRegistry | ToolScope, caps: Caps) -> str:
     """
     by_cat = tools.by_category()
     lines: list[str] = []
-    order = ["observe", "docs", "roadmap", "fs", "godot", "unity", "blender", "git", "shell", "memory"]
+    order = ["observe", "docs", "roadmap", "fs", "godot", "blender", "git", "shell", "memory"]
     titles = {"observe": "Observation", "docs": "Project docs", "fs": "Files",
               "roadmap": "Feature ledger (one feature per session)",
-              "godot": "Godot (primary engine lane)", "unity": "Unity (batchmode lane)",
+              "godot": "Godot (the engine lane)",
               "blender": "Blender (asset generation)", "git": "Git", "shell": "Shell",
               "memory": "Host safety"}
     for cat in order + [c for c in sorted(by_cat) if c not in order]:
@@ -312,7 +301,7 @@ def tool_catalogue(tools: ToolRegistry | ToolScope, caps: Caps) -> str:
             names = ", ".join(s.name for s in gated)
             missing = sorted({c for s in gated for c in s.requires if not caps.have(c)})
             lines.append(f"- (unavailable, needs {', '.join(missing)}: {names} — "
-                         f"`gamebuilder init` installs them)")
+                         f"`{toolchain.INSTALL_DOOR}` installs them)")
     return "\n".join(lines)
 
 
@@ -361,8 +350,7 @@ def build_system_prompt(cfg, caps: Caps, tools: ToolRegistry | ToolScope,
         f"({cfg.llm.context_tokens:,} token window, reasoning available via `reasoning`).",
         f"Engine lanes available: "
         f"Godot {'4 headless — VERIFIED WORKING here (' + ver + ')' if caps.have('godot') else 'not installed'}"
-        f"{', Unity batchmode' if caps.have('unity') else ', Unity batchmode (not installed on this node)'}. "
-        f"Blender: {'installed' if caps.have('blender') else 'not installed (asset lane gated)'}",
+        f". Blender: {'installed' if caps.have('blender') else 'not installed (asset lane gated)'}",
         "",
         "Project layout:",
         *engine_bits,
@@ -376,7 +364,6 @@ def build_system_prompt(cfg, caps: Caps, tools: ToolRegistry | ToolScope,
         "",
         for_role(LOOP_RULES, tools),
         for_role(GODOT4_RULES, tools) if engine in ("godot", "auto") else "",
-        for_role(UNITY_RULES, tools) if caps.have("unity") or engine == "unity" else "",
         "",
         tools_head,
         tool_catalogue(tools, caps),

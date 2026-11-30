@@ -6,7 +6,7 @@ makes that true: it looks at the tree, decides which engine lanes are real, find
 binaries, and hands the rest of the harness a single resolved picture.
 
 It is deliberately conservative: a folder containing `project.godot` anywhere is a Godot
-project; `Assets/` **plus** `ProjectSettings/` is Unity (one without the other is a
+project; the engine is Godot and the marker is `project.godot` (a lone `Assets/` is a
 half-checked-in repo, which we report rather than guess about).
 """
 
@@ -21,7 +21,7 @@ from pathlib import Path
 
 @dataclass
 class EngineProfile:
-    engine: str                          # godot | unity
+    engine: str                          # godot
     project_root: Path
     confidence: float
     binary: str = ""
@@ -55,17 +55,12 @@ class DetectedWorkspace:
                 f"({p.confidence:.0%}) bin={p.binary or 'MISSING'} {p.version}")
 
 
-_UNITY_MARKERS = ("ProjectSettings", "Assets")
 _SKIP = {".git", "node_modules", "Library", "Temp", "obj", "bin", "Logs", "UserSettings",
          ".godot", "__pycache__", ".venv", "Build", "Builds", ".gamebuilder", "Records"}
 
 
 def _looks_like_godot(d: Path) -> bool:
     return (d / "project.godot").is_file()
-
-
-def _looks_like_unity(d: Path) -> bool:
-    return all((d / m).is_dir() for m in _UNITY_MARKERS)
 
 
 def find_godot_projects(root: Path, max_depth: int = 3) -> list[Path]:
@@ -85,25 +80,6 @@ def find_godot_projects(root: Path, max_depth: int = 3) -> list[Path]:
         if "project.godot" in filenames:
             out.append(p)
             dirnames[:] = []                      # one project per subtree
-    return sorted(out)
-
-
-def find_unity_projects(root: Path, max_depth: int = 3) -> list[Path]:
-    out: list[Path] = []
-    root = root.resolve()
-    for dirp, dirnames, filenames in os.walk(root):
-        p = Path(dirp)
-        try:
-            depth = len(p.relative_to(root).parts)
-        except ValueError:
-            continue
-        if depth > max_depth:
-            dirnames[:] = []
-            continue
-        dirnames[:] = [d for d in dirnames if d not in _SKIP and not d.startswith(".")]
-        if all(m in dirnames for m in _UNITY_MARKERS):
-            out.append(p)
-            dirnames[:] = []
     return sorted(out)
 
 
@@ -179,12 +155,6 @@ def detect(workspace: Path) -> DetectedWorkspace:
             entry=read_godot_main_scene(proj), notes=notes,
             test_dir=str(tests) if tests else "",
             asset_dir=str(next((proj / c for c in ("assets", "Assets") if (proj / c).is_dir()), ""))))
-
-    for proj in find_unity_projects(ws):
-        dw.engines.append(EngineProfile(
-            engine="unity", project_root=proj, confidence=0.9,
-            notes=["Unity has no official Linux arm64 Editor — verify before relying on this lane"],
-            asset_dir=str(proj / "Assets")))
 
     if not dw.engines and (ws / "docs").is_dir():
         dw.brief_hint = "docs/ present — resuming an existing gamebuilder project"

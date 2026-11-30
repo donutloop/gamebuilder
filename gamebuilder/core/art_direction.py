@@ -295,8 +295,8 @@ class BibleStore:
             # A corrupt bible must not read as "no target": that is how a project silently drops
             # back to shipping whatever the model felt like.
             raise BibleError("bible-corrupt", f"{p} is not readable JSON",
-                             "re-write it with `gamebuilder art --set palette=#hex,...` or delete it "
-                             "and let the designer seed a new one")
+                             "delete it and let the design phase (core/production.py) seed a new "
+                             "one — docs/ART_BIBLE.md is rendered from that file, never hand-written")
         keep = {k: v for k, v in data.items() if k in ArtBible.__dataclass_fields__}
         return ArtBible(**keep)
 

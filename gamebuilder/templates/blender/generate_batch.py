@@ -4,7 +4,7 @@ Blender costs a second or two of startup each time it is invoked, so asking the 
 call `blender -b` once per prop turns a 20-asset milestone into a minute of pure process
 churn. This runner takes a JSON manifest and produces every asset in a single process,
 emitting one `GB_RESULT` per asset — the same batching principle AGENTS.md applies to
-Unity compiles, applied to the DCC side.
+the batch-then-inspect discipline, applied to the DCC side.
 """
 
 from __future__ import annotations

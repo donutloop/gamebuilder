@@ -1,4 +1,4 @@
-"""Toolchain manifest + the network layer behind `gamebuilder init` / `make install`.
+"""Toolchain manifest + the network layer behind `python -m gamebuilder.install` / `make install`.
 
 Why this exists separately from `cli.py`: `make install` is supposed to leave a box that can
 build a game, and it didn't. Two failures kept happening and neither was visible in the output.
@@ -703,11 +703,17 @@ COUNTED = {n for n, tier in TIERS.items() if tier in ("required", "recommended")
 #: Lanes with **no supported install path on this host** — deliberately absent from the manifest
 #: rather than planned as "manual" noise. `init` will not fetch a random binary for them and
 #: `doctor` must not count them as missing; the probes stay in `caps` so a hand-provided editor
-#: (GB_UNITY_EDITOR) is still detected.
-UNSUPPORTED: dict[str, str] = {
-    "unity": "no official Linux arm64 Editor exists; export GB_UNITY_EDITOR=/path/Unity if you "
-             "have a verified build, otherwise the Godot lane is the engine",
-}
+#: The one door for "put this lane on the box". It is a module entry point and not a product
+#: subcommand (`gamebuilder` ships exactly one verb, asserted in tests/test_cli_surface.py), and it
+#: is a constant because a hint the model reads has to name a command that actually exists — the
+#: one-command cutover deleted `gamebuilder init` and left ~20 hints telling the agent to run it.
+INSTALL_DOOR = "python -m gamebuilder.install"
+
+#: A lane with no supported install path on this host is *said*, never planned: the installer will
+#: not offer to fetch a binary it cannot verify. Empty now that the Unity lane is out of the product
+#: entirely (no tools, no caps probe, no config section — see git history); it stays as the place the
+#: next such lane is recorded rather than being silently dropped from DEPS.
+UNSUPPORTED: dict[str, str] = {}
 
 #: How the glTF/FBX export lane is checked, in one place for the probe and the installer alike.
 #: Real `blender -b --python-expr` exits **0** even when the expression raises (measured on
@@ -1275,4 +1281,4 @@ def summary(steps: list[Step]) -> str:
 
 def retry_command(steps: list[Step]) -> str:
     bad = [s.name for s in steps if s.failed]
-    return f"gamebuilder init --apply --only {','.join(bad)}" if bad else ""
+    return f"{INSTALL_DOOR} --only {','.join(bad)} --apply" if bad else ""

@@ -48,7 +48,7 @@ help:
 	@echo "  calibrate     re-measure tests/lanes.json (which modules may run in parallel)"
 	@echo "  test-installed  drive the installed console script through a real shell turn"
 	@echo "  live          run the endpoint tests against the real local model"
-	@echo "  doctor        capability report for this machine (engine, blender, memory, model)"
+	@echo "  doctor        capability report for this machine (each lane is run, not stat'd)"
 	@echo "  compile       byte-compile every module (fast syntax gate)"
 	@echo "  dist          build a wheel + sdist into ./dist and audit its contents"
 	@echo "  clean         remove build artefacts and caches"
@@ -70,9 +70,11 @@ endif
 # toolchain bootstrap
 #
 # `make install` used to stop at "the wheel is on PATH", which left a fresh box with a shell that
-# could only apologise: no godot, no blender, no git-lfs. The bootstrap already existed in
-# `cmd_init` + the manifest — nothing called it. It now runs as part of `install`, plan-first and
-# offline-safe: `SKIP_TOOLCHAIN=1` keeps the old behaviour for CI and airgapped runs, and a failing
+# could only apologise: no godot, no blender, no git-lfs. The bootstrap already existed (in
+# `cmd_init` + the manifest) but nothing called it; a later draft called it through a verb the
+# one-command cutover had deleted, and printed `no such command: 'init'` three times while
+# installing nothing. It runs as part of `install`, via `python -m gamebuilder.install`,
+# plan-first and offline-safe: `SKIP_TOOLCHAIN=1` keeps the old behaviour for CI and airgapped runs, and a failing
 # download never aborts the install (the audit reports it honestly instead).
 #
 # The mirrors are probed *before* the sudo prompt and every step is retried: on this box a short
@@ -80,8 +82,8 @@ endif
 # lost both git-lfs and blender with nothing but `Temporary failure resolving 'esm.ubuntu.com'` to
 # show for it. Completed downloads are cached under ~/.cache/gamebuilder, so re-running after an
 # outage resumes instead of re-pulling 900 MiB. godot-templates (1.2 GiB, exports only) is opt-in:
-# TOOLCHAIN=godot,git-lfs,xvfb,blender,godot-templates. Lanes with no supported install path here
-# (Unity has no official Linux arm64 Editor) are not in the manifest at all — see toolchain.UNSUPPORTED.
+# TOOLCHAIN=godot,git-lfs,xvfb,blender,godot-templates. A lane with no supported install path on
+# this host is said once and never planned — see toolchain.UNSUPPORTED.
 #
 # `asset-library` is the one lane with nothing to install: the open asset toolbox (50k+ CC0/CC-BY
 # models, sprites, materials, HDRI, audio) is a documented REST API, so the step *measures* it —
@@ -95,14 +97,19 @@ RETRIES           ?= 3
 # 0 = a missing recommended lane (git-lfs / xvfb / blender) is a `note`; 1 = it fails the install.
 TOOLCHAIN_STRICT  ?= 0
 
-INIT_PLAN  := $(EXE) init --only $(TOOLCHAIN)
-INIT_NET   := $(EXE) init --net-check --only $(TOOLCHAIN)
-INIT_APPLY := $(EXE) init --apply --retries $(RETRIES) --only $(TOOLCHAIN)
+# The bootstrap is a module entry point, not a product verb: `gamebuilder` ships exactly one
+# subcommand (asserted in tests/test_cli_surface.py), and the installer is the Makefile's business.
+# It used to be `$(EXE) init …`, a verb the one-command cutover deleted — every bootstrap line then
+# printed `no such command: 'init'` and a fresh box got a wheel with no engine on it.
+INSTALL     := $(BIN)/python -m gamebuilder.install
+INIT_PLAN  := $(INSTALL) --only $(TOOLCHAIN)
+INIT_NET   := $(INSTALL) --net-check --only $(TOOLCHAIN)
+INIT_APPLY := $(INSTALL) --apply --retries $(RETRIES) --dir $(ROOT) --only $(TOOLCHAIN)
 
 install: $(EXE) check-link link bootstrap verify
 	@echo
 	@echo "now open any game folder and run:  gamebuilder"
-	@echo "diagnostics:                       gamebuilder doctor"
+	@echo "diagnostics:                       make doctor   (engine, blender, model, memory)"
 
 link:
 	@mkdir -p $(dir $(LINK))
@@ -112,7 +119,7 @@ link:
 
 bootstrap: $(EXE)
 ifeq ($(SKIP_TOOLCHAIN),1)
-	@echo "  toolchain   : skipped (SKIP_TOOLCHAIN=1) — later: $(EXE) init --apply --only $(TOOLCHAIN)"
+	@echo "  toolchain   : skipped (SKIP_TOOLCHAIN=1) — later: make toolchain TOOLCHAIN=$(TOOLCHAIN)"
 else
 	@echo "  toolchain   : planning $(TOOLCHAIN) (nothing downloaded yet)"
 	@$(INIT_PLAN) || true
@@ -205,8 +212,11 @@ test-installed: $(EXE)
 live:
 	@cd $(ROOT) && GAMERBUILDER_LIVE=1 $(TESTPY) -m unittest tests.test_live_endpoint -v
 
+# A capability report, measured: each lane is asked for its version by running it, so an "ok" row
+# is a binary answering rather than a file existing. (The old target called `-m gamebuilder doctor`,
+# a verb that no longer exists, and printed the usage error in colour.)
 doctor:
-	@cd $(ROOT) && PYTHONPATH=$(ROOT) $(PY) -m gamebuilder doctor --color
+	@cd $(ROOT) && $(BIN)/python -m gamebuilder.install --only $(TOOLCHAIN)
 
 compile:
 	@$(PY) -m compileall -q gamebuilder tests scripts && echo "syntax ok"

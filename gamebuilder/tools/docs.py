@@ -122,7 +122,7 @@ class MemoryTools:
         tips = []
         if s.level >= 2:
             tips.append("Compact history and stop launching engine passes until MemAvailable recovers.")
-            tips.append("Check for a wedged Unity/Blender child: gamebuilder status lists processes.")
+            tips.append("Check for a wedged engine/blender child (the run log names the pass that never returned).")
         if s.swap_free_gib < 1.0:
             tips.append("Swap is nearly gone — the box will stall before it OOMs; reduce batch size.")
         gpu, _ = self.wd.gpu()

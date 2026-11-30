@@ -1,7 +1,7 @@
 """Capability probe — the single source of truth for "is the toolchain here?".
 
 `doctor`, `init`, the agent prompt and every tool's `requires=` gate all read this one
-probe, so they can never disagree about whether Unity or Blender exists. On the target
+probe, so they can never disagree about whether the engine exists. On the target
 node both are absent, which makes this module load-bearing: the honest answer must
 propagate to the model as an actionable string, not as a `FileNotFoundError`.
 
@@ -21,13 +21,20 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import toolchain
 from .util.procs import run_simple
 
-UNITY_NAMES = ("unity-editor", "unity", "Unity", "UnityEditor", "unity-editor-bin")
-UNITY_DIRS = (
-    "/opt/unity/Editor/Unity", "/opt/Unity/Editor/Unity", "/usr/local/unity/Editor/Unity",
-    "/opt/unity-hub/*/Editor/Unity", "/Applications/Unity/Unity.app/Contents/MacOS/Unity",
-)
+
+def _door(name: str) -> str:
+    """The install hint for a lane, built from the one constant.
+
+    A hint is an instruction — the model reads it and does it — so it may only ever name a command
+    that exists. The one-command cutover deleted `gamebuilder init` and left ~20 hints telling the
+    agent to run a verb that exits 2, which costs a turn and teaches the model that this harness
+    lies about its own toolbox.
+    """
+    return f"{toolchain.INSTALL_DOOR} --only {name}"
+
 BLENDER_NAMES = ("blender", "blender-cli")
 BLENDER_DIRS = ("/usr/bin/blender", "/usr/local/bin/blender", "/opt/blender*/blender",
                 "{home}/blender*/blender", "{home}/tools/blender/*/blender",
@@ -47,7 +54,7 @@ class CapInfo:
     path: str = ""
     version: str = ""
     detail: str = ""
-    install: str = ""                       # how to get it (`gamebuilder init --only <name>`)
+    install: str = ""                       # how to get it (`toolchain.INSTALL_DOOR --only <name> --apply`)
     note: str = ""                          # aarch64 reality-check, licensing caveats, etc.
     probed_at: float = 0.0
 
@@ -181,8 +188,8 @@ class Caps:
     #: `asset-library` is in the list because the lane's honesty depends on it being *measured* —
     #: but the probe reads a cached stamp from the last real probe (see `_probe_asset_library`), so
     #: `doctor` on a train with no Wi-Fi costs one file read, not a hung TCP connect.
-    NAMES = ("godot", "godot-templates", "unity", "blender", "xvfb", "git", "git-lfs", "uv",
-             "inference", "unity-mcp", "blender-mcp", "asset-library")
+    NAMES = ("godot", "godot-templates", "blender", "xvfb", "git", "git-lfs", "uv",
+             "inference", "blender-mcp", "asset-library")
 
     def __init__(self, cfg, workspace: Path | None = None, *, spawn_probes: bool = True):
         self.cfg = cfg
@@ -228,7 +235,7 @@ class Caps:
         info = self.get(name)
         if info.install:
             return info.install
-        return f"gamebuilder init --only {name}   (then `gamebuilder doctor` to re-check)"
+        return _door(name) + " --apply   (then `make doctor` to re-check)"
 
     def _version(self, argv: list[str], cwd: Path, timeout: float = 25.0, *,
                  share: bool = False) -> str:
@@ -258,7 +265,7 @@ class Caps:
     def _probe_godot(self) -> CapInfo:
         """Godot is the primary lane on aarch64: official linux.arm64 builds, real --headless."""
         from .detect import find_godot_binary
-        info = CapInfo(name="godot", install="gamebuilder init --only godot")
+        info = CapInfo(name="godot", install=_door("godot"))
         configured = getattr(self.cfg.godot, "binary", "") or ""
         path, source = ("", "")
         if configured and Path(configured).expanduser().is_file():
@@ -269,7 +276,8 @@ class Caps:
             info.detail = ("no Godot 4 binary on PATH, in ~/.local/bin, or within depth 3 of the "
                            "home directory")
             info.note = ("download the official linux.arm64 build, or run "
-                         "`gamebuilder init --only godot`; then `GB_GODOT_BIN=/path/to/Godot` is optional")
+                         f"`{toolchain.INSTALL_DOOR} --only godot --apply`; then "
+                         "`GB_GODOT_BIN=/path/to/Godot` is optional")
             return info
         ver = self._version([path, "--headless", "--version"], self.workspace, 30.0,
                              share=True)
@@ -278,7 +286,7 @@ class Caps:
             # screen would be telling you a lie about the engine.
             info.present, info.path = True, path
             info.detail = f"found via {source} — version not probed (read-only pass)"
-            info.note = "run `gamebuilder doctor` to boot it and read the version"
+            info.note = "`make doctor` boots it and reads the version"
             return info
         if not ver:
             info.detail = f"binary at {path} did not answer --headless --version"
@@ -289,7 +297,7 @@ class Caps:
         return info
 
     def _probe_godot_templates(self) -> CapInfo:
-        info = CapInfo(name="godot-templates", install="gamebuilder init --only godot-templates")
+        info = CapInfo(name="godot-templates", install=_door("godot-templates"))
         roots = [Path(p).expanduser() for p in (
             os.environ.get("GODOT_TEMPLATE_DIR", ""),
             str(Path.home() / ".local/share/godot/export_templates"),
@@ -309,47 +317,13 @@ class Caps:
         info.detail = "export templates are not installed — no platform build can be produced"
         return info
 
-    def _probe_unity(self) -> CapInfo:
-        cfg = self.cfg.unity
-        cands: list[str] = []
-        if cfg.editor_path:
-            cands.append(cfg.editor_path)
-        cands += [shutil.which(n) or "" for n in UNITY_NAMES]
-        cands += [os.environ.get("UNITY_EDITOR_PATH", "")]
-        cands += UNITY_DIRS
-        path = _first_existing([c for c in cands if c])
-        info = CapInfo(name="unity")      # no `install=` on purpose: `init` cannot install this one
-        if not path:
-            info.detail = "no Unity Editor binary found on PATH or in the usual install dirs"
-            info.note = ("Unity publishes no official Linux **arm64** Editor; on GB10/aarch64 "
-                         "use a community arm64 build or Unity 6 ARM preview, then set "
-                         "GB_UNITY_EDITOR. Nothing here verifies that lane — there is no Unity "
-                         "fake in tests/fakes yet; the Godot lane is the one measured on this box.")
-            return info
-        ver = self._version([path, "-version"], self.workspace, share=True)
-        if not ver and not self.spawn_probes:
-            info.present, info.path = True, path
-            info.detail = f"found at {path} — version not probed (read-only pass)"
-            return info
-        if not ver:
-            # A binary that exists but won't print a version is worse than absent:
-            # usually a missing libc++/libgtk dependency on arm64, or a licensing hang.
-            info.detail = f"binary at {path} did not respond to -version"
-            info.note = "likely missing shared libs on aarch64, or a licensing prompt blocked it"
-            return info
-        info.present, info.path, info.version = True, path, ver
-        if not cfg.serial and not cfg.license_location:
-            info.note = ("no serial / .ulf license dir configured — batchmode will fail at "
-                         "licensing; set GB_UNITY_SERIAL or GB_UNITY_LICENSE_DIR")
-        return info
-
     def _probe_blender(self) -> CapInfo:
         cfg = self.cfg.blender
         cands = ([cfg.binary] if cfg.binary else []) + \
                 [shutil.which(n) or "" for n in BLENDER_NAMES] + \
                 [os.environ.get("BLENDER_BIN", "")] + list(BLENDER_DIRS)
         path = _first_existing([c for c in cands if c])
-        info = CapInfo(name="blender", install="gamebuilder init --only blender")
+        info = CapInfo(name="blender", install=_door("blender"))
         if not path:
             info.detail = "blender not found on PATH"
             info.note = ("blender.org publishes **no** linux-arm64 build (arm64 artefacts are "
@@ -364,7 +338,7 @@ class Caps:
             # a measurement.
             info.present, info.path = True, path
             info.detail = "found; version and glTF export lane not probed (read-only pass)"
-            info.note = "`gamebuilder doctor` measures the export lane for real"
+            info.note = "`make doctor` measures the export lane for real"
             return info
         info.present, info.path, info.version = True, path, ver
         m = re.search(r"Blender\s+(\d+\.\d+)", ver)
@@ -378,19 +352,19 @@ class Caps:
         return info
 
     def _probe_xvfb(self) -> CapInfo:
-        run = shutil.which(self.cfg.unity.xvfb_path or "xvfb-run")
+        run = shutil.which(self.cfg.godot.xvfb_path or "xvfb-run")
         xv = shutil.which("Xvfb")
         info = CapInfo(name="xvfb", present=bool(run and xv),
                        path=run or "", version="Xvfb present" if xv else "Xvfb missing",
-                       install="gamebuilder init --only xvfb")
+                       install=_door("xvfb"))
         if not info.present:
-            info.detail = "Unity licensing/asset-import paths can need a display even with -nographics"
+            info.detail = "GL passes (screenshots) need a display; the engine runs under xvfb-run"
         return info
 
     def _probe_git(self) -> CapInfo:
         p = shutil.which("git")
         info = CapInfo(name="git", present=bool(p), path=p or "",
-                       install="gamebuilder init --only git")
+                       install=_door("git"))
         if p:
             info.version = self._version(["git", "--version"], self.workspace, 10.0, share=True)
             if not info.version and not self.spawn_probes:
@@ -400,9 +374,9 @@ class Caps:
     def _probe_git_lfs(self) -> CapInfo:
         p = shutil.which("git-lfs")
         info = CapInfo(name="git-lfs", present=False, path=p or "",
-                       install="gamebuilder init --only git-lfs")
+                       install=_door("git-lfs"))
         if not p:
-            info.detail = ("git-lfs not installed — .fbx/.glb/.unitypackage blobs will be "
+            info.detail = ("git-lfs not installed — .fbx/.glb/.png blobs will be "
                            "committed into git history as raw binary and bloat the repo")
             return info
         ver = self._version(["git", "lfs", "version"], self.workspace, 15.0, share=True)
@@ -416,14 +390,15 @@ class Caps:
         if ok and self.workspace:
             attrs = self.workspace / ".gitattributes"
             if not attrs.is_file():
-                info.note = "git-lfs present but no .gitattributes yet — `init` writes the Unity filter rules"
+                info.note = ("git-lfs present but no .gitattributes yet — the release lane writes "
+                        "the binary filters")
         return info
 
     def _probe_uv(self) -> CapInfo:
         p = shutil.which("uv") or shutil.which("pip3")
         return CapInfo(name="uv", present=bool(p), path=p or "",
                        version="uv (fast resolver)" if p and p.endswith("uv") else "pip3",
-                       install="gamebuilder init --only uv")
+                       install=_door("uv"))
 
     def _probe_inference(self) -> CapInfo:
         """The vLLM co-tenant. If this is down the agent literally cannot think."""
@@ -464,9 +439,6 @@ class Caps:
                      "so this lane is unavailable to a `-batchmode`/`-b` pass by design")
         return info
 
-    def _probe_unity_mcp(self) -> CapInfo:
-        return self._mcp_probe("unity")
-
     def _probe_blender_mcp(self) -> CapInfo:
         return self._mcp_probe("blender")
 
@@ -474,12 +446,12 @@ class Caps:
         """The open toolbox: reachable, and how many assets does it actually hold.
 
         Two things make this probe safe to put next to the engine probes. It reads the stamp the last
-        real probe (`gamebuilder init --only asset-library`, or `gamebuilder assets library`) wrote,
+        real probe (`toolchain.INSTALL_DOOR --only asset-library --apply`) wrote,
         and it does not go on the wire by itself: `doctor` on a box with no Wi-Fi, and every test that
         builds a Harness, cost a file read and print an honest `-`. Only an explicit
         `GB_ASSET_LIBRARY_PROBE=1` makes the capability table ask the endpoint live.
         """
-        info = CapInfo(name="asset-library", install="gamebuilder init --only asset-library")
+        info = CapInfo(name="asset-library", install=_door("asset-library"))
         lib_cfg = getattr(self.cfg, "library", None)
         if lib_cfg is not None and not getattr(lib_cfg, "enabled", True):
             info.detail = "lane switched off (GB_ASSET_LIBRARY=0); blender still generates props"
@@ -535,7 +507,7 @@ class Caps:
         if total <= 0:
             info.detail = doc.get("detail") or stale or \
                 "the library has never been probed from this box"
-            info.note = (f"run `gamebuilder init --only asset-library` (no binary: it probes the "
+            info.note = (f"run `{toolchain.INSTALL_DOOR} --only asset-library --apply` (no binary: it probes the "
                          f"API and caches the licence texts the project may ship)")
             return info
         info.present, info.path = True, str(stamp)

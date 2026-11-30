@@ -2,7 +2,7 @@
 
 This module is the host's last line of defence. The DGX Spark's unified memory does
 not OOM-kill gracefully — it thrashes and hangs the box, taking vLLM (and every other
-co-tenant) with it. So a runaway `blender` or `Unity -batchmode` child is not allowed
+co-tenant) with it. So a runaway `blender` or engine child is not allowed
 to allocate freely:
 
   1. Prefer a **user cgroup scope** (``systemd-run --user --scope -p MemoryMax=...``).
@@ -10,8 +10,8 @@ to allocate freely:
      *cgroup* oom killer while host MemAvailable stayed flat. That is containment.
   2. Fall back to ``prlimit --as/--data`` (also verified: allocation trips MemoryError).
   3. Always: new session (own process group) so a hung tool is killpg'able in one shot,
-     wall-clock deadline, and byte-capped output capture spilling to disk (a Unity
-     editor log can reach gigabytes; we never hold that in RAM).
+     wall-clock deadline, and byte-capped output capture spilling to disk (an engine's
+     log can reach gigabytes; we never hold that in RAM).
   4. ``nice``/``ionice`` by default — the inference server is the box's primary tenant
      and a shader compile must not starve it of scheduler time.
 """
@@ -143,7 +143,7 @@ def _wrap(spec: ExecSpec) -> tuple[list[str], str]:
 
     if (spec.mem_max_gib > 0 or spec.as_cap_gib > 0 or spec.data_cap_gib > 0) and prlimit_available():
         # No cgroup available: fall back to rlimits. Note RLIMIT_AS is hostile to
-        # Mono/IL2CPP (they reserve huge virtual space), which is why Unity asks for
+        # DCC binaries (they reserve huge virtual space), which is why blender asks for
         # a --data cap only and the caller decides.
         as_bytes = int((spec.as_cap_gib or 0) * 1024**3) or int((spec.mem_max_gib or 0) * 1024**3)
         data_bytes = int((spec.data_cap_gib or 0) * 1024**3) or int((spec.mem_max_gib or 0) * 1024**3)
@@ -206,7 +206,6 @@ def execute(spec: ExecSpec, tail_bytes: int = 200_000,
         env.pop("DISPLAY", None)
         env.pop("WAYLAND_DISPLAY", None)
     env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env.setdefault("UNITY_BATCHMODE", "1")
     env.setdefault("BLENDER_BACKEND", "NONE")
 
     log_dir = spec.log_dir or (spec.cwd / ".gamebuilder" / "logs")

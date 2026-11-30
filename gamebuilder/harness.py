@@ -37,7 +37,7 @@ from .safety.guard import Guard, Tier
 from .safety.gpu import GATE as GPU_GATE
 from .safety.sandbox import WorkspaceJail
 from .safety.watchdog import MemoryWatchdog
-from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, unity_cli, vision as vision_tools
+from .tools import blender_cli, docs as docs_tools, fs, git_manager, godot_cli, roadmap as roadmap_tools, shell, vision as vision_tools
 from .tools.base import ToolRegistry
 from .util.term import Theme, make_theme
 
@@ -142,9 +142,6 @@ class Harness:
         if engine in ("godot", "auto") and (caps.have("godot") or detected.has("godot")):
             gc = godot_cli.GodotCLI(cfg, caps, jail, wd, guard, journal)
             registry.extend(godot_cli.specs(gc))
-        if engine in ("unity", "auto") and (caps.have("unity") or detected.has("unity")):
-            uc = unity_cli.UnityCLI(cfg, caps, jail, wd, guard, journal, mcp=mcp)
-            registry.extend(unity_cli.specs(uc))
         bl = blender_cli.BlenderCLI(cfg, caps, jail, wd, guard, journal, mcp=mcp)
         registry.extend(blender_cli.specs(bl))
 
@@ -163,7 +160,7 @@ class Harness:
         # The open asset toolbox (50k+ open-licence models/sprites/materials/audio). Registered
         # unconditionally like the vision lane: reachability is not a toolchain install, so a DNS blip
         # must reach the model as a classified fault with the fix in the hint, not as
-        # `[unavailable] run gamebuilder init` — installing nothing fixes a network.
+        # `[unavailable] run the installer` — installing nothing fixes a network.
         from .tools import library as library_tools
         lib = library_tools.AssetLibraryTools(cfg, jail, journal)
         registry.extend(library_tools.specs(lib))

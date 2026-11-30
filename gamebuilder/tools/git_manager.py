@@ -32,15 +32,13 @@ from .base import ToolResult, ToolSpec
 
 log = logging.getLogger("gamebuilder.git")
 
-LFS_PATTERNS = ("*.fbx", "*.FBX", "*.glb", "*.gltf", "*.blend", "*.blend1", "*.unitypackage",
+LFS_PATTERNS = ("*.fbx", "*.FBX", "*.glb", "*.gltf", "*.blend", "*.blend1",
                 "*.png", "*.jpg", "*.jpeg", "*.tga", "*.psd", "*.tif", "*.tiff", "*.exr",
                 "*.hdr", "*.mp3", "*.ogg", "*.wav", "*.opus", "*.mp4", "*.mov", "*.webm",
                 "*.ttf", "*.otf", "*.webp", "*.ktx", "*.ktx2", "*.dds", "*.3ds", "*.dae",
                 "*.usd", "*.usda", "*.usdc", "*.usdz", "*.a", "*.lib", "*.dll", "*.so",
                 "*.dylib", "*.zip", "*.tpz")
 
-_UNITY_IGNORE = ["/Library/", "/Temp/", "/Obj/", "/Logs/", "/UserSettings/", "/MemoryCaptures/",
-                 "/Builds/", "/.utmp/", "*.csproj", "*.sln", "*.user", "/Recordings/"]
 _GODOT_IGNORE = ["/.godot/", "/.import/", "*.import", "/export/", "/build/", "/.cache/"]
 
 
@@ -124,8 +122,8 @@ class GitManager:
         if not ok:
             return ToolResult(False, error="this workspace is not a git repository",
                               kind="no-repo",
-                              hint="gamebuilder init will `git init` it and write the "
-                                   "engine-specific .gitignore")
+                              hint="`git init` this directory (shell_run), then `git_gitignore` "
+                                   "for the engine ignores")
         _, branch, _ = self._git(["rev-parse", "--abbrev-ref", "HEAD"], check=False)
         rc, porcelain, _ = self._git(["status", "--porcelain=v2", "--branch"], check=False)
         lines = porcelain.splitlines()
@@ -245,7 +243,7 @@ class GitManager:
                 error="refusing to commit without verification evidence",
                 kind="no-evidence",
                 hint="Run the engine's verify pass first (godot_cli_validate / godot_cli_test / "
-                     "unity_cli_compile) and pass its result as `evidence`. A milestone commit is "
+                     "godot_cli_validate) and pass its result as `evidence`. A milestone commit is "
                      "a claim that something works; it has to carry the proof.")
 
         self.add(paths)
@@ -323,8 +321,8 @@ class GitManager:
         if not ok:
             return ToolResult(False, error="this workspace is not a git repository",
                               kind="no-repo",
-                              hint="gamebuilder init will `git init` it and write the engine-specific "
-                                   ".gitignore; a checkpoint needs an object store to live in")
+                              hint="`git init` this directory (shell_run), then `git_gitignore`; "
+                                   "a checkpoint needs an object store to live in")
         scratch = (self.cfg.paths.artifacts_dir / "git"
                    / f"ckpt-index-{os.getpid()}-{int(time.time() * 1000)}.idx")
         scratch.parent.mkdir(parents=True, exist_ok=True)
@@ -384,7 +382,8 @@ class GitManager:
                               content=f"checkpoint {cid} {sha[:9]} — {files} files "
                                       f"({'worktree differs from HEAD' if dirty else 'matches HEAD'})"
                                       + (f" · {row['label']}" if row["label"] else "")
-                                      + "\nroll back with: gamebuilder snapshot --rollback " + cid,
+                                      + f"\nroll back with: git_rollback(to=\"{cid}\") "
+                                        "(a human approves that call)",
                               data={"sha": sha, "checkpoint": cid, "files": files,
                                     "path": str(logp), "dirty": dirty})
         finally:
@@ -400,8 +399,8 @@ class GitManager:
         rows = self._checkpoint_rows()[-max(1, int(last or 10)):]
         if not rows:
             return ToolResult(True, content="no checkpoints recorded for this project\n"
-                                            "make one with: gamebuilder snapshot <label> (or the "
-                                            "git_checkpoint tool before a risky change)",
+                                            "make one with the `git_checkpoint` tool before a "
+                                            "risky change",
                               data={"count": 0})
         lines = [f"{len(rows)} checkpoint(s), newest last:"]
         alive = 0
@@ -436,29 +435,28 @@ class GitManager:
         ok, note = self.ensure_repo(init=False)
         if not ok:
             return ToolResult(False, error="this workspace is not a git repository",
-                              kind="no-repo", hint="gamebuilder init first")
+                              kind="no-repo", hint="no git repository here — `git init` it (shell_run) first")
         rows = self._checkpoint_rows()
         if not rows:
             return ToolResult(False, error="no checkpoint to roll back to",
                               kind="no-checkpoint",
-                              hint="make one before the risky change: `git_checkpoint`, or "
-                                   "`gamebuilder snapshot <label>` — rollback never guesses a sha")
+                              hint="make one before the risky change with the `git_checkpoint` tool — rollback "
+                                   "never guesses a sha")
         want = (to or "").strip()
         target = rows[-1] if not want else next(
             (r for r in reversed(rows) if r["id"] == want or str(r["sha"]).startswith(want)), None)
         if target is None:
             return ToolResult(False, error=f"no recorded checkpoint {want!r}", kind="unknown-checkpoint",
-                              hint="rollback only restores checkpoints this project recorded — "
-                                   "`gamebuilder snapshot --list` (or the git_checkpoints tool) "
-                                   "shows the ids")
+                              hint="rollback only restores checkpoints this project recorded — the "
+                                   "`git_checkpoints` tool shows the ids")
         rc, _, _ = self._git(["cat-file", "-e", f"{target['sha']}^{{commit}}"], check=False)
         if rc != 0:
             return ToolResult(False,
                               error=f"checkpoint {target['id']} ({target['sha'][:9]}) is gone from the "
                                     f"object store — nothing was restored",
                               kind="checkpoint-gone",
-                              hint="gc collected it; roll back to an earlier row from "
-                                   "`gamebuilder snapshot --list` instead")
+                              hint="gc collected it; `git_checkpoints` lists the rows that still exist — roll "
+                                   "back to one of those instead")
 
         # Undo-the-undo first. If the current state cannot be saved, it is not safe to overwrite it.
         saved = self.checkpoint(label=f"pre-rollback to {target['id']}"
@@ -533,7 +531,8 @@ class GitManager:
                 False,
                 error="push is disabled: publishing is a human decision",
                 kind="push-disabled",
-                hint="the operator opts in with `gamebuilder autopilot --push` (or GB_ALLOW_PUSH=1); "
+                hint="the operator opts in when starting the run: `gamebuilder autodiscovery … --push` "
+                     "(or GB_ALLOW_PUSH=1); "
                      "nothing the model says can turn this on mid-run")
         ok, note = self.ensure_repo(init=False)
         if not ok:
@@ -603,8 +602,6 @@ class GitManager:
         self.ensure_repo()
         gi = self.repo / ".gitignore"
         lines: list[str] = []
-        if engine in ("auto", "unity"):
-            lines += _UNITY_IGNORE if (self.jail.root / "Assets").is_dir() or engine == "unity" else []
         if engine in ("auto", "godot"):
             lines += _GODOT_IGNORE if (self.jail.root / "project.godot").is_file() or engine == "godot" else []
         lines += ["/.gamebuilder/", "docs/ERRORS.md.bak", "__pycache__/", "*.pyc"]
@@ -682,9 +679,9 @@ def specs(cli: GitManager) -> list[ToolSpec]:
                   "additionalProperties": False},
                  cli.lfs_enable, tier=Tier.WRITE, category="git"),
         ToolSpec("git_gitignore",
-                 "Write the engine-specific .gitignore (Unity Library/, Godot .godot/, build junk).",
+                 "Write the engine-specific .gitignore (.godot/ cache, build junk, exports).",
                  {"type": "object", "properties": {
-                     "engine": {"type": "string", "enum": ["auto", "unity", "godot"],
+                     "engine": {"type": "string", "enum": ["auto", "godot"],
                                 "default": "auto"}}, "additionalProperties": False},
                  cli.gitignore, tier=Tier.WRITE, category="git"),
         ToolSpec("git_checkpoint",

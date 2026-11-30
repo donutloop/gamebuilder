@@ -1,9 +1,9 @@
 """`godot_cli` — the primary engine lane (verified working on this aarch64 node).
 
 Godot is the engine that actually runs here: official `linux.arm64` binaries, first-class
-`--headless`, no domain reloads, no licensing service, no GUI. Unity/Unreal publish no
+`--headless`, no asset database, no licensing service, no GUI. This is the engine lane
 official Linux arm64 Editor at all, so this lane carries the autonomous verify loop while
-`unity_cli` stays capability-gated for machines where an Editor genuinely exists.
+because it is the one that is measured on this box.
 
 Every pass is guarded: memory admission, cgroup/prlimit caps, process-group kill on
 timeout, byte-capped log tail, and `$DISPLAY` stripped — the only way an engine window
@@ -262,7 +262,7 @@ class GodotCLI:
                                 notes=["AGENTS.md host-safety interlock — not an engine bug"])
         full: list[str] = []
         if use_xvfb and self.caps.have("xvfb"):
-            full += [self.cfg.unity.xvfb_path or "xvfb-run", "-a",
+            full += [self.cfg.godot.xvfb_path or "xvfb-run", "-a",
                      "--server-args=-screen 0 1280x720x24"]
         full += argv
         log_dir = self.artifacts() / "logs"

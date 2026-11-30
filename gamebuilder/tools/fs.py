@@ -105,7 +105,7 @@ class FileTools:
             return ToolResult(False, error=f"{self.jail.rel(p)} looks binary; "
                                             f"inspect it with a purpose-built tool",
                               kind="binary",
-                              hint="For .fbx/.glb/.asset use blender_cli; for .unity/.prefab "
+                              hint="For .fbx/.glb/.mesh use blender_cli; for .tscn/.tres "
                                    "read the YAML but keep edits structural.")
         with p.open("r", encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()

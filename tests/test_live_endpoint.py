@@ -28,12 +28,14 @@ MODEL = os.environ.get("GAMERBUILDER_MODEL", "qwen3.8-flash-next")
 TOOLS = [{
     "type": "function",
     "function": {
-        "name": "unity_compile",
-        "description": "Compile the Unity project in batchmode and return compiler diagnostics",
+        # A tool the product actually ships: an offline schema test would pass on any name, and
+        # the point of this lane is that the resident model can address *this* harness's toolbox.
+        "name": "godot_cli_test",
+        "description": "Run the project's GDScript test lane and return the machine tally",
         "parameters": {"type": "object", "properties": {
-            "target": {"type": "string", "description": "Editor or Player"},
-            "batch_edits": {"type": "boolean"}},
-            "required": ["target"]},
+            "only": {"type": "string", "description": "res:// path of one test file to run"},
+            "full": {"type": "boolean", "description": "run the whole lane unfiltered"}},
+            "required": ["only"]},
     },
 }]
 
@@ -74,12 +76,19 @@ class LiveEndpointTest(unittest.TestCase):
 
     def test_c_streaming_reasoning_toggle_on(self):
         got = {"delta": 0, "reasoning": 0}
-        res = self.client.chat([Message.user("Which is faster: 4 Unity domain reloads or 1? "
+        res = self.client.chat([Message.user("Which is faster: four `godot --headless --quit` "
+                                            "boots or one lint pass that force-loads every script? "
                                             "Answer in one short line.")],
-                               thinking=True, max_tokens=256,
+                               thinking=True, max_tokens=512,
                                on_event=lambda e: got.__setitem__(
                                    e.kind, got.get(e.kind, 0) + len(e.text)))
         self.assertTrue(res.ok, res.error)
+        if got["delta"] == 0 and res.finish_reason == "length":
+            # Real behaviour of a reasoning model on a small budget, not a client bug: it spent every
+            # token on thinking and never reached the answer. Say so instead of failing a healthy
+            # client — but only for that shape; an empty stream that finished `stop` is the bug this
+            # assertion exists for.
+            self.skipTest("the whole budget went to reasoning; content deltas were never reached")
         self.assertGreater(got["delta"], 0, "content must stream")
         self.assertGreater(res.usage.reasoning_tokens, 0,
                            "enable_thinking=True must produce reasoning tokens")
@@ -87,13 +96,14 @@ class LiveEndpointTest(unittest.TestCase):
 
     def test_d_native_tool_calling(self):
         res = self.client.chat(
-            [Message.user("Call unity_compile now with target Editor. Do not just describe it.")],
+            [Message.user("Call godot_cli_test now with only=res://tests/test_score.gd. "
+                          "Do not just describe it.")],
             tools=TOOLS, thinking=False, max_tokens=256)
         self.assertEqual(res.finish_reason, "tool_calls", f"no tool call: {res.text[:200]}")
         self.assertTrue(res.tool_calls)
         call = res.tool_calls[0]
-        self.assertEqual(call.name, "unity_compile")
-        self.assertEqual(call.args_dict().get("target"), "Editor")
+        self.assertEqual(call.name, "godot_cli_test")
+        self.assertEqual(call.args_dict().get("only"), "res://tests/test_score.gd")
 
     def test_e_usage_is_authoritative_for_context_pct(self):
         res = self.client.chat([Message.user("Say OK")], thinking=False, max_tokens=16)
@@ -104,14 +114,15 @@ class LiveEndpointTest(unittest.TestCase):
 
     def test_f_parallel_tool_calls(self):
         res = self.client.chat(
-            [Message.user("Call unity_compile twice in parallel: once with target Editor and "
-                          "once with target Player. Make both calls in one turn.")],
+            [Message.user("Call godot_cli_test twice in parallel: once with "
+                          "only=res://tests/test_score.gd and once with "
+                          "only=res://tests/test_food.gd. Make both calls in one turn.")],
             tools=TOOLS, thinking=False, max_tokens=400)
         if len(res.tool_calls) < 2:
             self.skipTest(f"model issued {len(res.tool_calls)} call(s); parallelism not asserted")
-        targets = {c.args_dict().get("target") for c in res.tool_calls}
-        self.assertIn("Editor", targets)
-        self.assertIn("Player", targets)
+        paths = {c.args_dict().get("only") for c in res.tool_calls}
+        self.assertIn("res://tests/test_score.gd", paths)
+        self.assertIn("res://tests/test_food.gd", paths)
 
     def test_g_abort_mid_stream(self):
         ev = threading.Event()

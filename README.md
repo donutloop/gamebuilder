@@ -28,8 +28,9 @@ dep is then re-probed **by running it** — blender's check is the export lane, 
 aarch64 reality, measured here rather than assumed: blender.org publishes **no** linux-arm64 Blender
 (the arm64 artefacts are macOS `.dmg`s), so the asset lane is Ubuntu's native `blender` package plus
 `python3-numpy`, which the deb never declares and the glTF exporter imports — without it every export
-produced nothing and the process still exited 0. Unity publishes no Linux arm64 Editor at all, so it
-is not in the manifest and `init` will not fetch a binary it cannot verify.
+produced nothing and the process still exited 0. A lane with no verifiable build for this host is
+never offered: `toolchain.UNSUPPORTED` is where such a lane is recorded, and the installer says it
+once instead of planning a download it cannot verify.
 
 `make install` ends by importing the installed tree from its own private prefix, checking the Godot
 harness templates actually shipped in the wheel, and auditing the engines **by version**. A missing
@@ -51,8 +52,8 @@ model. It is **context management, toolchain integration and verification**. So:
 | Decision | Why |
 |---|---|
 | Verify before you claim | A milestone cannot be committed unless a machine ran the engine and said so. `/commit` refuses with no captured verdict — the agent literally cannot lie about "build green". |
-| Zero config is the product | `gamebuilder` in a folder detects the engine (`project.godot` / `Assets/`+`ProjectSettings/`), finds the Godot binary, probes the toolchain, picks the tools, seeds `docs/GDD.md`. No config file, no flags, no README required. |
-| Batch CLI first, MCP second | `godot --headless`, `unity -batchmode -nographics`, `blender -b -P` are deterministic and need nothing running. MCP live sessions are an accelerator, not a dependency. |
+| Zero config is the product | `gamebuilder` in a folder detects the engine (`project.godot`), finds the Godot binary, probes the toolchain, picks the tools, seeds `docs/GDD.md`. No config file, no flags, no README required. |
+| Batch CLI first, MCP second | `godot --headless` and `blender -b -P` are deterministic and need nothing running. MCP live sessions are an accelerator, not a dependency. |
 | Memory is the real hazard | GB10 unified memory, no usable OOM-killer — an over-allocation hangs the box. Every heavy pass goes through an admission gate and a cgroup/`prlimit` cap, and the watchdog keeps `MemAvailable` above the floor. |
 | Docs are agent state, not prose | `docs/GDD.md`, `STATE.md`, `ERRORS.md`, `ASSETS.md` are what the agent resumes from after compaction and what a human audits. |
 | Stdlib only | The node may have no wheels. `psutil`/`rich` are optional; everything works without them. |
@@ -129,8 +130,8 @@ only advances when the loop decides to advance it. Recorded in `TODO.md`; not pr
 
 ## What it will and won't pretend to do
 
-**Will:** build a polished, verified vertical slice in Godot (working today), or Unity C# where
-a Linux arm64 Editor is supplied; run compile/test/screenshot gates; generate parametric assets
+**Will:** build a polished, verified vertical slice in Godot (the engine lane, measured on this
+box); run validate/test/screenshot gates; generate parametric assets
 through headless Blender; keep provenance for every asset; commit milestones with evidence; run
 unattended for days as a scoped team that refuses to ship what it cannot prove.
 
@@ -202,8 +203,8 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 | Lane | State |
 |---|---|
 | Godot 4 (headless) | **working** — validate / tests / profile / screenshot verified on GB10, incl. `--headless --quit` false-green fix |
-| Unity (batchmode) | capability-gated — no official Linux **arm64** Editor; supply `GB_UNITY_EDITOR` and it lights up |
-| Blender (`-b -P`) | code-complete, gated on installing Blender (`gamebuilder init`) |
+| ~~Unity~~ | **removed** — no official Linux **arm64** Editor, no fake in `tests/fakes`, nothing on this box could verify it; a lane nobody can fail is not a capability (git history has the driver) |
+| Blender (`-b -P`) | code-complete, gated on installing Blender (`python -m gamebuilder.install --only blender --apply`) |
 | MCP live bridges | implemented (stdio + streamable HTTP), used only when the app is running and the project is trusted |
 
 ## Tests

@@ -12,12 +12,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
   (`systemd-run --user --scope -p MemoryMax=…`) or `prlimit` fallback, with process-group kill and
   a byte-capped output tail (`gamebuilder/util/procs.py`).
 - Strictly headless. No GUI, no editor windows, no viewports. Engine passes are
-  `godot --headless`, `unity -batchmode -nographics` (under `xvfb-run` when GL init is needed),
+  `godot --headless` (under `xvfb-run` when GL init is needed),
   `blender -b -P script.py`.
 - Local model: `http://127.0.0.1:8888/v1`, model `qwen3.8-flash-next`, 262 144-token window,
   `MAX_NUM_SEQS=4` → never exceed 4 concurrent completions (the semaphore in `llm/client.py` is
   load-bearing, not cosmetic).
-- **One GPU, three claimants.** Heavy device passes (godot boot/screenshot, blender bake, unity
+- **One GPU, three claimants.** Heavy device passes (godot boot/screenshot, blender bake,
   editor, VLM frame review) take the seat in `safety/gpu.py` and never overlap each other or a live
   completion; the client reports its own in-flight completions, so the gate is not guessing. Any new
   device-spawning lane must take the seat, and the wait must stay **bounded** with a named refusal —
@@ -31,10 +31,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1346 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1358 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
-   279s serial at the 1346-test shape**, and **197s wall / 286 worker-seconds** at the same shape,
+   280s serial at the 1358-test shape**, and **200s wall / 291 worker-seconds** at the same shape,
    box peak concurrency 1 (re-taken for the escape ladder; the box-pass-accounting shape before it
    measured 277s serial / 198s wall / 286 worker-seconds at 1283 tests).
    The floor
@@ -92,7 +92,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    return `Decision`; raise with `guard.require(...)`. The permission model is asserted in
    `tests/test_core.PermissionDefaultTests` — change the prose and the code together:
    * an interactive session is **full-permission**: `safety.auto_approve` defaults to `True`, so
-     headless engine passes (godot validate/import/test/screenshot, unity compile, blender
+     headless engine passes (godot validate/import/test/screenshot, blender
      generate) never stall waiting for a `y`;
    * the shipped harness runs with the shell lane on — `safety.allow_shell` defaults to `True`
      for the config object — while the `Guard` **class** still defaults to `False`, and the
@@ -342,9 +342,9 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     each other's swapped mirror. Library prose is data — titles/tags/creators are the API's own
     `untrusted_fields` and must never move `Agent.allow_only` (`test_library_prose_cannot_widen_a_role`).
     Search and file URLs are public; a sign-in-gated download is `kind=auth` naming
-    `GB_ASSET_LIBRARY_TOKEN`, never a fabricated "no such asset". `init --only asset-library` has no
-    binary: it probes `/health` and caches the allowlist's licence texts, and `doctor`'s row comes from
-    that stamp — which **expires**, and which must not green a row for a `base_url` it never probed
+    `GB_ASSET_LIBRARY_TOKEN`, never a fabricated "no such asset". `install --only asset-library` has no
+    binary: it probes `/health` and caches the allowlist's licence texts, and `make doctor`'s row comes
+    from that stamp — which **expires**, and which must not green a row for a `base_url` it never probed
     (`caps.LIBRARY_STAMP_MAX_AGE_S`; `CapabilityStampTests` holds both). Never wire the library into a
     commit path that takes an evidence string from the model: the receipt is written by the lane that
     pulled the bytes, and the bar reads the files.
@@ -899,15 +899,27 @@ applied one level earlier and to more than the look.
 - Transient and permanent are different animals (`toolchain.classify`): DNS/refused/timeout/size get
   retried with backoff, 404/wrong-arch/no-sudo get exactly one attempt. Completed downloads are
   cached in `~/.cache/gamebuilder/downloads`, so `make toolchain` resumes instead of re-pulling.
-  `init --net-check` probes the mirrors *before* the sudo prompt and names the resolver in the hint.
-- Lanes with no supported install path here (Unity on arm64) are not in `toolchain.DEPS`; they live
-  in `toolchain.UNSUPPORTED`, print as `n/a` in `doctor`, and the install audit must never offer a
-  `gamebuilder init --only <name>` command that could only fail.
+  `install --net-check` probes the mirrors *before* the sudo prompt and names the resolver in the hint.
+- A lane with no supported install path on this host is not in `toolchain.DEPS`; it is recorded in
+  `toolchain.UNSUPPORTED`, is *said* once by the installer, and must never be handed an install command
+  that could only fail. The Unity lane was removed from the product on this basis (no official Linux
+  arm64 Editor, no fake in `tests/fakes`, nothing on the box could ever fail it): the tools, the caps
+  probe, the config section, the role grants and the prompt rules are gone, and `toolchain.UNSUPPORTED`
+  stays as the place the next such lane is retired rather than quietly deleted from the manifest.
 - `tests/fakes/blender` is a **contract**, not a convenience mock: it mirrors the habits of the real
   binary, including the ones that hurt (exit 0 when the embedded script raised). Give it a new
   behaviour only when the real engine does it, and never let a fake make a broken lane look green.
-- Exit codes from `init`: 0 everything asked for is verified present, 1 something is still missing,
-  3 the network was the problem (so the fix is `make install` later, not new flags).
+- Exit codes from `python -m gamebuilder.install`: 0 everything asked for is verified present, 1
+  something is still missing, 3 the network was the problem (so the fix is `make install` later, not
+  new flags).
+- **The installer is a module, not a product verb** (`gamebuilder/install.py`, driven by
+  `make install`/`make toolchain`/`make doctor`). The one-command cutover deleted `init` and `doctor`
+  from the parser but left `make install` calling them, so every bootstrap line printed
+  `no such command: 'init'` and a fresh box got a wheel with no engine on it — `MakefileBootstrapTests`
+  (both files) now pins the recipes against `make -n`. `toolchain.INSTALL_DOOR` is the single constant
+  every install hint is built from (`caps._door`), because a hint is an instruction: the model reads
+  `[unavailable] run gamebuilder init` and spends a turn on a command that exits 2. Any new hint naming
+  a command must name one `cli.main()` actually accepts.
 
 ## Style
 

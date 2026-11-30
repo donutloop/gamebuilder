@@ -35,7 +35,7 @@ from .core.circuit import REFUSAL_KINDS as CONTROL_REFUSALS
 log = logging.getLogger("gamebuilder.feed")
 
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
-HEAVY_PREFIXES = ("godot_cli_", "unity_cli_", "blender_cli_", "shell_run", "vision_")
+HEAVY_PREFIXES = ("godot_cli_", "blender_cli_", "shell_run", "vision_")
 
 #: Instant, deterministic refusals — the harness saying "that call could never work for you", not the
 #: box breaking. A scoped role is no longer even *shown* the tools it may not use, so one of these lines

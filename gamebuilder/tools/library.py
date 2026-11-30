@@ -2,7 +2,7 @@
 
 Registered like the vision lane — always present, refusing at call time — because network
 reachability is not a toolchain install: `[unavailable]` would tell the model to run
-`gamebuilder init`, which would fix nothing. What it gets instead is the classified fault with the
+the installer, which would fix nothing. What it gets instead is the classified fault with the
 hint that names what actually helps (an exported token, a widened licence allowlist, a narrower
 query, a batch that is too big).
 
