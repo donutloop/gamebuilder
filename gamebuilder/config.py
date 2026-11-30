@@ -300,6 +300,10 @@ class AutopilotConfig:
     skip_reviewer_when_qa_failed: bool = True    # a reviewer can only block; QA already did
     precheck_before_qa: bool = True        # engine-free structural gate before QA buys GPU time
     repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
+    #: A named repair pass has one file to change. Giving it the feature's whole wall clock is
+    #: what let a live run spend seven minutes on 13 reads and 0 writes; these bound the pass.
+    repair_minutes: float = 3.0
+    repair_turns: int = 0                   # 0 = whatever the role's own turn policy allows
     record_costs: bool = True              # .gamebuilder/run_metrics.jsonl (per role, per feature)
     lessons_in_brief: int = 5              # past failures retrieved into a role's brief (0 = none)
     # ---- the loop's own camera (core/shots.py). The pictures go to the panel and to nothing else:

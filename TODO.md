@@ -966,3 +966,39 @@ and the escalation test fails; neuter the ladder and both escalation tests fail)
       observed. Anything else falls through to `decompose`/`rotate`, which is better than stopping but
       will not fix an unfamiliar problem; the register grows from real `{"ev":"stuck"}` lines, never from
       guesses about errors nobody has seen.
+
+## Observed on the live 2026-11-30 run (what the doubles could not tell us)
+
+`autodiscovery "make a 3D neon snake…"` against the real stuck `~/Workspace/snake`, 3 features / 45 minutes,
+working tree via `PYTHONPATH` (the console script still runs the **Nov-28 installed copy** — the audit in
+`scripts/verify_install.py` is the only thing standing between an operator and a stale build; worth a
+`gamebuilder --version`-versus-repo check). What the run showed, and what is now fixed and asserted:
+
+- the pre-QA repair pass read the project for 7 minutes and wrote nothing (now judged by its calls, tasked,
+  and clock-bounded);
+- every role burned a call opening `docs/STATE.md`, which has never existed (now an `ABSENT` block);
+- a role mis-called `docs_read` repeatedly and was halted for it (the refusal now teaches the call, and is
+  counted as a decision);
+- the insight lane fired twice for real — `Find out: engine api used by reviewer` / `…used by qa` — from
+  sessions with 27 and 24 calls dominated by `godot_cli_inspect`/`godot_cli_eval` probes.
+
+Still open:
+
+- [ ] **Nobody has landed `scenes/main.tscn`.** Four sessions were told the setting points at a file that
+      does not exist and the hint names the two fixes (`godot_cli_project_setting` — `scenes/arena.tscn` is
+      right there — or `godot_cli_scene`). Strict-task repair passes should close it; if the next live run
+      still does not, the hint is not the problem and the repair lane needs a tool-level look.
+      → *verified when*: the run's evidence ledger holds a `godot_cli_smoke` pass whose main scene resolves,
+      and `run_metrics.jsonl` shows the structural claim go from error to clean between features.
+- [ ] **`godot_cli_eval` refused a QA snippet** (`var out: Dictionary = {} … out["main_scene_exists"] =
+      ResourceLoader…`, reported as `[godot-eval] ran: …` and `ok=False`). What the log gives is the echoed
+      snippet, not the engine's own line, so the *cause is unproven* — my read is that top-level `var`
+      declarations are the problem, and `build_eval_source` already splits `top_level` out, so it is a
+      wrapper question rather than a model question. Noted as a knowledge item by the insight lane either
+      way, which is the wrong answer: the loop should stop harvesting the same confusion as a discovery.
+      → *verified when*: a snippet with top-level `var` declarations is run on this box, the refusal (or
+      success) is reproduced in a test, and if it is the wrapper, the fix is there — not in the knowledge
+      store.
+- [ ] **A role session reads ~60–100% of its calls.** The blackboard removed the worst of it; the remaining
+      reads (`fs_read×13`, `godot_cli_inspect×4` per session) are the next thing worth measuring, not the
+      tokens — the reads are what make a 5-minute session out of a 30-second fix.

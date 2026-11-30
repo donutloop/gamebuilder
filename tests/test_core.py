@@ -1006,6 +1006,43 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 
 
+class BadArgumentsTests(unittest.TestCase):
+    """A mis-called tool must teach the call, and must not be treated as a broken box.
+
+    Seen live on 2026-11-30: a role called `docs_read` with a key the handler never had and was told to
+    "re-issue the call matching the declared JSON schema" — which a model cannot do from memory. It tried
+    another shape, then another, until the same-error breaker halted the session for a mistake the
+    harness could have corrected in one sentence. Two rules, both asserted here.
+    """
+
+    def _reg(self) -> ToolRegistry:
+        reg = ToolRegistry()
+
+        def read(kind: str = "gdd"):
+            return ToolResult(True, content="ok " + kind)
+
+        reg.register(ToolSpec("docs_read", "read one doc",
+                              {"type": "object", "properties": {"kind": {"type": "string"}},
+                               "required": ["kind"], "additionalProperties": False}, read))
+        return reg
+
+    def test_the_refusal_names_the_arguments_that_would_work(self):
+        r = self._reg().call("docs_read", {"kind": "state", "tail": 40})
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "bad-arguments")
+        self.assertIn("kind", r.error, "the message must name the argument that is actually accepted")
+        self.assertIn("tail", r.error, "and the one that is not")
+        self.assertIn("remove tail", r.hint, "the hint must say what to do differently")
+        self.assertNotIn("Traceback", str(getattr(r, "meta", {}) or {}))
+
+    def test_a_model_mis_calling_a_tool_is_a_decision_not_a_broken_box(self):
+        """Two identical refusals must not halt a healthy session (AGENTS rule 3)."""
+        from gamebuilder.core import circuit
+        self.assertIn("bad-arguments", circuit.REFUSAL_KINDS,
+                      "a refusal is the harness saying no, not the box failing; the same-error halt is "
+                      "for a broken box")
+
+
 class ImportIntegrityTests(unittest.TestCase):
     """Every name a package module imports from a sibling must exist there.
 

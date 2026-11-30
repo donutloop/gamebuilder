@@ -66,6 +66,11 @@ class ContextPack:
     ts: float = 0.0
     sections: list[tuple[str, list[str]]] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    #: Things that are not on disk at all — a different instruction from `missing`. Telling a role to
+    #: "read it yourself" about a file that has never existed buys a failed `fs_read` per session, and
+    #: on a live run each role spent one discovering docs/STATE.md for the fourth time. Absence is named
+    #: as absence, with the lane that would create it.
+    absent: list[str] = field(default_factory=list)
     facts: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -111,6 +116,10 @@ class ContextPack:
         if self.missing:
             blocks.append("### MISSING (the supervisor could not read these — read them yourself)")
             blocks.extend(f"- {m}" for m in self.missing)
+        if self.absent:
+            blocks.append("### ABSENT (these do not exist in this project — do not spend calls opening "
+                          "them; the lane named after each one is what would create it)")
+            blocks.extend(f"- {a}" for a in self.absent)
         return "\n".join(b for b in blocks if b) + "\n"
 
 
@@ -298,6 +307,7 @@ class Blackboard:
                last_release: dict[str, Any] | None = None) -> ContextPack:
         sections: list[tuple[str, list[str]]] = []
         missing: list[str] = []
+        absent: list[str] = []
 
         def add(name: str, lines: list[str], *, cap: str = "") -> None:
             lines = [l for l in lines if str(l).strip()]
@@ -318,7 +328,7 @@ class Blackboard:
         if plan_lines:
             add("plan", plan_lines, cap="plan")
         else:
-            missing.append("the production plan (.gamebuilder/production.json) — nobody designed "
+            absent.append("the production plan (.gamebuilder/production.json) — nobody designed "
                            "this game, so there is no look target, no budget and no licence list to "
                            "hold the work to; say so rather than inventing one")
 
@@ -328,7 +338,8 @@ class Blackboard:
                            + (f" ({getattr(self, '_scan_error', '')})"
                               if getattr(self, "_scan_error", "") else ""))
         elif not getattr(scan, "has_project", False):
-            missing.append("project.godot — there is no engine project in this workspace yet")
+            absent.append("project.godot — there is no engine project in this workspace yet "
+                          "(`godot_cli_new_project` creates one)")
         else:
             add("project", _project_lines(scan))
             errs = list(scan.errors())
@@ -340,7 +351,8 @@ class Blackboard:
             add("handover", ["… docs/STATE.md (written by the last feature's close):",
                              _tail(state, 1100)])
         else:
-            missing.append("docs/STATE.md — no handover note exists yet, or it is empty")
+            absent.append("docs/STATE.md — it has never been written (the last feature's close or "
+                          "`docs_state` would create it); do not go looking for it")
 
         hist = [str(h).strip() for h in (history or ()) if str(h).strip()]
         if hist:
@@ -360,7 +372,7 @@ class Blackboard:
             add("gates", _gate_lines(gates))
 
         return ContextPack(feature_id=str(getattr(feature, "id", "") or ""),
-                           ts=self.clock(), sections=sections, missing=missing,
+                           ts=self.clock(), sections=sections, missing=missing, absent=absent,
                            facts={"scan": scan, "problems": [p.as_dict() for p in scan.errors()]
                                    if scan is not None and getattr(scan, "has_project", False) else [],
                                   "project_dir": str(self.project_dir),

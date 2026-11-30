@@ -86,8 +86,13 @@ class RoleAgent:
             self.verifications = [self._capture(self.last_verify_tool, spec)]
         if spec.get("commit"):
             self.session.add_milestone(f"feat: {role}", spec["commit"], "self-certified")
-        return TurnResult(turns=spec.get("turns", 3), tool_calls=spec.get("calls", 4),
-                          tokens_prompt=1200, tokens_completion=300, wall_s=2.0)
+        # `tool_calls: [...]` is how a test says which tools this session reached for: the supervisor
+        # judges a repair pass by its calls (did it write anything?), and a double that records nothing
+        # must read as *unknown*, not as "wrote nothing".
+        named = [str(c) for c in (spec.get("tool_calls") or [])]
+        return TurnResult(turns=spec.get("turns", 3), tool_calls=spec.get("calls", len(named) or 4),
+                          tokens_prompt=1200, tokens_completion=300, wall_s=2.0,
+                          events=[{"kind": "tool_end", "tool": c, "ok": True} for c in named])
 
     def _capture(self, tool: str, spec: dict):
         """Mirror what the real lane does at verify time: write the log, hash it, keep the Record.

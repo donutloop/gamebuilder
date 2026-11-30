@@ -164,6 +164,48 @@ class _Case(unittest.TestCase):
         return cfg, ledger, gf
 
 
+class OperatorStopSeamTests(_Case):
+    """A stop nobody can rely on is not a stop button.
+
+    Proven by a live run: the operator pressed Ctrl-C at 15:48:29, the supervisor printed "finishing this
+    feature, then stopping" — and convened the reviewer five seconds later. The only place the loop asked
+    "should I stop?" was between features, and a feature is engineer → artist → QA → reviewer at seven
+    minutes each. So the question is now asked at every seam the loop already has. The session already
+    running keeps its verdict; the one that has not started does not start.
+    """
+
+    def test_an_operator_stop_is_heard_before_the_next_role_is_convened(self):
+        cfg, ledger, gf = self._feat(title="Add the hero controller and its scene")
+        project(self.tmp, broken=False)
+        tmp = self.tmp
+
+        class StoppingTeam(TeamFactory):
+            """The operator posts AUTOSTOP once the author and QA are already underway."""
+
+            def __call__(self, **kw):
+                if len(self.built) == 2:
+                    (tmp / ".gamebuilder").mkdir(exist_ok=True)
+                    (tmp / ".gamebuilder" / "AUTOSTOP").write_text("operator\n", encoding="utf-8")
+                return super().__call__(**kw)
+
+        team = StoppingTeam(behaviour={"qa": GOOD_QA}, git=FakeGit({}))
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=3)
+        self.assertEqual(team.roles.count("reviewer"), 0,
+                         f"a role was convened after the operator asked to stop: {team.roles}")
+        self.assertGreaterEqual(len(team.built), 2, "the sessions already underway keep their verdict")
+        out = rep.outcomes[0]
+        self.assertTrue(any("stopped at the role seam before" in fl for fl in out.flags),
+                        f"the seam stop was silent: {out.flags}")
+        self.assertNotIn("reviewer", team.roles)
+        self.assertTrue(any(r == "engineer" for r in team.roles),
+                        "the author ran before the stop, so the stop landed mid-feature and not before it")
+        self.assertIn("stop file", (rep.stop_reason or "").lower(),
+                      "the run must say what stopped it, in the loop's own words")
+        self.assertNotEqual(out.status, "done",
+                            "a feature that never reached QA's capture is not 'done'")
+
+
 # ------------------------------------------------------------- shared brief --
 class ContextPackTests(_Case):
     """The supervisor reads the project once; five roles stop asking for a living."""
@@ -189,12 +231,31 @@ class ContextPackTests(_Case):
         project(self.tmp)
         pack = self._board().pack(F.Feature(id="f1", title="x"))
         joined = " ".join(pack.missing).lower()
-        self.assertIn("state.md", joined, "no handover note exists — say so")
         self.assertIn("commit", joined, "no git lane — say so")
         text = pack.render(role="qa", allow=None)
         self.assertIn("MISSING", text)
         self.assertIn("you must read yourself", text,
                       "an omitted fact and an invented one read the same to the model")
+
+    def test_a_file_that_never_existed_is_not_sent_the_role_to_read(self):
+        """`missing` and `absent` are different instructions, and conflating them costs calls.
+
+        The live run showed every role opening `docs/STATE.md` to be told `not a file`, session after
+        session: the pack had listed it under "could not read these — read them yourself". Nothing can
+        read a file that has never existed. What a role needs instead is the name of the lane that would
+        create it — and permission to skip the call.
+        """
+        project(self.tmp)
+        pack = self._board().pack(F.Feature(id="f1", title="x"))
+        self.assertIn("state.md", " ".join(pack.absent).lower())
+        self.assertNotIn("state.md", " ".join(pack.missing).lower(),
+                         "a role was still being told to go read a file that does not exist")
+        text = pack.render(role="engineer", allow=None)
+        self.assertIn("ABSENT", text)
+        self.assertIn("do not spend calls opening", text)
+        self.assertIn("docs_state", text, "the absent line names what would create it")
+        # and the honest half: something the supervisor genuinely could not read still sends the role
+        self.assertTrue(any("commit" in m.lower() for m in pack.missing), pack.missing)
 
     def test_what_the_supervisor_did_read_says_do_not_re_read_it(self):
         project(self.tmp)
@@ -359,6 +420,53 @@ class PrecheckGateTests(_Case):
         rows = [l.summary for l in store.lessons]
         self.assertTrue(any("hero.gd" in r for r in rows),
                         f"the wall was measured and forgotten again: {rows}")
+
+    # -- a repair pass is a task with a deliverable, not a second chance to browse ----------------
+    def test_a_repair_pass_that_writes_nothing_is_named_and_the_next_is_tasked(self):
+        """Measured on the live snake run: the repair pass took its whole wall clock for 15 calls — 13
+        reads, 0 writes — and the structural defect was still there for QA to fail on.
+
+        The loop must notice that by itself: the pass is named on the outcome, the lesson records it,
+        and the next attempt is a *task* (name the tool, don't re-read the project, `roadmap_skip` if
+        the named fix is wrong) rather than the same paragraph with a longer timeout.
+        """
+        hollow = {"engineer": {"tool_calls": ["roadmap_status", "fs_ls"] + ["fs_read"] * 13},
+                  "qa": GOOD_QA}
+        cfg, ledger, gf, team, rep = self._run(broken=True, behaviour=hollow,
+                                               repair_passes_per_feature=2)
+        out = rep.outcomes[0]
+        self.assertTrue(any("wrote nothing" in f and "15 calls" in f and "reads" in f
+                      for f in out.flags),
+                        f"a read-marathon passed for an attempt: {out.flags}")
+        briefs = [h.agent.briefs[-1] for h in team.built if h.role == "engineer"]
+        self.assertEqual(len(briefs), 3, "author + two named repair passes")
+        self.assertNotIn("YOU ARE HERE TO MAKE ONE CHANGE", briefs[1],
+                         "the first repair pass is told the defect, not drilled")
+        self.assertIn("YOU ARE HERE TO MAKE ONE CHANGE", briefs[2],
+                      "the second pass got the identical brief again — the 14-minute bug")
+        self.assertIn("godot_cli_project_setting", briefs[2], "it names the tool that answers the defect")
+        self.assertIn("roadmap_skip", briefs[2], "it offers the honest exit instead of another browse")
+        store = LessonStore(self.tmp / ".gamebuilder" / LESSONS_FILE)
+        self.assertTrue(any("made no change" in l.summary for l in store.lessons),
+                        "what the machine said is memory, or it is nothing")
+
+    def test_a_repair_pass_that_actually_edits_is_not_accused(self):
+        fixed = {"engineer": {"tool_calls": ["fs_read", "fs_edit", "godot_cli_project_setting",
+                                             "godot_cli_validate"]},
+                 "qa": GOOD_QA}
+        cfg, ledger, gf, team, rep = self._run(broken=True, behaviour=fixed,
+                                               repair_passes_per_feature=2)
+        out = rep.outcomes[0]
+        self.assertFalse(any("wrote nothing" in f for f in out.flags),
+                         f"a session that edited files was flagged as idle: {out.flags}")
+
+    def test_a_session_that_recorded_nothing_is_unknown_not_hollow(self):
+        """The honesty half: no calls recorded (a double, a session that died before its first tool)
+        is `None` — an accusation of idleness needs an instrument behind it."""
+        cfg, ledger, gf, team, rep = self._run(broken=True, repair_passes_per_feature=2)
+        out = rep.outcomes[0]
+        self.assertFalse(any("wrote nothing" in f for f in out.flags),
+                         f"unmeasured was read as guilty: {out.flags}")
 
 
 # ------------------------------------------------------- convening the team --

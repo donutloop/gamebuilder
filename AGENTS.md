@@ -31,10 +31,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1339 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1346 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
-   278s serial at the 1339-test shape**, and **199s wall / 287 worker-seconds** at the same shape,
+   279s serial at the 1346-test shape**, and **197s wall / 286 worker-seconds** at the same shape,
    box peak concurrency 1 (re-taken for the escape ladder; the box-pass-accounting shape before it
    measured 277s serial / 198s wall / 286 worker-seconds at 1283 tests).
    The floor
@@ -576,6 +576,35 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       `ImportIntegrityTests` in `tests/test_core.py` now scans every sibling import in the package for
       exactly that class of bug (a module imports fine and the `NameError` waits for the one path nobody
       exercised).
+    * **A repair pass is a task with a deliverable, not a second chance to browse** (`run_made_change`).
+      Measured on the live `snake` run (2026-11-30): the pre-QA gate named `missing-main-scene`, bought one
+      repair pass, and that pass spent its entire wall clock on **15 calls — 13 reads, 0 writes** — leaving
+      the same defect for QA to fail on. The loop now judges the pass by the calls it made (`MUTATING_TOOLS`),
+      names it on the outcome (`repair pass wrote nothing (15 calls, 13 of them reads)`), records the lesson,
+      and buys the *next* pass a task instead of a reminder: the tool that answers the defect, an explicit
+      "do not re-read the project", and `roadmap_skip` as the honest exit. `repair_minutes`/`repair_turns`
+      bound it — a session with one file to change must not inherit the feature's whole clock. A session that
+      recorded **no** calls at all is `None`/unknown, not guilty: absence is never an accusation.
+    * **A stop is heard at every seam, not at the end of the feature** (`Autopilot.should_stop_soon`,
+      called by `GameFactory._run_feature_rounds` before each role). A live run settled it: the operator
+      pressed Ctrl-C at 15:48:29, the supervisor printed "finishing this feature, then stopping", and then
+      convened the **reviewer** five seconds later — because the loop only asked itself "stop?" between
+      features, and a feature is engineer → artist → QA → reviewer at seven minutes each. The running session
+      keeps its verdict (killing it mid-flight would lose the capture); the next one is not convened, the
+      seam is flagged on the outcome, and the run closes saying which stop fired. A stop button with a
+      half-hour latency is not a stop button — the second Ctrl-C remains the hard stop.
+    * **A mis-called tool must teach the call** (`ToolRegistry` + `circuit.REFUSAL_KINDS`). The same run
+      watched a role call `docs_read` with a key the handler never had, get "re-issue the call matching the
+      declared JSON schema" — unactionable from memory — and try shape after shape until the same-error
+      breaker halted the session. The refusal now names the accepted arguments and the offending one
+      (`docs_read accepts: kind; you sent: kind, tail` / hint `remove tail`), and `bad-arguments` counts as a
+      **decision** (8 tolerance) rather than a broken box (2 and halt). A guard saying no is not a machine failing.
+    * **`missing` and `absent` are different instructions** (`core/blackboard.py`). The pack used to list
+      `docs/STATE.md` under "could not read these — read them yourself", and every role obediently spent a
+      call opening a file that has never existed. `ContextPack.absent` renders its own block — *do not spend
+      calls opening these* — and names the lane that would create it (`docs_state`, `godot_cli_new_project`).
+      What genuinely could not be read (git lane, the scan) still sends the role to read it.
+
     * **What a phase learned becomes the next item** (`core/insights.py`). Harvest reads the machine facts a
       role session leaves behind — the tools it called, the refusals it collected, what its captured pass
       reported — and never its prose: a role that could add backlog items by describing them would have the

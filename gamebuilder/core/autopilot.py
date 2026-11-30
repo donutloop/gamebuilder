@@ -1151,6 +1151,19 @@ class Autopilot:
                     f"loop escalates instead (see .gamebuilder/run_metrics.jsonl 'stuck' lines)")
         return ""
 
+    def should_stop_soon(self) -> bool:
+        """Would `_stop_reason` end the run right now? A **seam** check, for the middle of a feature.
+
+        The feature-boundary check alone was not enough, and a live run proved it: the operator pressed
+        Ctrl-C at 15:48:29 and the supervisor convened the reviewer five seconds later, because the only
+        place the loop asked itself "should I stop?" was between features. A feature is engineer → artist →
+        QA → reviewer at seven minutes each, so a "stop" could take half an hour to be heard — and a stop
+        nobody can rely on is not a stop button. Every seam the loop already has (each role's opening
+        brief, each round boundary) asks this now. It never aborts a session mid-flight: the running role
+        finishes, the next one is not convened.
+        """
+        return bool(self.abort.is_set() or self._stop_file_present())
+
     def _stop_file_present(self) -> bool:
         raw = self.cfg.autopilot.stop_file
         if not raw:
