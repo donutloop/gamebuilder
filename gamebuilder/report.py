@@ -80,6 +80,10 @@ def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str) -> dict[st
         cfg.autopilot.screenshots_per_run = max(0, int(args.shots_per_run))
     if getattr(args, "shot_gap", None) is not None:
         cfg.autopilot.screenshot_min_gap_s = max(0.0, float(args.shot_gap))
+    # The give-up rule is a knob a *person* turns. By default the loop never stops itself (0): a bad
+    # streak is answered by the escape ladder in core/stuck.py, and an operator who wants the old
+    # behaviour asks for it here or with GB_STOP_AFTER_FAILURES.
+    cfg.autopilot.stop_after_failures = max(0, int(getattr(args, "stop_after_failures", 0) or 0))
 
     caps = Caps(cfg, ws)
     planner: Callable[[str, Any], Any] | None = None
@@ -202,6 +206,14 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
         out.append(f"    {t.yellow}not convened{t.reset}{t.muted}  {why} ×{n}{t.reset}")
     out.append(f"    {t.muted}memory      {lessons.get('lessons', 0)} lesson(s), "
                f"{lessons.get('repeats', 0)} of them repeats{t.reset}")
+    moves = s.get("moves") or {}
+    if moves:
+        # Only when there is something to say: an operator who never gets stuck should not be shown
+        # wallpaper about escalation, and a run that needed six changes of tack should not be able to
+        # hide it. (Same rule the heartbeat follows: free RAM is news or it is decoration.)
+        out.append(f"    {t.yellow}escalated{t.reset}{t.muted}  "
+                   + " · ".join(f"{m}×{n}" for m, n in sorted(moves.items()))
+                   + f" — the loop never stopped itself{t.reset}")
     return out
 
 

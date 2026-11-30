@@ -816,6 +816,33 @@ class CostDisplayTests(_Case):
         self.assertIn("2 engine pass(es)", block)
         self.assertIn("2 boots", block)
 
+    def test_a_loop_that_changed_tack_says_so_and_one_that_did_not_says_nothing(self):
+        """Escalation is on the closing block when it happened and absent when it did not.
+
+        Both halves are the point. A run that quietly rewrote its own plan six times is
+        indistinguishable from one that was fine; a run that was fine and prints escalation wallpaper
+        trains the operator to ignore the line — the same news-or-decoration rule the heartbeat and
+        the free-RAM readout follow.
+        """
+        m = self._m()
+        m.role(feature="f1", role="engineer", turns=4, tool_calls=6, wall_s=30.0, tokens=900,
+               calls=["fs_read"])
+        m.feature(feature="f1", title="Player can jump", status="unverified", roles=["engineer"],
+                  turns=4, tool_calls=6, wall_s=30.0, tokens=900)
+        cfg, ledger, gf = self._feat(title="Player can jump")
+        self.assertNotIn("escalated", "\n".join(report.cost_lines(gf)),
+                         "nothing was escalated, so nothing may be claimed")
+
+        m.stuck(feature="f1", move="repair", why="the blocker is named and nobody owned it",
+                level=1, added=1)
+        m.stuck(feature="f1", move="rotate", why="the same failure came back", level=3)
+        self.assertEqual(self._m().summary()["moves"], {"repair": 1, "rotate": 1},
+                         "the summary must count the changes of tack, not just mention one")
+        block = "\n".join(report.cost_lines(gf))
+        self.assertIn("escalated", block)
+        self.assertIn("repair×1", block)
+        self.assertIn("rotate×1", block)
+
     def test_an_interrupted_run_is_not_reported_as_an_idle_one(self):
         m = self._m()
         m.role(feature="f1", role="engineer", turns=14, tool_calls=11, wall_s=90.0,

@@ -110,6 +110,16 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual((args.features, args.minutes, args.bar, args.no_shots, args.log_level,
                           args.new), (3, 20.0, "slice", True, "debug", True))
 
+    def test_giving_up_is_something_the_operator_has_to_ask_for(self):
+        """The default is 0 — the loop never stops itself — and the knob exists for a human who wants
+        the old behaviour. Asserted on the real parser because the policy is only as good as the
+        command line that reaches it: a flag nobody can pass is a default nobody can change."""
+        default = self.parser.parse_args([cli.COMMAND, "x"])
+        self.assertEqual(default.stop_after_failures, 0,
+                         "a nonzero default would resurrect the give-up rule that lost 88 minutes")
+        armed = self.parser.parse_args([cli.COMMAND, "x", "--stop-after-failures", "4"])
+        self.assertEqual(armed.stop_after_failures, 4)
+
     def test_help_and_version_still_work(self):
         self.assertEqual(cli.main(["--version"]), 0)
         self.assertEqual(cli.main(["--help"]), 0)

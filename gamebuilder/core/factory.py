@@ -512,7 +512,11 @@ class GameFactory:
         ap = Autopilot(self.cfg, self.roadmap, harness_factory=self.harness_factory,
                        planner=self.planner, host_probe=self.host_probe,
                        reporter=self.reporter, sleep=self.sleep, workspace=self.workspace,
-                       progress=self.progress, steer=self.steer)
+                       progress=self.progress, steer=self.steer,
+                       # The loop records its own escalations next to the team's costs, so "it changed
+                       # tack four times before shipping" is a fact in a file and not a memory of a
+                       # terminal. The single-role lane used to bill nothing at all.
+                       metrics=getattr(self, "metrics", None))
         ap.pipeline = self._feature_pipeline
         self.autopilot = ap
         try:

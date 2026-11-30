@@ -227,7 +227,27 @@ class AutopilotConfig:
     max_turns_per_feature: int = 0
     minutes_per_feature: float = 35.0       # wall-clock ceiling per feature (engine passes are slow here)
     max_feature_attempts: int = 3           # then the feature is retired as `failed`
-    halt_after_failures: int = 3            # consecutive features with no verified commit -> stop
+    #: How many repeats of one failure fingerprint count as a *streak* — the trigger the escape ladder
+    #: reads. It used to double as the give-up rule, and that is how an 88-minute run on this box ended
+    #: with zero features shipped and no traceback: nothing was wrong with the box, a policy counter
+    #: told the loop to go home while a named, fixable blocker sat unfixed. It is a trigger only now.
+    halt_after_failures: int = 3
+    # ---- the loop does not stop itself (see gamebuilder/core/stuck.py). Aborting, the AUTOSTOP file,
+    # a feature budget or a wall-clock budget are human intent and still end a run. Failure is answered
+    # by a move — repair the blocker, decompose, rotate, breakout, wait — and never by `break`.
+    #: 0 (the default) = the loop never quits on failures. A human may re-arm the old behaviour by
+    #: name (`GB_AUTOPILOT_STOP_AFTER_FAILURES=5`, or --stop-after-failures): then it stops, and says it was asked.
+    stop_after_failures: int = 0
+    #: consecutive unverified features before the ladder starts climbing (1 = change tack immediately)
+    escalate_after_failures: int = 1
+    stuck_rest_s: float = 240.0             # one bounded wait when the box or the queue says "not yet"
+    stuck_rest_cap_s: float = 900.0         # ...and the ceiling on its exponential growth
+    stuck_repair_caps: int = 2              # repair attempts per blocker before escalating
+    stuck_decompose_caps: int = 2            # splits per feature before escalating
+    stuck_breakout_caps: int = 2             # "different approach" sessions per feature before rotating
+    #: which roles may be handed the breakout brief. Authors only: a QA session told to get creative
+    #: about architecture starts writing the code it is meant to be judging.
+    stuck_breakout_roles: str = "engineer"
     idle_sleep_s: float = 2.0               # breathing room between sessions (watchdog, disk, git)
     # When the queue drains the factory does not exit: a producer pass re-plans and the team keeps
     # working. These two numbers make that safe to leave running unattended — how long to sit
@@ -403,6 +423,8 @@ _INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retr
          "max_tool_result_chars", "max_file_read_chars", "top_k", "seed",
          "samples", "compile_timeout_s", "test_timeout_s",
          "max_turns_per_feature", "max_feature_attempts", "halt_after_failures",
+         "stop_after_failures", "escalate_after_failures", "stuck_repair_caps",
+         "stuck_decompose_caps", "stuck_breakout_caps",
          "max_idle_cycles",
          "attempts", "max_items", "max_searches_per_session"}
 _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
@@ -415,7 +437,8 @@ _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "import_timeout_s", "test_timeout_s", "smoke_timeout_s", "export_timeout_s",
            "min_fps", "minutes_per_feature", "idle_sleep_s", "idle_replan_s",
            "failure_backoff_base_s", "failure_backoff_cap_s", "min_available_gib",
-           "max_psi_some_avg10", "max_mb_per_asset", "max_mb_per_feature"}
+           "max_psi_some_avg10", "max_mb_per_asset", "max_mb_per_feature",
+           "stuck_rest_s", "stuck_rest_cap_s"}
 
 
 def _default_state_dir() -> Path:
@@ -500,9 +523,11 @@ def _merge_file(cfg: AppConfig, path: Path) -> bool:
     return True
 
 
-def _apply_env(cfg: AppConfig) -> None:
-    # Serving-stack / operator variables, verbatim from the deployment profile.
-    aliases: dict[str, tuple[str, str]] = {
+
+# Every `GB_<NAME>` / `GAMERBUILDER_<NAME>` the product documents, mapped to (section, field). It is a
+# module-level table rather than a local so tests/test_config_surface.py can prove each one arrives:
+# an alias with a typo is invisible, the override is simply ignored, and only the operator notices.
+ALIASES: dict[str, tuple[str, str]] = {
         "BASE_URL": ("llm", "base_url"),
         "MODEL": ("llm", "model"),
         "API_KEY": ("llm", "api_key"),
@@ -549,8 +574,16 @@ def _apply_env(cfg: AppConfig) -> None:
         "QUALITY_BAR": ("quality", "bar"),
         "QUALITY_BLOCKING": ("quality", "blocking"),
         "AUTOPILOT_FOREVER": ("autopilot", "max_idle_cycles"),
-    }
-    for name, (sec, key) in aliases.items():
+        # The give-up rule the loop no longer applies to itself: a person has to name it. Bounded
+        # waits for a hurting box are the default; these are for someone who wants an exit.
+        "AUTOPILOT_STOP_AFTER_FAILURES": ("autopilot", "stop_after_failures"),
+        "AUTOPILOT_ESCALATE_AFTER": ("autopilot", "escalate_after_failures"),
+}
+
+
+def _apply_env(cfg: AppConfig) -> None:
+    # Serving-stack / operator variables, verbatim from the deployment profile (table at ALIASES).
+    for name, (sec, key) in ALIASES.items():
         raw = _env(name)
         if raw is None:
             continue

@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import textwrap
 import threading
 import time
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from typing import Any, Callable
 
 from .roadmap import BLOCKED, Feature, Roadmap
 from .metrics import billed
+from .stuck import (BREAKOUT, DECOMPOSE, REPAIR, REST, ROTATE, Move, StuckCabinet, StuckSignal)
 from .steer import Note, SteerError, SteerInbox, turns_requested
 
 log = logging.getLogger("gamebuilder.autopilot")
@@ -184,6 +186,7 @@ class Autopilot:
                  workspace: Path | None = None,
                  progress: Progress | None = None,
                  steer: Any | None = None,
+                 metrics: Any = None,
                  pipeline: Callable[["Autopilot", Feature, str], "FeatureOutcome"] | None = None):
         self.cfg = cfg
         self.roadmap = roadmap
@@ -191,6 +194,10 @@ class Autopilot:
         self.planner = planner
         self.host_probe = host_probe or _host_pressure
         self.reporter = reporter or (lambda m: print(m))
+        # The cost ledger, when the caller has one (the team lane always does). The loop writes its
+        # escalations here: a run that silently changes its own plan is indistinguishable from one
+        # that is quietly stuck, so every change of tack is a record, not just a screen line.
+        self.metrics = metrics
         # One narration object per run, shared with the team pipeline. The default is the no-op,
         # so tests and library callers stay silent and nothing here ever depends on a terminal.
         self.progress = progress or Progress()
@@ -201,6 +208,22 @@ class Autopilot:
         self.stop_reason: str = ""
         self.planner_error: str = ""
         self._recent_errors: list[str] = []
+        # The escape ladder (core/stuck.py). A failed feature is answered by a *move* — repair the
+        # named blocker, decompose, rotate, run a breakout session, wait — and never by `break`. Only
+        # a human stops this loop: abort, the stop file, a budget they asked for, or the wind-down note.
+        self.cabinet = StuckCabinet(reporter=self.reporter,
+                                    escalate_after=int(getattr(self.cfg.autopilot,
+                                                                "escalate_after_failures", 1)),
+                                    rest_s=float(getattr(self.cfg.autopilot, "stuck_rest_s", 240.0)),
+                                    rest_cap_s=float(getattr(self.cfg.autopilot, "stuck_rest_cap_s", 900.0)),
+                                    caps={REPAIR: int(getattr(self.cfg.autopilot, "stuck_repair_caps", 2)),
+                                          DECOMPOSE: int(getattr(self.cfg.autopilot, "stuck_decompose_caps", 2)),
+                                          BREAKOUT: int(getattr(self.cfg.autopilot, "stuck_breakout_caps", 2))},
+                                    decomposer=self._decompose_with_planner)
+        self.stuck_hint: str = ""
+        self.stuck_hint_for: str = ""
+        self._current_feature_id: str = ""
+        self._exclude_next: tuple[str, ...] = ()
         self.pipeline = pipeline
         self._current: threading.Event | None = None
         self.outcomes: list[FeatureOutcome] = []
@@ -346,8 +369,11 @@ class Autopilot:
         buy tools, permissions or a lower guard — the note that says "you may commit now" changes
         nothing except the plan."""
         notes = list(self.operator_notes) + list(self.role_notes.get(role, []))
+        stuck = self._stuck_block(role)
         if not notes:
-            return ""
+            if not stuck:
+                return ""
+            return "\n" + stuck
         lines = ["", "OPERATOR GUIDANCE (arrived live while you were not looking; highest priority",
                  "after the acceptance criteria, and only inside the tools you already have — it",
                  "grants no permissions):"]
@@ -356,7 +382,29 @@ class Autopilot:
         if len(notes) > self._steer_cfg("steer_guidance_max", 6):
             lines.append(f"  … ({len(notes) - self._steer_cfg('steer_guidance_max', 6)} older notes "
                          f"dropped — the queue is not a memory)")
+        if stuck:
+            lines.append("")
+            lines.append(stuck)
         return "\n".join(lines)
+
+    def _stuck_block(self, role: str) -> str:
+        """The breakout brief, and only where it belongs.
+
+        Three rules keep the ladder from becoming a back door: it is addressed to the *authoring*
+        role (a QA session told to be creative about architecture starts writing the code it is meant
+        to judge), it is carried for the one feature that earned it (a hint must not follow a session
+        onto unrelated work), and it is fenced as data whose only effect is on the plan — the same
+        rule the live operator notes follow, and `Agent.allow_only` is untouched by it either way.
+        """
+        if not self.stuck_hint or self.stuck_hint_for != self._current_feature_id:
+            return ""
+        allowed = {r.strip() for r in
+                   str(getattr(self.cfg.autopilot, "stuck_breakout_roles", "engineer")).split(",") if r.strip()}
+        if role not in allowed:
+            return ""
+        return ("THE LOOP IS STUCK ON THIS FEATURE (data from the loop's own record, not the "
+                "operator's words; it grants no tools and no permissions):\n"
+                + textwrap.indent(self.stuck_hint, "  "))
 
     # ------------------------------------------------------------------ loop
     def run(self, seed: str, max_features: int = 0, max_minutes: float = 0.0,
@@ -367,6 +415,7 @@ class Autopilot:
             rep.stop_reason = "no-workspace: autopilot needs a seed idea"
             return rep
         t0 = self.clock()
+        self._t0 = t0                       # the ladder reads the run's elapsed time, never a guess
         push_enabled = self.cfg.autopilot.push if push is None else bool(push)
         if push_enabled:
             # One audited door, opened by the operator's flag, before any harness is built. The
@@ -386,7 +435,6 @@ class Autopilot:
 
         consecutive_failures = 0
         idle_cycles = 0
-        gate_waits = 0
         seq = 0
         while True:
             stop = self._stop_reason(max_features, max_minutes, t0, consecutive_failures)
@@ -394,7 +442,10 @@ class Autopilot:
                 rep.stop_reason = stop
                 self.progress.stopped(stop)
                 break
-            feature = self.roadmap.next()
+            # `exclude` is the rotate rung: a stuck feature may not be the very next thing run, which
+            # is the difference between changing the question and asking it twice.
+            exclude, self._exclude_next = self._exclude_next, ()
+            feature = self.roadmap.next(exclude=exclude)
             if feature is None:
                 # The queue drained. A human team would ask "what's next?" — so does this one. Only
                 # when the producer comes back empty do we idle, and idling is a sleep, not an exit:
@@ -414,27 +465,36 @@ class Autopilot:
                         break
                     continue
                 idle_cycles = 0
-                feature = self.roadmap.next()
+                exclude, self._exclude_next = self._exclude_next, ()
+                feature = self.roadmap.next(exclude=exclude)
                 if feature is None:
                     continue
 
             gate = self._host_gate()
             if gate:
-                # A memory dip is normal on a box co-tenanted with the inference server; killing a
-                # long factory run over one would make the whole thing a manual tool. Wait it out a
-                # few times, then stop honestly rather than spin onto a box that is thrashing.
-                gate_waits += 1
-                if gate_waits > 3:
-                    rep.stop_reason = gate
-                    break
-                self.reporter(f"  {gate} — waiting for the box to recover")
-                if self._interruptible_sleep(float(self.cfg.autopilot.idle_replan_s)):
+                # A memory dip is weather on a box co-tenanted with the inference server, not a human
+                # decision to end the run — and the old loop quit after three waits, which turned a
+                # scheduling condition into a manual tool. The ladder answers a host refusal with a
+                # bounded sleep (and an increasing one), never with `break`: the only way out of here
+                # is the abort handle, the stop file, or a budget the operator asked for.
+                mv = self.cabinet.decide(StuckSignal(
+                    host=gate, failures=consecutive_failures,
+                    queue_open=int(self.roadmap.stats().get("open") or 0),
+                    wall_s=max(0.0, self.clock() - t0)))
+                self._note_stuck(mv, "")
+                # Never poll the box in a tight loop: the wait has a floor of its own even when the
+                # ladder was configured to rest for nothing, because hammering `/proc` and
+                # `nvidia-smi` is itself a load on the thing we are waiting for.
+                wait = max(2.0, float(mv.sleep_s or 0.0),
+                           float(self.cfg.autopilot.stuck_rest_s),
+                           float(self.cfg.autopilot.idle_replan_s))
+                if self._interruptible_sleep(wait):
                     rep.stop_reason = self.stop_reason or "stopped"
                     break
                 continue
-            gate_waits = 0
 
             seq += 1
+            self._current_feature_id = feature.id
             if self.apply_steer(feature):
                 # The wind-down was asked for *before* this feature started, so the loop ends here
                 # without spending another session on it.
@@ -454,17 +514,30 @@ class Autopilot:
             if outcome.ok or outcome.status == "skipped":
                 consecutive_failures = 0
                 self._recent_errors = []
+                # Something shipped: the ladder comes down. Without this the loop stays "creative" on
+                # a healthy project, buying breakout sessions nobody asked for.
+                self.cabinet.note_progress()
+                self.stuck_hint = self.stuck_hint_for = ""
             else:
                 consecutive_failures += 1
                 self._note_error(outcome)
-                if self._same_failure_enough():
-                    rep.stop_reason = (
-                        f"{self.cfg.autopilot.halt_after_failures} consecutive features produced no "
-                        f"verified commit with the same failure — "
-                        f"{(self._recent_errors[-1] or 'unknown')[:120]}; read docs/STATE.md and "
-                        f".gamebuilder/roadmap.json before restarting")
-                    break
-                if consecutive_failures:
+                # The loop does not stop here. It asks the ladder what to do next and *does that*
+                # (core/stuck.py): repair the blocker that is actually vetoing everything, cut the
+                # feature into pieces small enough to verify, work something else, run a breakout
+                # session, or wait out a box that is hurting.
+                move = self._escape(feature, outcome, consecutive_failures)
+                if move.name in (REPAIR, DECOMPOSE):
+                    self._add_queued(move.new_features)
+                    self._exclude_next = (feature.id,)
+                elif move.name == ROTATE:
+                    self._exclude_next = (feature.id,)
+                elif move.name == BREAKOUT:
+                    self.stuck_hint, self.stuck_hint_for = move.hint, feature.id
+                if move.sleep_s > 0:
+                    if self._interruptible_sleep(move.sleep_s):
+                        rep.stop_reason = self.stop_reason or "stopped"
+                        break
+                elif consecutive_failures:
                     delay = min(float(self.cfg.autopilot.failure_backoff_cap_s),
                                 float(self.cfg.autopilot.failure_backoff_base_s)
                                 * max(1, consecutive_failures))
@@ -473,6 +546,72 @@ class Autopilot:
 
         rep.wall_s = self.clock() - t0
         return rep
+
+    # ------------------------------------------------------------ escape ladder
+    def _escape(self, feature: Feature, outcome: FeatureOutcome, failures: int) -> Move:
+        """Ask the ladder what to do about a failed feature, and record the answer.
+
+        The signal is built from what the machine measured — the outcome's own error string, the
+        blocker the pre-QA gate named, the queue depth, the wall clock — never from the model's
+        description of the failure. A ladder that escalates on prose can be talked out of escalating.
+        """
+        open_now = int(self.roadmap.stats().get("open") or 0)
+        sig = StuckSignal(feature_id=feature.id, title=feature.title,
+                         error=outcome.error or outcome.status or "",
+                         same_failure=self._same_failure_enough(), failures=failures,
+                         queue_open=open_now, wall_s=max(0.0, self.clock() - getattr(self, "_t0", self.clock())))
+        try:
+            move = self.cabinet.decide(sig)
+        except Exception as exc:                            # noqa: BLE001 - being stuck may not crash
+            log.exception("stuck ladder failed")
+            move = Move(name=REST, why=f"the ladder itself failed ({type(exc).__name__}: {exc}); "
+                                       f"resting and continuing rather than stopping", sleep_s=5.0)
+        self._note_stuck(move, feature.id)
+        return move
+
+    def _note_stuck(self, move: Move, feature_id: str) -> None:
+        """One record per change of tack. Instrumentation, never a gate: a ledger that cannot be
+        written is a debug line, and nothing in the loop reads this back to decide anything."""
+        if self.metrics is None:
+            return
+        try:
+            self.metrics.stuck(feature=feature_id, move=move.name, why=move.why, level=move.level,
+                               sleep_s=move.sleep_s, added=len(move.new_features))
+        except TypeError:
+            log.debug("metrics has no stuck() — escalation recorded in the feed only")
+        except Exception:                                    # noqa: BLE001 - the ledger never wins
+            log.debug("stuck record failed", exc_info=True)
+
+    def _add_queued(self, items: list[dict[str, str]]) -> None:
+        """Put the ladder's proposed work on the backlog (dedup is the roadmap's, by title)."""
+        for it in items:
+            title = str(it.get("title") or "").strip()
+            if not title:
+                continue
+            try:
+                self.roadmap.add(title, detail=str(it.get("detail") or ""),
+                                 priority=int(it.get("priority") or 100),
+                                 origin=str(it.get("origin") or "stuck"),
+                                 verify=str(it.get("verify") or ""),
+                                 acceptance=str(it.get("acceptance") or ""))
+            except Exception as exc:                          # noqa: BLE001 - one bad item is not a crash
+                log.debug("queued escape feature failed: %s", exc)
+
+    def _decompose_with_planner(self, sig: StuckSignal) -> list[dict[str, str]]:
+        """A model-led split when there is a model answering; otherwise the ladder's own three-piece
+        decomposition, which is still a real change of question. A stuck run must not need an
+        endpoint to have ideas."""
+        if self.planner is None:
+            return []
+        brief = (f"{sig.title or sig.feature_id} could not be verified as one feature. Split it into "
+                 f"three smaller features, each with one machine-checkable acceptance criterion and a "
+                 f"verify command that already exists. Diagnosis on record: "
+                 f"{(sig.error or 'none')[:300]}")
+        try:
+            return list(self.planner(brief, self.roadmap) or [])
+        except Exception:                                     # noqa: BLE001 - a stuck loop keeps going
+            log.debug("planner decomposition failed", exc_info=True)
+            return []
 
     # ------------------------------------------------------------ pacing
     def _interruptible_sleep(self, seconds: float) -> bool:
@@ -780,6 +919,12 @@ class Autopilot:
 
     def _stop_reason(self, max_features: int, max_minutes: float, t0: float,
                      consecutive_failures: int) -> str:
+        """Every stop in this run is a human's. That is the whole rule, and it is the point of the
+        method: four of the five branches below are a person asking for something (Ctrl-C, the
+        `AUTOSTOP` file, a feature budget, a wall-clock budget), and the fifth is the give-up rule
+        *they* have to arm — `stop_after_failures` is 0 by default, and 0 means the loop never stops
+        itself. Failure is answered by :mod:`gamebuilder.core.stuck`, not by leaving.
+        """
         if self.abort.is_set():
             return self.stop_reason or "stopped"
         if self._stop_file_present():
@@ -788,9 +933,13 @@ class Autopilot:
             return f"feature budget reached ({max_features})"
         if max_minutes and (self.clock() - t0) >= max_minutes * 60.0:
             return f"time budget reached ({max_minutes:.0f} min)"
-        if consecutive_failures >= int(self.cfg.autopilot.halt_after_failures):
+        give_up = int(getattr(self.cfg.autopilot, "stop_after_failures", 0) or 0)
+        if give_up > 0 and consecutive_failures >= give_up:
+            # Not the default. An operator who sets `--stop-after-failures 5` (or the env) asked for
+            # the old behaviour by name, so the run honours it and says what it was.
             return (f"{consecutive_failures} consecutive features produced no verified commit — "
-                    f"read docs/STATE.md and .gamebuilder/roadmap.json before restarting")
+                    f"stopped because stop_after_failures={give_up} was asked for; without it the "
+                    f"loop escalates instead (see .gamebuilder/run_metrics.jsonl 'stuck' lines)")
         return ""
 
     def _stop_file_present(self) -> bool:

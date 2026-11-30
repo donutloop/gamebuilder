@@ -1004,15 +1004,24 @@ class FactoryPipelineTests(_TeamCase):
         self.assertTrue(all(o["live"] == 1 for o in opens))
 
     def test_the_loop_survives_a_feature_that_never_verifies(self):
+        """A feature that never verifies used to end the run after a streak. It now ends the *shape* of
+        the attempt instead: the loop escalates, keeps the queue moving, and stops only because the
+        operator asked for two features."""
         team = TeamFactory(behaviour={"qa": {"turns": 1}})
         cfg, ledger, gf = make(self.tmp, harness_factory=team)
-        cfg.autopilot.halt_after_failures = 2
+        cfg.autopilot.stuck_rest_s = 0.0
+        cfg.autopilot.stuck_rest_cap_s = 0.0
+        cfg.autopilot.idle_replan_s = 0.0
         ledger.add("A", priority=10)
         ledger.add("B", priority=20)
         ledger.add("C", priority=30)
-        rep = gf.run("s")
-        self.assertEqual(len(rep.outcomes), 2, "the failure streak must halt the loop")
-        self.assertIn("no verified commit", rep.stop_reason)
+        rep = gf.run("s", max_features=2)
+        self.assertEqual(len(rep.outcomes), 2, "the failure streak halted the loop again")
+        self.assertIn("feature budget", rep.stop_reason)
+        self.assertNotIn("no verified commit", rep.stop_reason,
+                         "it quit and dressed the quit up as an outcome")
+        stuck = [r for r in gf.metrics.events() if r.get("ev") == "stuck"]
+        self.assertTrue(stuck, "six role sessions of failure and no record that the loop changed tack")
 
 
 class QualityBarTests(unittest.TestCase):

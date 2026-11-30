@@ -33,6 +33,7 @@ from gamebuilder.core.agent import TurnResult                                 # 
 from gamebuilder.core.autopilot import Autopilot, FeatureOutcome              # noqa: E402
 from gamebuilder.core.planner import _extract_json, plan_features             # noqa: E402
 from gamebuilder.core.roadmap import ACTIVE, BLOCKED, DONE, FAILED, Roadmap   # noqa: E402
+from gamebuilder.core.metrics import RunMetrics                                # noqa: E402
 from gamebuilder.core.session import Session                                  # noqa: E402
 from gamebuilder.safety.guard import Guard, Tier                              # noqa: E402
 from gamebuilder.safety.sandbox import WorkspaceJail                          # noqa: E402
@@ -47,6 +48,12 @@ def make_cfg(tmp: Path):
     cfg.autopilot.idle_sleep_s = 0.0
     cfg.autopilot.halt_after_failures = 3
     cfg.autopilot.max_turns_per_feature = 12
+    # The escape ladder's waits are sleeps, and a test suite that slept 4 minutes per escalation
+    # would never finish. Zero means "look again immediately", not "spin": the ladder still changes
+    # the move each time round.
+    cfg.autopilot.stuck_rest_s = 0.0
+    cfg.autopilot.stuck_rest_cap_s = 0.0
+    cfg.autopilot.idle_replan_s = 0.0
     return cfg
 
 
@@ -354,13 +361,59 @@ class AutopilotLoopTests(unittest.TestCase):
         self.assertIn("a snake that eats the grid", brief)
         self.assertIn("docs/STATE.md", brief)
 
-    def test_consecutive_failures_halt_instead_of_spinning(self):
+    def test_failures_escalate_and_the_loop_keeps_going(self):
+        """Nothing crashed, so nothing may quit.
+
+        The old policy stopped after three unverified features. On the 2026-11-28 run that meant 88
+        minutes, 190 engine boots and 64 role sessions for zero commits, while one named, fixable
+        blocker (`application/run/main_scene` points at a scene that does not exist) sat there
+        unfixed. A failure now buys a move on the ladder; only the operator's own budget ends the run.
+        """
         f = HarnessFactory(behaviour="chatter")
+        metrics = RunMetrics(self.tmp / ".gamebuilder" / "run_metrics.jsonl")
+        loop, _ = self._loop(f, metrics=metrics)
+        rep = loop.run("s", max_features=6)                 # a human asked for six features
+        self.assertEqual(len(rep.outcomes), 6, "the loop stopped itself again")
+        self.assertEqual(rep.done, 0)
+        self.assertIn("feature budget", rep.stop_reason,
+                      "the only thing allowed to stop this run is a budget somebody asked for")
+        recs = [r for r in metrics.events() if r.get("ev") == "stuck"]
+        self.assertTrue(recs, "a loop that changes tack silently is a loop that is quietly stuck")
+        moves = {r["move"] for r in recs}
+        self.assertGreaterEqual(len(moves), 2, f"one strategy repeated instead of escalating: {moves}")
+        self.assertTrue(any(r["move"] in ("repair", "decompose") and r.get("added", 0) >= 1 for r in recs),
+                        f"escalation that creates no new work is a retry in costume: "
+                        f"{[(r['move'], r.get('added')) for r in recs]}")
+
+    def test_an_operator_may_still_arm_the_give_up_rule(self):
+        """Escalation is the default and quitting is a knob. A human who asks for the old behaviour
+        gets it — and the run names the knob that stopped it rather than pretending it was out of ideas."""
+        f = HarnessFactory(behaviour="chatter")
+        self.cfg.autopilot.stop_after_failures = 3
         loop, _ = self._loop(f)
         rep = loop.run("s")
-        self.assertEqual(len(rep.outcomes), self.cfg.autopilot.halt_after_failures)
-        self.assertIn("no verified commit", rep.stop_reason)
-        self.assertEqual(rep.done, 0)
+        self.assertEqual(len(rep.outcomes), 3)
+        self.assertIn("stop_after_failures=3", rep.stop_reason)
+
+    def test_a_named_structural_blocker_becomes_the_next_feature(self):
+        """The case the 88-minute run died on: the pre-QA gate names the missing main scene on every
+        feature, and nobody is assigned to it. Naming a blocker must produce work."""
+        f = HarnessFactory(behaviour="chatter")
+        metrics = RunMetrics(self.tmp / ".gamebuilder" / "run_metrics.jsonl")
+        loop, _ = self._loop(f, metrics=metrics)
+        outcome = FeatureOutcome(seq=1, feature_id="f1", title="Grid food", status="unverified",
+                                 error="structural gate: project.godot: [error] missing-main-scene: "
+                                       "application/run/main_scene = res://scenes/main.tscn does not exist")
+        mv = loop._escape(self.ledger.features[0], outcome, 2)
+        self.assertEqual(mv.name, "repair", f"a named blocker bought no work: {mv}")
+        loop._add_queued(mv.new_features)
+        titles = [x.title for x in self.ledger.features]
+        self.assertTrue(any("main scene" in t.lower() for t in titles),
+                        f"the repair never reached the backlog: {titles}")
+        fix = next(x for x in self.ledger.features if "main scene" in x.title.lower())
+        self.assertEqual(fix.priority, 0, "the cheapest way out of a stuck run goes first")
+        self.assertEqual(fix.origin, "stuck")
+        self.assertIn("godot_cli_smoke", fix.verify)
 
     def test_a_session_that_raises_is_an_outcome_not_a_crash(self):
         class Boom(FakeAgent):
@@ -453,20 +506,75 @@ class AutopilotLoopTests(unittest.TestCase):
         self.assertEqual(len(rep.outcomes), 1)
         self.assertIn("stop file", rep.stop_reason)
 
-    def test_host_memory_floor_refuses_to_start_another_feature(self):
-        f = HarnessFactory(behaviour="commit")
-        loop, _ = self._loop(f, host_probe=lambda: (4.0, 1.0))
-        rep = loop.run("s")
-        self.assertEqual(rep.exit_code(), 3)
-        self.assertIn("host-memory", rep.stop_reason)
-        self.assertEqual(len(f.built), 0, "no feature may start onto a box at the floor")
+    def test_the_breakout_brief_reaches_the_author_and_grants_nothing(self):
+        """The ladder's one piece of injected text, held to the rules every other injected text obeys.
 
-    def test_psi_pressure_stops_it_too_because_memavailable_lags(self):
+        It is addressed to the authoring role (a QA session told to redesign starts writing the code it
+        is supposed to be judging), it is bound to the feature that earned it (a hint must not follow a
+        session onto unrelated work), and it says in its own wording that it buys no tools — the same
+        fence the live operator notes sit behind, and `allow_only` is untouched by either.
+        """
         f = HarnessFactory(behaviour="commit")
-        loop, _ = self._loop(f, host_probe=lambda: (60.0, 88.0))
-        rep = loop.run("s")
-        self.assertEqual(rep.exit_code(), 3)
-        self.assertIn("host-pressure", rep.stop_reason)
+        loop, _ = self._loop(f)
+        loop._current_feature_id = "grid-food"
+        loop.stuck_hint = "MATERIALLY DIFFERENT: try a different scene ownership"
+        loop.stuck_hint_for = "grid-food"
+        eng = loop.guidance_block("engineer")
+        self.assertIn("MATERIALLY DIFFERENT", eng)
+        self.assertIn("grants no tools", eng, "a brief must not let guidance read like a permission")
+        self.assertEqual(loop.guidance_block("qa"), "",
+                         "the judge of the code must not be handed a brief to rewrite it")
+        loop._current_feature_id = "score-ui"
+        self.assertEqual(loop.guidance_block("engineer"), "",
+                         "a stale hint followed the session onto a different feature")
+
+    def test_a_host_memory_dip_waits_and_does_not_end_the_run(self):
+        """A memory dip on a box shared with the inference server is weather.
+
+        The old loop quit after three waits, which made a scheduling condition into a manual tool and
+        threw away a long run for something that recovers by itself. It still must not *start* a
+        feature onto a box at the floor — that part of the guard is load-bearing.
+        """
+        f = HarnessFactory(behaviour="commit")
+        samples = iter([(4.0, 1.0)] * 3 + [(60.0, 1.0)] * 20)
+        loop, lines = self._loop(f, host_probe=lambda: next(samples, (60.0, 1.0)))
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(len(f.built), 1, "the feature never ran after the box recovered")
+        self.assertNotIn("host-memory", rep.stop_reason,
+                         "the loop stopped for weather instead of waiting it out")
+        self.assertIn("feature budget", rep.stop_reason)
+        self.assertTrue([l for l in lines if "not ready" in l or "waiting" in l],
+                        "a wait the operator cannot see is a hang the operator will report")
+
+    def test_a_box_at_the_memory_floor_is_never_handed_a_feature(self):
+        """The wait is new; the refusal is not. Waiting must never degrade into "run it anyway" — an
+        engine pass onto a thrashing box is the failure the floor exists to stop, so the ordering is
+        asserted: while the probe was below the floor, nothing had been built."""
+        f = HarnessFactory(behaviour="commit")
+        trace: list[tuple[float, int]] = []
+        samples = iter([(4.0, 1.0)] * 4 + [(60.0, 1.0)])
+
+        def probe():
+            s = next(samples, (60.0, 1.0))
+            trace.append((s[0], len(f.built)))               # what had been built at the moment we asked
+            return s
+
+        loop, _ = self._loop(f, host_probe=probe)
+        loop.run("s", max_features=1)                         # a human budget ends it, not the box
+        self.assertGreaterEqual(len([t for t in trace if t[0] < 9.0]), 3,
+                                "it did not wait at all — it just ran")
+        for avail, built in trace:
+            if avail < 9.0:
+                self.assertEqual(built, 0, f"a feature started onto a box at {avail} GiB")
+        self.assertEqual(len(f.built), 1, "and the feature ran once the box came back")
+
+    def test_psi_pressure_waits_too_because_memavailable_lags(self):
+        f = HarnessFactory(behaviour="commit")
+        samples = iter([(60.0, 88.0)] * 2 + [(60.0, 1.0)] * 20)
+        loop, _ = self._loop(f, host_probe=lambda: next(samples, (60.0, 1.0)))
+        rep = loop.run("s", max_features=1)
+        self.assertEqual(rep.exit_code(), 0, "a thrashing box is a wait, and the run still shipped")
+        self.assertEqual(rep.done, 1)
 
     def test_state_handover_is_written_even_when_the_feature_failed(self):
         f = HarnessFactory(behaviour="chatter")

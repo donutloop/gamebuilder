@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import os
+import tempfile
 import typing
 import unittest
 from pathlib import Path
+from typing import Any
 
-from gamebuilder.config import AppConfig
+from gamebuilder.config import ALIASES, AppConfig, load_config
 
 PKG = Path(__file__).resolve().parents[1] / "gamebuilder"
 
@@ -210,6 +213,64 @@ class ConfigSurfaceTests(unittest.TestCase):
                      "enable_thinking", "thinking_style", "request_timeout_s",
                      "max_completion_tokens", "temperature"):
             self.assertTrue(hasattr(c, attr), attr)
+
+
+class EnvironmentAliasTests(unittest.TestCase):
+    """Every `GB_<NAME>` the product documents must move the field it names.
+
+    A typo in the alias table is not an error, it is a silence: the operator's override is dropped, the
+    run carries the default, and only someone's deployment profile notices. That is this file's own bug
+    class — a name that resolves to nothing — one level up, so it is checked against the real
+    `load_config` rather than by reading the table. The escape-ladder knobs (`GB_AUTOPILOT_STOP_AFTER_
+    FAILURES` and friends) are the ones a person reaches for when a run will not stop, which is the worst
+    possible place to discover that a name was never wired.
+    """
+
+    #: Names the loader handles elsewhere on purpose. `PROJECT`/`WORKSPACE` are overridden by an explicit
+    #: workspace argument (AGENTS rule 7) and asserted in `test_core.WorkspacePrecedenceTests`; `API_KEY`
+    #: is re-read after this loop from the variable *named by* `llm.api_key_env`, by design.
+    HANDLED_ELSEWHERE = {"PROJECT", "WORKSPACE", "API_KEY"}
+
+    def _probe(self, current: Any) -> tuple[str, Any]:
+        """A value that cannot be mistaken for the default, and the parsed form it must arrive as."""
+        if isinstance(current, bool):
+            return ("0" if current else "1"), (not current)
+        if isinstance(current, int):
+            return "7", 7
+        if isinstance(current, float):
+            return "3.5", 3.5
+        if isinstance(current, list):
+            return "alpha, beta", ["alpha", "beta"]
+        if isinstance(current, Path):
+            return "/tmp/gb-alias-probe", Path("/tmp/gb-alias-probe")
+        return "alias-probe-value", "alias-probe-value"
+
+    def test_every_documented_env_alias_arrives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "probe"
+            base = load_config(workspace=ws)
+            checked = 0
+            for name, (sec, key) in ALIASES.items():
+                if name in self.HANDLED_ELSEWHERE:
+                    continue
+                with self.subTest(alias="GB_" + name):
+                    current = getattr(getattr(base, sec), key)
+                    raw, want = self._probe(current)
+                    previous = os.environ.get("GB_" + name)
+                    os.environ["GB_" + name] = raw
+                    try:
+                        cfg = load_config(workspace=ws)
+                    finally:
+                        if previous is None:
+                            os.environ.pop("GB_" + name, None)
+                        else:
+                            os.environ["GB_" + name] = previous
+                    got = getattr(getattr(cfg, sec), key)
+                    self.assertEqual(got, want,
+                                     f"GB_{name} was set to {raw!r} and the config still says {got!r} "
+                                     f"— the alias does not reach {sec}.{key}")
+                    checked += 1
+            self.assertGreater(checked, 30, "the table went missing and the loop proved nothing")
 
 
 if __name__ == "__main__":

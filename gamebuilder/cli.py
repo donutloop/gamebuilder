@@ -121,6 +121,9 @@ def _governor_flags(a: argparse.ArgumentParser) -> None:
     g.add_argument("--shot-gap", type=float, default=None, metavar="SECONDS")
     g.add_argument("--no-planner", action="store_true",
                    help="build only the operator's own plan; no feature proposals")
+    g.add_argument("--stop-after-failures", type=int, default=0, metavar="N",
+                   help="arm the give-up rule: stop after N features with no verified commit "
+                        "(default 0 = the loop never stops itself, it escalates instead)")
 
 
 def _output_flags(a: argparse.ArgumentParser) -> None:
