@@ -1178,3 +1178,41 @@ will not answer) all behave.
       fixture; what has not yet happened on this box is one `autodiscovery` run where the loop designed
       a rule, played the game, found a real counterexample, staffed the fix and shipped the sha that
       settles it. Until it does, the lane is asserted, not demonstrated.
+
+### The recovered `snake` run (2026-12-01, afternoon) — what the instruments said
+
+The 26-hour project was found with its `GodotProject/` gone and no commits: the only copy of the
+day's work was the **checkpoint commit objects** in `.git/objects` (27 dangling commits, newest
+157 files at 06:02). Recovered non-destructively with `git archive` into
+`../snake-recovered`. Two facts that only instruments produced:
+
+* `tests/test_boot.gd` had been red all night on `blockout food present` — an assertion naming
+  `FoodBlockout`, a node only a **never-called** `_build_blockout()` created. The real food is
+  spawned by the Arena (`FOOD_NODE_NAME = "Food"`). Fixed the test to ask the Arena what its node is
+  called, deleted the dead trio (`_build_blockout`/`_accent_material`/`_food_material`), and the
+  project's test tally went `2/3 → 3/3 GREEN` for the first time. A test that names a node the game
+  never builds is not a check, and the loop spent hours trying to bend a working game to satisfy it.
+* With the tests green and the invariant lane green on `nodes_exist`/`input_mapped`/
+  `no_project_errors`, `vision_inspect` on the captured frame still said: **`blank=True`,
+  severity `blocking`, "a solid blue gradient with SCORE 3 … no 3D objects, floor, snake or
+  food"**. Nodes in the tree ≠ pixels on screen. This is the exact complaint the operator made, and
+  it is why a screenshot may never stand in for having looked at it.
+
+- [x] **The spec lane falsified itself once, and that was a real bug.** `gb_specrun.gd`'s own note
+      ("the game reported nothing to GBSpec") was parsed as a *project error*, so
+      `no_project_errors` was broken by the judge's own diary. Lane notes now carry
+      `severity="warning"` and `godot_log.project_error_messages()` is the only gate on the rule
+      (`HarnessNotesAreNotProjectErrorsTests`, with a fixture shaped like real 4.7.2 output — the
+      parser only believes an error it can attribute to a `res://` path).
+- [ ] **Why nothing renders is still open.** Measured, not explained: nodes exist, meshes are
+      created, the camera is in the scene at `(0,14,10)` looking at the arena centre, yet the GL
+      frame is sky + label. Candidates worth checking in order: the runtime-built meshes' world
+      positions versus the camera frustum, an environment/sky that draws over the 3D budget, and
+      material alpha on the floor. An `eval` probe to answer it died on its own harness
+      (`await process_frame` is illegal in the generated snippet context — the lane's error message
+      named the file and line correctly, which is the point of that lane).
+- [ ] **The checkpoint ledger is as fragile as the project.** `.git/objects` held the work;
+      `.gamebuilder/checkpoints.jsonl` (which names the recoverable ids) is inside the workspace, so
+      a wipe takes both the code and the index of what could be restored. Recovery today worked only
+      because `git fsck --lost-found` can enumerate dangling commits — which the loop never asks it
+      to do.

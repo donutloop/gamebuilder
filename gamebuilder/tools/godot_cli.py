@@ -29,7 +29,7 @@ from ..safety.watchdog import MemoryWatchdog
 from ..util.procs import ExecSpec, execute
 from . import godot_project as gp
 from .base import ToolResult, ToolSpec, Unavailable
-from .godot_log import GodotVerdict, parse
+from .godot_log import GodotVerdict, parse, project_error_messages
 
 log = logging.getLogger("gamebuilder.godot")
 
@@ -1349,7 +1349,10 @@ class GodotCLI:
 
         scan = gp.scan_project(proj)
         mapped = sorted(scan.input_actions or {})
-        engine_errors = [e.message for e in v.errors]
+        # Engine errors only. A `warning` here is a lane note (the spec harness's own "the game
+        # reported nothing" sentence, say), and a rule falsified by the judge's own diary entry is a
+        # false accusation, not a measurement.
+        engine_errors = project_error_messages(v.errors)
 
         # One judgement per trial, then combine: any trial that breaks a rule breaks it, and a rule
         # no trial ever measured is `unevidenced` — the lane must not read its own silence as proof.

@@ -286,6 +286,19 @@ def hints_for(messages: list[str]) -> list[str]:
     return out
 
 
+def project_error_messages(errors) -> list[str]:
+    """The engine's own error lines, and nothing else.
+
+    A lane's note about itself — the spec harness's "the game reported nothing to GBSpec", a lighting
+    mismatch, a playtest shrug — arrives as a `warning`-severity `GodotError` so a failed pass can
+    still explain itself. Counting those as project errors lets a rule be falsified by the judge's own
+    diary, which is how `no_project_errors` once failed a game for not being instrumented
+    (AGENTS.md rule 6: parse engine output, do not grep it).
+    """
+    return [str(e.message) for e in (errors or [])
+            if getattr(e, "severity", "error") == "error"]
+
+
 def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float = 0.0,
           log_path: str = "", command: str = "") -> GodotVerdict:
     v = GodotVerdict(kind=kind, exit_code=exit_code, wall_s=wall_s, log_path=log_path,
@@ -359,7 +372,11 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
             # disagree with the verdict the ledger binds.
             v.ok = v.ok and bool(raw.get("ok"))
             for w in raw.get("warnings") or []:
-                v.errors.append(GodotError(file=raw.get("scene", "scene"),
+                # The harness talking about itself, not the project misbehaving. Severity matters:
+                # `no_project_errors` counts engine errors, and "the game reported nothing to GBSpec"
+                # is the lane saying it could not measure — falsifying a rule with it would punish a
+                # game for the very absence the lane is supposed to *name* (AGENTS.md rule 6).
+                v.errors.append(GodotError(file=raw.get("scene", "scene"), severity="warning",
                                            message=f"spec: {w}"))
             continue
         if "has_world_environment" in raw:

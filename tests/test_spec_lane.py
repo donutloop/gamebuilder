@@ -800,3 +800,61 @@ def _ok():
     from types import SimpleNamespace
     return SimpleNamespace(ok=True, data={"summary": {
         "total": 1, "passed": 1, "failed": 0, "unevidenced": 0}})
+
+
+class HarnessNotesAreNotProjectErrorsTests(unittest.TestCase):
+    """The judge's own diary is not evidence about the game (AGENTS.md rule 6).
+
+    Found on the real snake project: the recorder-less game made `gb_specrun.gd` print "the game
+    reported nothing to GBSpec…", the parser filed that as a project error, and `no_project_errors`
+    was falsified by the harness talking about itself — a rule broken because the measurement said it
+    could not be taken.
+    """
+
+    LOG = ('ERROR: Attempt to call function on a null instance.\n'
+           'GB_RESULT {"kind": "spec", "ok": true, "scene": "res://scenes/main.tscn", '
+           '"seed": 3, "trials": [], "instrumented": false, "warnings": '
+           '["trial 0: the game reported nothing to GBSpec, so every rule about its state is '
+           'unevidenced, not passed"]}\n')
+
+    def _rules(self, *kinds):
+        from gamebuilder.core import invariants as inv
+        raw = [{"kind": k, "text": f"rule {k}"} for k in kinds]
+        rules, problems = inv.validate_all(raw)
+        self.assertEqual(problems, [], problems)
+        return rules
+
+    def test_the_parser_keeps_a_spec_note_as_a_warning_not_an_error(self):
+        from gamebuilder.tools.godot_log import parse, project_error_messages
+        v = parse(self.LOG, kind="spec", exit_code=0, wall_s=0.4)
+        self.assertEqual(project_error_messages(v.errors), [],
+                         "the lane's own note reached the rule as a project error")
+        notes = [e for e in v.errors if str(e.message).startswith("spec:")]
+        self.assertTrue(notes, "the lane's own note was dropped instead of kept")
+        self.assertTrue(all(e.severity == "warning" for e in notes),
+                        "a harness note counted among project errors falsifies a rule by accident")
+
+    def test_a_real_engine_error_still_counts(self):
+        from gamebuilder.tools.godot_log import parse, project_error_messages
+        # Godot reports a script problem as a pair — the message, then `at: fn (res://…:line)` — and
+        # the parser only believes a line it can attribute to the project (rule 6), so the fixture is
+        # shaped like real 4.7.2 output rather than a bare word.
+        v = parse(self.LOG + "SCRIPT ERROR: Invalid call. Nonexistent function 'tick' in base 'Node'.\n"
+                             "\tat: _process (res://scripts/snake.gd:44)\n",
+                  kind="spec", exit_code=0, wall_s=0.4)
+        kept = project_error_messages(v.errors)
+        self.assertTrue(any("Invalid call" in m for m in kept),
+                        "the filter must not become a mute button: a real engine error still counts")
+        self.assertFalse(any(m.startswith("spec:") for m in kept), kept)
+
+    def test_no_project_errors_holds_when_only_notes_were_printed(self):
+        from gamebuilder.core import invariants as inv
+        rules = self._rules("no_project_errors")
+        # The severity filter (`project_error_messages`) is what keeps a note out of here; the
+        # evaluator's job is only to believe the errors it is handed.
+        v = inv.evaluate(rules, {}, engine_errors=[])[0]
+        self.assertEqual(v.state, inv.PASS, f"an empty log should hold the rule: {v.evidence}")
+        real = inv.evaluate(rules, {}, engine_errors=["SCRIPT ERROR: Invalid call"])[0]
+        self.assertEqual(real.state, inv.FAIL)
+        self.assertIn("SCRIPT ERROR", real.evidence)
+        self.assertEqual(inv.summarise([v])["failed"], 0)
