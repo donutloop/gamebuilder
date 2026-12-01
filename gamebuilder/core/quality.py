@@ -85,6 +85,13 @@ class Evidence:
     spec_failed: list[str] = field(default_factory=list)
     spec_unevidenced: list[str] = field(default_factory=list)
     spec_summary: str = ""
+    #: Which pre-registered experiment produced this capture, and which was on file. A verdict that
+    #: cannot be tied to the experiment the loop agreed to is unattributed — the bar treats it as
+    #: *nothing was measured*, never as green (core/protocol.py; the failure mode the closed-loop
+    #: paper calls a self-referential data loop).
+    spec_protocol: str = ""
+    spec_protocol_registered: str = ""
+    spec_agreed: bool = False
     spec_seed: int = 0
     env_report_ran: bool = False
     env_report_path: str = ""

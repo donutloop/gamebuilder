@@ -252,6 +252,57 @@ games — see the reference at the end).
               refuses to buy a second repair pass against an unchanged set → NEEDS_OPERATOR.md
 ```
 
+## The loop's beliefs have a provenance
+
+A good instrument is not enough. The same paper that supplied the diagram above names what happens to a
+closed loop that owns one: it keeps reasoning on its own earlier measurements, which is a
+*self-referential data loop* that drifts, and the cure is measurement and **recalibration**. Four
+mechanisms, all cheap offline, all able to refuse and none able to approve:
+
+```
+   BEFORE the box runs            AFTER the box answers            WHEN the bytes move
+   -----------------              ---------------------            -------------------
+   core/protocol.py               core/counterexamples.py          core/gaps.py + broker.py
+   .gamebuilder/                  .gamebuilder/                    Gap.settled_fp  <- ExecResult
+     protocols.jsonl                counterexamples.jsonl              .subject_fp
+                                                                    GapLedger.recalibrate(current_fp)
+     scene, rule fingerprints,     same protocol + same bytes       once per fingerprint:
+     trials, frames, seed,         + same seed answering             a claim earned on other bytes
+     actions, deep_shrink            twice?                            is re-asked, not remembered
+   fingerprint EXCLUDES the                                          (a claim with no recorded fp
+     project bytes --            yes -> fault against the BOX         is unknown, never drifted)
+   otherwise every edit           |      quarantine the oracle       bounded per pass, and the
+   would licence a fresh          |      counterexample STAYS open   remainder is said
+   weaker experiment             no -> record the observation
+   -----------------                (unevidenced is absence,
+   a rerun may WIDEN it             not a disagreement)
+   (add a rule) and may            |
+   not weaken it: drop a           v
+   rule, shrink trials/frames,   quarantined oracles feed Broker.pick():
+   or turn the shrinker off        the claim waits, named as a broken
+   -> kind=protocol-drift,         instrument -- a gap is never benched
+   refused BEFORE the seat         by a calendar, and the quarantine
+   is spent                        itself expires (QUARANTINE_MAX_S /
+                                  QUARANTINE_HEALSEC)
+```
+
+The capture then carries `protocol` / `protocol_registered` / `agreed`, and a capture that is not the
+agreed experiment is read as *no capture at all* (`spec_ran: false`, "is not the pre-registered
+experiment") rather than as a green tick with an asterisk.
+
+Selection got the same treatment: `Broker.gain()` ranks a claim by how much open work settling it would
+unblock, how rarely it has been probed and whether it sits on the spine -- but **only to break a tie
+inside one cost tier**. The box, not the ranking, decides what may start now; a free claim always runs
+before an expensive one whatever the estimate says.
+
+One deliberate limitation, because the honest version of a mechanism is worth more than the impressive
+one: the *inconsistent* state has exactly one caller -- the offline scanner claiming every `res://`
+resolves while **this feature's captured** engine log says `Cannot open res://...`. The reverse pair
+(scanner broken, engine green) is documented normal behaviour: an unreferenced `.tscn` with a missing
+`[ext_resource]` exits 0, which is why the scanner exists at all. Filing that pair as a contradiction
+would teach the loop to distrust an instrument that is working, so the guard is mutation-checked --
+delete it and a test dies.
+
 ## Commands
 
 There is **one command**. Everything else in this document describes lanes the loop runs, not
@@ -428,7 +479,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 1509 tests, no endpoint needed, ~4 min
+make test                                              # 1560 tests, no endpoint needed, ~4 min
 make test-serial                                       # the same suite in one process, ~5½ min
 make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)
@@ -476,4 +527,22 @@ scaffolds** (a closed vocabulary of falsifiable invariants instead of prose abou
 Where this repo goes further than the paper — the anti-stuck ladder, the livelock ledger, the
 counterexample ledger with a repro that reproduces — is credited in `AGENTS.md` beside the invariants
 they are asserted by.
+
+The second pass over it landed four more mechanisms (*The loop's beliefs have a provenance*), each tied to
+a finding rather than to a mood: an agent reasoning on its own earlier measurements sits in a
+"self-referential data loop" whose only antidote is *measurement and recalibration* (so settled claims
+carry the bytes they were earned against, and move back into the queue when those bytes change); Figure 3
+sorts background knowledge into positive / negative / **inconsistent** / **irreproducible**, so a judge
+that answers two different ways under one protocol is quarantined as a broken instrument instead of
+being believed on average; experiment selection should maximise expected epistemic gain under cost
+constraints, which here is a tie-break inside a cost tier and never a licence to run an unaffordable
+boot; and an experiment may not be redesigned after seeing its result, which is why the protocol is
+registered before the box is paid and widening is allowed while weakening is refused.
+
+The paper's warning about human–AI hybridisation is the reason `TODO.md` still carries an open item rather
+than a claim: across 140 radiologists and 15 chest X-ray tasks, AI help helped some and *hurt* others, and
+in mammography expert accuracy fell from **82% to 45.5%** when the cue was misleading. "Collaboration"
+is not a design decision; feedback, interpretability and calibration are. Our reviewer and QA surfaces are
+agreeable prose written by the same class of model, so nothing here asserts that the operator is being
+helped — only that every claim they read is backed by an artefact they can go and hash.
 

@@ -28,6 +28,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .gaps import fingerprint
+
 PATH = ".gamebuilder/counterexamples.jsonl"
 MAX_RECORDS = 400
 
@@ -79,6 +81,13 @@ class Counterexample:
         return asdict(self)
 
 
+#: How long an instrument stays untrusted after it contradicted itself, and how much good behaviour
+#: lifts it. Both are bounds, because a quarantine with no exit is an unbounded gate: it would bench
+#: the only engine on the box over one bad hour and read, to whoever is watching, as a hung factory.
+QUARANTINE_MAX_S = 6 * 3600.0
+QUARANTINE_HEALSEC = 3
+
+
 class CounterexampleStore:
     """`.gamebuilder/counterexamples.jsonl` — append-only, deduped by fingerprint, bounded.
 
@@ -87,9 +96,10 @@ class CounterexampleStore:
     instrumentation; a store that raises costs a feature nothing).
     """
 
-    def __init__(self, workspace: Path | str) -> None:
+    def __init__(self, workspace: Path | str, *, clock=None) -> None:
         self.root = Path(workspace).expanduser()
         self.path = self.root / PATH
+        self._clock = clock or time.time
 
     # ------------------------------------------------------------------ storage
     def _read(self) -> tuple[list[dict[str, Any]], list[str]]:
@@ -202,6 +212,153 @@ class CounterexampleStore:
     def unmeasured(self, verdicts: list[dict[str, Any]] | None) -> list[str]:
         """Rule ids the last capture could not evidence. Absence of a measurement, said out loud."""
         return [str(v.get("id")) for v in (verdicts or []) if str(v.get("state")) == "unevidenced"]
+
+    # --------------------------------------------------- reproducibility & consistency
+    def note_observations(self, verdicts: list[dict[str, Any]], *, protocol: str = "",
+                          project: str = "", seed: int = 0, scene: str = "",
+                          oracle: str = "engine", feature: str = "") -> list[dict[str, Any]]:
+        """Record what this experiment said, and **compare it with the last time it said anything**.
+
+        The closed-loop paper's background-knowledge box sorts results into positive, negative,
+        *inconsistent* and *irreproducible*. The last two are different from a failing rule: when the
+        same protocol, the same project bytes and the same seed produce a different verdict, the
+        thing that broke is the **instrument**, not the game. Treating that as a game bug is the worst
+        kind of waste — the loop will faithfully staff a fix for a bug that does not exist, and the
+        author will change code to satisfy a flaky gauge.
+
+        So a disagreement on identical inputs records a `fault`, quarantines the oracle for the rest
+        of the run, and leaves the counterexample open (an untrustworthy judge settles nothing).
+        """
+        now = self._clock()
+        existing, notes = self._read()
+        made: list[dict[str, Any]] = []
+        key_of = lambda rule: fingerprint("obs", rule, protocol, project, int(seed), scene)  # noqa: E731
+        by_key = {str(r.get("key")): r for r in existing if r.get("ev") == "obs"}
+        for v in verdicts or []:
+            rule = str(v.get("id") or "?")
+            state = str(v.get("state") or "")
+            if state not in ("pass", "fail"):
+                continue                                      # unevidenced is absence, not an observation
+            key = key_of(rule)
+            prior = by_key.get(key)
+            rec = {"ev": "obs", "key": key, "rule": rule, "state": state, "oracle": oracle,
+                   "protocol": protocol, "project": project, "seed": int(seed), "scene": scene,
+                   "feature": feature, "ts": round(now, 2)}
+            if prior is not None and str(prior.get("state")) != state:
+                # Same question, same bytes, same seed, different answer: the box contradicted itself.
+                rec["fault"] = "irreproducible"
+                rec["contradicts"] = {"state": prior.get("state"), "ts": prior.get("ts")}
+                existing.append({"ev": "fault", "rule": rule, "oracle": oracle, "key": key,
+                                 "protocol": protocol, "project": project, "seed": int(seed),
+                                 "why": (f"{oracle} answered `{prior.get('state')}` and then `{state}` for the "
+                                         f"same rule under the same protocol/project/seed "
+                                         f"({protocol[:12]} / {project[:12]} / {seed})"),
+                                 "ts": round(now, 2)})
+                self._mark_fault(existing, rule, "irreproducible")
+                self._quarantine(existing, oracle, now,
+                                 why=(f"it contradicted itself on `{rule}` with identical inputs"))
+                notes.append(f"{oracle} is irreproducible on `{rule}` — its verdicts are quarantined "
+                             f"for this run; re-check the harness before staffing a fix for the game")
+            by_key[key] = rec
+            existing = [r for r in existing if r.get("key") != key or r.get("ev") != "obs"] + [rec]
+            made.append(rec)
+        self._rewrite(existing, notes)
+        self.notes = notes
+        return made
+
+    def _mark_fault(self, records: list[dict[str, Any]], rule: str, fault: str) -> None:
+        for rec in records:
+            if rec.get("ev") == "ce" and str(rec.get("rule")) == rule:
+                rec["fault"] = fault
+                rec["fault_ts"] = round(self._clock(), 2)
+
+    def _quarantine(self, records: list[dict[str, Any]], oracle: str, now: float, *, why: str) -> None:
+        records[:] = [r for r in records if not (r.get("ev") == "quarantine"
+                                                 and str(r.get("oracle")) == oracle)]
+        records.append({"ev": "quarantine", "oracle": oracle, "why": why, "ts": round(now, 2)})
+
+    def quarantined(self) -> dict[str, str]:
+        """Which oracles the loop has stopped believing, and why. The broker honours this.
+
+        **The quarantine expires.** An unbounded gate is the failure this box already refuses twice
+        (`safety/gpu.py`'s wait must be bounded, `stuck_*_caps` bound every rung), and a fault is a
+        measurement rather than a verdict on an instrument's soul: a GB10 that once gave two answers
+        under memory pressure must not be benched for the week. Two exits, both facts in the ledger:
+
+        * `QUARANTINE_MAX_S` after the fault, the oracle is askable again — the gap it was refused is
+          still open, so the re-probe asks the same claim rather than doing a favour; and
+        * `QUARANTINE_HEALSEC` later observations of the *same rule* agreeing with one another, which
+          is the evidence that the flakiness was weather.
+
+        Lifting is visible: the fault stays in `faults()` for a person to read, and the reason string
+        is what sends them to look at the gauge. A quarantine can never settle anything — it only
+        withholds permission to settle.
+        """
+        existing, _ = self._read()
+        now = self._clock()
+        behaved: dict[str, int] = {}
+        for rec in existing:
+            if rec.get("ev") == "obs" and str(rec.get("state")) in ("pass", "fail"):
+                rule = str(rec.get("rule"))
+                behaved[rule] = behaved.get(rule, 0) + 1
+        faulted: dict[str, dict[str, Any]] = {}
+        for rec in existing:
+            if rec.get("ev") == "fault":
+                faulted.setdefault(str(rec.get("oracle")), rec)     # first contradiction is the one
+        out: dict[str, str] = {}
+        for rec in existing:
+            if rec.get("ev") != "quarantine":
+                continue
+            oracle = str(rec.get("oracle"))
+            why = str(rec.get("why") or "quarantined")
+            fault = faulted.get(oracle) or rec
+            try:
+                ts = float(fault.get("ts") or rec.get("ts") or 0.0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if now - ts > QUARANTINE_MAX_S:
+                continue                               # expired: the box gets another look
+            rule = str(fault.get("rule") or "")
+            if rule and behaved.get(rule, 0) >= QUARANTINE_HEALSEC:
+                continue                               # it has behaved since
+            out[oracle] = why
+        return out
+
+    def clear_quarantine(self, oracle: str) -> None:
+        existing, notes = self._read()
+        existing[:] = [r for r in existing
+                       if not (r.get("ev") == "quarantine" and str(r.get("oracle")) == oracle)]
+        self._rewrite(existing, notes)
+        self.notes = notes
+
+    def faults(self) -> list[dict[str, Any]]:
+        """The instrument-fault register, newest last. An operator reads this, not the model."""
+        existing, _ = self._read()
+        return [r for r in existing if r.get("ev") == "fault"]
+
+    def note_inconsistency(self, *, proposition: str, a_oracle: str, b_oracle: str,
+                           a_says: str, b_says: str) -> dict[str, Any]:
+        """Two oracles disagreed about one proposition. Neither wins by being asked first.
+
+        This is the offline scanner's `0 structural errors` against an engine that refuses to boot:
+        the loop's existing reflex is to trust the cheaper instrument or the louder one, and the
+        paper's taxonomy says the honest state is **inconsistent** — a fact about the loop, worth an
+        operator's attention, and a reason not to conclude anything from either side tonight.
+        """
+        existing, notes = self._read()
+        rec = {"ev": "inconsistent", "proposition": proposition, "a": a_oracle, "b": b_oracle,
+               "a_says": a_says, "b_says": b_says, "ts": round(self._clock(), 2)}
+        existing.append(rec)
+        self._rewrite(existing, notes)
+        self.notes = notes
+        notes.append(f"{a_oracle} and {b_oracle} disagree about {proposition} "
+                     f"({a_says} vs {b_says}) — neither is credited until something reconciles them")
+        return rec
+
+    def inconsistencies(self) -> list[dict[str, Any]]:
+        existing, _ = self._read()
+        return [r for r in existing if r.get("ev") == "inconsistent"]
+
 
     def set_fingerprint(self, feature: str = "") -> str:
         """The identity of *this set* of open counterexamples — the thing a repair pass is bought

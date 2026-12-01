@@ -159,6 +159,11 @@ class Gap:
     note: str = ""
     opened_ts: float = 0.0
     settled_ts: float = 0.0
+    #: The bytes this claim was measured against. A settlement is about a *build*: if the project has
+    #: changed underneath it, the claim is not false, it is **unverified against the current object** —
+    #: the recalibration debt (AGENTS.md rule 22, after Zenil et al. §3.2: an instrumented loop that
+    #: never re-measures drifts into reasoning about a world it stopped touching).
+    settled_fp: str = "" 
     children: list[str] = field(default_factory=list)      # gaps this one emitted
     parent: str = ""
     attempts: list[Attempt] = field(default_factory=list)
@@ -370,7 +375,7 @@ class GapLedger:
 
     # --------------------------------------------------------------- settle
     def settle(self, gap_id: str, *, evidence: str = "", note: str = "",
-               by_oracle: str = "",
+               by_oracle: str = "", subject_fp: str = "",
                verify: Callable[[str], str] | None = None) -> Settlement:
         """Close a gap — if the artefact rule for the oracle that *ran* is satisfied.
 
@@ -417,6 +422,7 @@ class GapLedger:
                 self._mutated()
                 return Settlement(gap_id, False, kind, g.note)
         g.status, g.evidence, g.settled_ts = SETTLED, evidence, self.clock()
+        g.settled_fp = (subject_fp or "").strip()
         g.note = note[:400]
         self._mutated()
         return Settlement(gap_id, True, "settled", note, [])
@@ -496,6 +502,47 @@ class GapLedger:
     def blocked(self, limit: int = 0) -> list[Gap]:
         rows = [g for g in self.gaps.values() if g.status == BLOCKED]
         return rows[:limit] if limit else rows
+
+    def recalibrate(self, current_fp: str, *, limit: int = 8) -> tuple[list[str], list[str]]:
+        """Re-open settled claims whose bytes have moved. Returns `(reopened, notes)`.
+
+        The paper's embodiment argument, applied to a claim queue: an agent that measures once and
+        then reasons forever "operates within a self-referential data loop, potentially leading to
+        epistemic drift", and what prevents the collapse is "controlled perturbation, measurement,
+        and **recalibration**". So a settlement carries the fingerprint of the thing it was earned
+        against, and when that fingerprint moves the question goes back in the queue — it is not
+        assumed false, and it is not assumed true either.
+
+        Two honesty rules keep this from becoming a churn machine:
+
+        * a gap settled **without** a recorded fingerprint is untouched: absence of a measurement is
+          unknown, never drift (a human decision or a vendor receipt is not a byte-dependent claim);
+        * at most `limit` re-opens per call, oldest-first, and the note says how many are still owing
+          — a queue that re-opens 400 claims because one file changed would starve the run of work.
+        """
+        cur = (current_fp or "").strip()
+        if not cur:
+            return [], ["no current fingerprint: nothing to recalibrate against"]
+        stale = [g for g in self.gaps.values()
+                 if g.status == SETTLED and (g.settled_fp or "").strip()
+                 and g.settled_fp.strip() != cur]
+        stale.sort(key=lambda g: g.settled_ts)
+        reopened: list[str] = []
+        notes: list[str] = []
+        for g in stale[:max(0, int(limit))]:
+            g.status = OPEN
+            g.note = (f"recalibration: settled against {(g.settled_fp or '?')[:12]}, the project is "
+                      f"now {cur[:12]} — the claim must be measured again, not remembered")
+            g.settled_fp = ""
+            reopened.append(g.id)
+        if stale and len(stale) > len(reopened):
+            notes.append(f"{len(stale) - len(reopened)} further claim(s) are still stale and will be "
+                         f"re-opened on a later pass (bounded at {limit} per recalibration)")
+        if reopened:
+            self._mutated()                                        # a re-open the disk never sees is a rumour
+        if reopened:
+            self._mutated()
+        return reopened, notes
 
     def settled(self, limit: int = 50) -> list[Gap]:
         done = [g for g in self.gaps.values() if g.status == SETTLED]

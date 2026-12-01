@@ -31,14 +31,14 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1509 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1560 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **342s serial** and **247s wall / 343 worker-seconds** at that shape,
-   box peak concurrency 1 (re-taken for the invariant lane: `tests/test_spec_engine.py` boots the real
-   4.7.2 binary 21 times and takes the seat 18, and `tests/test_spec_lane.py` turns out to take the
-   seat too — the parallel runner refused to run it as `light` and said the table was stale, which is
-   the classifier earning its keep rather than a flag you forget. The shape before it was 1443 tests
-   at **288s serial / 211s wall / 304 worker-seconds**, before that 1391 at 290s serial / 213s wall /
+   Measured on this box: **327s serial** and **237s wall / 333 worker-seconds** at that shape,
+   box peak concurrency 1 (re-taken for the closed-loop epistemics lane — `tests/test_closed_loop_lane.py`
+   takes the GPU seat in the protocol-refusal tests, so it is a `box` module by measurement, and the
+   calibration was re-run rather than the table being edited. The invariant-lane shape was 1509 at
+   **342s serial / 247s wall / 343 worker-seconds**; before that 1443 tests at
+   **288s serial / 211s wall / 304 worker-seconds**, before that 1391 at 290s serial / 213s wall /
    305 worker-seconds, then 1358 at 280s serial / 200s wall / 291 worker-seconds, and originally 584s
    serial until the duplicated engine work was removed).
    The floor
@@ -984,6 +984,66 @@ lanes could only take on faith — "the gameplay works". These hold, and each is
   (the real 4.7.2 arm64 binary: the capture is written, **the harness really pressed the project's
   mapped actions**, and the lane tells a violation from an unreported fact against a recorder-less
   game rather than calling both green).
+
+### 22. The loop's beliefs have a provenance: pre-registered, recalibrated, and able to say *inconsistent*
+
+Rule 21 made the *game* falsifiable. The paper this lane is modelled on (README *Reference*) names the
+failure that survives a good instrument: a closed loop that reasons on its own earlier measurements
+"operates within a self-referential data loop, potentially leading to epistemic drift", and the
+antidote is "measurement, and **recalibration**". Four mechanisms, each a data structure and each
+asserted in `tests/test_closed_loop_lane.py`; none of them can approve anything.
+
+* **The experiment is pre-registered before it is run** (`core/protocol.py`,
+  `.gamebuilder/protocols.jsonl`). A `Protocol` fixes scene, rule fingerprints, trials, frames, seed
+  policy, the action set and `deep_shrink`; its fingerprint **excludes the project bytes**, otherwise
+  every edit would license a fresh, unrestricted protocol and the gate would be decorative. After
+  registration a rerun may *widen* the experiment (add a rule) and may not weaken it: dropping a rule,
+  shrinking trials/frames or turning the shrinker off come back `kind=protocol-drift` naming what
+  changed — **before** `_ensure_script`/`_ensure_imported`, so a weakened experiment cannot cost a GPU
+  seat (asserted with the engine lane stubbed to record entry). Re-registering the identical plan is
+  one line, not a flood; a torn register is kept as `.corrupt`, never overwritten. The capture then
+  carries `protocol` / `protocol_registered` / `agreed`, and `GameFactory._spec_state()` treats a
+  capture that is not the agreed experiment as **no capture at all** (`spec_ran: false`, "is not the
+  pre-registered experiment"), never as a green tick with an asterisk.
+* **`irreproducible` and `inconsistent` are knowledge states, not shrug** (`CounterexampleStore
+  .note_observations`). The same protocol + same project fingerprint + same seed answering `pass` then
+  `fail` is a `fault` against the **instrument** — the loop must not staff a fix for a bug the box
+  invented, and the author must not be made to change code to satisfy a flaky gauge. The oracle is
+  quarantined, the counterexample stays open (an untrustworthy judge settles nothing), and different
+  bytes or a different seed explicitly do **not** count as a contradiction — that would quarantine a
+  working instrument over an ordinary code change. `unevidenced` is never an observation: the game going
+  quiet is absence, not disagreement. **The quarantine is bounded** (`QUARANTINE_MAX_S`,
+  `QUARANTINE_HEALSEC`), because an unbounded gate is the failure this box already refuses in
+  `safety/gpu.py` and `stuck_*_caps`: one bad hour may not bench the only engine for the week. Expiry
+  lifts the refusal and erases nothing — the fault stays in `faults()` for a person.
+* **A settled claim carries the bytes it was earned against.** `ExecResult.subject_fp` →
+  `GapLedger.settle(subject_fp=…)` → `Gap.settled_fp`, and `Broker.pick()` calls
+  `GapLedger.recalibrate(current_fp)` once per fingerprint: a claim proven against other bytes goes
+  back in the queue with a note naming both fingerprints. Two rules keep this from becoming a churn
+  machine, both asserted: a claim with **no** recorded fingerprint is untouched (absence is unknown,
+  never drift — a human decision or a vendor receipt is not a byte-dependent claim), and at most
+  `limit` claims re-open per pass with the remainder *said*. The producer and the checker must use the
+  same function (`broker_lanes.project_fingerprint`), and a claim settled in this very loop must not
+  re-open on the next pick — the test asserts both directions, because a recalibration that disagrees
+  with its own settlement is the loop eating its tail (the `scan=None` bug, one layer up).
+* **Selection is by expected information, inside a cost tier only.** `Broker.gain()` ranks a claim by
+  how much open work it unblocks (children *and* gaps that name it as parent), how rarely it has been
+  probed, and whether it is on the spine; `_informative_first()` sorts by (cheapest untried tier, then
+  −gain, then age). The paper's "maximise expected epistemic gain" is an **estimate used to break ties**,
+  never a probability and never a reason to run an unaffordable engine pass while free work is waiting:
+  the box decides what may start now, and `COST_RANK` stays load-bearing. A quarantined oracle produces
+  a `wait` naming the suspect instrument and leaves the gap open — a receipt, not a bench (scheduler
+  rule 3).
+
+**What stays honest about its limits:** `note_inconsistency` has exactly one production caller —
+`_note_instrument_disagreement()`, fired when the offline scanner claims every `res://` resolves and
+*this feature's captured* engine log names an unresolved one. It is deliberately **one-directional**:
+`scan broken + engine green` is the documented normal (an unreferenced `.tscn` with a missing
+`[ext_resource]` exits 0 — the reason the scanner exists), and recording that pair would teach the loop
+to distrust a working instrument; the guard is mutation-checked, so the test dies if the direction is
+dropped. The record changes no scorecard, no veto and no `Agent.allow_only`, and it reads the artefact
+bytes behind the evidence record under the same currency rule as every other capture (another feature's
+red log is not today's disagreement; a vanished artefact proves nothing).
 
 ## Godot gotchas already paid for (do not re-learn them)
 

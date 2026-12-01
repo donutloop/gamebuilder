@@ -44,8 +44,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
-from .gaps import (COST_ENGINE, COST_FREE, COST_SESSION, Gap, GapLedger, ORACLES, Attempt,
-                   RETIRED, SETTLED)
+from .gaps import (COST_ENGINE, COST_FREE, COST_RANK, COST_SESSION, Gap, GapLedger,
+                   ORACLES, Attempt, RETIRED, SETTLED)
 from .objective import ORACLE_COST, GameIndex, ObjectiveBook, Spine
 from ..safety.gpu import GATE
 
@@ -66,6 +66,10 @@ class ExecResult:
     emits: list[tuple[str, str, str, str]] = field(default_factory=list)
     #: the run may not conclude anything from an oracle that reports nothing
     unknown: bool = False
+    #: the content fingerprint of the thing this answer is **about** (the project's bytes, for the
+    #: scan/measure/engine lanes). A settlement without it is not stale and not fresh — it is
+    #: unrecorded, and `GapLedger.recalibrate` leaves it alone: absence is unknown, never drift.
+    subject_fp: str = ""
 
 
 @dataclass
@@ -161,12 +165,21 @@ class Broker:
                  sleep: Callable[[float], None] = time.sleep,
                  max_steps: int = 0, max_minutes: float = 0.0,
                  max_waits: int = 6, max_park_wakes: int = 0, max_total_waits: int = 120,
-                 tokens_per_session: int = 12_000) -> None:
+                 tokens_per_session: int = 12_000,
+                 quarantine: Callable[[], dict[str, str]] | None = None,
+                 game_fp: Callable[[], str] | None = None) -> None:
         self.ledger = ledger
         self.book = book
         self.plan = plan
         self.executors = executors
         self._index = index
+        #: Which oracles the counterexample ledger has caught contradicting themselves. Injected, not
+        #: imported: the broker does not get to decide what counts as a broken instrument, and a
+        #: quarantined oracle must not quietly bench the gap it was supposed to prove (AGENTS.md:
+        #: "an unwired oracle is a receipt, not a `blocked`").
+        self._quarantine = quarantine
+        #: Current content fingerprint of the project, for the recalibration pass in `pick()`.
+        self._game_fp = game_fp
         self.budget = budget
         self.metrics = metrics
         self.lessons = lessons
@@ -243,15 +256,100 @@ class Broker:
         return False, (getattr(d, "reason", "") or "the host refused"), float(
             getattr(self.plan, "wait_s", lambda k: 5.0)(cost))
 
+    # ------------------------------------------------------------- ordering, recalibration
+    def gain(self, g: Gap) -> float:
+        """Rough expected epistemic gain of settling this claim — an **estimate used only to break a
+        tie inside one cost tier**, never a probability and never a reason to skip cheaper work.
+
+        The paper asks for Bayesian experimental design ("allocate experimental resources such that
+        expected epistemic gain is maximized under these constraints", and the empirical claim that
+        algorithmic selection beats human intuition). Full Bayesian design needs a posterior over
+        hypotheses and a utility model; what this box can compute honestly from what it already
+        records is a monotone stand-in, and it is used where the old rule was arbitrary — the order
+        of two claims that cost the same:
+
+        * **unblocks work** — open children/dependents this claim emitted or gates; settling it is
+          worth more than settling a leaf, because the children are otherwise stuck;
+        * **asked least** — a claim nobody has probed yet is information; one that has been probed
+          four times is mostly re-measuring the same thing;
+        * **spine proximity** — a claim on the critical path is worth more than polish, and the
+          objective book's spine already outranks polish structurally; this only nudges ties.
+
+        Anything here that could reorder across tiers is deliberately absent: cost tiers stay
+        load-bearing, because the box — not the ranking — decides what may run now.
+        """
+        opens = {x.id for x in self.ledger.open_gaps()}
+        # A dependent is either a child this claim emitted, or a claim that names this one as its
+        # parent: both are work that cannot proceed until this one is answered.
+        unblocks = sum(1 for c in (g.children or []) if c in opens)
+        unblocks += sum(1 for x in self.ledger.gaps.values()
+                        if x.open and x.id != g.id and x.parent == g.id)
+        tried = len(g.attempts or [])
+        spine = 1.0 if str(g.parent or "").startswith("spine:") or str(g.feature or "").startswith("spine:") else 0.0
+        return (3.0 * unblocks) + spine + 1.0 - 0.5 * min(tried, 4)
+
+    def _informative_first(self, gaps: list[Gap]) -> list[Gap]:
+        """Cheapest tier first (unchanged), and inside a tier the most informative claim first.
+
+        The tier is taken from the cheapest oracle this gap has **not** already asked, so a claim
+        whose free probes are exhausted sinks behind one that still has a free probe available —
+        which is the property the old queue order did not have.
+        """
+        def key(g: Gap) -> tuple[int, float, float]:
+            cands = self.untried(g) or [g.oracle]
+            tier = min((COST_RANK.get(ORACLE_COST.get(o, COST_FREE), 5)) for o in cands)
+            return (tier, -self.gain(g), float(g.opened_ts or 0.0))
+        return sorted(gaps, key=key)
+
+    def _recalibrate(self) -> None:
+        """Re-open claims that were settled against a build that no longer exists.
+
+        One pass per fingerprint: re-measuring the same bytes a second time in the same run is churn,
+        and the ledger bounds how many claims re-open at once so a one-file edit cannot empty the
+        queue of work. Called from `pick()` rather than once at start-up because a build changes
+        *during* a long run — that is the whole point.
+        """
+        if self._game_fp is None:
+            return
+        try:
+            cur = str(self._game_fp() or "")
+        except Exception as exc:                                     # noqa: BLE001 - a blind probe is fine
+            log.debug("game fingerprint unavailable: %s", type(exc).__name__)
+            return
+        if not cur or getattr(self, "_recalibrated_fp", "") == cur:
+            return
+        self._recalibrated_fp = cur
+        try:
+            reopened, notes = self.ledger.recalibrate(cur)
+        except Exception as exc:                                     # noqa: BLE001 - never a wedge
+            log.debug("recalibration unavailable: %s", type(exc).__name__)
+            return
+        for n in notes:
+            self.reporter(f"  {n}")
+        if reopened:
+            self.reporter(f"  recalibrated: {len(reopened)} claim(s) re-opened — they were settled "
+                          f"against different bytes")
+            if self.metrics is not None:
+                try:
+                    self.metrics.stuck(feature="", move="recalibrate", why=f"{len(reopened)} re-opened",
+                                       level=0, sleep_s=0.0, added=0)
+                except Exception:                                    # noqa: BLE001 - a ledger is never a wedge
+                    log.debug("could not bill the recalibration", exc_info=True)
+
     def pick(self, idx: GameIndex | None = None) -> Action:
         """Choose the next step: the spine's own next stage first, then cheapest-affordable.
 
-        Two orderings and no other opinion. (1) The spine outranks polish, always — the first
+        Three orderings and no other opinion. (1) The spine outranks polish, always — the first
         working version inside 24 hours is worth more than a beautiful build that cannot boot.
         (2) Cheapest first, because free work is available even when the device and the endpoint are
-        both busy, and a loop that only ever waits looks hung from the outside.
+        both busy, and a loop that only ever waits looks hung from the outside. (3) Among the claims
+        that cost the *same*, the most informative goes first — see `gain()`.
+
+        Before choosing anything, the queue is recalibrated against the bytes it is supposed to be
+        describing: a claim settled against a different build is re-opened rather than remembered.
         """
         idx = idx or self.measure()
+        self._recalibrate()
         opens = self.ledger.open_gaps()
         if not opens:
             return Action(Gap("none", oracle="measure"), kind="idle", reason="queue empty")
@@ -260,7 +358,7 @@ class Broker:
         if spine_stage is not None:
             want = f"spine:{spine_stage.key}"
             preferred = [g for g in opens if g.parent == want or g.feature == want]
-        for g in (preferred or opens):
+        for g in self._informative_first(preferred or opens):
             if g.kind == "none":
                 continue
             cands = self.untried(g)
@@ -273,6 +371,14 @@ class Broker:
             rationed: Action | None = None
             for oracle in cands:
                 cost = ORACLE_COST.get(oracle, COST_FREE)
+                q = (self._quarantine() if self._quarantine else {}) or {}
+                if oracle in q:
+                    # A named refusal, not a bench: the gap stays open, other oracles are still
+                    # askable, and the reason says the *instrument* is the suspect.
+                    self.reporter(f"  {oracle} quarantined: {q[oracle]}")
+                    blocked = blocked or Action(g, oracle=oracle, kind="wait", cost=cost,
+                                                reason=f"{oracle} is quarantined — {q[oracle]}")
+                    continue
                 already = self.ledger.refuse_repeat(g, oracle)
                 if already:
                     return Action(g, oracle=oracle, kind="refused", cost=cost, reason=already)
@@ -375,6 +481,7 @@ class Broker:
             # prints `FAILED` still leaves a log on disk, and the log's existence is not the verdict —
             # closing on it would be the old fail-open wearing a new shape (AGENTS.md rule 5).
             settle = self.ledger.settle(gap.id, evidence=res.evidence, note=res.note, by_oracle=oracle,
+                                    subject_fp=(getattr(res, "subject_fp", "") or "").strip(),
                                         verify=self._verify)
         self.ledger.record(gap.id, Attempt(oracle=oracle, ok=bool(res.ok and settle and settle.ok),
                                           secs=secs, tokens=res.tokens,
