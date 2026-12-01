@@ -159,6 +159,10 @@ def machine_wanted(args: argparse.Namespace) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # Configured before parsing as well as after: `GB_DEBUG=1` must work on the paths that never
+    # reach an argument (a rejected command, the no-command display), and the call is idempotent —
+    # the one after parsing is what lets the `--log-level` flag win over the environment.
+    diag.configure_logging()
     parser = build_parser()
 
     if not argv:

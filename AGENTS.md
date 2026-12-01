@@ -31,9 +31,9 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1429 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1430 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **299s serial** and **223s wall / 318 worker-seconds** at that shape,
+   Measured on this box: **289s serial** and **219s wall / 311 worker-seconds** at that shape,
    box peak concurrency 1 (re-taken when the diagnostics lane landed; the shape before it was 1391
    tests at **290s serial / 213s wall / 305 worker-seconds**, before that 1358 at 280s serial /
    200s wall / 291 worker-seconds, and originally 584s serial until the duplicated engine work was

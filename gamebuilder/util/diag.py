@@ -109,12 +109,19 @@ def configure_logging(*, force_level: str = "") -> int:
     level = _LEVELS[wanted]
     try:
         bridged = any(getattr(h, "_gb_bridge", False) for h in root.handlers)
-        if not any(getattr(h, "_gb_handler", False) for h in root.handlers):
+        mine = [h for h in root.handlers if getattr(h, "_gb_handler", False)]
+        if not mine:
             handler = logging.StreamHandler(sys.stderr)
             handler.setFormatter(logging.Formatter("%(levelname).1s %(name)s: %(message)s"))
-            handler.setLevel(level)          # the *handler* decides the terminal's volume
             handler._gb_handler = True       # noqa: SLF001 - ours, so the setup stays idempotent
             root.addHandler(handler)
+            mine = [handler]
+        # The *handler* decides the terminal's volume, and it has to be re-set on every call: an
+        # idempotency guard that only ever applies the first level makes a later
+        # `--log-level debug` (or a GB_DEBUG read at import) silently do nothing — verified, and the
+        # reason this line is not simply inside the `if` above.
+        for handler in mine:
+            handler.setLevel(level)
         # The logger has to be at least as loud as the loudest thing listening to it, or records are
         # dropped before any handler sees them — which is how a bridge to the run log quietly
         # collected nothing. The terminal stays at `level` because its handler says so.
