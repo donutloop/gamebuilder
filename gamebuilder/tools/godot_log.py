@@ -179,6 +179,11 @@ class GodotVerdict:
     #: and what GBSpec said the game did about itself on each one. Data only — the verdicts are
     #: made once, in `core/invariants.py`, so the box never has two judges of the same run.
     spec: dict[str, Any] = field(default_factory=dict)
+    #: the counterfactual lane's payload (`templates/godot/gb_perturb.gd`): two arms of the same
+    #: seeded play — one untouched, one with a single variable deliberately moved — plus the engine's
+    #: own read-back of whether the intervention landed. Data only; the verdicts are made once, in
+    #: `core/counterfactual.py`, so an observation and an intervention never get two judges.
+    perturb: dict[str, Any] = field(default_factory=dict)
     crashes: list[str] = field(default_factory=list)
     #: the harness's own words (GB_* lines and the engine's ERROR/SCRIPT ERROR lines), kept so a
     #: failed lane can show *why* — an exit code alone is not a diagnosis the model can act on
@@ -378,6 +383,16 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
                 # game for the very absence the lane is supposed to *name* (AGENTS.md rule 6).
                 v.errors.append(GodotError(file=raw.get("scene", "scene"), severity="warning",
                                            message=f"spec: {w}"))
+            continue
+        if raw.get("kind") == "perturb":
+            v.perturb = raw
+            # Same rule as the spec lane: `ok` is about the *run*. A refuted causal claim is a good
+            # measurement, and a claim the gauge could not apply is not a bad engine pass — it is an
+            # `inconclusive` verdict, and the exit code must not decide which one it was.
+            v.ok = v.ok and bool(raw.get("ok"))
+            for w in raw.get("warnings") or []:
+                v.errors.append(GodotError(file=raw.get("scene", "scene"), severity="warning",
+                                           message=f"counterfactual: {w}"))
             continue
         if "has_world_environment" in raw:
             v.env = raw

@@ -1263,3 +1263,51 @@ day's work was the **checkpoint commit objects** in `.git/objects` (27 dangling 
       a wipe takes both the code and the index of what could be restored. Recovery today worked only
       because `git fsck --lost-found` can enumerate dangling commits — which the loop never asks it
       to do.
+
+## The counterfactual lane (2026-12-01, third pass on the paper) — proven, and what it still cannot say
+
+`tests/test_counterfactual_lane.py` (72 tests) and `tests/test_counterfactual_engine.py` (10 tests, real
+4.7.2 arm64 boots) assert the paper's fourth instrument: the closed vocabulary refuses a claim that
+cannot fail; both arms of a claim run one seeded schedule with one variable forced; the lever is read
+back by the engine, so *the gauge could not move* (`inconclusive`) is never reported as *the game failed*
+(`refuted`); a fact the game never reported is `unevidenced`; the ledger settles only on a later capture;
+`attribution()` answers "which variables are actually responsible" as data; the commit veto, the staffed
+priority-0 fix, the per-set repair budget and `NEEDS_OPERATOR.md` all behave; the supervisor boots the
+experiment itself when no role did, billed to the seat.
+
+- [ ] **The observables are still model-reported, so an explanation can be satisfied by theatre.** The
+      same hole the invariant lane carries: `GBSpec.report("score", score)` is a sentence the author chose
+      to say. A game that reports `score = speed` makes `raising speed raises the score` HOLD without any
+      mechanism behind it. The read-back proves the *lever* moved, not that the observable is a fact about
+      the game. The fix is the same one the spec lane needs: `GBSpec.report_node(path, property)` (a value
+      the harness reads off the engine itself), plus a bar rule that a claim whose observable is only
+      report-visible cannot carry the `aaa` gate alone. Until then, prefer observables the harness already
+      samples itself (live node tree, `InputMap`, scene counts).
+- [ ] **One lever at a time: no interaction effects.** Every claim intervenes on a single variable, which
+      is the right first instrument and the wrong one for a coupling — a lever that only matters while
+      another is set a particular way reads `inert`, and the loop correctly reports it as decorative. What
+      is missing is the paper's design-of-experiments step: a small factorial (two levers, two levels,
+      shared schedule) queued as a follow-up when `attribution()` calls a lever inert. Bounded, because
+      each extra arm is another pass under the one GPU seat.
+- [ ] **A held claim is a single seed.** `deep=true` runs two trials, but nothing records *disagreement*
+      between causal verdicts the way `CounterexampleStore.note_observations` does for rules. A claim that
+      holds on seed 9 and would not hold on seed 10 is currently invisible. The shape of the fix already
+      exists (rule 22's `irreproducible`/`inconsistent`, with a bounded quarantine): wire the same
+      bookkeeping to `causal_claims.jsonl` so a flaky gauge is charged to the box, not to the game.
+- [ ] **Nobody may propose a claim but the design call.** `from_plan()` derives nothing (rule 23), which
+      is right — but it also means abduction (§3.1's *hypothesis generation*) is entirely the model's in
+      one completion, and a run that resumes reuses that plan. A cheap, honest source of candidates exists
+      and is unused: the playtest lane already samples per-frame observables, and two observables that
+      move together are a *candidate*, not a claim. Wire it as an insight (`.gamebuilder/insights.jsonl`)
+      that a human or the design call promotes — never straight into `causal_claims`, which is how fiction
+      gets a budget.
+- [ ] **No operator door** (one-command rule, same as `gaps work`): there is no `gamebuilder perturb`. The
+      lane runs as the agent's tool, the supervisor's probe, or by reading `.gamebuilder/perturb/*.json`
+      and `causal_claims.jsonl`. Auditing a day of experiments is `jq` work until the run's closing cost
+      block grows a causal line.
+- [ ] **Only the main scene is intervened on**, exactly as in the invariant and playtest lanes: the
+      milestones that live in other scenes are untested unless a role names them.
+- [ ] **Never proven end-to-end on a live run.** The engine fixture proves the instrument; what has not
+      happened on this box is one `autodiscovery` run where the design stated a claim, the two arms
+      falsified it, the fixer was handed the attribution, and a later capture settled it against a sha.
+      Until it does, the lane is asserted, not demonstrated.

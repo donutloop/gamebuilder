@@ -212,6 +212,21 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
         return (f"rules ✓ {s.get('passed', '?')}/{s.get('total', '?')}"
                 + (f" · {s['unevidenced']} unevidenced" if s.get("unevidenced") else ""))
 
+    if name == "godot_cli_perturb":
+        s = d.get("summary") if isinstance(d.get("summary"), dict) else {}
+        refuted = [str(x) for x in (d.get("refuted_claims") or []) if x]
+        if not ok:
+            shown = refuted[:2]
+            total = int(s.get("refuted") or 0) or len(refuted)
+            tag = ", ".join(shown)
+            tail = f" (+{total - len(shown)} more)" if total > len(shown) else ""
+            untested = int(s.get("unevidenced") or 0) + int(s.get("inconclusive") or 0)
+            return f"causal ✗ {tag}{tail}" + (f" · {untested} untested" if untested else "") \
+                if tag else f"causal ? {untested or '?'} untested"
+        return (f"causal ✓ {s.get('held', '?')}/{s.get('total', '?')}"
+                + (f" · {s['inconclusive']} untestable" if s.get("inconclusive") else "")
+                + (f" · {s['unevidenced']} unreported" if s.get("unevidenced") else ""))
+
     if name == "godot_cli_environment":
         lights = d.get("lights")
         n = len(lights) if isinstance(lights, list) else None

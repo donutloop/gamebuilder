@@ -50,7 +50,8 @@ CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_p
                        "measured", "failed", "unevidenced", "instrumented", "checks",
                        # the invariant lane: which rules held, which broke, which were never measured
                        # — ids and counts only, so a chip can never carry a whole repro onto the wire
-                       "summary", "failed_rules", "unmeasured_rules", "seed", "trials", "replays",
+                       "summary", "failed_rules", "refuted_claims", "unmeasured_rules", "seed",
+                       "trials", "replays",
                        "lights", "mismatches", "environment", "counts",
                        "asset_audit", "tris_total", "tris_max", "texture_mp_total",
                        "texture_max_side", "materials", "pbr_materials", "meshes", "images",

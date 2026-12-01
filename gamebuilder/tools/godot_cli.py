@@ -43,6 +43,7 @@ PLAYTEST_NAME = "gb_playtest.gd"
 FEEL_NAME = "gb_feel.gd"
 SPEC_RECORDER_NAME = "gb_spec.gd"
 SPECRUN_NAME = "gb_specrun.gd"
+PERTURB_NAME = "gb_perturb.gd"
 EVAL_TEMPLATE = "gb_eval.gd"
 EVAL_GEN = "gb_eval_gen.gd"
 SHOT_NAME = "gb_screenshot.gd"
@@ -1570,6 +1571,228 @@ class GodotCLI:
                                    "no samples — and no samples is not a pass", meta={"verdict": v}), None
         return v, dict(v.spec)
 
+    # ------------------------------------------------------ counterfactual experiments
+    def perturb_check(self, scene: str = "", claims: Any = None, seed: int = 0,
+                      frames: int = 180, feature: str = "", role: str = "qa",
+                      deep: bool = False) -> ToolResult:
+        """Change **one** thing on purpose and measure what moved — the loop's counterfactual lane.
+
+        The paper's fourth instrument (§3.1 "counterfactual exploration, the construction of
+        alternative worlds that could reveal latent causal mechanisms") and its cure for a loop that
+        only ever observes (§3.2: without "controlled perturbation, measurement, and recalibration"
+        the system "would therefore operate within a self-referential data loop, potentially leading
+        to epistemic drift"). Every causal sentence this harness produced before now — "the score
+        rises because eating grows the snake", "this lever is what makes it harder" — was a model's
+        prose believed by a model. Here each claim becomes two arms of the same seeded play, and the
+        engine answers.
+
+        Three properties the comparison depends on:
+
+        * both arms run the **same schedule under the same frozen RNG**, so the intervention is the
+          only difference — otherwise the lane is a story about noise;
+        * the intervention is **read back** by the engine. A claim whose gauge could not move is
+          `inconclusive`, never `refuted`: the game must not pay for a broken instrument (the same
+          rule that quarantines an unreliable judge in `core/counterexamples.py`);
+        * a fact the game never reported is `unevidenced`, never held — GBFeel's rule, the invariant
+          lane's rule, the ledger's rule.
+
+        A `setting_effect` is applied *before* the arm is built, because physics/audio/time-scale are
+        read as the tree comes into being; a `property_effect` is applied after the first processed
+        frame, because a node built inside `_ready()` does not exist before it. Both choices are the
+        difference between measuring the game and measuring nothing.
+        """
+        from ..core import counterfactual as cf
+        from ..core.production import PlanStore
+
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error="no project.godot", kind="no-project",
+                              hint="godot_cli_new_project first")
+        if not scene:
+            import re
+            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
+            scene = f"res://{m.group(1)}" if m else ""
+        if not scene:
+            return ToolResult(False, error="no scene to play", kind="no-project",
+                              hint="pass scene='res://main.tscn'")
+        if not scene.startswith("res://"):
+            scene = "res://" + scene.lstrip("/")
+        scene_abs = gp.res_to_path(proj, scene)
+        if not self.jail.contains(scene_abs):
+            return ToolResult(False, error=f"{scene} resolves outside the workspace", kind="sandbox")
+        if not scene_abs.is_file():
+            return ToolResult(False, error=f"scene {scene} does not exist", kind="not-found",
+                              hint="godot_cli_scene can create it")
+
+        # ---- the hypotheses: whose are they, and can any of them fail? --------------------------
+        problems: list[str] = []
+        parsed: list = []
+        source = ""
+        if claims:
+            raws = list(claims) if isinstance(claims, (list, tuple)) else [claims]
+            parsed, problems = cf.validate_all(raws, source="author")
+            source = "given claims"
+            if raws and not parsed:
+                return ToolResult(False,
+                                  error=("".join(problems) or "no claim in that list can be tested"),
+                                  kind="counterfactual-invalid",
+                                  hint=("each claim must name a kind the harness knows ("
+                                        + ", ".join(sorted(cf.VOCAB))
+                                        + ") and the observable the game reports — a claim nothing "
+                                          "can fail is not a hypothesis"))
+        else:
+            ws = Path(getattr(self.cfg.paths, "workspace", ".")).expanduser()
+            plan = PlanStore(ws).load()
+            if plan is None:
+                return ToolResult(False,
+                                  error="no design on disk, so there is nothing anyone claimed to test",
+                                  kind="no-plan",
+                                  hint="the design phase writes `.gamebuilder/production.json`; pass "
+                                       "claims=[{kind, text, …}] to test hypotheses ad hoc")
+            parsed, problems = cf.validate_all(list(plan.causal_claims or []),
+                                               source="plan",
+                                               feature=str(plan.title or ""))
+            source = f"production plan ({plan.title or 'untitled'}, fp {plan.fingerprint()})"
+        if not parsed:
+            return ToolResult(False,
+                              error="nothing was claimed about what causes what, so there is nothing "
+                                    "to intervene on",
+                              kind="no-causal-claims",
+                              hint=("an un-hypothesised game is an un-understood one: add `causal_claims` "
+                                    "to the design (property_effect / setting_effect / input_effect, "
+                                    "each naming the observable the game must report)"))
+
+        # ---- pre-registration, before the seat is asked for ------------------------------------
+        # Same discipline as the invariant lane: the experiment is agreed first, so a rerun after
+        # learning an answer cannot quietly drop the awkward claim or halve the frames.
+        from ..core.protocol import Protocol, ProtocolStore, capture_stamp, rule_fingerprint
+        ws_root = Path(getattr(self.cfg.paths, "workspace", ".")).expanduser()
+        proto = Protocol(
+            scene=scene,
+            rules=sorted({rule_fingerprint(c.kind, c.id, c.args) for c in parsed}),
+            trials=2 if deep else 1, frames=int(frames), seed=int(seed),
+            actions=sorted({str(c.args.get("action")) for c in parsed
+                            if c.args.get("action")}),
+            deep_shrink=bool(deep), project=self._fingerprint(proj))
+        store = ProtocolStore(ws_root)
+        ok_drift, drift_kind, drift_why = store.drift(proto, feature=feature, lane="causal")
+        if not ok_drift:
+            return ToolResult(False,
+                              error=(f"the experiment was pre-registered and this rerun weakens it: "
+                                     f"{drift_why}"),
+                              kind="protocol-drift",
+                              hint=("run the registered experiment (same claims, same frames), or ask "
+                                    f"the operator to retire a claim — see .gamebuilder/protocols.jsonl"),
+                              meta={"drift": drift_kind, "registered": proto.fingerprint()})
+        registered = store.register(proto, feature=feature, role=role, lane="causal")
+        stamp = capture_stamp(proto, registered)
+        if drift_kind == "new-scene":
+            log.info("counterfactual: %s", drift_why)
+
+        out = proj / ".gamebuilder" / "perturb"
+        out.mkdir(parents=True, exist_ok=True)
+        payload = [{"id": c.id, "kind": c.kind, "text": c.text, **c.args} for c in parsed]
+        (out / cf.CLAIMS_FILE).write_text(json.dumps(payload, indent=2,
+                                                     sort_keys=True, default=str),
+                                          encoding="utf-8")
+        self._ensure_script(SPEC_RECORDER_NAME)
+        self._ensure_script(PERTURB_NAME)
+        self._ensure_imported()
+
+        v, facts = self._perturb_run(proj, scene, int(seed), int(frames))
+        if facts is None:
+            return v
+
+        scan = gp.scan_project(proj)
+        mapped = sorted(scan.input_actions or {})
+        engine_errors = project_error_messages(v.errors)
+        verdicts = cf.evaluate(parsed, facts, mapped_actions=mapped,
+                              engine_errors=engine_errors)
+        summary = cf.summarise(verdicts)
+        attrib = cf.attribution(parsed, facts)
+
+        # The artefact — same currency discipline as the frame review, the playtest record and the
+        # spec capture: an old experiment is not evidence about this feature, and the ledger believes
+        # these bytes and nothing anyone said about them.
+        slug = scene.split("/")[-1].replace(".tscn", "")
+        art = out / f"{slug}.json"
+        art.write_text(json.dumps({
+            "kind": "perturb", "scene": scene, "seed": int(seed), "frames": int(frames),
+            "claims": [c.as_dict() for c in parsed],
+            "arms": facts.get("claims") or [],
+            "verdicts": [x.as_dict() for x in verdicts], "summary": summary,
+            "attribution": attrib, "source": source, "problems": problems,
+            "instrumented": bool(facts.get("instrumented")),
+            "warnings": facts.get("warnings") or [],
+            **(stamp if stamp else {}),
+        }, indent=2, sort_keys=True), encoding="utf-8")
+
+        ok = summary["refuted"] == 0 and summary["unevidenced"] == 0
+        word = ("REFUTED" if summary["refuted"] else
+                ("UNMEASURED" if summary["unevidenced"] else
+                 ("HELD" if summary["held"] else "INCONCLUSIVE")))
+        lines = [f"GODOT PERTURB: {word}  {scene}  ({summary['total']} claim(s), "
+                 f"two arms per claim on one seed {seed}, from {source})"]
+        lines.append(v.brief(max_errors=6))
+        for x in verdicts:
+            if x.state == cf.HELD:
+                lines.append(f"  ✓ {x.id} [{x.kind}] {x.evidence}")
+            elif x.state == cf.REFUTED:
+                lines.append(f"  ✗ {x.id} [{x.kind}] {x.evidence}")
+                if x.hint:
+                    lines.append(f"      fix: {x.hint}")
+            elif x.state == cf.UNEVIDENCED:
+                lines.append(f"  ? {x.id} [{x.kind}] {x.evidence}")
+                if x.hint:
+                    lines.append(f"      fix: {x.hint}")
+            else:
+                lines.append(f"  ! {x.id} [{x.kind}] {x.evidence}")
+                if x.hint:
+                    lines.append(f"      gauge: {x.hint}")
+        if summary["unevidenced"]:
+            lines.append("  unevidenced is not held: the game never reported the fact these claims "
+                         "need — call GBSpec.report(name, value) where it changes")
+        if summary["inconclusive"]:
+            lines.append("  inconclusive is not held either: the gauge could not move, so nothing was "
+                         "learned about those claims — fix the lever (node path, property, setting key, "
+                         "mapped action) and run it again")
+        for note in (attrib.get("notes") or [])[:4]:
+            lines.append(f"  attribution: {note}")
+        for p in problems:
+            lines.append(f"  refused claim: {p}")
+
+        return ToolResult(ok, content="\n".join(lines),
+                          data={"scene": scene, "seed": int(seed), "summary": summary,
+                                "verdicts": [x.as_dict() for x in verdicts],
+                                "refuted_claims": [x.id for x in verdicts if x.state == cf.REFUTED],
+                                "unmeasured": [x.id for x in verdicts
+                                               if x.state in (cf.UNEVIDENCED, cf.INCONCLUSIVE)],
+                                "attribution": attrib,
+                                "artefact": str(art.relative_to(proj)),
+                                "claims": len(parsed)},
+                          meta={"verdict": v})
+
+    def _perturb_run(self, proj: Path, scene: str, seed: int, frames: int):
+        """One boot, two arms per claim. Returns `(verdict, facts)` or `(ToolResult, None)`.
+
+        The caller never learns how the harness was invoked, and a silent harness is a failure it can
+        act on rather than an empty dict that reads as 'nothing was refuted'.
+        """
+        argv = [self.binary(), "--headless", "--path", str(proj), "--script",
+                "res://tools/" + PERTURB_NAME, "--",
+                f"--scene={scene}", f"--claims=.gamebuilder/perturb/claims.json",
+                f"--seed={seed}", f"--frames={max(8, int(frames))}"]
+        v = self._run(argv, self.cfg.godot.validate_timeout_s * 2, "perturb", "perturb")
+        if not v.perturb:
+            return ToolResult(False, content=v.brief(),
+                              error="the counterfactual harness reported nothing",
+                              kind="perturb-silent",
+                              hint="run godot_cli_validate first; a scene that cannot boot produces "
+                                   "no arms — and no arms is not a held claim",
+                              meta={"verdict": v}), None
+        return v, dict(v.perturb)
+
     # ------------------------------------------------------- project settings
     def project_setting(self, op: str = "get", key: str = "", value: str = "",
                         action: str = "", key_name: str = "", ctrl: bool = False,
@@ -1884,6 +2107,42 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                  when_to_use="Before anyone says the game's *logic* works — the tests check code you "
                              "wrote, this checks the rules the design claimed. QA reads its artefact "
                              "at the bar; a falsified rule arrives as a repro sequence, not a vibe."),
+        ToolSpec("godot_cli_perturb",
+                 "Change ONE thing on purpose and measure what moved. Two arms of the same seeded play "
+                 "— same schedule, same frozen RNG — differing only in the intervention: a node "
+                 "property (`property_effect`), a project setting applied before the arm is built "
+                 "(`setting_effect`), or an action pressed in the perturbed arm only (`input_effect`). "
+                 "Each claim predicts how a fact the game reports through GBSpec must move. This is the "
+                 "only lane that can tell 'speed controls difficulty' from 'speed is decorative': the "
+                 "engine sets it, reads it back, and answers — and a gauge that could not move comes "
+                 "back `inconclusive`, never `refuted`.",
+                 {"type": "object", "properties": {
+                     "scene": {"type": "string", "default": "",
+                               "description": "res://main.tscn (defaults to the project main scene)"},
+                     "claims": {"type": "array",
+                                "description": "hypotheses to test instead of the plan's: "
+                                               '[{"kind":"property_effect","text":"…","node":'
+                                               '"Arena/Snake","property":"speed","value":3,'
+                                               '"observable":"score","predict":"increase"}]'},
+                     "seed": {"type": "integer", "default": 0,
+                              "description": "both arms use it, so a refutation replays"},
+                     "frames": {"type": "integer", "default": 180,
+                                "description": "process frames pumped per arm"},
+                     "deep": {"type": "boolean", "default": False,
+                              "description": "widen the experiment (registered as such — narrowing "
+                                             "one is refused)"},
+                     "feature": {"type": "string", "default": "",
+                                 "description": "feature this experiment is about (stamped into the "
+                                                "pre-registration, so a later pass cannot weaken it)"},
+                     "role": {"type": "string", "default": "",
+                              "description": "who asked (qa|supervisor|…) — bookkeeping on the "
+                                             "register, never a permission"}},
+                  "additionalProperties": False},
+                 cli.perturb_check, tier=Tier.HEAVY, category="godot", requires=req,
+                 when_to_use="When the loop is about to *explain* something rather than observe it — "
+                             "before claiming a lever works, a mechanic causes an outcome, or a setting "
+                             "matters. Tests check the code; godot_cli_spec checks the rules; this "
+                             "checks the causal story. QA reads its artefact at the bar."),
         ToolSpec("godot_cli_eval",
                  "Run a GDScript snippet inside the running project and get the value back — the "
                  "fast way to answer 'what does this function actually return', 'is the input action "

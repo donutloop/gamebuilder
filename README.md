@@ -58,6 +58,7 @@ model. It is **context management, toolchain integration and verification**. So:
 | Docs are agent state, not prose | `docs/GDD.md`, `STATE.md`, `ERRORS.md`, `ASSETS.md` are what the agent resumes from after compaction and what a human audits. |
 | Stdlib only | The node may have no wheels. `psutil`/`rich` are optional; everything works without them. |
 | The model proposes, the instrument disposes | No model-authored claim can certify itself. Every "it works" must be matched by a capture the engine wrote — the closed-loop-science literature's own cure for a generator grading its own hypotheses (see *Reference* at the end). |
+| Observation is not explanation | A loop that only ever watches the game fits its own observations: two variables that always move together make a confident, wrong story. `godot_cli_perturb` runs the same seeded play twice with **one thing changed on purpose**, and an explanation the design relies on, measured broken, refuses the commit at both bars. |
 
 ## The shape of a run
 
@@ -78,10 +79,10 @@ One command, five disposable sessions, one instrument that is allowed to say "ye
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ 1. DESIGN, ONCE                          core/production.py                      │
 │    one strict-schema completion → look · palette · perf · feel · assets+licences │
-│    · scenes/systems/input · milestones+acceptance · INVARIANTS (the rules the    │
-│    game must obey). Every field must name an instrument that can FAIL it, or the │
-│    whole plan is refused with [plan-invalid] naming the field.                   │
-│    → .gamebuilder/production.json (fingerprinted) → docs/PRODUCTION.md (rendered)│
+││    · scenes/systems/input · milestones+acceptance · INVARIANTS (rules the game  │
+││    must obey) · CAUSAL CLAIMS (what causes what, in a closed vocabulary).       │
+││    Every field must name an instrument that can FAIL it, or the whole plan      │
+││    is refused with [plan-invalid] naming the field.                             │
 └────────────────────────────────────┬─────────────────────────────────────────────┘
                                      ▼
 ┌──────────────────────────────────────────────────────────────────────────────────┐
@@ -110,25 +111,26 @@ One command, five disposable sessions, one instrument that is allowed to say "ye
 │    Guard → WorkspaceJail → capability probe → MemoryWatchdog.admission()          │
 │    → cgroup scope (systemd-run/prlimit) → the ONE GPU seat → process-group kill   │
 │                                                                                    │
-│    godot --headless (validate·lint·test·profile·smoke·playtest·spec·eval·scene)   │
+│    godot --headless (validate·lint·test·profile·playtest·spec·perturb·eval·scene) │
 │    blender -b -P (mesh·texture·bake)   vision (VLM over the PNG bytes)            │
 └────────────────────────────────────┬─────────────────────────────────────────────┘
                                      ▼
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ 5. THE HONESTY BOUNDARY          the only place a feature becomes "done"          │
 │    captured verify verdict · evidence ledger · acceptance report · quality bar    │
-│    structural pre-QA gate · library receipts · frame-review currency · feel ·     │
-│    falsified invariants.  All of them can only ever REFUSE. Nothing here makes    │
-│    a feature pass, and no model-written sentence is an input to any of them.      │
-└────────────────────────────────────┬─────────────────────────────────────────────┘
+││    structural pre-QA gate · library receipts · frame-review currency · feel ·    │
+││    falsified invariants · explanations an intervention broke.  All of them can   │
+││    only ever REFUSE. Nothing here makes a feature pass, and no model-written     │
+││    sentence is an input to any of them.                                         │
                                      ▼
              sha + captured verdict + Evidence-Id  →  commit  →  docs/STATE.md
              (`git_rollback` is Tier.RISK: never automatic, always undoable)
 
    what the run leaves behind in .gamebuilder/ (all append-only, all auditable):
    evidence.jsonl · acceptance/ · frames/ · playtest/ · spec/ · counterexamples.jsonl
-   livelock.json · NEEDS_OPERATOR.md · insights.jsonl · lessons.json · run_metrics.jsonl
-   runlog/ · live/ · runs/ · env/ · checkpoints.jsonl        (and docs/ for the human)
+   perturb/ · causal_claims.jsonl · livelock.json · NEEDS_OPERATOR.md · insights.jsonl
+   lessons.json · run_metrics.jsonl · runlog/ · live/ · runs/ · env/ · checkpoints.jsonl
+                                                            (and docs/ for the human)
 ```
 
 ## Who may decide what
@@ -150,6 +152,10 @@ theory and experiment". So the model proposes, an instrument disposes, and the r
    "the score can't fall"   ──►     a SEEDED PLAYTEST of        ──►    counterexamples.jsonl
    (never believed on its            what the game reports               one per rule broken,
     own word)                        through GBSpec                      with a repro
+
+   "X causes the score"     ──►     THE SAME PLAY TWICE, one     ──►   causal_claims.jsonl
+   (never believed on its             variable forced                    both arms, the engine's
+    own word)                         (godot_cli_perturb)                read-back of the lever
 
    "it is done, commit"     ─╳─     ── nothing in the model ──         the factory commits, on
                                     column decides                      QA's capture or nothing
@@ -197,12 +203,14 @@ failure buys a *move*:
                    │ /stop · .gamebuilder/AUTOSTOP · --features · --minutes ·
                    │ --stop-after-failures N (default 0 = never quit on failures)
                    ▼
-   four ledgers remember across the disposable sessions (core/livelock.py, counterexamples.py,
-   insights.py, lessons.py):
+   five ledgers remember across the disposable sessions (core/livelock.py, counterexamples.py,
+   counterfactual.py, insights.py, lessons.py):
 
      verdict ledger     same refusal + same bytes ⇒ stop paying for the reprint
      wait-for graph     reviewer → release → reviewer is a deadlock; name it, do not wait
      fixed point        inputs unchanged, nothing shipped, authors wrote nothing ⇒ reprint
+     causal ledger      two arms per claim; an explanation measured broken stays open until a
+                        later capture stops reporting it
      escalation         .gamebuilder/NEEDS_OPERATOR.md — one writer, changes no verdict
 
    Replayed against that real run, the reviewer guard alone would have declined to bill
@@ -251,6 +259,88 @@ games — see the reference at the end).
               naming the repro → hands the repro to the fixer in the rework brief →
               refuses to buy a second repair pass against an unchanged set → NEEDS_OPERATOR.md
 ```
+
+## The counterfactual lane: change one thing on purpose
+
+The invariant lane asks *does the rule hold under random input?* This one asks *does this **cause**
+produce this **effect** when I force it?* — the paper's fourth instrument (§3.1, "counterfactual
+exploration, the construction of alternative worlds that could reveal latent causal mechanisms"), and
+the cure it prescribes for a loop that only ever observes: without "controlled perturbation,
+measurement, and recalibration" an agent "would therefore operate within a self-referential data
+loop, potentially leading to epistemic drift" (§3.2).
+
+Before this lane, every causal sentence the harness produced — "the score rises **because** eating
+grows the snake", "raising gravity makes it harder" — was a model's prose believed by a model. Two
+variables that always move together are indistinguishable from the screen. So the loop now builds the
+alternative world the paper describes: the same play, twice, with one thing changed.
+
+```
+   docs/PRODUCTION.md               the plan's `causal_claims`, each already validated against
+   "raising speed raises the          a closed vocabulary or refused at design time:
+   score" (as data)                    property_effect · setting_effect · input_effect
+                                     (refused: a claim that cannot fail, an observable that *is*
+                                      the lever you moved, an intervention that changes nothing,
+                                      an action only the editor has — `counterfactual-invalid`)
+        │
+        ▼
+   godot_cli_perturb  ─►  templates/godot/gb_perturb.gd      ONE boot, TWO arms per claim
+        │                · both arms run the **same** seeded schedule and the **same**
+        │                  frozen RNG — the intervention is the only difference, or the
+        │                  comparison is a story about noise
+        │                · the claim's own action is excluded from the shared schedule, so
+        │                  the control arm never presses the thing being tested
+        │                · a `setting_effect` is applied BEFORE the scene is built (the
+        │                  physics world is read as the tree comes into being); a
+        │                  `property_effect` after the first processed frame (a node made in
+        │                  `_ready()` does not exist before it)
+        │                · the lever is **read back**: `before` / `immediate` / `effective`
+        │                  come out of the engine, not out of the harness's hope
+        ▼
+   core/counterfactual.py     the ONLY judge — held · **refuted** · unevidenced · inconclusive
+        │                    · a gauge that could not move is `inconclusive`, never `refuted`:
+        │                      the game must not pay for an instrument nobody calibrated
+        │                      (the same rule that quarantines a flaky judge in the spec lane)
+        │                    · a fact the game never reported is `unevidenced`, never held
+        │                    · `attribution()` answers §3.3's "which parameters and state
+        │                      variables were most responsible" as data: responsive / inert /
+        │                      unmeasured per observable, plus the minimal set that explains it
+        ▼
+   core/counterfactual.py     .gamebuilder/causal_claims.jsonl
+        │                    · fingerprinted on (claim, kind, observable, intervention); a
+        │                      repeat bumps `count`, it does not append a second copy
+        │                    · settles **only** when a later captured experiment stops
+        │                      reporting it — `inconclusive`/`unevidenced` neither open nor
+        │                      close anything (absence is evidence in neither direction)
+        ▼
+   the loop:  falsified claim → refuses the commit (both bars) · staffs a priority-0 fix naming
+              both arms and the seed → puts the attribution in the rework brief ("do not
+              re-derive this") → refuses to buy a second repair pass against an unchanged set →
+              NEEDS_OPERATOR.md
+```
+
+Three things this lane is not allowed to do, each asserted in `tests/test_counterfactual_lane.py`:
+
+* **it may not pass a feature.** Like every other instrument here it can refuse, staff, brief and
+  escalate; an explanation that *held* buys a commit nothing, because "my lever works" is not the
+  question the quality bar asks;
+* **it may not be skipped into silence.** QA holds `godot_cli_perturb`, the loop runs it itself when
+  nobody did (`causal_probe_per_run`, billed to `supervisor:causal` with the boot count sampled from
+  the GPU seat), and at the AAA bar a claim the design *promised* and nobody tested is a breach
+  (`causal-claims-tested`) — while a design that stated nothing is told it has no explanation instead
+  of being failed for one, because a wall nobody can climb is a bug report (rule 19);
+* **it may not derive its own hypotheses.** `from_plan()` returns what the design *stated*. Inferring
+  "gravity must drive the score" from a plan that mentions both is rule 18's invented work with a lab
+  coat on: the boots get paid for and nobody owns the explanation being tested.
+
+The harness half is asserted against the real 4.7.2 binary in `tests/test_counterfactual_engine.py`,
+whose fixture game has a real causal structure in it on purpose: one lever the game is genuinely wired
+to (must HOLD), one it reads and then drops (must be REFUTED, with the read-back that proves the gauge
+moved), a setting honoured at `_ready`, a button the control arm never presses, one fact it never
+reports (must be UNEVIDENCED), and a property that does not exist (must be INCONCLUSIVE). That file has
+already paid for itself twice: it caught a `String.get_string_from_file()` that made the harness refuse
+to parse at all, and a settings-writer path that created a new input action without its `name=` prefix
+— the tool reported "created input action 'boost'", Godot parsed no such action, and the game's
+`is_action_just_pressed("boost")` was dead forever.
 
 ## The loop's beliefs have a provenance
 
@@ -340,9 +430,11 @@ was asked cannot be asked · `3` the box is not ready (the local model did not a
 One sentence in, and the first thing it does is **design the game** — not start writing scripts.
 Style, palette, the perf and feel budgets, what gets made versus borrowed (and under which licence),
 the scene/system/input architecture, the milestone order with acceptance criteria and a verifier per
-milestone, **and the rules the game must obey** (`core/invariants.py` — see *The invariant lane*: a
+milestone, **the rules the game must obey** (`core/invariants.py` — see *The invariant lane*: a
 rule no instrument can falsify is refused at design time, so a plan cannot smuggle "the logic is
-correct" into a gate). It is one strict-schema call whose answer is validated field by field, and a field
+correct" into a gate), and **what the design claims causes what** (`core/counterfactual.py` — see *The
+counterfactual lane*: a claim whose observable *is* the lever it moves is refused the same way, so
+"raising the lever raises the lever" cannot become evidence). It is one strict-schema call whose answer is validated field by field, and a field
 that no instrument can fail is **refused** (`plan-invalid`, naming the field) rather than softened:
 "cinematic and AAA" cannot be checked, so it cannot be a target. Every number in the plan has an
 existing instrument attached to it — the quality bar, the asset audit, the instrumented playtest, the
@@ -408,6 +500,7 @@ Observe → Plan → Act → Verify → (refuse | commit)
                     │            ├─ godot_cli_validate    (script-coverage lint + headless boot)
                     │            ├─ godot_cli_test        (GB_RESULT tally; 0 tests ≠ green)
                     │            ├─ godot_cli_spec        (rules falsified on seeded play)
+                    │            ├─ godot_cli_perturb     (two arms per claim: causes, not co-occurrence)
                     │            ├─ godot_cli_playtest    (feel measured from pumped frames)
                     │            ├─ godot_cli_profile     (fps / frame-time / draw calls)
                     │            ├─ godot_cli_screenshot  (xvfb + GL, a real PNG)
@@ -479,8 +572,8 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 1560 tests, no endpoint needed, ~4 min
-make test-serial                                       # the same suite in one process, ~5½ min
+make test                                              # 1643 tests, no endpoint needed, ~5 min
+make test-serial                                       # the same suite in one process, ~6¼ min
 make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
@@ -524,9 +617,18 @@ scaffolds** (a closed vocabulary of falsifiable invariants instead of prose abou
 **plurality against recursive bias** (an unpoliced rule is a named gap, an unreported fact is
 `unevidenced`, and absence is never allowed to become a pass).
 
+The lane above is the same argument applied to the one claim the earlier lanes could only take on
+faith. §3.1 lists four instruments — deduction, induction, **abduction** and **counterfactual
+reasoning** — and this harness had three of them: a captured pass (deduction), a playtest that
+generalises from many runs (induction), a reviewer proposing diagnoses (abduction). The fourth was
+missing, and §3.3 names the cost of missing it: a learner that only fits observations "does not learn
+which parameters and state variables were most responsible". `godot_cli_perturb` +
+`core/counterfactual.attribution()` are that instrument — the loop now intervenes, and is told which
+lever the observable actually answers to.
+
 Where this repo goes further than the paper — the anti-stuck ladder, the livelock ledger, the
-counterexample ledger with a repro that reproduces — is credited in `AGENTS.md` beside the invariants
-they are asserted by.
+counterexample ledger with a repro that reproduces, the two-arm counterfactual experiment — is credited
+in `AGENTS.md` beside the invariants they are asserted by.
 
 The second pass over it landed four more mechanisms (*The loop's beliefs have a provenance*), each tied to
 a finding rather than to a mood: an agent reasoning on its own earlier measurements sits in a

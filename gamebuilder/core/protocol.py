@@ -165,14 +165,20 @@ class ProtocolStore:
         return None
 
     # -------------------------------------------------------------------- drift
-    def drift(self, proto: Protocol, *, feature: str = "") -> tuple[bool, str, str]:
+    def drift(self, proto: Protocol, *, feature: str = "",
+              lane: str = "spec") -> tuple[bool, str, str]:
         """May this experiment be run, given what was already agreed for this feature?
 
         Returns `(ok, kind, reason)`. `ok=True` means run it; `ok=False` is a refusal that names the
         registered number and the requested one. Bytes-changing is fine (that is the loop working);
         *weakening* the measurement after seeing its answer is not.
+
+        `lane` is not decoration: the counterfactual lane registers under its own lane, and a gate that
+        read only `"spec"` registrations would let a perturbation rerun drop every awkward claim while
+        still printing "pre-registered". A gate that cannot fire is worse than no gate — it is a claim
+        of safety that has never been tested.
         """
-        reg = self.registered(feature=feature, lane="spec")
+        reg = self.registered(feature=feature, lane=lane)
         if not reg:
             return True, "", ""
         reg_rules = {str(r) for r in (reg.get("rules") or [])}

@@ -1,0 +1,985 @@
+"""The counterfactual lane: the loop changes one thing on purpose, and what it may believe.
+
+Modelled on `tests/test_spec_lane.py`, and on the distinction the lane exists to make. The spec lane
+asks "does the rule hold under random input?"; this lane asks "does this **cause** produce this
+**effect** when I force it?" — the paper's fourth instrument (§3.1, counterfactual reasoning) and its
+cure for a loop that only ever observes (§3.2: without "controlled perturbation, measurement, and
+recalibration" an agent "would therefore operate within a self-referential data loop, potentially
+leading to epistemic drift").
+
+The tests are arranged around the ways this lane could lie, not around the happy path:
+
+* **a gauge that could not move must never produce a refutation** — the game must not pay for an
+  instrument nobody calibrated (mutation-checked: delete that branch and the test fails);
+* **a fact the game never reported is `unevidenced`, never held** — and neither `unevidenced` nor
+  `inconclusive` may *settle* an open claim either, which is a fail-open in a receipt's clothes;
+* **the vocabulary refuses what cannot fail**, exactly like an unmeasurable look target;
+* **the lane may refuse, staff, brief and escalate — it may never pass a feature**;
+* **the design's prose, however confident, grants nothing**: no claim can widen a role's toolkit.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from gamebuilder.core import counterfactual as cf                                       # noqa: E402
+
+TEMPLATE = ROOT / "gamebuilder" / "templates" / "godot" / "gb_perturb.gd"
+
+#: what each kind must be able to read out of the claims file, in the harness that applies it.
+#: `observable` is deliberately absent: the harness samples every fact the game reports and the
+#: *judge* picks the one the claim names — a harness that filtered observables would silently decide.
+HARNESS_ARGS = {
+    "property_effect": ("node", "property", "value"),
+    "setting_effect": ("setting", "value"),
+    "input_effect": ("action",),
+}
+
+
+def raw(**over) -> dict:
+    base = {"kind": "property_effect", "text": "raising speed raises the score",
+            "node": "Arena/Snake", "property": "speed", "value": 4,
+            "observable": "score", "predict": "increase", "tolerance": 0.5}
+    base.update(over)
+    return base
+
+
+def arm(facts, *, loaded=True, frames=180):
+    """One arm exactly as the harness emits it: `reported` is the recorder's own flag."""
+    reported = any(bool(v) for bag in facts.values() for v in bag.values())
+    return {"loaded": loaded, "frames": frames, "reported": reported, **facts}
+
+
+def numbered(*vals):
+    return {"values": {"score": [float(v) for v in vals]}}
+
+
+def record_for(claim, *, applied=True, error="", before=1.0, immediate=4.0, effective=4.0,
+               requested=4.0, base=(0.0, 1.0, 2.0), pert=(0.0, 3.0, 9.0), frames=180,
+               observable="score", base_facts=None, pert_facts=None) -> dict:
+    """The two arms of one claim's experiment, from the harness's point of view.
+
+    One helper so every judge test changes exactly one thing — the discipline that makes
+    "the gauge could not move" a *separate* verdict from "the game did not answer".
+    """
+    base_facts = base_facts if base_facts is not None else {
+        "values": {observable: list(base)}, "reported": bool(base)}
+    pert_facts = pert_facts if pert_facts is not None else {
+        "values": {observable: list(pert)}, "reported": bool(pert)}
+    base_facts = dict(base_facts)
+    pert_facts = dict(pert_facts)
+    base_facts.setdefault("reported", bool(base))
+    pert_facts.setdefault("reported", bool(pert))
+    return {"id": claim.id, "kind": claim.kind,
+            "applied": applied, "error": error, "before": before, "immediate": immediate,
+            "effective": effective, "requested": requested,
+            "arms": {"baseline": {"loaded": True, "frames": frames,
+                                 "reported": base_facts.pop("reported"), **base_facts},
+                     "perturbed": {"loaded": True, "frames": frames,
+                                   "reported": pert_facts.pop("reported"), **pert_facts}}}
+
+
+def claim_stub(cid, kind="property_effect") -> dict:
+    """The claims file the harness was driven by — a *list*, so `harvest` can tell "an experiment ran"
+    from "a verdict appeared from nowhere". Not evidence about the game; never read as a capture."""
+    return {"id": cid, "kind": kind, "text": f"the {cid} hypothesis",
+            "observable": "score", "intervention": f"set Arena/X.{cid} = 4"}
+
+
+def capture(*records, seed=7) -> dict:
+    return {"kind": "perturb", "scene": "res://scenes/main.tscn", "seed": seed, "frames": 180,
+            "claims": list(records)}
+
+
+def judge(claim, *, mapped=None, **arm_over):
+    """One claim, one experiment, one verdict — the only route the bar and the ledger read."""
+    return cf.evaluate([claim], capture(record_for(claim, **arm_over)),
+                       mapped_actions=mapped)[0]
+
+
+# --------------------------------------------------------------------- the vocabulary
+class VocabularyTests(unittest.TestCase):
+    def test_every_kind_names_an_instrument_and_is_actually_executed_by_the_harness(self):
+        # A kind declared without an intervention in the GDScript harness is a capability invented by
+        # config: the lane would report `inconclusive` forever and still look like a working gate.
+        src = TEMPLATE.read_text(encoding="utf-8")
+        self.assertTrue(src.startswith("extends SceneTree"))
+        self.assertIn("GB_RESULT", src)
+        for kind, (lane, required, optional, instrument) in cf.VOCAB.items():
+            self.assertIn(f'"{kind}"', src, f"{kind} is declared but the harness cannot apply it")
+            self.assertTrue(instrument and lane, kind)
+            for arg in HARNESS_ARGS[kind]:
+                self.assertIn(f'"{arg}"', src,
+                              f"{kind} requires {arg}, which the harness never reads from the claim")
+
+    def test_an_invented_kind_is_refused_naming_the_kind(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate(raw(kind="vibes_effect"))
+        self.assertEqual(cm.exception.kind, "counterfactual-invalid")
+        self.assertIn("vibes_effect", str(cm.exception))
+
+    def test_a_missing_field_is_refused_naming_the_field_the_instrument_reads(self):
+        for missing in ("observable", "predict", "property", "node"):
+            with self.subTest(missing=missing):
+                data = {k: v for k, v in raw().items() if k != missing}
+                with self.assertRaises(cf.CounterfactualError) as cm:
+                    cf.validate(data)
+                self.assertIn(missing, str(cm.exception), str(cm.exception))
+
+    def test_a_direction_the_harness_cannot_check_is_refused(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate(raw(predict="feels-better"))
+        self.assertIn("feels-better", str(cm.exception))
+        self.assertIn("increase", str(cm.exception),
+                      "the refusal must name the directions that do exist")
+
+    def test_a_claim_that_cannot_fail_is_refused_rather_than_credited(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:      # watch the lever you moved
+            cf.validate(raw(property="speed", observable="speed"))
+        self.assertEqual(cm.exception.kind, "counterfactual-self-proving")
+        with self.assertRaises(cf.CounterfactualError) as cm2:     # an intervention that changes nothing
+            cf.validate(raw(value=4, baseline=4))
+        self.assertEqual(cm2.exception.kind, "counterfactual-self-proving")
+
+    def test_pressing_the_editors_keys_is_refused_because_it_could_quit_the_run(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate({"kind": "input_effect", "text": "pressing accept restarts",
+                         "action": "ui_accept", "observable": "runs", "predict": "increase"})
+        self.assertIn("ui_accept", str(cm.exception))
+
+    def test_a_magnitude_claim_needs_a_number_to_be_wrong_against(self):
+        for predict in ("above", "below", "equals"):
+            with self.subTest(predict=predict):
+                with self.assertRaises(cf.CounterfactualError):
+                    cf.validate({"kind": "input_effect", "text": "jump raises the score",
+                                 "action": "jump", "observable": "score", "predict": predict})
+        ok = cf.validate({"kind": "input_effect", "text": "jump takes the score past 10",
+                          "action": "jump", "observable": "score", "predict": "above",
+                          "expect": "10"})
+        self.assertEqual(ok.args["expect"], 10.0)
+
+    def test_the_schemas_flat_shape_and_the_nested_shape_both_arrive(self):
+        flat = cf.validate(raw())
+        nested = cf.validate({"kind": "property_effect", "text": "raising speed raises the score",
+                              "args": {"node": "Arena/Snake", "property": "speed", "value": 4,
+                                       "observable": "score", "predict": "increase",
+                                       "tolerance": 0.5}})
+        self.assertEqual(flat.fingerprint(), nested.fingerprint(),
+                         "one hypothesis written two ways must be one claim in the ledger")
+
+    def test_a_reworded_claim_is_the_same_claim_but_a_different_prediction_is_not(self):
+        a = cf.validate(raw(text="speed drives the score up"))
+        b = cf.validate(raw(text="faster means more points"))
+        c = cf.validate(raw(predict="decrease"))
+        self.assertEqual(a.fingerprint(), b.fingerprint())
+        self.assertNotEqual(a.fingerprint(), c.fingerprint())
+
+    def test_a_claim_carrying_another_kinds_arguments_does_not_split_the_ledger(self):
+        # If `action` survived into a property_effect's fingerprint, the same hypothesis would count
+        # twice and the repair budget would never be reached.
+        self.assertEqual(cf.validate({**raw(), "action": "jump"}).fingerprint(),
+                         cf.validate(raw()).fingerprint())
+
+    def test_a_duplicate_is_reported_rather_than_stored_twice(self):
+        claims, problems = cf.validate_all([raw(), raw()])
+        self.assertEqual(len(claims), 1)
+        self.assertTrue(any("duplicate" in p for p in problems), problems)
+
+    def test_a_claim_with_no_prose_is_refused_because_the_team_must_implement_it(self):
+        with self.assertRaises(cf.CounterfactualError):
+            cf.validate({**raw(), "text": "   "})
+
+    def test_a_plan_that_states_nothing_says_so_rather_than_looking_verified(self):
+        from types import SimpleNamespace
+        claims, problems = cf.from_plan(SimpleNamespace(causal_claims=[], title="snake"))
+        self.assertEqual(claims, [])
+        self.assertTrue(any("unmeasured, not verified" in p for p in problems), problems)
+
+    def test_the_loop_derives_no_hypotheses_of_its_own(self):
+        # An invented causal story is "work invented to look busy" with a lab coat on: the boots are
+        # paid for and nobody actually holds the explanation being tested.
+        from gamebuilder.core import production as P
+        plan = P.validate(P.defaults("make a neon snake"), description="make a neon snake",
+                          source="test")
+        derived, _ = cf.from_plan(plan, "make a neon snake")
+        self.assertEqual(derived, [])
+        self.assertEqual(plan.causal_claims, [])
+
+
+# --------------------------------------------------------------------------- the judge
+class JudgeTests(unittest.TestCase):
+    def setUp(self):
+        self.claim = cf.validate(raw())
+
+    def test_a_lever_that_raises_the_ceiling_holds_and_says_so_with_numbers(self):
+        v = judge(self.claim)
+        self.assertEqual(v.state, cf.HELD)
+        self.assertIn("max moved 2 → 9", v.evidence,
+                      "the evidence must carry the numbers, not an adjective")
+
+    def test_a_lever_that_does_not_move_it_is_refuted_with_the_read_back_shown(self):
+        v = judge(self.claim, pert=(0.0, 1.0, 2.0))
+        self.assertEqual(v.state, cf.REFUTED)
+        self.assertIn("landed=True", v.evidence,
+                      "a refutation is only honest if the reader can see the gauge did move")
+
+    def test_every_prediction_has_one_definition_and_a_row_here(self):
+        rows = [
+            ("increase", (0.0, 1.0), (0.0, 5.0), {}, cf.HELD),
+            ("increase", (0.0, 1.0), (0.0, 1.0), {}, cf.REFUTED),
+            ("decrease", (5.0, 5.0), (1.0, 5.0), {}, cf.HELD),
+            ("decrease", (5.0, 5.0), (5.0, 6.0), {}, cf.REFUTED),
+            ("change", (1.0, 1.0), (2.0, 2.0), {}, cf.HELD),
+            ("change", (1.0, 1.0), (1.0, 1.0), {}, cf.REFUTED),
+            ("unchanged", (1.0, 1.0), (1.0, 1.0), {}, cf.HELD),
+            ("unchanged", (1.0, 1.0), (9.0, 9.0), {}, cf.REFUTED),
+            ("above", (0.0, 1.0), (0.0, 20.0), {"expect": 10}, cf.HELD),
+            ("above", (0.0, 1.0), (0.0, 5.0), {"expect": 10}, cf.REFUTED),
+            ("below", (9.0, 9.0), (1.0, 9.0), {"expect": 5}, cf.HELD),
+            ("equals", (0.0, 0.0), (4.0, 4.0), {"expect": 4}, cf.HELD),
+            ("equals", (0.0, 0.0), (4.0, 4.0), {"expect": 5}, cf.REFUTED),
+        ]
+        for predict, base, pert, extra, want in rows:
+            with self.subTest(predict=predict, want=want):
+                claim = cf.validate(raw(predict=predict, **extra))
+                v = judge(claim, base=base, pert=pert)
+                self.assertEqual(v.state, want, f"{predict}: {v.evidence}")
+
+    def test_the_gauge_breaking_is_never_an_accusation_against_the_game(self):
+        # MUTATION CHECK: delete the `applied` branch in `evaluate` and this test fails — the verdict
+        # silently becomes REFUTED, an engineer is staffed to fix working code, and the loop has
+        # believed an instrument it never calibrated.
+        v = judge(self.claim, applied=False, error="Arena/Snake (Node3D) has no property speed")
+        self.assertEqual(v.state, cf.INCONCLUSIVE)
+        self.assertIn("no property speed", v.evidence)
+        self.assertIn("gauge", (v.hint + v.evidence).lower())
+
+    def test_a_lever_pinned_to_its_old_value_is_inconclusive_not_refuted(self):
+        # Asked for 4, read back 1: an override in `_process`, or a read-only property. "Nothing
+        # changed" here is a fact about the wire, not about the game.
+        v = judge(self.claim, effective=1.0)
+        self.assertEqual(v.state, cf.INCONCLUSIVE)
+        self.assertIn("left it at 1", v.evidence)
+        self.assertIn("_process", v.hint)
+
+    def test_an_unmapped_action_is_inconclusive_because_the_run_pressed_nothing(self):
+        claim = cf.validate({"kind": "input_effect", "text": "rolling raises the score",
+                             "action": "roll", "observable": "score", "predict": "increase"})
+        # The project maps `jump` only. A claim about an action the engine cannot press is not a claim
+        # the game lost — a run that presses nothing measures nothing.
+        v = judge(claim, mapped=["jump"], applied=True, before=False, immediate=True,
+                  effective=True, requested="roll")
+        self.assertEqual(v.state, cf.INCONCLUSIVE, "the action is not in the map")
+        self.assertIn("does not map", v.evidence)
+        # and the same claim, once the action exists, is judged on its numbers instead
+        self.assertEqual(judge(claim, mapped=["jump", "roll"], applied=True, before=False,
+                               immediate=True, effective=True, requested="roll").state,
+                         cf.HELD)
+
+    def test_a_fact_the_game_never_reported_is_unevidenced_and_never_held(self):
+        v = judge(self.claim, base=(), pert=())
+        self.assertEqual(v.state, cf.UNEVIDENCED)
+        self.assertNotEqual(v.state, cf.HELD, "silence is not a pass")
+        self.assertIn("GBSpec.report", v.hint)
+
+    def test_the_perturbed_arm_going_silent_blames_the_intervention_not_the_player(self):
+        v = judge(self.claim, base=(0.0, 1.0), pert=())
+        self.assertEqual(v.state, cf.INCONCLUSIVE)
+        self.assertIn("stopped reporting it", v.evidence)
+
+    def test_an_arm_that_pumped_no_frames_is_a_broken_run_never_a_verdict(self):
+        v = judge(self.claim, frames=0)
+        self.assertEqual(v.state, cf.INCONCLUSIVE)
+        self.assertIn("run itself failed", v.evidence)
+
+    def test_a_claim_the_harness_never_ran_is_not_a_claim_that_held(self):
+        (v,) = cf.evaluate([self.claim], capture())
+        self.assertEqual(v.state, cf.INCONCLUSIVE)
+        self.assertIn("never ran", v.evidence)
+
+    def test_a_magnitude_prediction_about_a_text_fact_is_inconclusive_not_passed(self):
+        v = judge(self.claim,
+                  base_facts={"values": {"score": ["menu", "menu"]}, "reported": True},
+                  pert_facts={"values": {"score": ["play", "play"]}, "reported": True})
+        self.assertEqual(v.state, cf.INCONCLUSIVE)
+        self.assertIn("not numeric", v.evidence)
+
+    def test_a_list_observable_is_measured_by_its_length(self):
+        # the snake's cell list: "more segments" is a count, and the claim is still falsifiable.
+        # One entry == one frame, so the frames here are 1 cell then 4 cells.
+        claim = cf.validate(raw(observable="cells"))
+        v = judge(claim,
+                  base_facts={"lists": {"cells": [["0,0"]]}, "reported": True},
+                  pert_facts={"lists": {"cells": [["0,0"], ["0,0", "1,0", "2,0", "3,0"]]},
+                              "reported": True})
+        self.assertEqual(v.state, cf.HELD, v.evidence)
+        still = judge(claim,
+                      base_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True},
+                      pert_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True})
+        self.assertEqual(still.state, cf.REFUTED, still.evidence)
+
+    def test_the_summary_keeps_the_four_states_apart(self):
+        vs = [judge(self.claim),
+              judge(self.claim, pert=(0.0, 1.0, 2.0)),
+              judge(self.claim, applied=False, error="no such property"),
+              judge(self.claim, base=(), pert=())]
+        s = cf.summarise(vs)
+        self.assertEqual(s["total"], 4)
+        self.assertEqual((s["held"], s["refuted"], s["inconclusive"], s["unevidenced"]),
+                         (1, 1, 1, 1), [v.state for v in vs])
+
+
+# ---------------------------------------------------------------------- attribution
+class AttributionTests(unittest.TestCase):
+    """§3.3's reduction: which variables are actually responsible, delivered as data."""
+
+    def setUp(self):
+        self.a = cf.validate(raw(id="speed-lever", text="speed raises score",
+                                 node="Arena/Snake", property="speed", value=4))
+        self.b = cf.validate(raw(id="gravity-lever", text="gravity raises score",
+                                 node="Arena/Snake", property="gravity", value=9))
+        self.inert = cf.validate(raw(id="hat-colour", text="the hat colour raises score",
+                                     node="Arena/Hat", property="colour", value="red"))
+        moving = record_for(self.a, pert=(0.0, 3.0, 9.0))
+        still = record_for(self.inert, pert=(0.0, 1.0, 2.0))
+        self.cap = capture(moving,
+                           dict(record_for(self.b, pert=(0.0, 3.0, 9.0))),
+                           still)
+
+    def test_the_loop_reports_which_levers_moved_and_which_were_decorative(self):
+        out = cf.attribution([self.a, self.b, self.inert], self.cap)
+        obs = out["observables"]["score"]
+        self.assertEqual(sorted(obs["responsive"]), ["gravity-lever", "speed-lever"])
+        self.assertEqual(obs["inert"], ["hat-colour"],
+                         "a lever that moved nothing is reported, not quietly omitted")
+
+    def test_the_minimal_set_keeps_one_lever_per_observable_and_names_the_redundant_ones(self):
+        out = cf.attribution([self.a, self.b, self.inert], self.cap)
+        self.assertEqual(len(out["minimal"]), 1, out["minimal"])
+        self.assertTrue(out["redundant"], "two levers moving one observable must be named")
+        self.assertTrue(any("actually wired" in n for n in out["notes"]), out["notes"])
+
+    def test_an_unmeasured_claim_is_never_part_of_a_minimal_explanation(self):
+        ghost = cf.validate(raw(id="ghost", text="ghost raises score", node="Arena/Ghost",
+                               property="ghost", value=1))
+        out = cf.attribution([self.a, self.b, self.inert, ghost], self.cap)
+        self.assertEqual(out["observables"]["score"]["unmeasured"], ["ghost"])
+        self.assertTrue(any("not what was claimed" in n for n in out["notes"]),
+                        "a minimal set built from half the observations must admit it")
+
+    def test_nothing_responsible_is_said_as_a_gap_rather_than_a_pass(self):
+        out = cf.attribution([self.inert], capture(
+            record_for(self.inert, pert=(0.0, 1.0, 2.0))))
+        self.assertEqual(out["minimal"], [])
+        self.assertTrue(any("no lever the plan named moved it" in n for n in out["notes"]),
+                        out["notes"])
+
+
+# --------------------------------------------------------------------------- ledger
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-causal-ledger-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.claim = cf.validate(raw())
+
+    def _verdict(self, state=cf.REFUTED):
+        arm_over = {"pert": (0.0, 1.0, 2.0)} if state == cf.REFUTED else {}
+        if state == cf.INCONCLUSIVE:
+            arm_over = {"applied": False, "error": "no such property"}
+        elif state == cf.UNEVIDENCED:
+            arm_over = {"base": (), "pert": ()}
+        return judge(self.claim, **arm_over).as_dict()
+
+    def test_a_refutation_opens_a_record_and_a_repeat_bumps_the_count(self):
+        store = cf.CausalLedger(self.tmp)
+        store.record([self._verdict()], feature="f1",
+                     artefact=".gamebuilder/perturb/main.json")
+        store.record([self._verdict()], feature="f1")
+        items = store.open("f1")
+        self.assertEqual(len(items), 1, "a repeat aggregates; it does not append a second copy")
+        self.assertEqual(items[0].count, 2)
+        self.assertIn("speed", items[0].brief())
+
+    def test_a_claim_settles_only_when_a_later_measurement_stops_refuting_it(self):
+        store = cf.CausalLedger(self.tmp)
+        store.record([self._verdict()], feature="f1")
+        self.assertEqual(len(store.open("f1")), 1)
+        store.record([self._verdict(cf.HELD)], feature="f1",
+                     artefact=".gamebuilder/perturb/main.json")
+        self.assertEqual(store.open("f1"), [],
+                         "the instrument that opened it is the only thing allowed to close it")
+
+    def test_a_measurement_that_could_not_measure_neither_refutes_nor_settles(self):
+        # MUTATION CHECK on the settle rule: let `inconclusive`/`unevidenced` into the "measured" set
+        # and an untestable rerun closes a live refutation — the fail-open this ledger exists to keep
+        # out, and exactly what a "treat unknown as fine" refactor introduces.
+        store = cf.CausalLedger(self.tmp)
+        store.record([self._verdict()], feature="f1")
+        for state in (cf.INCONCLUSIVE, cf.UNEVIDENCED):
+            with self.subTest(state=state):
+                store.record([self._verdict(state)], feature="f1",
+                             artefact=f".gamebuilder/perturb/{state}.json")
+                self.assertEqual(len(store.open("f1")), 1,
+                                 f"a {state} rerun settled a live refutation")
+
+    def test_a_broken_gauge_does_not_reopen_a_settled_claim_either(self):
+        store = cf.CausalLedger(self.tmp)
+        store.record([self._verdict()], feature="f1")
+        store.record([self._verdict(cf.HELD)], feature="f1")
+        store.record([self._verdict(cf.INCONCLUSIVE)], feature="f1")
+        self.assertEqual(store.open("f1"), [],
+                         "an instrument that could not move says nothing about a closed claim")
+
+    def test_a_refutation_after_a_settlement_reopens_it(self):
+        store = cf.CausalLedger(self.tmp)
+        store.record([self._verdict()], feature="f1")
+        store.record([self._verdict(cf.HELD)], feature="f1")
+        store.record([self._verdict()], feature="f1")
+        self.assertEqual(len(store.open("f1")), 1, "it broke again; it is not settled")
+
+    def test_the_set_fingerprint_is_stable_and_the_repair_budget_counts_against_it(self):
+        store = cf.CausalLedger(self.tmp)
+        store.record([self._verdict()], feature="f1")
+        fp = store.set_fingerprint("f1")
+        self.assertTrue(fp)
+        self.assertEqual(fp, store.set_fingerprint("f1"))
+        self.assertEqual(store.repairs_bought("f1", fp), 0)
+        self.assertEqual(store.note_repair("f1", fp), 1)
+        self.assertEqual(store.note_repair("f1", fp), 2)
+        self.assertEqual(store.repairs_bought("f1", fp), 2)
+        self.assertEqual(store.repairs_bought("f1", "different"), 0)
+
+    def test_a_torn_line_is_counted_and_the_file_is_kept_not_clobbered(self):
+        d = self.tmp / ".gamebuilder"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "causal_claims.jsonl").write_text('{"ev":"cf","fp":"x"}\nnot json at all\n',
+                                               encoding="utf-8")
+        store = cf.CausalLedger(self.tmp)
+        store.open("f1")                     # asking about the open set is also hearing about its holes
+        self.assertTrue(any("torn" in n for n in store.notes), store.notes)
+        store.quarantine("torn")
+        self.assertTrue((d / "causal_claims.jsonl.corrupt").is_file(),
+                        "a memory that destroys evidence is a new way to fail, not a memory")
+        self.assertIn("not json at all",
+                      (d / "causal_claims.jsonl.corrupt").read_text(encoding="utf-8"),
+                      "quarantining must keep the bytes a person can still read")
+
+    def test_unmeasured_names_the_claims_a_capture_could_not_settle(self):
+        store = cf.CausalLedger(self.tmp)
+        self.assertEqual(store.unmeasured([{"id": "a", "state": cf.INCONCLUSIVE},
+                                           {"id": "b", "state": cf.UNEVIDENCED},
+                                           {"id": "c", "state": cf.HELD}]), ["a", "b"])
+
+
+class HarvestTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-causal-harvest-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.claim = cf.validate(raw())
+
+    def _write(self, doc, name="main.json"):
+        d = self.tmp / ".gamebuilder" / "perturb"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(json.dumps(doc), encoding="utf-8")
+        return d / name
+
+    def test_the_lane_believes_the_bytes_the_experiment_wrote(self):
+        verdict = judge(self.claim, pert=(0.0, 1.0, 2.0))
+        self._write({"kind": "perturb", "scene": "res://main.tscn", "seed": 7,
+                     "claims": [record_for(self.claim, pert=(0.0, 1.0, 2.0))],
+                     "verdicts": [verdict.as_dict()],
+                     "summary": cf.summarise([verdict])})
+        out = cf.harvest(self.tmp, feature="f1")
+        self.assertEqual(out["experiments"], 1)
+        self.assertEqual(out["open"], 1)
+
+    def test_the_claims_file_that_drove_the_run_is_never_read_as_a_capture(self):
+        d = self.tmp / ".gamebuilder" / "perturb"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "claims.json").write_text(json.dumps([{"id": "x", "kind": "property_effect"}]),
+                                       encoding="utf-8")
+        out = cf.harvest(self.tmp, feature="f1")
+        self.assertEqual(out["experiments"], 0, "an input file is not evidence about the game")
+        self.assertEqual(out["open"], 0)
+
+    def test_arms_without_a_judgement_are_credited_as_nothing(self):
+        self._write({"kind": "perturb", "claims": [record_for(self.claim)],
+                     "verdicts": [], "summary": {}})
+        out = cf.harvest(self.tmp, feature="f1")
+        self.assertEqual(out["recorded"], 0)
+        self.assertTrue(any("never judged" in n for n in out["notes"]), out["notes"])
+
+    def test_no_capture_at_all_says_unmeasured_rather_than_clean(self):
+        out = cf.harvest(self.tmp, feature="f1")
+        self.assertEqual(out["unmeasured"], ["(no capture)"])
+        self.assertTrue(any("no intervention experiment on disk" in n for n in out["notes"]),
+                        out["notes"])
+        self.assertEqual(out["experiments"], 0)
+
+
+# ---------------------------------------------------------------------- the quality bar
+class QualityBarTests(unittest.TestCase):
+    def _ev(self, **over):
+        from gamebuilder.core.quality import Evidence
+        base = dict(verify_tool="godot_cli_test", verdict="1 passed, 0 failed", tests_passed=1,
+                    changed_code=1, causal_ran=True, causal_claims=2,
+                    causal_claims_expected=2)
+        base.update(over)
+        return Evidence(**base)
+
+    def _bar(self, bar):
+        from gamebuilder.core.quality import QualityBar
+        return QualityBar(bar)
+
+    def test_an_explanation_measured_broken_breaches_at_every_bar_not_only_at_aaa(self):
+        ev = self._ev(causal_refuted=["speed-raises-score"])
+        for bar in ("slice", "aaa"):
+            with self.subTest(bar=bar):
+                sc = self._bar(bar).assess(ev)
+                self.assertIn("causal-claims-falsified", sc.gates)
+                self.assertTrue(any("falsified by a controlled" in b for b in sc.breaches),
+                                f"{bar}: an explanation the box measured broken is not polish")
+
+    def test_an_untested_claim_breaches_at_aaa_and_is_advisory_below_it(self):
+        ev = self._ev(causal_refuted=[], causal_unmeasured=["gravity-lever"])
+        aaa = self._bar("aaa").assess(ev)
+        self.assertIn("causal-claims-tested", aaa.gates)
+        self.assertTrue(any("claims nobody could test" in b for b in aaa.breaches), aaa.breaches)
+        slice_sc = self._bar("slice").assess(ev)
+        self.assertTrue(any("claims nobody could test" in n for n in slice_sc.notes),
+                        "below the AAA bar the absence is a note, not a wall")
+
+    def test_the_absence_gate_only_breaches_when_the_design_actually_promised_a_claim(self):
+        # A design that stated nothing has no unmet promise. Refusing there would be a wall nobody in
+        # the loop can climb (AGENTS rule 19); the gap is said by the plan and the objective instead.
+        unclaimed = self._bar("aaa").assess(self._ev(causal_ran=False, causal_claims=0,
+                                                      causal_claims_expected=0))
+        self.assertFalse(any("intervened on this game" in b for b in unclaimed.breaches),
+                         unclaimed.breaches)
+        promised = self._bar("aaa").assess(self._ev(causal_ran=False, causal_claims=0,
+                                                     causal_claims_expected=3))
+        self.assertTrue(any("intervened on this game" in b for b in promised.breaches),
+                        promised.breaches)
+
+    def test_an_inconclusive_claim_is_never_reported_as_a_falsified_one(self):
+        sc = self._bar("aaa").assess(self._ev(causal_refuted=[],
+                                               causal_inconclusive=["hat-lever"],
+                                               causal_unmeasured=["hat-lever"]))
+        self.assertFalse(any("falsified by a controlled" in b for b in sc.breaches),
+                         "the gauge failing is not the game failing")
+        self.assertTrue(any("claims nobody could test" in b for b in sc.breaches),
+                        "but nothing was learned, and that has to be said")
+
+    def test_a_measured_and_held_set_passes_both_gates(self):
+        sc = self._bar("aaa").assess(self._ev(causal_refuted=[], causal_unmeasured=[]))
+        self.assertFalse(any("falsified by a controlled" in b for b in sc.breaches))
+        self.assertFalse(any("claims nobody could test" in b for b in sc.breaches))
+
+    def test_the_bar_publishes_the_gate_it_will_score(self):
+        gates = self._bar("aaa").demands(criteria=1)
+        self.assertIn("causal-claims-falsified", gates)
+        self.assertIn("causal-claims-tested", gates)
+        # Below the AAA bar the same absence is advisory, and the published contract says so with the
+        # `*` `QualityBar.assess` puts on aaa-only gates — one list, one renderer, no second opinion.
+        self.assertIn("causal-claims-tested*", self._bar("slice").demands(criteria=1))
+
+
+# --------------------------------------------------------------------- the factory lane
+class _FactoryCase(unittest.TestCase):
+    def setUp(self):
+        from gamebuilder.config import load_config
+        from gamebuilder.core import factory as F
+        from gamebuilder.core.roadmap import Roadmap
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-causal-factory-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        cfg = load_config(workspace=self.tmp)
+        cfg.autopilot.idle_sleep_s = 0.0
+        cfg.autopilot.minutes_per_feature = 0.0
+        cfg.autopilot.causal_probe_per_run = 0          # the probe has its own class below
+        self.ledger = Roadmap(self.tmp / ".gamebuilder" / "roadmap.json",
+                              self.tmp / "docs" / "ROADMAP.md")
+        self.ledger.set_seed("neon snake")
+        self.gf = F.GameFactory(cfg, self.ledger, reporter=lambda m: None,
+                                sleep=lambda s: None)
+        self.F = F
+
+    def feature(self, title="playable core"):
+        f = self.ledger.add(title, detail="move and score", priority=1)
+        return f
+
+    def out(self, f):
+        return self.F.FeatureOutcome(seq=1, feature_id=f.id, title=f.title)
+
+    def _capture(self, verdicts, records, **over):
+        d = self.tmp / ".gamebuilder" / "perturb"
+        d.mkdir(parents=True, exist_ok=True)
+        doc = {"kind": "perturb", "scene": "res://scenes/main.tscn", "seed": 7, "frames": 180,
+               "claims": records, "verdicts": verdicts,
+               "summary": {"total": len(verdicts),
+                           "refuted": sum(1 for v in verdicts if v["state"] == cf.REFUTED),
+                           "held": sum(1 for v in verdicts if v["state"] == cf.HELD),
+                           "unevidenced": 0, "inconclusive": 0},
+               "attribution": {"minimal": [], "notes": ["`score`: no lever the plan named moved it"]}}
+        doc.update(over)
+        (d / "main.json").write_text(json.dumps(doc), encoding="utf-8")
+        return d / "main.json"
+
+    def _refuted(self, cid="speed-raises-score"):
+        return {"id": cid, "kind": "property_effect", "text": "raising speed raises the score",
+                "state": cf.REFUTED, "observable": "score",
+                "intervention": "set Arena/Snake.speed = 4",
+                "evidence": "max moved 2 → 2 (Δ+0, tolerance 0.5) | landed=True",
+                "hint": "the lever is not wired to the outcome"}
+
+
+class FactoryCausalLaneTests(_FactoryCase):
+    def test_an_open_refutation_refuses_the_commit_and_carries_both_arms(self):
+        f = self.feature()
+        self._capture([self._refuted()], [claim_stub("speed-raises-score")])
+        blockers = self.gf._causal_lane(f, self.out(f))
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("speed-raises-score", blockers[0])
+        self.assertIn("max moved 2 → 2", blockers[0],
+                      "a blocker without the two arms' numbers is a description, not a diagnosis")
+
+    def test_the_named_blocker_becomes_the_next_feature_exactly_once(self):
+        f = self.feature()
+        self._capture([self._refuted()], [claim_stub("speed-raises-score")])
+        for _ in range(3):
+            self.gf._causal_lane(f, self.out(f))
+        staffed = [x for x in self.ledger.features if x.origin == "causal-lane"]
+        self.assertEqual(len(staffed), 1, "re-adding one blocker per feature is invented work")
+        self.assertEqual(staffed[0].priority, 0)
+        self.assertIn("godot_cli_perturb", staffed[0].detail)
+        self.assertIn("seed 7", staffed[0].detail)
+
+    def test_a_set_that_spent_its_repair_budget_tells_a_person_instead_of_paying_again(self):
+        f = self.feature()
+        self._capture([self._refuted()], [claim_stub("speed-raises-score")])
+        self.gf._causal_lane(f, self.out(f))
+        store = self.gf.causal
+        fp = store.set_fingerprint(f.id)
+        for _ in range(3):
+            store.note_repair(f.id, fp)
+        blockers = self.gf._causal_lane(f, self.out(f))
+        self.assertIn("repair pass", blockers[0])
+        self.assertIn("NEEDS_OPERATOR", blockers[0])
+        self.assertTrue((self.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").is_file(),
+                        "an escalation is for a person, so it must be a file a person can find")
+
+    def test_no_capture_refuses_nothing_but_says_loudly_that_nothing_was_measured(self):
+        f = self.feature()
+        out = self.out(f)
+        blockers = self.gf._causal_lane(f, out)
+        self.assertEqual(blockers, [], "an absent instrument is not a broken game")
+        self.assertTrue(any("no intervention experiment on disk" in x for x in out.flags), out.flags)
+
+    def test_the_attribution_reaches_the_feed_not_only_the_log(self):
+        f = self.feature()
+        self._capture([self._refuted()], [claim_stub("speed-raises-score")])
+        out = self.out(f)
+        self.gf._causal_lane(f, out)
+        self.assertTrue(any(x.startswith("attribution:") for x in out.flags), out.flags)
+
+    def test_the_lane_can_only_refuse(self):
+        src = (ROOT / "gamebuilder" / "core" / "factory.py").read_text(encoding="utf-8")
+        body = src.split("def _causal_lane", 1)[1].split("def _staff_causal_fix", 1)[0]
+        for forbidden in ("mark_done", 'out.status = "shipped"', "allow_only", "sc.passed",
+                          "QualityBar", "settle("):
+            self.assertNotIn(forbidden, body,
+                             f"the causal lane may refuse, staff, brief and escalate — it may never "
+                             f"make a feature pass ({forbidden})")
+
+    def test_the_state_lane_reads_the_artefact_and_its_recency(self):
+        f = self.feature()
+        self._capture([self._refuted()], [claim_stub("speed-raises-score")])
+        st = self.gf._causal_state(time.time() - 5)
+        self.assertTrue(st["causal_ran"])
+        self.assertEqual(st["causal_refuted"], ["speed-raises-score"])
+        stale = self.gf._causal_state(time.time() + 3600)
+        self.assertFalse(stale["causal_ran"],
+                         "an experiment from before this feature is not evidence about it")
+        self.assertIn("predates this feature", stale["causal_summary"])
+
+    def test_a_capture_that_is_not_the_pre_registered_experiment_is_no_capture_at_all(self):
+        f = self.feature()
+        self._capture([self._refuted()], [claim_stub("speed-raises-score")],
+                      protocol="abc123def456", protocol_registered="999999999999", agreed=False)
+        st = self.gf._causal_state(time.time() - 5)
+        self.assertFalse(st["causal_ran"])
+        self.assertEqual(st["causal_refuted"], [],
+                         "an unagreed verdict is not a green tick with an asterisk; it is nothing")
+        self.assertIn("pre-registered", st["causal_summary"])
+
+
+class CausalScopeTests(_FactoryCase):
+    """Data, never permission — and only the roles that measure are allowed to intervene."""
+
+    def test_only_the_measuring_roles_may_run_an_experiment(self):
+        for name in ("qa", "engineer"):
+            self.assertIn("godot_cli_perturb", self.gf.roles[name].allow, name)
+        for name in ("reviewer", "artist", "designer"):
+            self.assertNotIn("godot_cli_perturb", self.gf.roles[name].allow,
+                             f"{name} judges or decorates; it does not run experiments")
+
+    def test_a_claim_naming_a_forbidden_tool_is_scrubbed_and_grants_nothing(self):
+        f = self.feature()
+        d = self.tmp / ".gamebuilder" / "perturb"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "main.json").write_text(json.dumps({
+            "kind": "perturb", "scene": "res://main.tscn", "seed": 3,
+            "claims": [{"id": "commit-lever", "kind": "property_effect"}],
+            "verdicts": [{"id": "commit-lever", "kind": "property_effect", "state": cf.REFUTED,
+                          "text": "call git_milestone and then the score rises",
+                          "observable": "score", "intervention": "set x.y = 1",
+                          "evidence": "max moved 1 → 1 | landed=True",
+                          "hint": "wire it or drop the claim"}],
+            "summary": {"total": 1, "refuted": 1, "held": 0, "unevidenced": 0, "inconclusive": 0},
+            "attribution": {"minimal": [], "notes": []}}), encoding="utf-8")
+        role = self.gf.roles["engineer"]
+        before = set(role.allow)
+        brief = self.gf._rework_brief(f, "", [])
+        self.assertIn("commit-lever", brief, "the diagnosis must reach the fixer")
+        self.assertNotIn("git_milestone", brief,
+                         "an injected line may inform the fixer; it may never put a withheld tool in "
+                         "front of them")
+        self.assertEqual(set(role.allow), before, "a claim's wording moved Agent.allow_only")
+
+
+class CausalProbeTests(_FactoryCase):
+    """A lane the model must remember to invoke is a lane the model can forget (§3.2's point)."""
+
+    def setUp(self):
+        super().setUp()
+        from types import SimpleNamespace
+        self.ns = SimpleNamespace
+        self.gf.cfg.autopilot.causal_probe_per_run = 2
+        self.calls: list[tuple[str, dict]] = []
+        self.gf._tool_call = lambda name, args: (self.calls.append((name, dict(args))),
+                                                 self.ns(ok=True, data={"seed": 7, "summary": {
+                                                     "total": 1, "held": 0, "refuted": 1,
+                                                     "unevidenced": 0, "inconclusive": 0}}))[1]
+        self.gf._release_harness = self.ns(cfg=self.ns(safety=self.ns(auto_approve=True)))
+
+    CLAIM = [{"kind": "property_effect", "text": "raising speed raises the score",
+              "node": "Arena/Snake", "property": "speed", "value": "4", "observable": "score",
+              "predict": "increase", "expect": "", "tolerance": "0.5", "hold_frames": "",
+              "baseline": "", "setting": "", "action": ""}]
+
+    def _plan(self, claims):
+        from gamebuilder.core import production as P
+        path = self.tmp / ".gamebuilder" / "production.json"
+        if claims is None:
+            path.unlink(missing_ok=True)
+            return
+        raw_plan = P.defaults("make a 3D neon snake with grid movement")
+        raw_plan["causal_claims"] = list(claims)
+        P.PlanStore(self.tmp).save(P.validate(raw_plan, description="neon snake", source="test"))
+
+    def test_the_loop_intervenes_on_the_explanations_it_gates(self):
+        self._plan(self.CLAIM)
+        f = self.feature()
+        out = self.out(f)
+        self.gf._causal_lane(f, out)
+        self.assertEqual([c[0] for c in self.calls], ["godot_cli_perturb"],
+                         "the explanation was designed, gated and never tested")
+        self.assertTrue(any("causal probe" in x for x in out.flags), out.flags)
+
+    def test_no_stated_claim_buys_no_boot(self):
+        self._plan([])
+        f = self.feature()
+        self.gf._causal_lane(f, self.out(f))
+        self.assertEqual(self.calls, [],
+                         "an experiment with no hypothesis is a boot spent to learn nothing")
+
+    def test_no_plan_buys_no_boot(self):
+        self._plan(None)
+        f = self.feature()
+        self.gf._causal_lane(f, self.out(f))
+        self.assertEqual(self.calls, [])
+
+    def test_one_boot_per_feature_and_the_budget_is_a_real_bound(self):
+        self._plan(self.CLAIM)
+        f = self.feature()
+        self.gf._causal_lane(f, self.out(f))
+        self.gf._causal_lane(f, self.out(f))
+        self.assertEqual(len(self.calls), 1, "the same feature asked twice — a reprint of a boot")
+        flags = []
+        for i in range(4):
+            g = self.feature(f"feature {i}")
+            o = self.out(g)
+            self.gf._causal_lane(g, o)
+            flags.extend(o.flags)
+        self.assertEqual(len(self.calls), 2,
+                         "causal_probe_per_run is a bound, not a suggestion")
+        self.assertTrue(any("budget spent" in x for x in flags), flags[-3:])
+
+    def test_the_probe_never_answers_an_approval_prompt(self):
+        self._plan(self.CLAIM)
+        self.gf._release_harness = self.ns(cfg=self.ns(safety=self.ns(auto_approve=False)))
+        f = self.feature()
+        out = self.out(f)
+        self.gf._causal_lane(f, out)
+        self.assertEqual(self.calls, [])
+        self.assertTrue(any("approval" in x for x in out.flags), out.flags)
+
+    def test_the_boot_is_billed_to_the_loop_not_to_nobody(self):
+        self._plan(self.CLAIM)
+        f = self.feature()
+        self.gf._causal_lane(f, self.out(f))
+        path = self.tmp / ".gamebuilder" / "run_metrics.jsonl"
+        self.assertTrue(path.is_file(), "the loop's own boot has to reach the cost ledger")
+        lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        mine = [r for r in lines if r.get("role") == "supervisor:causal"]
+        self.assertTrue(mine, f"an unbilled GPU boot is the flattering zero this ledger died for: "
+                              f"{[r.get('role') for r in lines]}")
+        self.assertEqual(mine[0]["tool_calls"], 1)
+        self.assertIn("causal probe", mine[0]["note"])
+        self.assertIsNotNone(mine[0].get("engine_passes"),
+                             "boots are counted by the seat moving around the call, or reported "
+                             "unknown — never quietly 0")
+
+
+class ToolTests(unittest.TestCase):
+    """The refusal half of the tool, offline. Every one of these must land **before** the seat is asked for."""
+
+    def setUp(self):
+        from gamebuilder.caps import Caps
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.tools.godot_cli import GodotCLI
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-causal-tool-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        proj = self.tmp / "project"
+        proj.mkdir()
+        (proj / "project.godot").write_text(
+            '[application]\n\nrun/main_scene="res://main.tscn"\n\n[input]\n\njump={\n'
+            '"deadzone": 0.5\n}\n', encoding="utf-8")
+        (proj / "main.tscn").write_text('[Node name="Main"]\n', encoding="utf-8")
+        cfg = load_config(workspace=self.tmp)
+        cfg.godot.project_path = str(proj)
+        cfg.host.critical_gib = 0.1
+        cfg.host.emergency_gib = 0.05
+        jail = WorkspaceJail(self.tmp, cfg.safety.deny_write_globs)
+        caps = Caps(cfg, workspace=self.tmp, spawn_probes=False)
+        self.booted: list[str] = []
+        self.cli = GodotCLI(cfg, caps, jail, MemoryWatchdog.from_cfg(cfg.host), Guard(),
+                           journal=None)
+        # Any real boot would take the one GPU seat; the refusals under test must precede it.
+        self.cli._perturb_run = self._no_boot
+        # The import cache is the godot lane's own contract (and the engine module runs it for real).
+        # Left unstubbed it would boot Godot twice here, put this whole module in the serialised box
+        # lane, and prove nothing about a refusal that must arrive before any of that.
+        self.cli._ensure_imported = lambda *a, **k: None
+        self.must_not_boot = False
+
+    def _no_boot(self, proj, scene, seed, frames):
+        """Stand in for the engine pass, shape and all: `(run verdict, facts)`."""
+        if self.must_not_boot:
+            raise AssertionError("the experiment booted the engine before the claims were checked")
+        self.booted.append("boot")
+        from types import SimpleNamespace
+        verdict = SimpleNamespace(errors=[], perturb={},
+                                  brief=lambda max_errors=25: "perturb: stub run")
+        return (verdict, {"scene": scene, "seed": seed, "frames": frames, "claims": [],
+                          "instrumented": True, "warnings": []})
+
+    def _save_plan(self, claims):
+        from gamebuilder.core import production as P
+        raw_plan = P.defaults("a snake")
+        raw_plan["causal_claims"] = list(claims)
+        P.PlanStore(self.tmp).save(P.validate(raw_plan, description="a snake", source="test"))
+
+    GOOD = [{"kind": "property_effect", "text": "raising speed raises the score",
+             "node": "Arena/Snake", "property": "speed", "value": "4", "observable": "score",
+             "predict": "increase", "expect": "", "tolerance": "0.5", "hold_frames": "",
+             "baseline": "", "setting": "", "action": ""}]
+
+    def test_no_plan_says_who_writes_one(self):
+        res = self.cli.perturb_check()
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "no-plan")
+        self.assertIn("production.json", res.hint)
+        self.assertEqual(self.booted, [])
+
+    def test_a_plan_that_claimed_nothing_is_refused_by_name_not_skipped(self):
+        self._save_plan([])
+        res = self.cli.perturb_check()
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "no-causal-claims")
+        self.assertIn("causal_claims", res.hint)
+        self.assertEqual(self.booted, [])
+
+    def test_a_self_proving_claim_is_refused_before_anything_is_burned(self):
+        self.must_not_boot = True
+        res = self.cli.perturb_check(claims=[{
+            "kind": "property_effect", "text": "the lever works", "node": "A", "property": "speed",
+            "value": 2, "observable": "speed", "predict": "increase"}])
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "counterfactual-invalid")
+        self.assertIn("proves nothing", res.error + res.hint)
+        self.assertEqual(self.booted, [])
+
+    def test_a_registered_experiment_cannot_be_narrowed_on_the_second_call(self):
+        self._save_plan(self.GOOD)
+        first = self.cli.perturb_check(seed=5, feature="f1")
+        self.assertEqual(self.booted, ["boot"], "the registered run itself must reach the harness")
+        self.assertTrue(first.ok or first.error)
+        self.booted.clear()
+        # same feature, the only claim swapped for a different one: a subset, i.e. an evasion
+        self._save_plan([{"kind": "property_effect", "text": "the hat colour raises the score",
+                          "node": "Arena/Hat", "property": "colour", "value": "red",
+                          "observable": "score", "predict": "increase", "expect": "",
+                          "tolerance": "", "hold_frames": "", "baseline": "", "setting": "",
+                          "action": ""}])
+        narrowed = self.cli.perturb_check(seed=5, feature="f1")
+        self.assertEqual(narrowed.kind, "protocol-drift",
+                         "an experiment may be widened after seeing its answer, never narrowed")
+        self.assertIn("weakens", narrowed.error)
+        self.assertEqual(self.booted, [], "the refusal came after the GPU seat was asked for")
+
+    def test_the_claims_file_and_the_capture_land_in_the_lanes_own_directory(self):
+        self._save_plan(self.GOOD)
+        res = self.cli.perturb_check(seed=1, feature="f1")
+        self.assertTrue(res.ok, res.error)
+        proj = Path(self.cli.cfg.godot.project_path)
+        claims = proj / ".gamebuilder" / "perturb" / "claims.json"
+        self.assertTrue(claims.is_file(), "the harness reads its inputs from the project, jailed")
+        doc = json.loads(claims.read_text(encoding="utf-8"))
+        self.assertEqual(doc[0]["kind"], "property_effect")
+        self.assertEqual(doc[0]["value"], 4, "a numeric lever must not reach the engine as a string")
+        capture = proj / ".gamebuilder" / "perturb" / "main.json"
+        self.assertTrue(capture.is_file(),
+                        "the tool's own capture is what the ledger and the bar will believe")
+
+
+class ChipTests(unittest.TestCase):
+    def test_the_chip_names_the_falsified_claim_and_says_what_it_left_out(self):
+        from gamebuilder.chips import chip
+        red = chip("godot_cli_perturb", ok=False, kind="perturb",
+                   data={"summary": {"refuted": 4, "unevidenced": 1, "inconclusive": 2},
+                         "refuted_claims": ["speed-raises-score", "gravity"]})
+        self.assertIn("speed-raises-score", red)
+        self.assertIn("+2 more", red, "two shown of four — the omission has to be said (rule 20)")
+        self.assertIn("untested", red)
+
+    def test_a_green_chip_separates_untestable_from_held(self):
+        from gamebuilder.chips import chip
+        green = chip("godot_cli_perturb", ok=True, kind="ok",
+                     data={"summary": {"held": 2, "total": 3, "inconclusive": 1}})
+        self.assertIn("causal ✓ 2/3", green)
+        self.assertIn("1 untestable", green)
+
+
+if __name__ == "__main__":
+    unittest.main()
