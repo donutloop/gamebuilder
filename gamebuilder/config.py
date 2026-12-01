@@ -225,6 +225,20 @@ class AutopilotConfig:
     stop_after_failures: int = 0
     #: consecutive unverified features before the ladder starts climbing (1 = change tack immediately)
     escalate_after_failures: int = 1
+    # ---- the livelock lane (core/livelock.py). The circuit breaker is per session and dies with the
+    # transcript, so a run could repeat one refusal for a day and never notice: 26 hours, 26 features,
+    # ~40M tokens and zero commits on this box, every one refused by the reviewer for the same reason,
+    # each answer bought with four-to-seven fresh sessions. These counters are cross-session, and they
+    # only ever *reduce spending* and *notify a person* — no number here can make a feature pass.
+    #: Same refusal, same bytes, this many times ⇒ the answer will not change: stop buying the opinion
+    #: and hand the block to a person. 0 disables the guard, which only means paying for reprints again.
+    stall_after_verdicts: int = 3
+    #: Consecutive attempts on one feature with byte-identical inputs, nothing shipped and nothing
+    #: written, before QA/reviewer stop being convened on it (a build system's up-to-date check).
+    stall_after_attempts: int = 2
+    #: Off ⇒ the reviewer is convened however often it repeats itself. This is a spending governor, not
+    #: a gate: switching it off cannot un-block a commit, only re-bill the same verdict.
+    review_reprint_guard: bool = True
     stuck_rest_s: float = 240.0             # one bounded wait when the box or the queue says "not yet"
     stuck_rest_cap_s: float = 900.0         # ...and the ceiling on its exponential growth
     stuck_repair_caps: int = 2              # repair attempts per blocker before escalating

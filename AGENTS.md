@@ -31,12 +31,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1358 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1391 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **584s serial → 281s once the duplicated engine work was removed →
-   280s serial at the 1358-test shape**, and **200s wall / 291 worker-seconds** at the same shape,
-   box peak concurrency 1 (re-taken for the escape ladder; the box-pass-accounting shape before it
-   measured 277s serial / 198s wall / 286 worker-seconds at 1283 tests).
+   Measured on this box: **301s serial** and **213s wall / 305 worker-seconds** at that shape,
+   box peak concurrency 1 (re-taken when the livelock lane landed; the shape before it was 1358
+   tests at **280s serial / 200s wall / 291 worker-seconds**, and before that 584s serial until the
+   duplicated engine work was removed, then 1283 tests at 277s serial / 198s wall / 286
+   worker-seconds).
    The floor
    left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
@@ -613,7 +614,13 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       `.gamebuilder/knowledge/<topic>.json` written from `godot_cli_eval`'s own answer, with the engine build
       named — an obtained fact, not the model's memory. A `role-scope` refusal is a note for a maintainer and
       never a grant. `.gamebuilder/insights.jsonl` aggregates repeats into a count, is bounded, quarantines a
-      torn file as `.corrupt`, and compacts stale singletons **with a receipt line saying what it forgot**.
+      torn file as `.corrupt`, and compacts stale singletons **with a receipt line saying what it forgot**. The
+      same capture is read for a **test that will not go green**: one red assertion sat in every capture of a
+      live run for 26 features and 26 hours, taxing each feature and never being assigned, because the ladder
+      had a rung for "no tests" and none for "this test". A capture reporting `tests_failed > 0` (or a tally
+      `failed=[1-9]`, or "N failing test(s)", N non-zero) now staffs a work item naming the test, verified by
+      `godot_cli_test` (`stuck.REPAIRS["failing-test"]`); `failed=0` staffs nothing, because work invented to
+      look busy is the same failure in a productive costume.
 
     **And a documented override may not be a rumour.** Sweeping every one of the 132 config fields found two
     live bugs in `config._coerce`: a field missing from the name lists arrived as the raw string, so
@@ -622,6 +629,63 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     type already in the config is now the authority, an unparseable value keeps the default *and is named in
     the log*, and `tests/test_config_surface.py` proves every `GB_<SECTION>_<FIELD>` and every alias in
     `config.ALIASES` arrives with the right type. `ALIASES` is module-level for exactly that reason.
+
+19. **A refusal that cannot be satisfied is a bug report, not a retry** (`core/livelock.py`,
+    `.gamebuilder/livelock.json`, `.gamebuilder/NEEDS_OPERATOR.md`). The evidence is a second real run: 26
+    hours, 26 features, ~40M tokens, several hundred engine boots, **zero commits and zero tracebacks**. Every
+    feature died on the reviewer's own sentence — "the diff contains only build artifacts and metadata, I
+    cannot verify the implementation" — and the loop answered an identical answer by buying another four-to-
+    seven role sessions and asking again. `core/circuit.py` cannot catch this class: it is **per session** and
+    dies with the transcript, and this failure is **across** sessions. Four borrowed patterns, and the reason
+    each was borrowed: a circuit breaker with *shared* scope (Hystrix's lesson: a per-thread breaker protects
+    nothing when the dependency is shared — here the dependency is a verdict); **wait-for-graph deadlock
+    detection** (Coffman/Dijkstra — `WAITS_ON` is the graph, a cycle is named, and the cure is to hand it to
+    somebody outside the cycle rather than wait); **CrashLoopBackOff** (Kubernetes — bounded repetition *and*
+    a persisted, human-readable reason, because the counter's job is to let a person answer "what is it stuck
+    on?" without a transcript); and the **up-to-date check** (Gradle's build cache, a pass manager's fixed
+    point — do not run a lane whose inputs are byte-identical to the last time it spoke). All asserted in
+    `tests/test_livelock_lane.py`, and these are the rules:
+
+    * **The verdict's identity is the bytes it was about** — feature spec plus a content digest of the project
+      (`content_fingerprint`), never mtime and never the loop's own notes. `docs/ERRORS.md` is rewritten by the
+      breaker on every halt; counting it would report "new inputs" because of the loop's own note-taking and
+      reset the one counter this lane keeps. An edit re-arms the review immediately, so a verdict about
+      *different* bytes is history, not a forecast.
+    * **Same refusal + same bytes ×N ⇒ stop buying the opinion** (`stall_after_verdicts`, default 3). A review
+      is 10–19 turns, 20–30 calls, ~250k tokens and minutes on the one GPU seat; the second answer about frozen
+      bytes is an invoice, not information.
+    * **A skipped judge leaves its refusal standing.** The commit gate's `review withheld` branch is the
+      fail-open this lane nearly shipped: `review is None` is *not* "nobody objected". Deleting that branch
+      makes `test_a_skipped_reviewer_leaves_its_refusal_in_place` fail and a commit appear — it is
+      mutation-checked, because the tempting optimisation is exactly the hole.
+    * **A feature that shipped nothing, wrote nothing, on identical bytes ×2 ⇒ no third team**
+      (`stall_after_attempts`). The authoring session still runs; only the measurement lanes (QA, reviewer)
+      are spared, because their measurement has already been taken. `mutated` is recorded for `AUTHOR_ROLES`
+      only — asking QA "did you change the project?" measures nothing — and `None` (no calls recorded) is
+      *unknown*, which never skips anything: a skip earned by absence is a fail-open in a costume.
+    * **It may never make anything pass.** No gate, bar, ledger or scope reads this ledger (asserted by an
+      import scan: `quality.py`/`evidence.py`/`acceptance.py`/`roadmap.py` never import it, and `livelock.py`
+      imports only stdlib, so it physically cannot reach the toolkit). Its powers are spending, queueing and
+      notifying.
+    * **A blocker owned by the harness goes to a person; a blocker owned by a role becomes p0 work.** Inventing
+      a feature for a refusal only the harness can lift is "the same failure wearing a productive costume"
+      (rule 18's words), so the cycle `reviewer → release → reviewer` writes `NEEDS_OPERATOR.md` and says who
+      must act instead of queueing fiction. This lane stops *paying*, never *working*: the loop still rotates,
+      revives and produces backlog exactly as rule 18 says.
+
+    **The bug it was written around, kept here because the fix belongs to two lanes.** On an unborn-HEAD
+    repository `git diff` is empty by construction, so `git_manager.diff()` listed untracked paths — in git's
+    alphabetical order, cut at 60 — and `GodotProject/.gamebuilder/verdicts/*.json` sorts before
+    `GodotProject/scripts/`, so the reviewer's entire evidence was 60 lines of the loop's own bookkeeping and
+    the seven `.gd` files were never shown. The reviewer was *right*; the tool was wrong, and the loop paid
+    ~40M tokens to ask it the same unsatisfiable question 26 times. `diff()` now synthesises real content
+    (`--- /dev/null`, `+++ b/<path>`, `+` lines — the same bytes `git diff --no-index` prints, without one
+    spawn per file), filters bookkeeping by **path component at any depth** (`is_bookkeeping`, not a
+    root-anchored prefix), orders by `evidence_rank` so the author's code is never the truncated part, and
+    names every omission with the call that lifts it. Two side effects were also silent failures: the bar's
+    `no-unfinished-markers` gate could not see brand-new code (it reads `+` lines), and `changed_code` was
+    permanently 0 on a new project (it parses `+++ b/`). Held by `UnbornDiffEvidenceTests` in
+    `tests/test_snapshots.py`, including 200 verdict files that must not bury the one file the author wrote.
 
 ## The scheduler lane (`gaps` / `objective` / `broker`) — invariants not to break
 
@@ -843,7 +907,16 @@ applied one level earlier and to more than the look.
 - A hit-stop that freezes `Engine.time_scale = 0` must restore on an **unscaled** timer
   (`create_timer(sec, true, false, true)`); a normal timer is frozen too, and the freeze never ends.
 - A `SceneTree` script (`extends SceneTree`) has **no `get_tree()`** — it *is* the tree: call
-  `is_paused()` / `get_nodes_in_group()` on self.
+  `is_paused()` / `get_nodes_in_group()` on self. And because the eval lane's snippets are written by a model
+  that is used to Node scripts, `templates/godot/gb_eval.gd` now *defines* `get_tree()` as `return self` — the
+  absent idiom cost five role sessions on one live run (two identical failures halt a session, and the fifth
+  is where a 26-hour build was killed). `GodotCLI._eval_hint` carries the teaching for what the template cannot
+  absorb, because a hint is an instruction: the model reads it as one.
+- **A reviewer's evidence budget is a scarce resource, and bookkeeping can starve it.** `git diff` on a repo
+  with no commits lists untracked files, and a listing is not a diff: `UnbornDiffEvidenceTests` pins that code
+  content reaches the reviewer, that `GodotProject/.gamebuilder/` is filtered at *any* depth, and that 200
+  verdict files cannot bury one `.gd`. Read a `(no tracked changes)` as "new project", never as "the author did
+  nothing".
 - GDScript's `%` has **no `%r`** — a template that uses it dies with "unsupported format character"
   *at the moment it is trying to name the failure*, so the operator gets a crash instead of a
   diagnosis. `%s` and explicit quotes only.

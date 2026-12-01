@@ -116,6 +116,18 @@ class RepairRungTests(unittest.TestCase):
         self.assertEqual(parse_blockers(""), [])
         self.assertEqual(parse_blockers("reviewer asked for a nicer jump arc"), [])
 
+    def test_a_test_that_will_not_go_green_gets_somebody_assigned(self):
+        """`failed=1` in a captured tally is a machine fact and staffs work; `failed=0` must not."""
+        self.assertIn("failing-test", parse_blockers(
+            "[godot-tests] FAIL exit=1 tests: total=3 passed=2 failed=1 RED FAIL test_snake_grows"))
+        self.assertIn("failing-test", parse_blockers("1 failing test(s) captured"))
+        self.assertNotIn("failing-test", parse_blockers("tests: total=3 passed=3 failed=0 GREEN"),
+                         "staffing a repair job for a green suite is work invented to look busy")
+        self.assertNotIn("failing-test", parse_blockers("0 failing test(s) captured"),
+                         "the phrase alone is not a fact; the number in it is")
+        plan = repair_plan(["failing-test"], feature="add-growth")
+        self.assertTrue(plan[0]["verify"].startswith("godot_cli_test"), plan[0])
+
     def test_repair_plan_dedupes_the_same_fact(self):
         plan = repair_plan(["missing-main-scene", "missing-main-scene", "no-project"])
         self.assertEqual(len(plan), 2)

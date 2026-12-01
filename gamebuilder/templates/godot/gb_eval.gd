@@ -66,3 +66,15 @@ func _gb_user() -> Variant:
 	# __GB_USER_CODE__
 	return null
 
+
+
+func get_tree() -> SceneTree:
+	# The snippet is written by a model that is used to Node scripts, where `get_tree()` is *the* idiom
+	# for the tree. This file extends SceneTree, so the tree is `self` and the idiom does not exist —
+	# a fact AGENTS.md already records and which still cost five role sessions on one live run: every
+	# `var root := get_tree().root` failed with "Invalid call. Nonexistent function 'get_tree'", twice
+	# in a row halted the session, and the operator killed a 26-hour build with nothing shipped.
+	# Serving the idiom is cheaper than teaching it one model at a time (and the hint in
+	# `GodotCLI._eval_hint` remains for the errors this cannot absorb). Appended after the snippet, so
+	# the line numbers the CLI maps back to the agent's own source are untouched.
+	return self

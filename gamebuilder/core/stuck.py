@@ -179,6 +179,12 @@ REPAIRS: tuple[tuple[str, str, str, str], ...] = (
      "the test lane reports total=0: the suite is empty, which is a breach and not a pass. Write the "
      "missing tests/test_*.gd for this feature and run godot_cli_test unfiltered",
      "godot_cli_test"),
+    ("failing-test", "a test that stays red",
+     "the suite is red and every feature that runs it inherits the red. Run godot_cli_test unfiltered, "
+     "read which `test_*` reports FAIL, and fix that assertion or the code behind it — the same red "
+     "line has been refusing feature after feature, which makes it unassigned work, not a per-feature "
+     "failure. QA certifies the run; you do not",
+     "godot_cli_test"),
     ("produced no machine-captured verdict", "no captured verdict",
      "QA never captured a verify pass, so nothing can be committed: run the feature's own verify "
      "command and read its log — a verdict with no artefact behind it is refused by design",
@@ -212,6 +218,13 @@ def parse_blockers(text: str) -> list[str]:
     for kind in re.findall(r"\[error\]\s+([a-z0-9][a-z0-9_-]{2,})", low):
         if kind not in out:
             out.append(kind)
+    # A tally line is a machine fact, and `failed=0` is not a blocker while `failed=1` certainly is.
+    # Both shapes the lanes write are read (`failed=N` from the test parser, "N failing test(s)"
+    # from the evidence record), and both are anchored on a *non-zero* number: matching the phrase
+    # alone would staff a repair job for "0 failing test(s)", i.e. work invented to look busy.
+    if (re.search(r"failed=[1-9]\d*", low) or re.search(r"\b[1-9]\d* failing test", low)) \
+            and "failing-test" not in out:
+        out.append("failing-test")
     return out
 
 

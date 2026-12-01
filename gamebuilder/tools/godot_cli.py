@@ -845,9 +845,34 @@ class GodotCLI:
                                 "top_level": top_level, "scene": scene, "frames": frames,
                                 "errors": len(v.errors)},
                           kind="godot-eval" if not v.ok else "ok",
-                          hint="" if v.ok else "Fix the snippet or the code it exercises, then "
-                                               "re-run; a guessed value is worse than no value.",
+                          hint="" if v.ok else self._eval_hint(code, v),
                           meta={"verdict": v, "offset": offset})
+
+    #: Errors the eval lane meets over and over, each with the sentence that ends the loop on the
+    #: *second* attempt rather than the third. Two identical failures halt a session (the circuit
+    #: breaker, correctly), so a lane that cannot explain its own commonest error spends a whole role
+    #: session per guess: on one live run `godot_cli_eval` halted five sessions on one fingerprint
+    #: because the snippet said `get_tree()` inside a script that extends SceneTree — where the tree is
+    #: `self` (AGENTS.md records the gotcha; nobody had told the model at the moment it mattered). A
+    #: hint is an instruction, because the model reads it as one, so it names the fix and not the fault.
+    EVAL_LESSONS: tuple[tuple[str, str], ...] = (
+        ("get_tree",
+         "this snippet runs inside a script that *extends SceneTree*: it IS the tree, so there is no "
+         "`get_tree()` — use `Engine.get_main_loop() as SceneTree` and take nodes from its `root`"),
+        ("nonexistent function",
+         "do not guess the API: `godot_cli_inspect` reports what this build really has, and "
+         "godot_cli_eval on `ClassDB.class_exists(...)` settles the rest"),
+    )
+
+    def _eval_hint(self, code: str, v: Any) -> str:
+        """The named fix for a known eval failure, or the honest general one."""
+        blob = " ".join([str(code or "")] + [str(e.message or "") for e in (v.errors or [])]
+                         + [str(e.message or "") for e in (v.warnings or [])]).lower()
+        for needle, how in self.EVAL_LESSONS:
+            if needle in blob:
+                return how
+        return ("Fix the snippet or the code it exercises, then re-run; a guessed value is worse than "
+                "no value. If the question is what the engine has, ask it with godot_cli_inspect.")
 
     def scene_op(self, op: str, scene: str, parent: str = ".", name: str = "", type: str = "",
                  inst: str = "", node: str = "", props: str = "", script: str = "",

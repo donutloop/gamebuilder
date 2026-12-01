@@ -33,7 +33,7 @@ from gamebuilder.caps import Caps
 from gamebuilder.config import load_config
 from gamebuilder.safety.guard import Guard, Tier
 from gamebuilder.safety.sandbox import SafetyViolation, WorkspaceJail
-from gamebuilder.tools.git_manager import GitManager, specs
+from gamebuilder.tools.git_manager import GitManager, is_bookkeeping, specs
 
 HAS_GIT = shutil.which("git") is not None
 
@@ -338,6 +338,103 @@ class DiffEvidenceTests(unittest.TestCase):
         res = self.gm.diff()
         self.assertTrue(res.ok)
         self.assertEqual(res.content, "(no changes)")
+
+
+class UnbornDiffEvidenceTests(unittest.TestCase):
+    """A project before its first commit: the reviewer must be shown the code, not a file listing.
+
+    This is the bug that ate 26 hours and ~40M tokens on a real run of `gamebuilder autodiscovery`
+    against a snake project on this box. The repository never got a first commit, so `git diff` was
+    empty *by construction* and the tool fell back to listing untracked paths in git's own alphabetical
+    order, cut at 60. `GodotProject/.gamebuilder/verdicts/*.json` sorts before `GodotProject/scripts/`,
+    so the reviewer's entire evidence was 60 lines of the loop's own bookkeeping and the seven `.gd`
+    files were never shown at all. Its verdict — "the diff contains only build artifacts and metadata,
+    I cannot verify the implementation" — was a correct reading of what it was handed, and the loop
+    answered by buying another four-to-seven sessions and asking again.
+
+    The circular dependency made it unbreakable: the reviewer wanted the code in the diff, the code
+    could only appear in the diff after the first commit, and the commit needed the reviewer.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-unborn-"))
+        git(self.tmp, "init", "-q")
+        git(self.tmp, "config", "user.email", "gb@test")
+        git(self.tmp, "config", "user.name", "gb")
+        self.gm = make_manager(self.tmp)
+
+    def _godot_tree(self, verdicts: int = 3):
+        proj = self.tmp / "GodotProject"
+        (proj / "scripts").mkdir(parents=True)
+        (proj / "scenes").mkdir(parents=True)
+        (proj / ".godot").mkdir(parents=True)
+        (proj / ".godot" / "cache.bin").write_bytes(b"\0\1\2")
+        (proj / "project.godot").write_text("[application]\n", encoding="utf-8")
+        (proj / "scripts" / "main.gd").write_text("extends Node3D\nfunc _ready():\n\tprint(1)\n",
+                                                  encoding="utf-8")
+        (proj / "scripts" / "snake.gd").write_text("class_name Snake\nextends Node3D\n",
+                                                   encoding="utf-8")
+        (proj / "scenes" / "main.tscn").write_text('[gd_scene format=3]\n', encoding="utf-8")
+        v = proj / ".gamebuilder" / "verdicts"
+        v.mkdir(parents=True)
+        for i in range(verdicts):
+            (v / f"verdict-lint-{i}.json").write_text('{"exit": 0}', encoding="utf-8")
+        return proj
+
+    def test_the_code_is_actually_shown_when_there_is_no_commit_yet(self):
+        self._godot_tree()
+        res = self.gm.diff()
+        self.assertTrue(res.ok)
+        self.assertTrue(res.data["unborn_head"], "say it, do not let '(no tracked changes)' imply it")
+        self.assertIn("+++ b/GodotProject/scripts/main.gd", res.content,
+                      "the reviewer's own parser wants a real diff header, not a filename")
+        self.assertIn("+extends Node3D", res.content, "content, not names — a name cannot be judged")
+        self.assertIn("no commits", res.content)
+
+    def test_bookkeeping_can_never_eat_the_whole_evidence_budget(self):
+        """200 of the loop's own verdict files must not bury the one file the author wrote."""
+        self._godot_tree(verdicts=200)
+        res = self.gm.diff()
+        self.assertIn("+class_name Snake", res.content)
+        self.assertNotIn("verdict-lint", res.content,
+                         "the loop's receipts are not the author's change — hidden by name, counted in "
+                         "the open")
+        self.assertGreater(res.data["untracked_bookkeeping_hidden"], 100)
+        self.assertGreaterEqual(res.data["untracked_code_shown"], 3)
+
+    def test_a_nested_bookkeeping_directory_is_bookkeeping_however_deep_it_sits(self):
+        """The old filter was anchored to the repo root, which is the whole reason this was invisible."""
+        self._godot_tree()
+        self.assertTrue(is_bookkeeping("GodotProject/.gamebuilder/verdicts/v.json"))
+        self.assertTrue(is_bookkeeping(".gamebuilder/lessons.json"))
+        self.assertFalse(is_bookkeeping("GodotProject/scripts/main.gd"))
+
+    def test_blobs_are_named_and_never_dumped(self):
+        proj = self._godot_tree()
+        (proj / "assets").mkdir()
+        (proj / "assets" / "snake.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8)
+        res = self.gm.diff()
+        self.assertIn("snake.png", res.content, "named, so nothing is concealed from the reviewer")
+        self.assertNotIn("\x89PNG", res.content)
+        self.assertIn("binary", res.content.lower())
+
+    def test_the_quality_gate_diff_parser_sees_brand_new_code(self):
+        """`changed_code` was silently 0 on a new project, because there were no `+++ b/` lines."""
+        import re
+        self._godot_tree()
+        added = [m.group(1) for line in self.gm.diff().content.splitlines()
+                 for m in [re.match(r"^\+\+\+ b/(.+)$", line.strip())] if m]
+        self.assertIn("GodotProject/scripts/main.gd", added)
+        self.assertIn("GodotProject/scenes/main.tscn", added)
+
+    def test_a_file_beyond_the_budget_is_named_rather_than_quietly_dropped(self):
+        proj = self._godot_tree()
+        for i in range(12):
+            (proj / "scripts" / f"big_{i}.gd").write_text("# filler\n" * 900, encoding="utf-8")
+        res = self.gm.diff(max_bytes=4000)
+        self.assertIn("over budget", res.content)
+        self.assertIn("fs_read", res.content, "and tell it how to see the rest")
+        self.assertGreater(res.data["untracked_named_only"], 0)
 
 
 if __name__ == "__main__":

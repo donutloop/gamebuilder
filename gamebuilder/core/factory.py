@@ -40,6 +40,8 @@ from .autopilot import Autopilot, FeatureOutcome, Progress
 from .blackboard import Blackboard
 from .evidence import Artefact, EvidenceLedger
 from .lessons import LESSONS_FILE, LessonStore
+from .livelock import LivelockLedger, content_fingerprint
+from .livelock import fingerprint as inputs_fingerprint                    # noqa: E402
 from .metrics import METRICS_FILE, RunMetrics, add_tokens, billed
 from .prompts import named_in, scrub_names
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
@@ -300,6 +302,12 @@ MUTATING_TOOLS = frozenset({
 })
 
 
+#: The lanes whose job is to change the project. Only their call lists decide `mutated` for the
+#: fixed-point rule: QA and the reviewer are *supposed* to leave the bytes alone, so asking them
+#: "did you write anything?" measures nothing and lets an unmeasured judge hide an idle author.
+AUTHOR_ROLES = frozenset({"designer", "engineer", "artist"})
+
+
 def run_made_change(run: Any) -> bool | None:
     """Did this session touch anything? Judged by the calls it made, never by what it said.
 
@@ -404,6 +412,9 @@ class GameFactory:
         self._board = blackboard
         self._lessons = lessons
         self._metrics = metrics
+        #: Cross-session memory of refusals (core/livelock.py). Not a gate: its powers are *stop the
+        #: loop paying for a reprint*, queue real work, and tell the operator — never lift a verdict.
+        self._livelock: LivelockLedger | None = None
         # The loop's own camera (`core/shots.py`). Injectable for the same reason the ledger is, and
         # built lazily because a stub config in a unit test must not make the loop unconstructable.
         # It is instrumentation: nothing here reads it back to decide anything.
@@ -495,6 +506,169 @@ class GameFactory:
         if self._board is None:
             self._board = Blackboard(self.cfg, self.workspace, clock=self.clock)
         return self._board
+
+    @property
+    def livelock(self) -> LivelockLedger:
+        """`.gamebuilder/livelock.json` — the verdicts this loop has already heard (core/livelock.py).
+
+        The circuit breaker is per session and dies with the transcript; this is the one memory that
+        survives a disposable session, which is the only reason a 26-hour run can be described as having
+        *repeated* itself rather than merely failed repeatedly.
+        """
+        if self._livelock is None:
+            self._livelock = LivelockLedger(
+                self._state_dir(), clock=self.clock,
+                stall_threshold=int(getattr(self.cfg.autopilot, "stall_after_verdicts", 3) or 3),
+                no_progress_threshold=int(getattr(self.cfg.autopilot, "stall_after_attempts", 2) or 2))
+        return self._livelock
+
+    def _feature_inputs(self, feature: Feature, qa_runs: list[RoleRun] | None = None) -> dict:
+        """What a verdict is *about*: the agreed spec plus the project's bytes, read offline.
+
+        The identity a repeated refusal is compared against. Content-hashed, never mtime, and the loop's
+        own notes are excluded — otherwise `docs/ERRORS.md`, which the breaker rewrites on every halt,
+        would keep reporting "new inputs" about the loop's own note-taking.
+        """
+        spec = {"id": feature.id, "title": feature.title, "detail": (feature.detail or "")[:2000],
+                "verify": getattr(feature, "verify", "") or "",
+                "acceptance": [str(c)[:200] for c in (getattr(feature, "acceptance", []) or [])][:8]}
+        try:
+            inputs: dict[str, Any] = {"spec": spec, **content_fingerprint(self.workspace)}
+        except Exception:                                       # noqa: BLE001 - a lost digest is not a stop
+            inputs = {"spec": spec, "tree": "unreadable"}
+        # Deliberately *not* in the identity: how many captures exist, what the clock says, or which
+        # round we are in. Those move while the thing under judgement stands still, and a fingerprint
+        # that alternates between the first and second review round splits one refusal's count across
+        # two buckets so it never reaches the threshold — measured, not hypothetical.
+        return inputs
+
+    def _note_review(self, feature: Feature, qa_runs: list[RoleRun], run: RoleRun) -> None:
+        """Book the reviewer's verdict, so the next one can be recognised as the same sentence.
+
+        An approving review clears the count: consent about new bytes is a new fact, and a ledger that
+        only accumulates would eventually skip a reviewer that had nothing to complain about.
+        """
+        try:
+            if run.review == "changes":
+                self.livelock.note_verdict("reviewer", "review-changes", feature.id,
+                                           inputs=self._feature_inputs(feature, qa_runs),
+                                           detail=run.note or "")
+            elif run.review == "approve":
+                self.livelock.clear(lane="reviewer", target=feature.id)
+        except Exception:                                       # noqa: BLE001 - a ledger never wedges a run
+            log.debug("livelock ledger could not record the review", exc_info=True)
+
+    def _review_is_reprint(self, feature: Feature, qa_runs: list[RoleRun]) -> str:
+        """Why a reviewer session would only reprint its own verdict — or "" to convene it.
+
+        This is the guard the 26-hour run was missing. A review is the loop's most expensive opinion
+        (10–19 turns, 20–30 calls, ~250k tokens, minutes on the one GPU seat), and when the same refusal
+        lands on byte-identical inputs the second answer is not information, it is the same invoice. The
+        classical cure for a wait-for cycle is to *name* it and hand it to somebody outside it, which is
+        what `_escalate` does; the feature stays unshipped either way.
+
+        What this is **not**: not a pass. With no reviewer record the commit gate below still refuses and
+        the stuck ladder still takes a move. And a verdict about *different* bytes is history, not a
+        forecast — editing one file re-arms the review immediately.
+        """
+        if not getattr(self.cfg.autopilot, "review_reprint_guard", True):
+            return ""
+        try:
+            v = self.livelock.stalled(lane="reviewer", kind="review-changes", target=feature.id,
+                                      inputs=self._feature_inputs(feature, qa_runs))
+        except Exception:                                       # noqa: BLE001 - the guard may not stop work
+            log.debug("livelock stall check unavailable", exc_info=True)
+            return ""
+        if v is None:
+            return ""
+        self._review_withheld = (f"{v.lane} refused `{v.kind}` about {v.target} {v.since_inputs}× on "
+                                 f"byte-identical inputs (verdict `{v.inputs}`): {v.detail[:160]}")
+        self._escalate(v, feature)
+        return (f"the reviewer refused these exact bytes {v.since_inputs}× (verdict `{v.inputs}`) — the "
+                f"next session reprints the same sentence, so the block became named work instead of "
+                f"another round of the team")
+
+    def _escalate(self, v: Any, feature: Feature) -> None:
+        """Turn a proven-unsatisfiable refusal into work or a person's decision — never into a pass.
+
+        Two outcomes, decided by *who owns the block*:
+
+        * every lane in the cycle is one the team contains (`author`, `qa`) → the missing work is
+          buildable, so it becomes a priority-0 feature naming the instrument that must stop failing;
+        * the cycle needs something only the harness or the operator can do (a consent; an evidence path
+          the tool cannot produce) → inventing a feature for it would be the same failure wearing a
+          productive costume, so the run says who must act, once, in `.gamebuilder/NEEDS_OPERATOR.md`.
+        """
+        try:
+            cycle = self.livelock.deadlock()
+            seen = getattr(self, "_escalated_cycles", None) or []
+            if cycle and cycle not in seen:
+                self._escalated_cycles = seen + [cycle]
+                self.progress.line(f"  ■ wait-for cycle {' → '.join(cycle)}: the lanes need each other, "
+                                   f"not another attempt — nobody inside the run can break this")
+            team_lanes = set(self.roles or {}) | {"author", "qa"}
+            if cycle and any(lane in team_lanes for lane in cycle):
+                fid = f"unblock-{feature.id}"
+                if self.roadmap is not None and self.roadmap.get(fid) is None:
+                    self.roadmap.add(
+                        title=f"Unblock: {feature.title}", priority=0, origin="harness",
+                        id_hint=fid, verify="godot_cli_validate",
+                        detail=(f"`{v.lane}` has refused `{v.kind}` about this feature {v.since_inputs}× "
+                                f"against byte-identical inputs (digest `{v.inputs}`). Do not re-attempt "
+                                f"the feature; change the thing it is refusing. Its own words: "
+                                f"{v.detail[:300]}"))
+                    self.progress.line(f"  ▸ blocking work queued as `{fid}` (p0)")
+                return
+            if not cycle and v.since_inputs >= self.livelock.stall_threshold:
+                note = self.livelock.write_escalation()
+                if note and str(v.key()) not in seen:
+                    self._escalated_cycles = seen + [str(v.key())]
+                    self.progress.line(f"  ■ the same refusal {v.since_inputs}× on identical bytes — "
+                                       f"{note.name} names what a person has to decide")
+            elif cycle:
+                self.livelock.write_escalation()
+        except Exception:                                       # noqa: BLE001 - escalating never wedges
+            log.debug("escalation lane failed", exc_info=True)
+
+    def _note_attempt(self, feature: Feature, out: FeatureOutcome) -> None:
+        """Record how this attempt ended, for the fixed-point rule: the same bytes, nothing shipped and
+        nothing written twice in a row means a third team is a reprint, and gets said rather than paid."""
+        try:
+            writes = getattr(self, "_writes", []) or []
+            mutated: bool | None
+            if any(w is True for w in writes):
+                mutated = True
+            elif not writes or any(w is None for w in writes):
+                mutated = None          # nobody measured; absence is never an accusation
+            else:
+                mutated = False
+            self.livelock.note_attempt(feature.id, inputs=self._feature_inputs(feature),
+                                       shipped=bool(getattr(out, "sha", "")),
+                                       mutated=mutated, roles=len(getattr(self, "_ran", []) or []))
+        except Exception:                                       # noqa: BLE001 - a ledger never wedges a run
+            log.debug("livelock ledger could not record the attempt", exc_info=True)
+
+    def _author_wrote_nothing(self) -> bool:
+        """Has every session so far this attempt provably failed to touch a file?
+
+        All-False, not `not any(True)`: a session that recorded no calls is unknown, and an unknown must
+        never be read as an accusation of idleness (the same rule as `run_made_change`, and the reason
+        the skip below can only ever be earned by measurements).
+        """
+        writes = getattr(self, "_writes", []) or []
+        return bool(writes) and all(w is False for w in writes)
+
+    def _escalate_no_progress(self, feature: Feature, out: FeatureOutcome, reason: str) -> None:
+        """Say it, once, and hand it over: the team is not the missing ingredient for this feature."""
+        try:
+            if reason not in (out.flags or []):
+                note = self.livelock.write_escalation()
+                if note:
+                    self.progress.line(f"  ■ {feature.id} has been attempted on identical bytes with "
+                                       f"nothing written and nothing shipped — {note.name} names what a "
+                                       f"person has to decide")
+        except Exception:                                       # noqa: BLE001 - a note never wedges a run
+            log.debug("no-progress escalation failed", exc_info=True)
 
     def _state_dir(self) -> Path:
         try:
@@ -630,6 +804,7 @@ class GameFactory:
         self._repairs = 0
         self._recent_commits = []
         self._ran = []
+        self._writes = []
         self._refusals = []
         self._precheck_note = ""
         self._last_metrics = {}
@@ -656,6 +831,9 @@ class GameFactory:
             # reason the row is billed here: a feature that failed is the one worth the record, and
             # a memory that only remembers successes re-creates the amnesia this loop keeps hitting.
             self._bill(feature, out)
+            # Same reason for the livelock ledger: the attempts that proved nothing are exactly the
+            # ones the fixed-point rule needs in order to refuse a third reprint.
+            self._note_attempt(feature, out)
 
     def _checkpoint(self, label: str) -> str:
         """Freeze the project; return the checkpoint id, or "" when there is no lane to do it with."""
@@ -792,11 +970,15 @@ class GameFactory:
             self.progress.role_skipped(name, f"not convened — {why}")
         self.progress.feature(len(ap.outcomes) + 1, feature, roles)
         self._ran: list[str] = []
+        self._writes: list[bool | None] = []
         self._last_metrics: dict[str, float] = {}
         self._last_capture: Any = None
         qa_runs: list[RoleRun] = []
         declined_by: list[str] = []
         review_ask = ""                                  # the reviewer's own sentence about the fix
+        #: The reviewer's standing refusal, applied when its session was skipped as a reprint. Empty
+        #: means "no objection is on record", which is not the same thing and must never become it.
+        self._review_withheld = ""
 
         for round_no in range(self.review_rounds + 1):
             order = list(roles)
@@ -822,6 +1004,18 @@ class GameFactory:
                     self.progress.role_skipped(
                         name, f"skipped — no {', '.join(role.needs)} on this box")
                     continue
+                if name in ("qa", "reviewer") and self._author_wrote_nothing():
+                    # The fixed-point rule (a build system's up-to-date check): these two lanes measure
+                    # bytes, and the bytes have not moved since the last time they reported. Two
+                    # identical attempts that shipped nothing and wrote nothing is the proof; a third
+                    # team would be a reprint, and a reprint of a refusal is not evidence.
+                    reason = self.livelock.no_progress(feature.id, self._feature_inputs(feature))
+                    if reason:
+                        self._escalate_no_progress(feature, out, reason)
+                        out.flags.append(f"{name} not convened: {reason}")
+                        self._skips[name] = reason
+                        self.progress.role_skipped(name, f"not convened — {reason}")
+                        continue
                 if name == "qa":
                     # Cheapest oracle first: the offline scan may already know what five engine
                     # passes would charge the box to find out.
@@ -830,6 +1024,8 @@ class GameFactory:
                     wasted = (self._review_is_wasted(qa_runs)
                               if getattr(self.cfg.autopilot, "skip_reviewer_when_qa_failed", True)
                               else "")
+                    if not wasted:
+                        wasted = self._review_is_reprint(feature, qa_runs)
                     if wasted:
                         out.flags.append(f"reviewer not convened: {wasted}")
                         self._skips["reviewer"] = wasted
@@ -839,6 +1035,13 @@ class GameFactory:
                          else "")
                 run = self._run_role(ap, feature, seed, role, out, extra=extra)
                 qa_runs.append(run)
+                # What this session actually touched, judged by the calls it made. Recorded for the
+                # authoring lanes only: asking QA or the reviewer "did you change the project?" is not a
+                # measurement but a trap — their job is to leave the bytes alone, so an unmeasured
+                # measurement lane would poison the fixed-point rule, and a lane that was *meant* to
+                # write is the only one whose silence means anything.
+                if role.name in AUTHOR_ROLES:
+                    self._writes.append(run_made_change(run))
                 # What the phase just taught the loop: recorded, and turned into the next item when
                 # the machine facts support one (core/insights.py reads measurements, never prose).
                 try:
@@ -852,6 +1055,7 @@ class GameFactory:
                     declined_by.append(role.name)
                     break
                 if run.role == "reviewer":
+                    self._note_review(feature, qa_runs, run)
                     if run.review == "changes" and round_no < self.review_rounds:
                         out.flags.append("reviewer requested changes → one rework pass")
                         review_ask = run.note or ""       # carried into the fixer's brief below
@@ -906,6 +1110,17 @@ class GameFactory:
         if review is not None and review.review == "changes":
             out.status = "unverified"
             out.error = f"review blocked the commit: {review.note[:200]}"
+            self.progress.refused(out.status, out.error)
+            return out
+        if review is None and getattr(self, "_review_withheld", ""):
+            # **The fail-open this line closes.** A reviewer that was not re-convened has not changed
+            # its mind: the session was skipped because its answer about these exact bytes was already
+            # known. Reading that skip as "nobody objected" is precisely how a cheaper loop ships what
+            # an expensive one refused — so the standing refusal is applied, by name, from the ledger.
+            out.status = "unverified"
+            out.error = f"review withheld: {self._review_withheld[:220]}"
+            out.flags.append("the reviewer's standing refusal was applied without buying another "
+                             "session — the refusal is still a refusal")
             self.progress.refused(out.status, out.error)
             return out
 

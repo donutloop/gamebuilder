@@ -420,6 +420,24 @@ class TemplateParseTests(unittest.TestCase):
                           "--script", rel], 60.0, "check", f"tpl-{name}")
             self.assertTrue(v.ok, f"{name} does not parse:\n{v.brief()}")
 
+    def test_get_tree_works_in_an_eval_snippet(self):
+        """`get_tree()` is the idiom a model reaches for, and here it used to cost a session.
+
+        The generated eval script extends SceneTree, where `get_tree()` does not exist (AGENTS.md
+        records the gotcha). One live run lost five role sessions to it: two identical failures halt a
+        session, and the fifth is where a 26-hour build was killed with nothing shipped. The template
+        now serves the idiom — the tree *is* self — so the commonest question costs one call instead of
+        a session and a halt.
+        """
+        tmp = Path(tempfile.mkdtemp(prefix="gb-eval-tree-"))
+        proj = imported_project(tmp, with_failing_test=False)
+        cli = make_cli(tmp, proj)
+        res = cli.eval_code("var t := get_tree()\nvar n := 0\nfor c in t.root.get_children():\n"
+                            "\tn += 1\nreturn n")
+        self.assertTrue(res.ok, f"get_tree() must work in a SceneTree eval:\n{res.content}\n"
+                                f"{res.hint}")
+        self.assertNotIn("Nonexistent function", res.content or "")
+
     def test_the_eval_template_parses_after_composition(self):
         from gamebuilder.tools import godot_project as gproj
         tmp = Path(tempfile.mkdtemp(prefix="gb-tpl2-"))
