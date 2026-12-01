@@ -36,6 +36,7 @@ from typing import Any
 
 from .config import load_config
 from .core.runs import RunStore
+from .util import diag
 from .util.term import make_theme
 
 __all__ = ["run", "plan_session", "SessionDecision"]
@@ -189,6 +190,11 @@ def run(args) -> int:                                            # noqa: ANN001 
         rec = store.resume() or store.begin(decision.description, model=cfg.llm.model,
                                             log_path=str(log.paths.human))
     session_id = getattr(rec, "id", "") or "run"
+
+    # Every swallowed reason in the package (`log.debug("run log dropped an event")`, the bare
+    # excepts in the ledgers) is a sentence with no reader. It goes into the run log now, so the
+    # question "why did the ledger stay empty at 04:00" has an answer the next morning.
+    diag.install_log_bridge(log)
 
     feed = make_feed(args, theme=t, workspace=ws, runlog=log)
     inbox = SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),

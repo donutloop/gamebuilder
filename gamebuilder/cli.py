@@ -35,6 +35,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .util import diag
 from .util.term import make_theme
 
 __all__ = ["build_parser", "main", "COMMAND", "USAGE_FLAGS"]
@@ -158,6 +159,10 @@ def machine_wanted(args: argparse.Namespace) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # Configured before parsing as well as after: `GB_DEBUG=1` must work on the paths that never
+    # reach an argument (a rejected command, the no-command display), and the call is idempotent —
+    # the one after parsing is what lets the `--log-level` flag win over the environment.
+    diag.configure_logging()
     parser = build_parser()
 
     if not argv:
@@ -174,6 +179,12 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:                                   # argparse already printed the reason
         return int(exc.code or 0)
+    # The box has had `log.debug("why we dropped it")` calls since the beginning and no handler to
+    # put them anywhere; `--log-level debug` (or GB_DEBUG=1, which also un-clips every excerpt) is
+    # the one switch that makes the run explain itself. Configured after parsing because the flag
+    # is the answer, and before anything can log a reason a person would need.
+    diag.configure_logging(force_level={"notice": "info"}.get(
+        str(getattr(args, "log_level", "") or ""), str(getattr(args, "log_level", "") or "")))
     if not getattr(args, "func", None):
         parser.print_help()
         return 2

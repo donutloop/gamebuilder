@@ -68,6 +68,30 @@ class HarvestTests(unittest.TestCase):
         self.assertEqual([i.kind for i in found], [KIND_NOTE])
         self.assertEqual(work_items(found), [])
 
+    def test_a_test_that_stays_red_becomes_assigned_work(self):
+        """One red assertion, 26 features, 26 hours: it was never a feature problem, it was unassigned.
+
+        The capture is the instrument's own output, so the loop may queue work from it; the model's
+        summary of the same run is prose, and may not (the next test keeps that half).
+        """
+        red = types.SimpleNamespace(exit=1, tally={"total": 3, "pass": 2, "failed": 1},
+                                    facts={"tally": {"total": 3, "pass": 2, "failed": 1}},
+                                    tests_failed=1, tool="godot_cli_test",
+                                    verdict="RED FAIL test_snake_grows: expected 4 segments, got 3")
+        found = harvest([run(role="qa", captures=[red])], feature="add-growth")
+        items = work_items(found)
+        self.assertTrue(items, "a permanently red suite has to be somebody's feature")
+        self.assertIn("test_snake_grows", found[-1].text)
+        self.assertEqual(found[-1].verify, "godot_cli_test")
+        self.assertNotIn("total=0", found[-1].text, "this is a red suite, not an empty one")
+
+    def test_a_green_suite_queues_nothing(self):
+        green = types.SimpleNamespace(exit=0, tally={"total": 3, "pass": 3, "failed": 0},
+                                      facts={"tally": {"total": 3, "pass": 3, "failed": 0}},
+                                      tests_failed=0, tool="godot_cli_test", verdict="GREEN")
+        self.assertEqual([i for i in harvest([run(role="qa", captures=[green])])
+                          if i.kind == KIND_TODO], [])
+
     def test_prose_from_a_role_cannot_create_work(self):
         """The line the whole lane is built on."""
         chatty = run(role="engineer", calls=["fs_edit"])

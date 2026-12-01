@@ -155,6 +155,27 @@ def harvest(runs: Iterable[Any], *, feature: str = "") -> list[Insight]:
                 add(Insight(kind=KIND_NOTE, topic="captured failure",
                             text=f"{role}'s captured pass exited {exit_code}", role=role,
                             feature=feature, source="capture"))
+            # A test that is red in every capture is not a feature problem, it is an *unassigned* one.
+            # On the live run one assertion stayed red for 26 hours and 26 features: every feature paid
+            # for the same red suite and nobody was ever given it, because the ladder had a rung for
+            # "no tests" and none for "this test". Harvest turns the capture into a work item naming
+            # the test; the store aggregates the repeats, so it is staffed once rather than mourned
+            # nightly. It is a claim about the instrument's output, never about what a model said.
+            failed = int(getattr(rec, "tests_failed", 0)
+                         or (tally or {}).get("failed", 0) or 0)
+            if failed and int((tally or {}).get("total", 1) or 1):
+                named = sorted(set(re.findall(r"\btest_[A-Za-z0-9_]+",
+                                              str(getattr(rec, "verdict", "") or "")[:4000])))
+                add(Insight(kind=KIND_TODO,
+                            topic=f"{failed} failing test(s)",
+                            text=(f"{role}'s captured {getattr(rec, 'tool', '') or 'verify pass'} reports "
+                                  f"{failed} failing test(s)"
+                                  + (f" — {', '.join(named[:3])}" if named else "")
+                                  + "; it has been refusing every feature that ran it"),
+                            verify="godot_cli_test",
+                            acceptance=("godot_cli_test reports the failing count back to zero, with the "
+                                        "named test passing"),
+                            role=role, feature=feature, source="capture"))
     return out
 
 

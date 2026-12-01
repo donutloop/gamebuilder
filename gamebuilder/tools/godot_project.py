@@ -701,10 +701,12 @@ class ProjectScan:
                 lines.append(f"    {p.short()}")
         if self.unreachable:
             lines.append("  never loaded by any scene/code (info): " + ", ".join(self.unreachable[:8])
-                         + (" …" if len(self.unreachable) > 8 else ""))
+                         + (f"  [+{len(self.unreachable) - 8} more unreachable file(s)]"
+                            if len(self.unreachable) > 8 else ""))
         if self.orphans:
             lines.append("  scripts nothing references (info): " + ", ".join(self.orphans[:8])
-                         + (" …" if len(self.orphans) > 8 else ""))
+                         + (f"  [+{len(self.orphans) - 8} more orphan(s)]"
+                            if len(self.orphans) > 8 else ""))
         if not errs and not warns:
             lines.append("  no structural problems found")
         return "\n".join(lines)

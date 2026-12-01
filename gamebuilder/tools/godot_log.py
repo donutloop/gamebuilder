@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from ..util import diag
+
 # SCRIPT ERROR: Parse Error: <msg>
 #   at: GDScript::reload (res://scripts/snake3d.gd:42)
 #: NOTE the file group: `[^):]+` looks harmless and silently matches nothing, because every
@@ -198,11 +200,21 @@ class GodotVerdict:
             lines.append(f"warnings: {len(self.warnings)}")
             for w in self.warnings[:5]:
                 lines.append(f"  {w.short()}")
+            if len(self.warnings) > 5:
+                # a count without a "shown" number reads as the whole list
+                lines.append(f"  [+{len(self.warnings) - 5} warning(s) not listed"
+                             + (f" — in {self.log_path}" if self.log_path else "]"))
         if self.tests:
             lines.append(f"tests: {self.tests.summary()} "
                          f"{'GREEN' if self.tests.green else 'RED'}")
             for f in self.tests.failures[:12]:
-                lines.append(f"  FAIL {f.get('name','?')}: {f.get('message','')[:200]}")
+                # this is the line the whole run is about. A fixed 200-character cut here is how
+                # `expected true: blockout food present` — the one fact that explained 26 hours of
+                # failures — reached neither the model nor the terminal nor the journal.
+                lines.append(f"  FAIL {f.get('name','?')}: "
+                             f"{diag.clip(str(f.get('message', '')), 600, full=self.log_path)}")
+            if len(self.tests.failures) > 12:
+                lines.append(f"  [+{len(self.tests.failures) - 12} failing test(s) not listed]")
         if self.monitors:
             lines.append("monitors: " + ", ".join(f"{k}={v:.2f}" for k, v in
                                                    list(self.monitors.items())[:8]))

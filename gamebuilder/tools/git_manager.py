@@ -28,6 +28,7 @@ from ..caps import Caps
 from ..safety.guard import Guard, Tier
 from ..safety.sandbox import SafetyViolation, WorkspaceJail
 from ..util.procs import ExecSpec, execute, run_simple
+from ..util import diag
 from .base import ToolResult, ToolSpec
 
 log = logging.getLogger("gamebuilder.git")
@@ -40,6 +41,55 @@ LFS_PATTERNS = ("*.fbx", "*.FBX", "*.glb", "*.gltf", "*.blend", "*.blend1",
                 "*.dylib", "*.zip", "*.tpz")
 
 _GODOT_IGNORE = ["/.godot/", "/.import/", "*.import", "/export/", "/build/", "/.cache/"]
+
+#: The loop's own receipts and the engine's cache, matched as a path **component at any depth**.
+#: The filter used to be anchored to the repo root (`ln.startswith(".gamebuilder/")`), so the 116
+#: files under `GodotProject/.gamebuilder/` counted as the author's work — and, listed in git's own
+#: alphabetical order and cut to the first 60, they *were* the entire diff the reviewer was shown.
+#: Its verdict — "the diff contains only build artifacts and metadata files, I cannot verify the
+#: implementation" — was a correct reading of the evidence it was handed. 26 features, ~40M tokens
+#: and zero commits later, that tool was still the blocker; the game was fine.
+BOOKKEEPING_DIRS = {".gamebuilder", ".qabuilder", ".godot", ".import", "__pycache__",
+                    "node_modules", ".vscode", ".idea", ".cache"}
+
+#: Ranking for what little evidence budget a diff has. The author's code must never be truncated by
+#: a directory listing, so the order is decided by *what the file is*, never by its name.
+SOURCE_EXTS = (".gd", ".gdshader", ".tscn", ".tres", ".cs", ".py", ".js", ".ts", ".tsx", ".mjs",
+               ".cpp", ".cc", ".c", ".h", ".hpp", ".rs", ".glsl", ".shader", ".rb", ".go", ".java")
+CONFIG_EXTS = (".godot", ".cfg", ".json", ".toml", ".yaml", ".yml", ".ini", ".xml")
+DOC_EXTS = (".md", ".txt", ".rst", ".adoc")
+BINARY_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tga", ".tif", ".tiff", ".exr",
+               ".hdr", ".svg", ".glb", ".gltf", ".fbx", ".blend", ".ogg", ".wav", ".mp3", ".opus",
+               ".mp4", ".mov", ".webm", ".ttf", ".otf", ".woff", ".woff2", ".ktx", ".ktx2", ".dds",
+               ".zip", ".gz", ".dll", ".so", ".dylib", ".bin", ".dat")
+
+
+def _porcelain_path(line: str) -> str:
+    """The path out of one `git status --porcelain` line, quotes and all."""
+    p = (line or "").strip()
+    return p.strip('"').strip()
+
+
+def is_bookkeeping(path: str) -> bool:
+    """Is this path the loop's own bookkeeping rather than anybody's feature work?"""
+    parts = (path or "").replace("\\", "/").split("/")
+    return bool(set(parts) & BOOKKEEPING_DIRS)
+
+
+def evidence_rank(path: str) -> int:
+    """0 = the code the reviewer must see, 4 = a blob that is only ever named. A diff that lists
+    files in git's alphabetical order spends its whole budget on whatever sorts first."""
+    p = path or ""
+    ext = "." + p.rsplit(".", 1)[-1].lower() if "." in p.rsplit("/", 1)[-1] else ""
+    if ext in SOURCE_EXTS:
+        return 0
+    if ext in CONFIG_EXTS:
+        return 1
+    if ext in DOC_EXTS:
+        return 2
+    if ext in BINARY_EXTS:
+        return 4
+    return 3
 
 
 def checkpoint_rows(artifacts_dir: Path | str, last: int = 0) -> list[dict[str, Any]]:
@@ -154,7 +204,8 @@ class GitManager:
                                 "changed": len(changed), "untracked": len(added),
                                 "staged": staged[:40]})
 
-    def diff(self, staged: bool = False, path: str = "", max_lines: int = 400) -> ToolResult:
+    def diff(self, staged: bool = False, path: str = "", max_lines: int = 400,
+             max_bytes: int = 20000, max_file_lines: int = 160) -> ToolResult:
         args = ["diff", "--no-color"]
         if staged:
             args.append("--cached")
@@ -176,25 +227,124 @@ class GitManager:
             # `-uall`, not the default: porcelain collapses a new directory to `GodotProject/`, and the
             # reviewer's first reaction to that was "insufficient to verify the implementation — I need
             # to inspect the actual files", i.e. back to ls-ing the tree itself.
-            new = [ln[3:].strip('"') for ln in status.splitlines()
-                   if ln.startswith("?? ")
-                   and not ln[3:].startswith((".gamebuilder/", ".qabuilder/"))
-                   and "/.godot/" not in ln and not ln[3:].startswith(".godot/")]
-            if new:
-                shown = new[:60]
-                body = [f"(no tracked changes — the change is {len(new)} untracked file(s), "
-                        f"which is what a new project looks like before its first commit)"]
-                body += [f"  new: {p}" for p in shown]
-                if len(new) > len(shown):
-                    body.append(f"  … {len(new) - len(shown)} more")
-                body.append("Read the files themselves (`fs_read`, `godot_cli_inspect`) before "
-                            "judging them; an empty diff here is a new project, not an empty change.")
-                return ToolResult(True, content="\n".join(body),
-                                  data={"untracked_diff": len(new)})
+            new = [_porcelain_path(ln[3:]) for ln in status.splitlines() if ln.startswith("?? ")]
+            work = [p for p in new if p and not is_bookkeeping(p)]
+            hidden = len([p for p in new if p and is_bookkeeping(p)])
+            if work:
+                return self._untracked_diff(work, hidden, max_bytes, max_file_lines)
         return ToolResult(True,
                           content="\n".join(lines[:max_lines]) +
                                   (f"\n… {len(lines) - max_lines} more lines"
                                    if len(lines) > max_lines else "") or "(no changes)")
+
+    #: The bytes a reviewer is handed for brand-new files. Every role session costs ~200k tokens, so
+    #: 30 KB of the thing being reviewed is not the expensive part — a wrong verdict is.
+    def _untracked_diff(self, work: list[str], hidden: int,
+                        max_bytes: int = 30000, max_file_lines: int = 140) -> ToolResult:
+        """Show the *content* of new files as a real diff, because a file list cannot be judged.
+
+        Listing names was the first fix and it was not enough: on a project whose very first commit
+        has not happened yet, `git diff` is empty by construction, so the reviewer was handed 60
+        filenames and asked to certify an implementation. It can ask for source and it can ask again,
+        but nothing in the loop's action space can put code into a filename list — the only thing that
+        ever did was the commit the reviewer was withholding. A closed dependency, paid for nightly.
+
+        So the diff is synthesised (`--- /dev/null`, `+++ b/<path>`, `+` lines): the same bytes
+        `git diff --no-index` would print, without one process spawn per file, and shaped so the
+        quality bar's `+++ b/` and `+`-line parsers finally see brand-new code. Ranked by what each
+        file *is*, so the code is never the part that gets truncated.
+        """
+        rc, _sha, _err = self._git(["rev-parse", "--verify", "HEAD"], check=False)
+        unborn = rc != 0
+        order = sorted(work, key=lambda p: (evidence_rank(p), p.lower()))
+        body: list[str] = []
+        if unborn:
+            body.append("no commits in this repository yet — `git diff` is empty by construction, so "
+                        "this is the whole change: every file below is new and shown with its content.")
+        else:
+            body.append(f"no tracked changes — the change is {len(work)} untracked file(s), which is "
+                        "what a new project looks like before its first commit.")
+        body.append(f"(a new project, not an empty change: nothing has been committed yet on this "
+                    f"branch — read the files themselves with fs_read / godot_cli_inspect to judge "
+                    f"them, and never read an empty tracked diff as 'the author did nothing')")
+        shown: list[str] = []
+        omitted: dict[str, list[str]] = {"binary": [], "too big": [], "over budget": [],
+                                          "unreadable": []}
+        used = sum(len(b) for b in body)
+        for rel in order:
+            if evidence_rank(rel) == 4:
+                omitted["binary"].append(rel)
+                continue
+            p = self._inside(rel)
+            if p is None:
+                omitted["unreadable"].append(rel)
+                continue
+            if p.stat().st_size > 512_000:
+                omitted["too big"].append(rel)
+                continue
+            hunk = self._new_file_hunk(rel, p, max_file_lines)
+            if hunk is None:
+                omitted["binary"].append(rel)
+                continue
+            if used + len(hunk) > max_bytes:
+                omitted["over budget"].append(rel)
+                continue
+            body.append(hunk)
+            used += len(hunk)
+            shown.append(rel)
+        for reason, paths in omitted.items():
+            if not paths:
+                continue
+            body.append(f"not shown — {reason} ({len(paths)} file(s), named rather than hidden):")
+            body += [f"  o {r}" for r in paths[:12]]
+            if len(paths) > 12:
+                body.append(f"  … {len(paths) - 12} more")
+            if reason == "over budget":
+                body.append("    (fs_read \"<path>\" reads any of these in full — the budget is a "
+                            "context limit, not a judgement about the file)")
+        if hidden:
+            body.append(f"{hidden} bookkeeping file(s) (this loop's own ledgers, verdicts, logs and "
+                        "the engine cache) are excluded: they are the harness's receipts, never the "
+                        "author's change.")
+        n_code = sum(1 for r in shown if evidence_rank(r) == 0)
+        n_named = sum(len(v) for v in omitted.values())
+        body.insert(1, f"showing {len(shown)} of {len(work)} new file(s) with content "
+                      f"({n_code} of them code/scene files); {n_named} named only.")
+        return ToolResult(True, content="\n".join(body),
+                          data={"untracked_diff": len(work), "untracked_shown": len(shown),
+                                "untracked_code_shown": n_code,
+                                "untracked_bookkeeping_hidden": hidden,
+                                "unborn_head": unborn,
+                                "untracked_named_only": n_named})
+
+    def _inside(self, rel: str) -> Path | None:
+        """Resolve a repo-relative path, refusing anything that has escaped the worktree."""
+        try:
+            p = (self.repo / rel).resolve()
+            return p if p.is_file() and (p == self.repo or self.repo in p.parents) else None
+        except OSError:
+            return None
+
+    @staticmethod
+    def _new_file_hunk(rel: str, path: Path, max_file_lines: int) -> str | None:
+        """A `git diff` hunk for a file git has never seen, or None when it must not be shown."""
+        try:
+            if path.stat().st_size > 512_000:
+                return None
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if b"\0" in raw[:8000]:                      # a blob pretending to be a path
+            return None
+        text = raw.decode("utf-8", errors="replace")
+        src = text.splitlines()
+        total = len(src)
+        kept = src[:max_file_lines]
+        out = ["--- /dev/null", f"+++ b/{rel}", f"@@ -0,0 +{total} @@"]
+        out += ["+" + ln for ln in kept]
+        if total > len(kept):
+            out.append(f"+… {total - len(kept)} more line(s) — fs_read \"{rel}\" for the rest")
+        return "\n".join(out)
 
     def log(self, n: int = 15, path: str = "") -> ToolResult:
         args = ["log", f"--max-count={int(n)}", "--date=short",
@@ -230,7 +380,9 @@ class GitManager:
         if not message:
             return ToolResult(False, error="empty commit message", kind="bad-arguments")
         if len(message) > 600:
-            message = message[:597] + "..."
+            # what gets cut here is the reviewer's trail, and it sits at the *bottom* of the
+            # body — a head slice would drop exactly the part that justifies the commit
+            message = diag.clip(message, 597, note="the cut is the commit body, not the change")
         ok, note = self.ensure_repo()
         targets = self._safe_paths(paths or ["-A"])
         if isinstance(targets, ToolResult):

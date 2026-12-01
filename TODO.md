@@ -1034,3 +1034,96 @@ Still open:
 - [ ] **A role session reads ~60–100% of its calls.** The blackboard removed the worst of it; the remaining
       reads (`fs_read×13`, `godot_cli_inspect×4` per session) are the next thing worth measuring, not the
       tokens — the reads are what make a 5-minute session out of a 30-second fix.
+
+## Observed on the live 2026-12-01 run (26 hours, 26 features, zero commits)
+
+`autodiscovery "make a 3D neon snake: 60fps, grid-locked AI food spawning, game-over screen"` against a fresh
+`~/Workspace/snake`. 26 features, ~40M tokens, several hundred engine boots, **no commit and no traceback** —
+nothing crashed, which is exactly why nothing was caught. Every feature died on the reviewer's own sentence:
+*"the diff contains only build artifacts and metadata, I cannot verify the implementation"*. It was right.
+
+Fixed and asserted:
+
+- **the reviewer's evidence was a file listing, not a diff** (`tools/git_manager.diff`). Unborn HEAD ⇒ empty
+  `git diff` ⇒ untracked paths listed in git's alphabetical order and cut at 60; `GodotProject/.gamebuilder/`
+  (116–2476 verdict/log files) sorted before `GodotProject/scripts/`, so the loop's receipts *were* the whole
+  diff. Now: real content hunks, bookkeeping filtered by path component **at any depth**, ranked by
+  `evidence_rank` so code is never the truncated part, every omission named with the call that lifts it.
+  Two silent failures fell out of the same hole: the bar's `no-unfinished-markers` gate could not see
+  brand-new code, and `changed_code` was permanently 0 on a new project.
+  → `tests/test_snapshots.py::UnbornDiffEvidenceTests` (6 tests, incl. 200 verdict files that must not bury
+  one `.gd`).
+- **the loop re-bought an answer it already had** (`core/livelock.py`). The per-session breaker cannot see a
+  cross-session repetition, so a reviewer that refused these exact bytes was convened again and again at
+  ~250k tokens a visit. Replaying the run's own 44 reviewer sessions from `run_metrics.jsonl` through the
+  ledger: it fires at the **3rd** (inside the first feature) and declines to bill **6,577,457 of the
+  10,387,868 reviewer tokens** the run spent — 63% of the most expensive opinion in the loop, on one run. Now: shared verdict ledger, wait-for-graph deadlock detection, a fixed-point rule for
+  measurement lanes, and a persisted note for the human. Borrows shared-scope circuit breaking (Hystrix),
+  wait-for-graph deadlock detection (Coffman/Dijkstra), CrashLoopBackOff's persisted reason (Kubernetes) and
+  the build cache's up-to-date check (Gradle / LLVM's pass fixed point).
+  → `tests/test_livelock_lane.py` (21 tests; `test_a_skipped_reviewer_leaves_its_refusal_in_place` is
+  mutation-checked — deleting the `review withheld` branch makes a commit appear and the suite fail).
+- **one red assertion, unassigned, taxed all 26 features** (`core/insights.py`, `stuck.REPAIRS`). The ladder
+  could staff "no tests" but not "this test". `godot_cli_test: total=3 passed=2 failed=1` sat in every capture
+  for a day; nobody was ever given it. Now the capture staffs it by name, and `failed=0` staffs nothing.
+  → `tests/test_insights.py::test_a_test_that_stays_red_becomes_assigned_work`,
+  `tests/test_stuck.py::test_a_test_that_will_not_go_green_gets_somebody_assigned`.
+- **`get_tree()` in an eval snippet halted sessions** — five times, one fingerprint, on the gotcha AGENTS.md
+  already records (`extends SceneTree` *is* the tree). The template now serves the idiom, and
+  `GodotCLI._eval_hint` teaches what it cannot absorb.
+  → `tests/test_godot_project.py::EvalLessonTests` (offline) +
+  `tests/test_godot_lane.py::TemplateParseTests::test_get_tree_works_in_an_eval_snippet` (real 4.7.2 binary).
+
+Still open, kept honest:
+
+- [ ] **the game on disk is still not playable, and the harness has been saying exactly why since the first
+      hour.** The user's report — "a light blue screen and `score` in the corner" — is
+      `tests/test_boot.gd::test_scene_has_content: expected true: **blockout food present**`, which has failed
+      in every one of the 26 features: `scripts/main.gd::_ready()` builds the floor, the arena, the snake and
+      the HUD but never calls its own `_build_blockout()`, so no food is ever instanced; the sky dominates the
+      frame and the only visible authored thing is the score label. Vision refused every frame for the same
+      reason (`Snake not visible`, `Food not visible`) and the playtest lane failed (`failed=1`) — three
+      instruments agreeing, **nobody assigned**. That is the gap the `failing-test` repair rung closes: the
+      fix is one line of game code, and it is now staffed work rather than a nightly refrain. A play-first
+      spine (a moving, visible snake before materials and UI) is the follow-on.
+- [ ] **the deadlock detector needs both ends stuck to fire.** Nothing writes a `release` verdict today:
+      `livelock.deadlock()` only closes a cycle once the release lane is *seen* blocked. Record the commit
+      refusal (`commit-refused: no review`) as a verdict and the cycle names itself one feature earlier.
+- [ ] **`reviewer` is the only lane wired into the ledger.** A QA that repeats an identical refusal, or a
+      quality bar that breaches on the same bytes nightly, is counted but not yet acted on — convene
+      `note_verdict` from those lanes and let `_escalate` decide by owner.
+- [ ] **no quarantine register yet.** The failing test is staffed as p0 work, which is the honest half; the
+  unowned-test UI (`quarantine.json` with an owner and a review-by date, never a silent pass) is not built.
+- [ ] **the thresholds are unvalidated guesses.** `stall_after_verdicts=3` and `stall_after_attempts=2` are
+      reasoned (once is a review, twice is a pattern, three identical verdicts is a door that does not open),
+      not measured against a fleet of runs. Both are `GB_AUTOPILOT_*` knobs; neither can make anything pass.
+- [ ] **the 26-hour run's project was not rescued.** `roadmap.json` has 26 features retired at their attempt
+      ceiling; `Roadmap.revive` buys attempts back, and none of this has been re-run end-to-end against the
+      live endpoint (`tests/test_livelock_lane.py` uses the fake team — the supervisor's discipline is what is
+      under test, and the real proof is a shipped sha).
+
+### Debugging the box (the same run, second bug class)
+
+The failure was not only that the loop repeated itself; it was that **nothing in the run could tell
+a person what it had seen**. The one line that explained 26 hours — `FAIL
+tests/test_boot.gd::test_scene_has_content: expected true: blockout food present` — was cut out of
+the terminal, the machine plane *and* the journal by a single `text[:110]`, and every
+`log.debug("why we dropped it", exc_info=True)` in the package had no handler installed anywhere, so
+it went to the bit bucket. Fixed in `gamebuilder/util/diag.py` (+ rule 20 in AGENTS.md, held by
+`tests/test_diag_lane.py`): head+tail clipping with named drops, a line-scoring summariser for the
+screen, the whole report in the journal and the JSON plane, `GB_DEBUG=1`/`GB_DIAG=1` to lift every
+budget at once, `--log-level` finally wired to a real logging handler, and a bridge that puts the
+swallowed exceptions and their tracebacks into the run log.
+
+- [ ] **no post-mortem reader.** The run log is now worth reading and there is still no way to ask it
+      "every red tool call in this run, with the reason" without `jq` over `.gamebuilder/runlog/*.jsonl`.
+      It must not become a second subcommand (the one-command rule), so the honest options are the
+      terminal the run already owns or `runlog`'s own formatter — decide, then build one.
+- [ ] **the run log is bounded and rotates**, so a week-long build keeps the newest window: a
+      swallowed exception from hour two can age out before anyone asks about hour 168. Retention is
+      `keep_rotations`; anything older than the window needs the post-mortem reader above to have run
+      *during* the run, or it is gone.
+- [ ] **`GB_DEBUG` is not honoured by every lane yet.** The engine lanes cap their own diagnostics
+      (`brief(max_errors=…)`, `warnings[:5]`, `failures[:12]`) and now count what they drop, but a
+      debug switch that raised those caps would be more honest than a switch that only un-clips
+      strings after the lane has already chosen 12 of 20 failures.

@@ -40,7 +40,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..util import diag
+
 log = logging.getLogger("gamebuilder.activity")
+
+#: What one tool's whole report costs in the journal. Generous on purpose — this is the bytes a
+#: human reads when something went wrong at 04:00 — but bounded, because a five-day autopilot
+#: writes thousands of them and the file keeps only the newest `_MAX_EVENTS`.
+_TOOL_TEXT_BUDGET = 4000
 
 #: where the journal lives, under `<project>/.gamebuilder/`
 LIVE_DIR = "live"
@@ -76,6 +83,16 @@ ARG_MAX_CHARS = 110
 ARG_MAX_KEYS = 6
 
 
+def _flat(value: Any) -> str:
+    """One line of text from whatever a tool handed back. Defensive on purpose: this lane runs on
+    the far side of a model, and a journal that raises on an unexpected payload is the journal
+    becoming a fault line — which is the one thing the lane is not allowed to be."""
+    try:
+        return " ".join(str(value if value is not None else "").split())
+    except Exception:                                           # noqa: BLE001 - never the loop's problem
+        return "<unprintable>"
+
+
 def brief_args(args: Any) -> dict[str, Any]:
     """A bounded, boring summary of a tool call's arguments — what it is *about*, not what it carries.
 
@@ -97,7 +114,7 @@ def brief_args(args: Any) -> dict[str, Any]:
             text = " ".join(val.split())
             if not text:
                 continue
-            out[name] = text[:ARG_MAX_CHARS] + ("…" if len(text) > ARG_MAX_CHARS else "")
+            out[name] = diag.clip(text, ARG_MAX_CHARS, note="the whole argument went to the tool")
         else:
             continue                                    # dicts, lists, None: never on the wire
         if len(out) >= ARG_MAX_KEYS:
@@ -275,7 +292,8 @@ class ActivityJournal:
         self._beat(force=True)
 
     def tool_finished(self, tool: str, *, ok: bool = True, dur_s: float = 0.0, kind: str = "",
-                      head: str = "", chip: str = "", args: Any = None) -> None:
+                      head: str = "", chip: str = "", args: Any = None,
+                      text: str = "") -> None:
         # `fail_kind`, never `kind`: the dict literal used to carry both, and the second silently
         # won — so a green tool call came back with `kind: ""` and the reader, which dispatches on
         # `kind == "tool"`, dropped every completion row from the tail.
@@ -283,7 +301,14 @@ class ActivityJournal:
                       "about": brief_args(args) or dict(self._cur.get("tool_args") or {}),
                       "ok": bool(ok), "dur_s": round(float(dur_s or 0.0), 3),
                       "fail_kind": kind,
-                      "head": (head or "")[:200], "chip": (chip or "")[:120]})
+                      # `head` is what the screen showed; `text` is what the tool actually said.
+                      # They used to be the same 200-character cut, which is how a failing
+                      # assertion vanished from the record along with the screen — the screen may
+                      # be short, the journal is the thing a human debugs from, so it keeps the
+                      # verdict and says out loud when it had to shorten it.
+                      "head": diag.clip(_flat(head), 240),
+                      "text": diag.clip(_flat(text), _TOOL_TEXT_BUDGET),
+                      "chip": diag.clip(_flat(chip), 160)})
         self._cur.update({"tool": "", "tool_since": 0.0})
         self._beat(force=True)
 

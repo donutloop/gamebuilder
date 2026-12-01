@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -490,6 +491,41 @@ class ImportableAssetTests(unittest.TestCase):
             self._touch(rel)
         named = {f.name for f in gp.importable_assets(self.root)}
         self.assertEqual(named, {"jump.ogg", "robot.glb", "UI.ttf"})
+
+
+class EvalLessonTests(unittest.TestCase):
+    """The eval lane must teach its own commonest error, not just report it.
+
+    Two identical failures halt a session — correctly, that is the circuit breaker. Which means an
+    unexplained common failure costs a whole disposable role session per guess: one live run lost five
+    of them to a single fingerprint because the snippet said `get_tree()` in a script that extends
+    SceneTree, where the tree is `self` (a gotcha AGENTS.md already records — the model was never told
+    at the moment it needed to know).
+    """
+
+    class _V:
+        def __init__(self, *msgs):
+            self.errors = [types.SimpleNamespace(message=m, file="", line=0) for m in msgs]
+            self.warnings = []
+
+    def _hint(self, code: str, *msgs: str) -> str:
+        from gamebuilder.tools.godot_cli import GodotCLI
+        cli = GodotCLI.__new__(GodotCLI)                      # no engine, no binary, no seat
+        return cli._eval_hint(code, self._V(*msgs))
+
+    def test_the_scene_tree_gotcha_names_the_fix(self):
+        hint = self._hint("var root := get_tree().root", "Invalid call. Nonexistent function 'get_tree'")
+        self.assertIn("extends SceneTree", hint)
+        self.assertIn("Engine.get_main_loop()", hint,
+                      "a hint that names the symptom is a second guess, not an instruction")
+
+    def test_an_unknown_api_question_points_at_the_instrument(self):
+        hint = self._hint("return Score.new().x", "Invalid call. Nonexistent function 'boom'")
+        self.assertIn("godot_cli_inspect", hint)
+
+    def test_an_ordinary_failure_still_gets_the_honest_answer(self):
+        hint = self._hint("return 1/0", "Attempt to divide by zero")
+        self.assertIn("re-run", hint)
 
 
 if __name__ == "__main__":

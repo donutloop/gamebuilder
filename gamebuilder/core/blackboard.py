@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .prompts import scrub_names
+from ..util import diag
 
 log = logging.getLogger("gamebuilder.blackboard")
 
@@ -316,7 +317,10 @@ class Blackboard:
             n = SECTION_LIMITS.get(cap or name.lower(), 1200)
             blob = "\n".join(lines)
             if len(blob) > n:
-                lines = [blob[:n].rstrip() + " …"]
+                # A role has to be able to tell "this is the file" from "this is what fitted".
+                # A bare ellipsis made an excerpt read exactly like a whole section — the same lie
+                # as a silently omitted fact, in the one block all five roles read.
+                lines = [diag.clip(blob, n, note=f"read {name.lower()} yourself for the rest")]
             sections.append((name.title(), lines))
 
         add("feature", self._feature_lines(feature))
@@ -433,8 +437,9 @@ def _hash(text: str) -> str:
 
 
 def _tail(text: str, n: int) -> str:
-    text = text.strip()
-    return text if len(text) <= n else "…" + text[-n:]
+    """The end of a blob, with the front named as the part that went missing rather than an
+    ellipsis that asks the reader to guess whether anything did."""
+    return diag.tail(text.strip(), n, note="earlier lines are in the file")
 
 
 def _project_lines(scan: Any) -> list[str]:
