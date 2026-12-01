@@ -216,6 +216,17 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
         out.append(f"    {t.yellow}not convened{t.reset}{t.muted}  {why} ×{n}{t.reset}")
     out.append(f"    {t.muted}memory      {lessons.get('lessons', 0)} lesson(s), "
                f"{lessons.get('repeats', 0)} of them repeats{t.reset}")
+    try:
+        queued = gf.hypotheses.queue()
+        asked = len(gf.hypotheses.asked_fps())
+    except Exception:                                          # noqa: BLE001 - a display line, not a gate
+        queued, asked = [], 0
+    if queued:
+        # Only when there is a queue: an operator who never generates a hypothesis should not be shown
+        # wallpaper about curiosity, and a run that queued thirty questions must not be able to hide that
+        # it paid for one. `asked` is the honest denominator — a question nobody asked is not knowledge.
+        out.append(f"    {t.muted}questions     {len(queued)} queued, {asked} asked — the loop's own, "
+                   f"from measured absences (docs/MODEL.md){t.reset}")
     moves = s.get("moves") or {}
     if moves:
         # Only when there is something to say: an operator who never gets stuck should not be shown

@@ -59,6 +59,8 @@ model. It is **context management, toolchain integration and verification**. So:
 | Stdlib only | The node may have no wheels. `psutil`/`rich` are optional; everything works without them. |
 | The model proposes, the instrument disposes | No model-authored claim can certify itself. Every "it works" must be matched by a capture the engine wrote — the closed-loop-science literature's own cure for a generator grading its own hypotheses (see *Reference* at the end). |
 | Observation is not explanation | A loop that only ever watches the game fits its own observations: two variables that always move together make a confident, wrong story. `godot_cli_perturb` runs the same seeded play twice with **one thing changed on purpose**, and an explanation the design relies on, measured broken, refuses the commit at both bars. |
+| Curiosity is a lane, not a mood | The loop had observation, falsification and intervention but no *generator*: the only causal questions it ever asked were the ones a design completion wrote once, at the start of the session. `core/abduction.py` now proposes the next experiment — but only about a fact an instrument recorded **moving with no known cause**, ranked by gain-over-cost, and believed by nobody until a capture decides. |
+| A model has to be written down | `docs/MODEL.md` is generated from the captures: which levers the game answers to, which were measured inert, which facts it never reports, and what remains unexplained. Beliefs measured against other bytes are labelled stale rather than silently believed or quietly dropped. |
 
 ## The shape of a run
 
@@ -128,7 +130,8 @@ One command, five disposable sessions, one instrument that is allowed to say "ye
 
    what the run leaves behind in .gamebuilder/ (all append-only, all auditable):
    evidence.jsonl · acceptance/ · frames/ · playtest/ · spec/ · counterexamples.jsonl
-   perturb/ · causal_claims.jsonl · livelock.json · NEEDS_OPERATOR.md · insights.jsonl
+   perturb/ · causal_claims.jsonl · hypotheses.jsonl · model.json · livelock.json
+   NEEDS_OPERATOR.md · insights.jsonl
    lessons.json · run_metrics.jsonl · runlog/ · live/ · runs/ · env/ · checkpoints.jsonl
                                                             (and docs/ for the human)
 ```
@@ -156,6 +159,15 @@ theory and experiment". So the model proposes, an instrument disposes, and the r
    "X causes the score"     ──►     THE SAME PLAY TWICE, one     ──►   causal_claims.jsonl
    (never believed on its             variable forced                    both arms, the engine's
     own word)                         (godot_cli_perturb)                read-back of the lever
+
+   "what should we ask        ──►     an instrument-recorded      ──►   hypotheses.jsonl
+    next?" (the loop's own            absence: a fact that MOVED          ranked, priced, and
+    question, never a wish)            with no lever answering to it       marked untested — only a
+                                       (offline scan + captures)          capture ever answers it
+
+   "this is what the game     ──►     the captures, rendered       ──►   docs/MODEL.md + model.json
+    answers to"                       by one renderer                     every line cites its
+                                                                           artefact and its bytes
 
    "it is done, commit"     ─╳─     ── nothing in the model ──         the factory commits, on
                                     column decides                      QA's capture or nothing
@@ -203,14 +215,16 @@ failure buys a *move*:
                    │ /stop · .gamebuilder/AUTOSTOP · --features · --minutes ·
                    │ --stop-after-failures N (default 0 = never quit on failures)
                    ▼
-   five ledgers remember across the disposable sessions (core/livelock.py, counterexamples.py,
-   counterfactual.py, insights.py, lessons.py):
+   six ledgers remember across the disposable sessions (core/livelock.py, counterexamples.py,
+   counterfactual.py, abduction.py, insights.py, lessons.py):
 
      verdict ledger     same refusal + same bytes ⇒ stop paying for the reprint
      wait-for graph     reviewer → release → reviewer is a deadlock; name it, do not wait
      fixed point        inputs unchanged, nothing shipped, authors wrote nothing ⇒ reprint
      causal ledger      two arms per claim; an explanation measured broken stays open until a
                         later capture stops reporting it
+     question queue     what the loop wants to ask next, priced; an answered question is never
+                        re-queued, an unasked one is never believed
      escalation         .gamebuilder/NEEDS_OPERATOR.md — one writer, changes no verdict
 
    Replayed against that real run, the reviewer guard alone would have declined to bill
@@ -330,7 +344,9 @@ Three things this lane is not allowed to do, each asserted in `tests/test_counte
   of being failed for one, because a wall nobody can climb is a bug report (rule 19);
 * **it may not derive its own hypotheses.** `from_plan()` returns what the design *stated*. Inferring
   "gravity must drive the score" from a plan that mentions both is rule 18's invented work with a lab
-  coat on: the boots get paid for and nobody owns the explanation being tested.
+  coat on: the boots get paid for and nobody owns the explanation being tested. New questions come from
+  one place only — `core/abduction.py`, which proposes them from what an *instrument* recorded, never
+  from prose (the next section).
 
 The harness half is asserted against the real 4.7.2 binary in `tests/test_counterfactual_engine.py`,
 whose fixture game has a real causal structure in it on purpose: one lever the game is genuinely wired
@@ -341,6 +357,102 @@ already paid for itself twice: it caught a `String.get_string_from_file()` that 
 to parse at all, and a settings-writer path that created a new input action without its `name=` prefix
 — the tool reported "created input action 'boost'", Godot parsed no such action, and the game's
 `is_action_just_pressed("boost")` was dead forever.
+
+## The abductive lane: the loop asks its own next question
+
+The three instruments above are all *answering* machines. The paper is blunt that a loop with only those
+is not doing science: "Induction alone merely compresses the regularities already present in the data.
+The deeper epistemic leap occurs with **abduction** — the generation of new, causally plausible
+explanations — and with counterfactual exploration" (§3.1). It also names the two hard parts: a
+hypothesis space is unbounded, so navigation needs "partial dovetailing … and bounded search heuristics
+to avoid infinite regress while maintaining epistemic openness"; and the selection rule is economic —
+assign each hypothesis "a posterior probability of correctness together with an associated cost of
+validation" and "allocate experimental resources such that expected epistemic gain is maximized under
+these constraints" (§3.3), preferring "the simplest explanatory mechanism consistent with evidence".
+
+Until this lane existed, `gamebuilder` had exactly **none** of it. The causal questions ever asked were
+the ones `docs/PRODUCTION.md` stated once, at the start of the session; when the design said nothing, so
+did the loop, forever. The only way a new question appeared was a human typing it into the terminal.
+
+```
+   .gamebuilder/perturb/*.json      the instruments' own captures: which facts MOVED during a
+   .gamebuilder/spec/*.json         seeded play (a series with two different values in it),
+        │                            and — from the attribution table — which of them some
+        │                            lever has already been shown to answer to
+        ▼
+   godot_project.scan_project       the inventory of what could be forced at all, read from the
+        │                            project rather than imagined: scalar node properties in the
+        │                            .tscn files, mapped input actions
+        ▼                            · a lever must be *moved*, never set to what it already is
+        │                              (`moved_value`: both arms identical is not an experiment)
+        │                            · `quit`/`ui_*`/`builtin_*` are never proposed — the harness
+        │                              cannot measure a run that ended
+        ▼
+   core/abduction.py                candidates, each priced the way §3.3 asks:
+        │                            · gain — how many unexplained facts one boot speaks to
+        │                            · complexity — a parsimony proxy for "what the hypothesis
+        │                              posits" (node depth, name length): a proxy, documented
+        │                              as one, monotone and deterministic
+        │                            · posterior — Laplace counts from what the ledger actually
+        │                              measured about that lever; `None` when nobody has, which
+        │                              prints as `prior (unmeasured)`, never as a flattering 0
+        │                            · cost — boots, and the whole proposal pass costs zero
+        │                              (offline scan + JSON already on disk: no engine, no GPU
+        │                              seat, no completion)
+        ▼
+   .gamebuilder/hypotheses.jsonl    queued, deduped on ONE question identity
+        │                            (`counterfactual.question_fp`, shared by the design, the
+        │                             ledger, the captures and the abductor — three spellings of
+        │                             one lever are one question, `1.0` / `"1"` / `1`)
+        ▼
+   the loop: top candidate goes to `godot_cli_perturb` on the supervisor's account
+             (`abduction_probe_per_run`, billed to `supervisor:hypothesis`, boot count
+             sampled from the GPU seat, never answering an approval prompt); the queue is
+             put in the rework brief so the fixer can make an unreported fact reportable
+```
+
+Four rules keep it from being a wish machine — the same four `core/generate.py` lives by, applied to
+explanations instead of features:
+
+* **no observation, no proposal.** With nothing unexplained the lane proposes **nothing** and says so
+  (`nothing is unexplained: 2 measured fact(s) moved and every one of them already has a lever that
+  answers to it`). A hypothesis invented to look busy is the failure AGENTS.md rule 18 refuses, and
+  `test_nothing_unexplained_proposes_nothing` is the machine-checking it;
+* **an answered question is never re-asked.** Dedupe runs over every question any capture asked — not
+  only the refutations the causal ledger holds, because a question the engine answered `held` is
+  somebody's expensive answer and re-queueing it buys the boot a second time;
+* **a lever measured inert for a fact is not offered for it again** (CrashLoop's discipline: bounded
+  repetition with a reason a person can read), while the same lever stays fair game for a *different*
+  fact — the refusal is about one pair, not about the whole game;
+* **a refutation earned against other bytes comes back** (§3.5: rejected hypotheses "acquire new
+  explanatory relevance" when the configuration moves), marked `origin: revisited` with both
+  fingerprints in its sentence. It comes back as a *question*: only a capture ever settles a claim, and
+  `stale()` deliberately returns nothing when the current bytes are unknown — absence is not drift.
+
+### The surviving model (`docs/MODEL.md`, `.gamebuilder/model.json`)
+
+§3.5's outer loop is "where new data reshapes the theoretical framework that gave the data meaning",
+and §3.3 says what is retained should be "algorithmically compact yet expressive — capable of reproducing
+observed phenomena while enabling prediction". A counterexample in one ledger and a refutation in
+another, each read once at one feature boundary, is not that: nothing accumulated, so a fixer could not
+be told *these three levers are known to move the score, this one was measured inert, and nobody has ever
+asked about `fuel`*.
+
+So the loop now writes the model down, as a render (`core/model.py`) beside `docs/PRODUCTION.md` and
+`docs/ART_BIBLE.md` — generated, never hand-written beside the data. It states what the game answers to,
+what is measured inert, what could not be measured, **what it does not explain**, and what is queued but
+untested — with every belief citing the artefact it came from and the bytes it was earned against. A
+belief from an old capture is labelled *stale*, not deleted (the knowledge would vanish on any edit) and
+not believed (it is about other bytes). No gate, bar, ledger or role scope reads it to decide anything:
+it is what the instruments are aimed at, and `tests/test_abduction_lane.py` asserts that by import scan.
+
+Proven against the real 4.7.2 binary in `tests/test_counterfactual_engine.py::AbductiveLoopEngineTests`,
+which runs the whole outer loop: ask one question (gravity → `fall`, HELD), read what the capture leaves
+unexplained, propose from the fixture's real `.tscn` and `project.godot`, put the top candidate to the
+engine for real, and refuse to re-queue it afterwards. That file paid for itself the day it was written:
+the first version of a candidate reached Godot as `input_effect` with no `text` and came back
+`counterfactual-invalid` — perfectly well formed in every offline fixture, unrunnable against a real
+engine, which is exactly the class of bug fixtures hide.
 
 ## The loop's beliefs have a provenance
 
@@ -552,8 +664,10 @@ still say what the pass said, and the commit carries `Evidence-Id:` beside `Veri
 The audit lane reads those receipts — `evidence(action="list")` for the last few claims, `evidence
 (action="verify")` to re-hash every artefact behind them, `acceptance(feature=…)` for the criteria the
 plan set and what answered them. None of those are things you type any more: the terminal shows the
-same facts in the live line and the closing cost block, and `.gamebuilder/runlog/*.jsonl` is what a
-supervising process reads.
+same facts in the live line and the closing cost block — which now also prints
+`questions  N queued, M asked — the loop's own, from measured absences`, because a hypothesis the
+supervisor booted the engine to test is a cost an operator could previously only find with `jq` —
+and `.gamebuilder/runlog/*.jsonl` is what a supervising process reads.
 
 Four ways a milestone used to lie are now refusals that name themselves: nothing on disk behind
 "tests pass"; a log path the pass only claimed to write; a log edited or deleted after capture;
@@ -572,7 +686,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 1643 tests, no endpoint needed, ~5 min
+make test                                              # 1700 tests, no endpoint needed, ~6 min
 make test-serial                                       # the same suite in one process, ~6¼ min
 make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)
@@ -625,6 +739,21 @@ missing, and §3.3 names the cost of missing it: a learner that only fits observ
 which parameters and state variables were most responsible". `godot_cli_perturb` +
 `core/counterfactual.attribution()` are that instrument — the loop now intervenes, and is told which
 lever the observable actually answers to.
+
+The reviewer's proposals were, though, the only *abduction* in the system: hypotheses handed to the loop
+by a model, in prose, judged by a model. `core/abduction.py` is the instrument proper — candidates built
+from an inventory the offline scan read and an absence an instrument recorded, ranked by the paper's own
+economic rule (posterior + cost, expected gain maximised under the box's constraints, simplicity as the
+tie-break), queued in a ledger, priced on the feed, and answered by the two-arm experiment rather than by
+anyone's opinion. `core/model.py` closes §3.5's outer loop, the part that makes it discovery rather than
+data analysis: the surviving model is written down, cites the captures it was earned from, and keeps an
+explicit list of what it still cannot explain — while a refutation from before the last edit comes back
+as a question instead of being either trusted or forgotten.
+
+What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
+count over a handful of measurements, and the parsimony figure is a description-length proxy, both
+labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a
+question with a price on it, and the only thing that converts one into knowledge is a capture.
 
 Where this repo goes further than the paper — the anti-stuck ladder, the livelock ledger, the
 counterexample ledger with a repro that reproduces, the two-arm counterfactual experiment — is credited

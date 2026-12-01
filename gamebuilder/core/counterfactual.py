@@ -61,7 +61,7 @@ from .gaps import fingerprint
 
 log = logging.getLogger("gamebuilder.counterfactual")
 
-PATH = ".gamebuilder/causal.jsonl"
+PATH = ".gamebuilder/causal_claims.jsonl"
 ARTIFACTS = ".gamebuilder/perturb"
 #: The harness's *input*, written next to the captures. It is named here rather than spelled in two
 #: places because `harvest` must never read it as evidence: "I wrote down the question" is not
@@ -408,6 +408,143 @@ class Verdict:
         return asdict(self)
 
 
+def _canon(value: Any) -> str:
+    """One spelling for one value, so the same lever is not two questions.
+
+    The scene file says `1.0`, the design's strict-JSON answer says `"1"`, and the tool coerces it to
+    `1`. Those are the same intervention; if the identity saw them as three, the abductor would queue a
+    question the design had already paid a boot to ask.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return f"{float(value):g}"
+    text = str(value if value is not None else "").strip()
+    try:
+        return f"{float(text):g}"
+    except ValueError:
+        return text.lower()
+
+
+#: The fields that make a question. Everything else a claim carries — prose, provenance, the slack in the
+# measurement (`tolerance`, `min_delta`, `hold_frames`), and the defaults `validate` fills in — is not the
+# question, and a blacklist would let each new default a validator grows split the identity again.
+_IDENTITY_FIELDS = ("node", "property", "setting", "action", "predict", "expect")
+
+
+def question_fp(kind: str, args: dict[str, Any] | None) -> str:
+    """Identity of the *question*, whoever phrased it — shared by the ledger, the plan and the abductor.
+
+    Three lanes state the same experiment in three shapes: the design's `causal_claims` (raw dicts from a
+    strict-JSON completion), the ledger's records (verdicts folded from a capture) and `core/abduction.py`'s
+    candidates (built from the offline scan's levers). If each computed its own identity, an already-asked
+    question would look new to whichever lane disagreed about the spelling, and the box would pay a second
+    two-arm boot for a reprint. `predict`/`expect` are part of the question ("it rises" and "it does not
+    move" are different claims); the slack in the measurement (`tolerance`, `min_delta`) is not.
+
+    The **magnitude is not part of the question** either: "does raising speed raise the score" is one
+    question whether the design tests `6` or the abductor tests `2` (a candidate's value is derived by
+    `moved_value`, so an identity that included it would split every question the design already paid a
+    boot to ask). Two doses of one lever stay apart in the ledger itself, whose record key does include
+    the intervention.
+    """
+    core = {"observable": _canon((args or {}).get("observable"))}
+    for key in _IDENTITY_FIELDS:
+        raw = (args or {}).get(key)
+        if raw not in (None, "", ()):
+            core[key] = _canon(raw)
+    return fingerprint(str(kind).lower(), core.pop("observable"),
+                       json.dumps(core, sort_keys=True))
+
+
+def _args_from_v(v: dict[str, Any] | None) -> dict[str, Any]:
+    """The claim's own args as the judge stamped them onto the verdict (`evaluate`'s `detail.args`)."""
+    return dict(((v or {}).get("detail") or {}).get("args") or {})
+
+
+def captures(root: Path | str, *, limit: int = 40) -> list[dict[str, Any]]:
+    """Every judged experiment on disk, newest first — the raw material of the model card.
+
+    Read-only and refusal-cheap: a torn or unjudged file is *reported* in `notes` rather than dropped,
+    because `core/model.py` has to be able to say "the record itself is incomplete" instead of looking
+    clean. The claims file is skipped here for the same reason `harvest` skips it: it is the question.
+    """
+    root = Path(root).expanduser()
+    out: list[dict[str, Any]] = []
+    notes: list[str] = []
+    art_dir = root / ARTIFACTS
+    if not art_dir.is_dir():
+        return out
+    files = sorted((p for p in art_dir.glob("*.json") if p.name != CLAIMS_FILE),
+                   key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+    for art in files[:max(0, limit)]:
+        try:
+            blob = json.loads(art.read_text(encoding="utf-8"))
+        except Exception as exc:                                        # noqa: BLE001 - torn ≠ absent
+            notes.append(f"{art.name} could not be read ({exc})")
+            continue
+        if not isinstance(blob, dict) or not isinstance(blob.get("verdicts"), list):
+            notes.append(f"{art.name} holds no judged verdicts; it says nothing about causes")
+            continue
+        out.append({"artefact": str(art.relative_to(root)),
+                    "scene": str(blob.get("scene") or ""),
+                    "seed": int(blob.get("seed") or 0),
+                    "subject_fp": str(blob.get("subject_fp") or ""),
+                    "protocol": str(blob.get("protocol") or ""),
+                    "verdicts": [v for v in blob["verdicts"] if isinstance(v, dict)],
+                    "attribution": blob.get("attribution") if isinstance(blob.get("attribution"), dict) else {},
+                    "ts": art.stat().st_mtime})
+    if notes:
+        log.debug("capture reading: %s", "; ".join(notes))
+    return out
+
+
+def asked_questions(root: Path | str, *, limit: int = 60) -> set[str]:
+    """Every question any captured experiment put to the game, whatever it answered.
+
+    This is the memory the abductor must respect. The causal ledger is not enough: it opens on a
+    *refutation*, so a question the engine answered `held` would look unasked and be re-queued — the box
+    paying a second two-arm boot for an answer it already has. Each capture records the claims it was
+    driven by, which is the honest source: the question was asked **of the engine**, and the record proves
+    it. (The lane's `claims.json` is still not read as evidence anywhere; "was this asked?" is a question
+    about the queue's history, not about the game.)
+    """
+    out: set[str] = set()
+    for cap in captures(root, limit=limit):
+        art = cap.get("artefact") or ""
+        blob: dict[str, Any] = {}
+        try:
+            blob = json.loads((Path(root).expanduser() / str(art)).read_text(encoding="utf-8"))
+        except Exception:                                                  # noqa: BLE001 - torn ≠ absent
+            continue
+        for raw in (blob.get("claims") if isinstance(blob.get("claims"), list) else []):
+            if not isinstance(raw, dict) or not raw.get("kind"):
+                continue
+            # A capture stores a `Claim`, whose arguments live under `args`; the design and the abductor
+            # hand the same claim over flat. Both shapes must hash to one identity, exactly as
+            # `validate` accepts both — otherwise the question a capture already asked looks new.
+            flat = {k: v for k, v in raw.items() if k != "args"}
+            if isinstance(raw.get("args"), dict):
+                flat.update(raw["args"])
+            out.add(question_fp(str(raw["kind"]), flat))
+    return out
+
+
+def subject_fingerprint(root: Path | str) -> str:
+    """The bytes an experiment was run against — one function, so producer and checker can never disagree.
+
+    Rule 22's other half: a claim proven against other bytes is not a claim about these. Both sides of
+    that comparison (the tool stamping the artefact, the factory asking what is stale) call *this*
+    function, the way the gap lane shares `broker_lanes.project_fingerprint`. The truncation flag is part
+    of the value on purpose: a digest that stopped covering files halfway through must never be able to
+    answer "nothing changed" about a rewrite it never read.
+    """
+    from .livelock import content_fingerprint                        # local: livelock stays stdlib-only
+    blob = content_fingerprint(root)
+    return (f"{blob.get('tree')}:{blob.get('files')}:"
+            f"{'trunc' if blob.get('truncated') else 'full'}")
+
+
 def stats(values: Any) -> dict[str, Any] | None:
     """Summarise one arm's per-frame series for an observable. `None` = never reported.
 
@@ -608,6 +745,11 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
                                         expect=claim.args.get("expect"),
                                         tol=float(claim.args.get("tolerance") or 0.0))
         detail = {"baseline": b, "perturbed": p,
+                  # The claim's own args, stamped by the judge onto the verdict. The artefact is the
+                  # record of the experiment, and `core/abduction.py` re-proposes a refuted claim from
+                  # these bytes; a revival that had to guess the node or the value would be proposing an
+                  # experiment nobody ran.
+                  "args": dict(claim.args),
                   "applied": bool(rec.get("applied")), "requested": rec.get("requested"),
                   "before": rec.get("before"), "effective": rec.get("effective"),
                   "frames": {"baseline": baseline.get("frames"), "perturbed": perturbed.get("frames")}}
@@ -709,6 +851,11 @@ class OpenClaim:
     first_ts: float = 0.0
     last_ts: float = 0.0
     settled_by: str = ""
+    #: The claim's own args, and the project bytes the two arms ran against. Both are here for one
+    #: reason: `core/abduction.py` re-asks a refuted question after the bytes move (§3.5), and it can
+    #: only do that if the ledger can rebuild the experiment rather than paraphrase it.
+    args: dict[str, Any] = field(default_factory=dict)
+    subject_fp: str = ""
 
     def brief(self) -> str:
         return f"{self.claim} [{self.kind}] {self.evidence}"
@@ -779,7 +926,8 @@ class CausalLedger:
 
     # ------------------------------------------------------------------- record
     def record(self, verdicts: list[dict[str, Any]], *, scene: str = "", seed: int = 0,
-               feature: str = "", role: str = "", artefact: str = "") -> list[OpenClaim]:
+               feature: str = "", role: str = "", artefact: str = "",
+               subject_fp: str = "") -> list[OpenClaim]:
         """Fold one captured experiment in: refutations open, later measurements close."""
         now = self._clock()
         existing, notes = self._read()
@@ -797,6 +945,8 @@ class CausalLedger:
                 intervention=str(v.get("intervention") or ""),
                 evidence=str(v.get("evidence") or ""), hint=str(v.get("hint") or ""),
                 scene=scene, seed=int(seed or 0), feature=feature, role=role, artefact=artefact,
+                args=dict((v.get("detail") or {}).get("args") or {}),
+                subject_fp=str(subject_fp or (v.get("detail") or {}).get("subject_fp") or ""),
                 first_ts=now, last_ts=now)
             made.append(item)
             hit = by_fp.get(fp)
@@ -807,9 +957,17 @@ class CausalLedger:
                 hit["evidence"] = item.evidence or str(hit.get("evidence") or "")
                 hit["feature"] = feature or str(hit.get("feature") or "")
                 hit["artefact"] = artefact or str(hit.get("artefact") or "")
+                # The newest measurement's bytes win: `stale()` compares against *now*, not against the
+                # first time this bug happened to be seen.
+                if item.subject_fp:
+                    hit["subject_fp"] = item.subject_fp
+                if item.args:
+                    hit["args"] = item.args
+                    hit["qfp"] = question_fp(item.kind, item.args)
             else:
                 d = item.as_dict()
                 d["ev"] = "cf"
+                d["qfp"] = question_fp(item.kind, item.args or _args_from_v(v))
                 by_fp[fp] = d
         # A claim that was open, was *measured again*, and did not come back: settled by the capture.
         # `unevidenced`/`inconclusive` are deliberately absent from `measured` — a gauge that could not
@@ -832,6 +990,63 @@ class CausalLedger:
         return [_open_from_record(rec) for rec in records
                 if rec.get("ev") == "cf" and rec.get("status") == "open"
                 and (not feature or str(rec.get("feature") or "") == feature)]
+
+    def question_fps(self) -> set[str]:
+        """Every question this ledger has an opinion about — the dedupe the abductor must respect.
+
+        A record written before the args were stamped has no recoverable question identity, and guessing
+        one from the prose would silently un-queue a question that was already paid for. Those are counted
+        and named in `notes` rather than dropped into the set.
+        """
+        records, _notes = self._read()
+        out: set[str] = set()
+        guessable = 0
+        for rec in records:
+            if rec.get("ev") != "cf":
+                continue
+            qfp = str(rec.get("qfp") or "")
+            if qfp:
+                out.add(qfp)
+                continue
+            args = dict(rec.get("args") or {})
+            if args:
+                out.add(question_fp(str(rec.get("kind") or ""), args))
+            else:
+                guessable += 1
+        if guessable:
+            self.notes = list(self.notes) + [
+                f"{guessable} refutation(s) in the causal ledger predate the stamped args, so their "
+                f"question identity is unknown — they are not counted as already-asked"]
+        return out
+
+    def stale(self, subject_fp: str) -> list[dict[str, Any]]:
+        """Refuted claims whose experiment was run against bytes the project no longer has.
+
+        §3.5's larger loop: a hypothesis rejected under one configuration "may acquire new explanatory
+        relevance" when the configuration moves. This does **not** re-open or settle anything — it hands
+        `core/abduction.py` the original args so the question can be re-asked of the current bytes, and
+        the only thing that closes a claim stays a capture.
+        """
+        current = str(subject_fp or "")
+        if not current:
+            return []                                  # unknown bytes are not "different bytes"
+        records, _notes = self._read()
+        out = []
+        for rec in records:
+            if rec.get("ev") != "cf":
+                continue
+            was = str(rec.get("subject_fp") or "")
+            if not was or was == current:
+                continue
+            out.append({"claim": str(rec.get("claim") or rec.get("id") or ""),
+                        "fp": str(rec.get("fp") or ""),
+                        "qfp": str(rec.get("qfp") or ""),
+                        "text": str(rec.get("text") or ""),
+                        "observable": str(rec.get("observable") or ""),
+                        "args": dict(rec.get("args") or {}),
+                        "status": str(rec.get("status") or "open"),
+                        "subject_fp": was, "count": int(rec.get("count") or 1)})
+        return out
 
     def unmeasured(self, verdicts: list[dict[str, Any]] | None) -> list[str]:
         """Claim ids a capture could not evidence or could not trust. Said out loud, never zeroed."""
@@ -883,7 +1098,8 @@ def _open_from_record(rec: dict[str, Any]) -> OpenClaim:
         feature=str(rec.get("feature") or ""), role=str(rec.get("role") or ""),
         artefact=str(rec.get("artefact") or ""), status=str(rec.get("status") or "open"),
         count=int(rec.get("count") or 1), first_ts=float(rec.get("first_ts") or 0.0),
-        last_ts=float(rec.get("last_ts") or 0.0), settled_by=str(rec.get("settled_by") or ""))
+        last_ts=float(rec.get("last_ts") or 0.0), settled_by=str(rec.get("settled_by") or ""),
+        args=dict(rec.get("args") or {}), subject_fp=str(rec.get("subject_fp") or ""))
 
 
 # --------------------------------------------------------------------- harvesting
@@ -934,7 +1150,8 @@ def harvest(workspace: Path | str, *, feature: str = "", role: str = "qa") -> di
         out["artefacts"].append(str(art))
         made = store.record(verdicts, scene=str(blob.get("scene") or ""),
                             seed=int(blob.get("seed") or 0), feature=feature, role=role,
-                            artefact=str(art.relative_to(root)))
+                            artefact=str(art.relative_to(root)),
+                            subject_fp=str(blob.get("subject_fp") or ""))
         out["recorded"] += len(made)
         out["unmeasured"].extend(store.unmeasured(verdicts))
         if blob.get("attribution"):

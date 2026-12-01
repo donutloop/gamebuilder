@@ -31,10 +31,16 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1643 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1700 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **374s serial** and **288s wall / 386 worker-seconds** at that shape,
-   box peak concurrency 1 (re-taken for the counterfactual lane — `tests/test_counterfactual_engine.py`
+   Measured on this box: **359s serial** and **281s wall / 380 worker-seconds** at that shape,
+   box peak concurrency 1 (re-taken for the abductive lane — `tests/test_counterfactual_engine.py` now
+   boots the real binary 29 times and takes the seat 26 with the whole outer loop in it, so it stays a
+   `box` module by measurement and the calibration was re-run rather than the table being edited;
+   `tests/test_abduction_lane.py` is `light` because everything it asserts is offline — that is the
+   lane's own promise, and a module that booted Godot would fail the run and say the table is stale.
+   The counterfactual shape was 1643 at **374s serial / 288s wall / 386 worker-seconds**
+   (`tests/test_counterfactual_engine.py`
    boots the real binary 24 times and takes the seat 21, so it is a `box` module by measurement and the
    calibration was re-run rather than the table being edited; `tests/test_counterfactual_lane.py` is
    `light` because its tool refusals are asserted before any engine is asked for, which is the property
@@ -1125,6 +1131,85 @@ variable forced — and `core/counterfactual.py` decides. These hold, and each i
   tool reported "created input action 'boost'", Godot parsed no such action, and every
   `is_action_just_pressed("boost")` in the game was dead while the log claimed the binding was made
   (`tests/test_godot_project.py` now pins all three write branches through the scanner).
+
+### 24. The abductive lane: the loop proposes its own next question, and nothing unobserved gets queued
+
+Rules 21–23 made the game falsifiable, the causes intervenable and the beliefs auditable. What was still
+missing is the instrument the paper calls the leap (§3.1: "the deeper epistemic leap occurs with
+**abduction** — the generation of new, causally plausible explanations"), and its absence had a specific
+symptom: the only causal questions this loop ever asked were the ones a design completion wrote once, at
+the start of the session. When `docs/PRODUCTION.md` stated no `causal_claims`, no experiment was ever run;
+the queue of things worth asking was exactly as long as the model's first answer. That is induction plus
+intervention with no generator — "compressing the regularities already present in the data".
+
+`core/abduction.py` is the generator, on the shortest leash in the repo. Its powers are queueing, briefing,
+and (bounded, billed) asking. These hold, and each is asserted in `tests/test_abduction_lane.py`:
+
+* **A candidate exists because an instrument recorded an absence.** `observations()` reads the lane's own
+  captures (`.gamebuilder/perturb/*.json`, `.gamebuilder/spec/*.json`) for facts whose per-frame series
+  actually held two different values, minus the facts `attribution()` shows some lever already answers to.
+  With nothing unexplained the lane proposes **nothing** and says why — the same rule `core/generate.py`
+  obeys for features, because a hypothesis invented to look busy buys an engine boot for fiction (rule 18's
+  words). The lever inventory comes from `godot_project.scan_project`: scalar node properties in the
+  `.tscn` files and mapped input actions. Nothing is ever proposed about a knob the project does not have.
+* **A candidate must be an experiment, not a wish.** `moved_value` forces the lever off the value the file
+  already holds (`predict: increase` about a value that cannot rise is refused by `validate`, so such a
+  candidate would cost a turn, a refusal and a lesson); `quit`/`ui_*`/`builtin_*` actions are never
+  proposed, because a harness cannot measure a run that ended. `test_every_candidate_is_a_claim_the_experiment_lane_will_actually_accept`
+  runs `validate_all` over every candidate the fixtures produce — the real binary taught that one: an
+  `input_effect` candidate without `text` looked fine in every offline fixture and came back
+  `counterfactual-invalid` against Godot.
+* **Ranking is the paper's economics, labelled as a proxy.** gain = how many unexplained facts one boot
+  speaks to; complexity = how much the hypothesis has to *name* (node depth, name length) as the
+  "simplest explanatory mechanism consistent with evidence" tie-break; posterior = Laplace counts from what
+  the causal ledger measured about that lever, and `None` — printed `prior (unmeasured)` — when nobody ever
+  measured it, because an unmeasured lever with a flattering 0.5 is the confident zero this repo has been
+  bitten by three times. The proposal pass is **free**: offline scan plus JSON on disk, no engine, no GPU
+  seat, no completion. Only the supervisor's probe boots, bounded by `abduction_probe_per_run`, billed to
+  `supervisor:hypothesis` with the boot count sampled from the seat, and it never answers an approval prompt.
+* **One question identity across four lanes.** `counterfactual.question_fp` is the single identity the
+  design's `causal_claims`, the ledger's records, the captures' `claims` and the abductor's candidates all
+  hash with — whitelist fields (kind, observable, node/property/setting/action, predict/expect), numeric
+  values canonicalised (`1.0` / `"1"` / `1` are one lever), magnitude excluded (a dose is not a different
+  question; the ledger's own record key still keeps doses apart). Dedupe runs over `asked_questions()` —
+  every question any capture asked, *not* just the refutations the ledger holds, because the engine answered
+  `held` and re-queueing that buys the same boot twice. The bug this caught was of the "shows up in the bill,
+  not in a fixture" kind: a capture stores the *validated* claim (nested `args`, filled defaults), so an
+  identity computed from the abductor's flat dict disagreed with the capture's own question.
+* **A lever measured inert for one fact is not offered for it again; the same lever stays fair game for
+  another.** Claim ids in the attribution table resolve back to levers through the arm records the harness
+  echoes, so the refusal is about a pair, and CrashLoop's discipline (bounded repetition plus a reason a
+  person can read) applies to reprints.
+* **A refutation earned against other bytes comes back as a question** (§3.5: rejected hypotheses "acquire
+  new explanatory relevance" when the configuration moves). `CausalLedger.stale(current_fp)` returns records
+  whose stamped `subject_fp` differs, with the original `args` so the experiment can be *rebuilt* rather than
+  paraphrased; `origin: "revisited"` and both fingerprints go into its sentence. It comes back as a question —
+  nothing here settles anything — and `stale("")` returns nothing, because unknown bytes are not different
+  bytes (rule 22's "absence is unknown, never drift").
+* **It may never pass, veto or widen.** `_abduction_lane` is called *outside* the `hard` veto list (asserted
+  by source scan: no `+ self._abduction_lane`), neither module imports the toolkit or a gate (import scan),
+  a queued candidate in a rework brief is fenced as "untested hypotheses, not findings" and leaves
+  `Agent.allow_only` unmoved (`AbductionHandoffTests`), and the whole outer loop is proven against the real
+  4.7.2 binary in `tests/test_counterfactual_engine.py::AbductiveLoopEngineTests` — one question answered
+  (gravity → `fall`, HELD), the capture read for what it left unexplained, candidates built from the fixture's
+  real `.tscn`/`project.godot`, the top one put to the engine for real, and the queue refusing to re-offer it.
+
+**The surviving model** (`core/model.py`) closes §3.5's outer loop: `docs/MODEL.md` +
+`.gamebuilder/model.json`, regenerated at each feature boundary from bytes already on disk, listing which
+levers the game answers to, which were measured inert, which facts the game never reports, what is queued and
+untested, and — the section that makes it honest — *what it does not explain*. Three rules it shares with
+`docs/PRODUCTION.md`/`docs/ART_BIBLE.md` and one it adds:
+
+* it is **generated from the dataclass** (asserted: the file on disk equals `card.render()`), so the human doc
+  cannot drift from the machine truth;
+* every belief **cites its artefact and the bytes it was earned against**; a belief from an old capture is
+  labelled *stale*, never silently believed and never silently dropped — deleting it would lose the knowledge
+  on any edit, believing it would be the same lie wearing a table;
+* an untested candidate can never appear in the believed column (asserted by splitting the rendered document
+  on its own headings), and an `unevidenced` claim lands under "does not explain", phrased as the fix
+  ("report it from the game loop with `GBSpec.report`/`report_state`");
+* and no gate, bar, ledger or scope reads it: it is instrumentation of the kind rule 5 protects, and
+  `LanePowerTests` fails the run if an import of `quality`/`evidence`/`acceptance`/the toolkit ever appears.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

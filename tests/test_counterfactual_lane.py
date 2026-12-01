@@ -203,15 +203,27 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(claims, [])
         self.assertTrue(any("unmeasured, not verified" in p for p in problems), problems)
 
-    def test_the_loop_derives_no_hypotheses_of_its_own(self):
-        # An invented causal story is "work invented to look busy" with a lab coat on: the boots are
-        # paid for and nobody actually holds the explanation being tested.
+    def test_the_design_derives_no_hypotheses_of_its_own(self):
+        # An invented causal story in the *design* is "work invented to look busy" with a lab coat on: the
+        # boots are paid for and nobody actually holds the explanation being tested. Note the division of
+        # labour the abductor adds (`core/abduction.py`): the design still states only what it was told,
+        # and the only place a new question may come from is an instrument-recorded absence — where a
+        # candidate comes from the model's imagination instead of a capture, it is not queued at all
+        # (`test_nothing_unexplained_proposes_nothing`, and the pair below).
         from gamebuilder.core import production as P
         plan = P.validate(P.defaults("make a neon snake"), description="make a neon snake",
                           source="test")
         derived, _ = cf.from_plan(plan, "make a neon snake")
         self.assertEqual(derived, [])
         self.assertEqual(plan.causal_claims, [])
+        # …and the abductor, facing the same project with no captures on disk, proposes nothing either:
+        # it has no observation to be curious about.
+        from gamebuilder.core import abduction as ab
+        with tempfile.TemporaryDirectory() as blank:
+            obs = ab.observations(blank)
+            cands, refused = ab.propose(None, obs)
+            self.assertEqual(cands, [])
+            self.assertTrue(any("no captured experiment" in r for r in refused), refused)
 
 
 # --------------------------------------------------------------------------- the judge
@@ -958,9 +970,39 @@ class ToolTests(unittest.TestCase):
         doc = json.loads(claims.read_text(encoding="utf-8"))
         self.assertEqual(doc[0]["kind"], "property_effect")
         self.assertEqual(doc[0]["value"], 4, "a numeric lever must not reach the engine as a string")
-        capture = proj / ".gamebuilder" / "perturb" / "main.json"
-        self.assertTrue(capture.is_file(),
-                        "the tool's own capture is what the ledger and the bar will believe")
+        captures = list((proj / ".gamebuilder" / "perturb").glob("*.json"))
+        captures = [c for c in captures if c.name != cf.CLAIMS_FILE]
+        self.assertEqual(len(captures), 1,
+                         "the tool's own capture is what the ledger and the bar will believe")
+        blob = json.loads(captures[0].read_text(encoding="utf-8"))
+        self.assertTrue(blob.get("subject_fp"),
+                        "an experiment that does not say what bytes it was true of cannot be aged out")
+
+    def test_two_different_question_sets_never_overwrite_each_other(self):
+        # QA runs the design's claims; the supervisor probes a candidate the abductor invented. Same
+        # scene, different experiments: if the second capture overwrote the first, whether the ledger
+        # believes QA depends on which lane booted last — and the bar's evidence would be a race result.
+        self._save_plan(self.GOOD)
+        first = self.cli.perturb_check(seed=1, feature="f1")
+        self.assertTrue(first.ok, first.error)
+        res = self.cli.perturb_check(seed=1, feature="f2", claims=[
+            {"kind": "property_effect", "text": "raising speed raises score",
+             "node": "Arena/Hat", "property": "speed", "value": 9, "observable": "score",
+             "predict": "increase"}])
+        self.assertTrue(res.ok, res.error)
+        proj = Path(self.cli.cfg.godot.project_path)
+        captures = [c for c in (proj / ".gamebuilder" / "perturb").glob("*.json")
+                    if c.name != cf.CLAIMS_FILE]
+        self.assertEqual(len(captures), 2,
+                         f"two question sets wrote one file: {[c.name for c in captures]}")
+        # …and asking the *same* question set again is a recalibration, not a second file.
+        self.cli.perturb_check(seed=1, feature="f2", claims=[
+            {"kind": "property_effect", "text": "raising speed raises score",
+             "node": "Arena/Hat", "property": "speed", "value": 9, "observable": "score",
+             "predict": "increase"}])
+        again = [c for c in (proj / ".gamebuilder" / "perturb").glob("*.json")
+                 if c.name != cf.CLAIMS_FILE]
+        self.assertEqual(len(again), 2, "re-running the same question set must not pile up duplicates")
 
 
 class ChipTests(unittest.TestCase):
@@ -979,6 +1021,33 @@ class ChipTests(unittest.TestCase):
                      data={"summary": {"held": 2, "total": 3, "inconclusive": 1}})
         self.assertIn("causal ✓ 2/3", green)
         self.assertIn("1 untestable", green)
+
+
+class AbductionHandoffTests(_FactoryCase):
+    """The queue reaches the fixer as data, and grants nothing on the way."""
+
+    def test_the_rework_brief_carries_the_unasked_questions_and_says_they_are_untested(self):
+        f = self.feature()
+        role = self.gf.roles["engineer"]
+        before = set(role.allow)
+        self.gf._hyp_lines = ["arena-snake-speed-score: raising Arena/Snake.speed (1 → 2) is what "
+                              "raises score — score moved and nothing answers to it; prior (unmeasured), "
+                              "1 boot, complexity 11, untested"]
+        brief = self.gf._rework_brief(f, "", [])
+        self.assertIn("Arena/Snake.speed", brief,
+                      "the fixer is the one person who can make an unreported fact reportable")
+        self.assertIn("untested hypotheses, not", brief,
+                      "a hypothesis in a brief without its status reads like a finding")
+        self.assertEqual(set(role.allow), before, "a queued question widened a role")
+
+    def test_the_proposal_pass_boots_nothing(self):
+        # The probe costs a boot and is rationed; proposing is free. If the proposal ever needs an engine,
+        # the lane stops being something the loop can afford to think with.
+        import inspect
+        from gamebuilder.core.factory import GameFactory
+        body = inspect.getsource(GameFactory._abduction_lane)
+        self.assertNotIn("_tool_call", body,
+                         "an engine call belongs in the probe, which is billed and bounded")
 
 
 if __name__ == "__main__":

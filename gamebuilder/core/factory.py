@@ -42,6 +42,11 @@ from .counterexamples import CounterexampleStore
 from .counterexamples import harvest as harvest_counterexamples
 from .counterfactual import CLAIMS_FILE, CausalLedger
 from .counterfactual import harvest as harvest_causal
+from .counterfactual import captures as causal_captures
+from .counterfactual import asked_questions, question_fp, subject_fingerprint
+from .abduction import HypothesisLedger, observations as read_observations, propose as propose_hypotheses
+from .abduction import summarise as summarise_hypotheses
+from .model import ModelStore, summarise as summarise_model
 from .evidence import Artefact, EvidenceLedger
 from .lessons import LESSONS_FILE, LessonStore
 from .livelock import LivelockLedger, content_fingerprint
@@ -439,6 +444,12 @@ class GameFactory:
         #: work and hand a repro to the fixer — it can never make a feature pass.
         self._counterexamples: CounterexampleStore | None = None
         self._causal: CausalLedger | None = None
+        #: Proposed explanations (`core/abduction.py`). The lane that asks the next question, kept as far
+        #: from the commit gate as the camera is: it spends boots and fills briefs, it decides nothing.
+        self._hypotheses: HypothesisLedger | None = None
+        self._hyp_probes = 0            # boots spent on candidates the team did not test
+        self._hyp_probed: set[str] = set()      # candidate question-fps already asked this run
+        self._hyp_lines: list[str] = []         # last proposal round, for a rework brief to reuse
         self._causal_probes = 0        # boots spent on explanations the team did not test
         self._causal_probed: set[str] = set()
         self._causal_since = time.time()
@@ -785,6 +796,278 @@ class GameFactory:
                               note="causal probe: the loop asked the game a question")
         except Exception:                                                # a ledger is never a wedge
             log.debug("could not bill the causal probe", exc_info=True)
+
+    # -------------------------------------------------- abduction & the surviving model
+    @property
+    def hypotheses(self) -> HypothesisLedger:
+        """`.gamebuilder/hypotheses.jsonl` — the questions the loop asked itself. Nothing more."""
+        if self._hypotheses is None:
+            self._hypotheses = HypothesisLedger(self.workspace)
+        return self._hypotheses
+
+    def _plan_question_fps(self) -> set[str]:
+        """The design's own explanations, as question identities — so the abductor never re-asks one."""
+        out: set[str] = set()
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                              # unreadable plan: no dedupe
+            log.debug("plan unreadable while collecting already-asked questions", exc_info=True)
+            return out
+        for raw in (getattr(plan, "causal_claims", ()) or []):
+            if isinstance(raw, dict) and raw.get("kind"):
+                out.add(question_fp(str(raw["kind"]), raw))
+        return out
+
+    def _abduction_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
+        """The next question, proposed by the loop rather than handed to it. Offline, bounded, believed by nobody.
+
+        §3.1 names this instrument and says the other three are not enough alone: induction "merely
+        compresses the regularities already present in the data", and the leap is "abduction — the
+        generation of new, causally plausible explanations". Until now this harness had exactly none of it:
+        the only causal questions ever asked were the ones a design completion wrote once at the start of
+        the session, and the only way a new one appeared was a human typing it into the terminal.
+
+        Three things keep the generator from becoming a wish machine, and they are the rules the backlog
+        generator already lives by (`core/generate.py`): every candidate is motivated by an
+        **instrument-recorded absence** (a fact that demonstrably moved which nothing answers to), the
+        enumeration is **bounded** by a dovetail cap and a parsimony cap, and the lane is **free** — an
+        offline scan plus JSON already on disk, no engine, no GPU seat, no completion. Only its *probe*
+        costs anything, and that probe is rationed per run.
+
+        It never vetoes. An untested hypothesis is not a failure, and a loop that halts because it has an
+        interesting open question is a loop that stops asking interesting questions.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "abduction_lane", True):
+            return []
+        lines: list[str] = []
+        try:
+            scan = self.board.scan()
+        except Exception as exc:                                       # noqa: BLE001 - the lane never wedges
+            log.debug("offline scan unavailable for abduction", exc_info=True)
+            scan = None
+            out.flags.append(f"abduction: the offline scan could not be read ({type(exc).__name__}) — "
+                             f"no new explanation was proposed, and nothing was invented to fill the gap")
+        obs = read_observations(self.workspace)
+        try:
+            current = subject_fingerprint(self.workspace)
+        except Exception:                                              # noqa: BLE001 - telemetry-grade
+            log.debug("could not fingerprint the project for staleness", exc_info=True)
+            current = ""
+        try:
+            # §3.5: a hypothesis rejected under one configuration can acquire new explanatory relevance
+            # when the configuration moves. It comes back as a question, with both fingerprints in it.
+            stale = self.causal.stale(current) if current else []
+        except Exception:                                              # noqa: BLE001
+            log.debug("the causal ledger could not be read for stale refutations", exc_info=True)
+            stale = []
+        known: set[str] = set(self._hyp_probed)
+        # Every question any captured experiment already asked — not only the ones the causal ledger holds
+        # open. The ledger opens on a *refutation*, so deduping against it alone would re-queue every
+        # explanation the engine already confirmed and buy its boot a second time.
+        try:
+            known |= asked_questions(self.workspace)
+        except Exception as exc:                                           # noqa: BLE001 - best effort
+            out.flags.append(f"abduction: the capture history could not be read ({type(exc).__name__}); "
+                             f"an already-answered question may be offered again")
+        for getter in (self.causal.question_fps, self.hypotheses.asked_fps):
+            try:
+                known |= getter()
+            except Exception as exc:                                   # noqa: BLE001 - dedupe is best effort
+                out.flags.append(f"abduction: {getattr(getter, '__name__', 'a ledger')} could not be "
+                                 f"read ({type(exc).__name__}); an already-asked question may have been "
+                                 f"offered again")
+        known |= self._plan_question_fps()
+
+        cands, refused = propose_hypotheses(
+            scan, obs, known_fps=known, inert=obs.inert, stale=stale,
+            limit=int(getattr(ap, "abduction_candidates", 12) or 0),
+            max_complexity=int(getattr(ap, "abduction_max_complexity", 40) or 40))
+        try:
+            fresh = self.hypotheses.record(cands, feature=feature.id)
+        except Exception as exc:                                       # noqa: BLE001 - a queue, not a gate
+            log.debug("the hypothesis queue could not be written", exc_info=True)
+            out.flags.append(f"abduction: the queue could not be written ({type(exc).__name__}) — "
+                             f"{len(cands)} candidate(s) are in this brief and nowhere else")
+            fresh = 0
+        self._hyp_lines = [scrub_names(c.brief(), set()) for c in cands]
+
+        head = summarise_hypotheses(cands, refused=refused)
+        self.progress.line(f"  {diag.clip(head, 160)}")
+        out.flags.append("abduction: " + diag.clip(head, 240))
+        if fresh:
+            self.progress.line("  " + f"{fresh} new question(s) queued in .gamebuilder/hypotheses.jsonl")
+        for cand in cands[:2]:
+            out.flags.append("next question: " + diag.clip(cand.brief(), 240))
+        for note in refused[:2]:
+            out.flags.append("abduction refused: " + diag.clip(note, 220))
+            log.debug("abduction refused: %s", note)
+
+        probe = self._hypothesis_probe(feature, cands)
+        if probe:
+            lines.append(probe)
+            out.flags.append(diag.clip(probe, 240))
+            self.progress.line(f"  {diag.clip(probe, 160)}")
+        card = self._write_model_card()
+        if card:
+            out.flags.append("model: " + diag.clip(card, 240))
+            self.progress.line(f"  {diag.clip(card, 160)}")
+        return lines
+
+    def _hypothesis_probe(self, feature: Feature, cands: list) -> str:
+        """Ask the game about one queued candidate, on the supervisor's account. Bounded, and ours.
+
+        Why the supervisor rather than a role: `_spec_probe`'s and `_causal_probe`'s argument again — a
+        lane the model must remember to invoke is a lane the model can forget. A queued hypothesis that is
+        never tested is a queue of fiction, and the only difference between a queue of questions and a
+        queue of fiction is whether somebody pays to ask.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        limit = int(getattr(ap, "abduction_probe_per_run", 0) or 0)
+        if limit <= 0 or not cands:
+            return ""
+        cand = next((c for c in cands if c.fp not in self._hyp_probed), None)
+        if cand is None:
+            return ""
+        if self._hyp_probes >= limit:
+            return (f"hypothesis probe budget spent ({self._hyp_probes} of {limit} boots this run) — "
+                    f"{len(cands)} queued question(s) stay untested, and an untested hypothesis is not a "
+                    f"held one")
+        harness = getattr(self, "_release_harness", None)
+        safety = getattr(getattr(harness, "cfg", None), "safety", None)
+        if safety is not None and not getattr(safety, "auto_approve", True):
+            return ("no hypothesis probe: the engine pass it needs would ask a human for approval, and "
+                    "this lane does not answer an approval question on somebody's behalf")
+        self._hyp_probes += 1
+        self._hyp_probed.add(cand.fp)
+        started = time.time()
+        seats_before: int | None = None
+        try:
+            from ..safety.gpu import GATE
+            seats_before = GATE.acquisitions()
+        except Exception:                                                # telemetry may not be fatal
+            log.debug("seat counter unreadable", exc_info=True)
+        try:
+            # **Widening, never replacing.** The feature already has a pre-registered experiment (the
+            # design's claims, registered by the causal lane), and `core/protocol.py` rightly refuses a
+            # rerun that drops one of its rules. So the probe asks the registered questions *and* the new
+            # one: after seeing an answer you may add a question, which is the same rule that lets a
+            # mid-feature rerun add a rule. `.gamebuilder/perturb/claims.json` is the lane's *input* file,
+            # which is why reading it here is legitimate — it is never read as evidence anywhere.
+            res = self._tool_call("godot_cli_perturb", {
+                "claims": self._widened_claims(cand),
+                "frames": int(getattr(ap, "causal_frames", 180) or 180),
+                "feature": str(getattr(feature, "id", "") or ""),
+                "role": "supervisor"})
+        except Exception as exc:                                            # scenery, not a gate
+            log.debug("hypothesis probe failed", exc_info=True)
+            self._bill_hypothesis(feature, started, seats_before, cand)
+            return (f"hypothesis probe unavailable ({type(exc).__name__}): `{cand.observable}` is still "
+                    f"unexplained, and no explanation was credited")
+        self._bill_hypothesis(feature, started, seats_before, cand)
+        summ = (getattr(res, "data", None) or {}).get("summary") or {}
+        try:
+            # Two receipts, and they mean different things. `asked` is the up-to-date check: the queue
+            # must never offer a question the engine already answered. `refused` is the vocabulary's
+            # answer — a claim the closed vocabulary would not accept was never an experiment, and if it
+            # stayed in the queue as `proposed` the loop would keep finding a question it can no longer
+            # ask, which is the "same error twice" pattern one lane earlier.
+            kind = str(getattr(res, "kind", "") or "")
+            if kind in ("counterfactual-invalid", "protocol-drift"):
+                self.hypotheses.note_refused(
+                    cand.fp, why=str(getattr(res, "error", "") or kind)[:240])
+            else:
+                self.hypotheses.note_asked(cand.fp, state="asked")
+        except Exception:                                                  # noqa: BLE001 - bookkeeping
+            log.debug("could not receipt the hypothesis probe", exc_info=True)
+        word = ("falsified" if summ.get("refuted") else
+                ("unreported" if summ.get("unevidenced") else
+                 ("untestable" if summ.get("inconclusive") else
+                  ("held" if summ.get("held") else "inconclusive"))))
+        return (f"hypothesis probe: {cand.id} came back {word} "
+                f"({diag.clip(cand.text, 120)}; {self._hyp_probes}/{limit} boots used)")
+
+    def _widened_claims(self, cand) -> list[dict]:
+        """The candidate plus whatever the feature's registered experiment already asks.
+
+        Returns at least the candidate itself; a claims file that cannot be read costs the probe its
+        widening, not the run — and the protocol gate then decides whether the narrower set is allowed.
+        """
+        out: list[dict] = [cand.as_claim_raw()]
+        seen = {cand.fp}
+        try:
+            path = Path(self.workspace) / ".gamebuilder" / "perturb" / CLAIMS_FILE
+            if path.is_file():
+                for raw in json.loads(path.read_text(encoding="utf-8")) or []:
+                    if not isinstance(raw, dict) or not raw.get("kind"):
+                        continue
+                    if question_fp(str(raw["kind"]), raw) in seen:
+                        continue
+                    seen.add(question_fp(str(raw["kind"]), raw))
+                    out.append(dict(raw))
+        except Exception:                                                    # noqa: BLE001 - widening only
+            log.debug("the registered claim set could not be read for the probe", exc_info=True)
+        return out
+
+    def _bill_hypothesis(self, feature: Feature, started: float, seats_before: int | None,
+                         cand) -> None:
+        """Bill the probe of a hypothesis the loop invented itself, so a person can price curiosity."""
+        took: int | None = None
+        if seats_before is not None:
+            try:
+                from ..safety.gpu import GATE
+                took = max(0, int(GATE.acquisitions()) - int(seats_before))
+            except Exception:                                              # noqa: BLE001 - telemetry
+                log.debug("could not read the seat counter after the hypothesis probe", exc_info=True)
+        try:
+            self.metrics.role(feature=feature.id, role="supervisor:hypothesis",
+                              ok=took is not None, turns=0, tool_calls=1,
+                              calls=["godot_cli_perturb"], reads=0,
+                              wall_s=round(time.time() - started, 1), tokens=0,
+                              engine_passes=took, boots_from_names=False,
+                              box_tools=({"godot_cli_perturb": took} if took else None),
+                              note=f"hypothesis probe: {getattr(cand, 'id', '?')}")
+        except Exception:                                                  # a ledger is never a wedge
+            log.debug("could not bill the hypothesis probe", exc_info=True)
+
+    def _write_model_card(self) -> str:
+        """Regenerate `docs/MODEL.md` + `.gamebuilder/model.json` from the captures on disk.
+
+        §3.5's model updating, and the reason the earlier lanes were not yet discovery at the level of the
+        whole project: a counterexample and a refutation each lived in their own ledger and were read at
+        one feature boundary, so nothing accumulated into a statement of what the game answers to. The card
+        is a render of bytes that already exist — no engine, no seat, no completion — and no gate, bar or
+        role scope reads it to decide anything.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "model_card", True):
+            return ""
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                                    # noqa: BLE001 - a display line
+            plan = None
+        try:
+            caps = causal_captures(self.workspace)
+            open_items = [c.brief() for c in self.causal.open()][:6]
+        except Exception as exc:                                             # noqa: BLE001 - never a wedge
+            log.debug("the model card could not be assembled", exc_info=True)
+            return f"model card unavailable ({type(exc).__name__}) — nothing about it is claimed"
+        try:
+            queued = [c.brief() for c in self.hypotheses.queue(status="proposed")]
+        except Exception:                                                    # noqa: BLE001
+            queued = list(self._hyp_lines)
+        card = ModelStore(self.workspace).build(
+            plan=plan, subject_fp=subject_fingerprint(self.workspace),
+            observations=read_observations(self.workspace), captures=caps,
+            open_refutations=open_items, candidates=queued)
+        try:
+            ModelStore(self.workspace).save(card)
+        except Exception as exc:                                             # noqa: BLE001 - a document
+            log.debug("the model card could not be written", exc_info=True)
+            return f"model card not written ({type(exc).__name__}) — the captures are still on disk"
+        return summarise_model(card)
 
     def _causal_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
         """Explanations the design relies on that a controlled perturbation broke.
@@ -1640,6 +1923,10 @@ class GameFactory:
                     # loop changed a variable on purpose and watched an explanation fail to move
                     # anything. That is a measurement, and an author's summary does not outvote it.
                     + self._causal_lane(feature, out))
+            # Deliberately outside `hard`: the loop's own next question is not a blocker. A lane that
+            # invents hypotheses must never be able to halt the build for having invented one — its
+            # powers are queueing, briefing and (bounded, billed) asking.
+            self._abduction_lane(feature, out)
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)
@@ -1886,6 +2173,14 @@ class GameFactory:
                          + "\n".join(f"  - {n}" for n in notes)
                          + (f"\n  - the minimal set that explains the measured observables: "
                             f"{', '.join(minimal)}" if minimal else ""))
+        # The queue of *unasked* questions, and the reason it belongs in a fix brief: the fixer is the one
+        # person in the room who can make an unreported fact reportable. A candidate is data — it grants
+        # nothing, and the sentence says it is untested so nobody reads it as a finding.
+        if self._hyp_lines:
+            lines.append("Questions the loop has not put to the experiment yet (untested hypotheses, not "
+                         "findings — if this feature touches one, report the fact from the game loop so "
+                         "the next arm can measure it):\n"
+                         + "\n".join(f"  - {q}" for q in self._hyp_lines[:3]))
         return scrub_names("\n".join(lines), allow)
 
     def _repair_brief(self, problems: list[str], *, strict: bool = False) -> str:

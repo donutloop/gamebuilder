@@ -1311,3 +1311,51 @@ experiment itself when no role did, billed to the seat.
       happened on this box is one `autodiscovery` run where the design stated a claim, the two arms
       falsified it, the fixer was handed the attribution, and a later capture settled it against a sha.
       Until it does, the lane is asserted, not demonstrated.
+
+## The abductive lane + the surviving model (2026-12-01, fourth pass on the paper) — proven, and what it still cannot say
+
+`tests/test_abduction_lane.py` (52 tests, offline) and `tests/test_counterfactual_engine.py::AbductiveLoopEngineTests`
+(real 4.7.2 boots) assert §3.1's third instrument and §3.5's outer loop: a candidate is queued only for a
+fact an instrument recorded *moving with no known cause*; the enumeration is bounded (dovetail cap,
+parsimony cap); the levers come from the offline scan, never from prose; falsy levers (`speed = 0`,
+`shielded = false`) are seen — `raw or ""` once hid them all; every candidate is a claim `validate` accepts;
+the question identity is shared by the design, the ledger, the captures and the abductor; a refutation earned
+against other bytes returns as a question with both fingerprints in it; `docs/MODEL.md` is generated, cites
+its artefacts, labels stale beliefs and lists what it cannot explain.
+
+- [ ] **The ranking is an estimate, not a probability, and must never be read as one.** `posterior` is a
+      Laplace count over usually zero-to-three measurements and `complexity` counts what a claim has to
+      *name*; both are printed with their own label (`prior (unmeasured)`, `complexity N`) and neither is
+      consulted by any gate. What is missing for the paper's real figure is a *predicted* effect size: a
+      claim should state the expected magnitude and be scored against it, which turns `increase` into a
+      falsifiable quantity instead of a direction. Blocked on the observable-provenance hole below (a
+      magnitude the game chose to report is not a measurement).
+- [ ] **Still no factorial design.** Same gap the counterfactual lane records: one lever per arm, so a
+      coupling reads `inert`. The abductor is now the right place to *queue* a two-lever two-level design
+      when `attribution()` calls a lever inert — `origin: "interaction"` with a `depth`-weighted
+      complexity — and the harness needs the second intervention point (`gb_perturb.gd` applies one change
+      per arm). Bounded by `max_replays`-style budgets, because each extra arm is another pass under the
+      one GPU seat.
+- [ ] **Co-movement between two observables is unused raw material.** `observations()` already holds
+      per-frame series for every reported fact, so "these two move together" is computable today
+      (`core/abduction.py` could ship `co_moves()` next to `_merge_series`). It is deliberately *not*
+      proposed as a claim: correlation between two observables names no lever to force, and queueing it
+      would put the loop's budget on a hypothesis it cannot intervene on. The honest landing place is
+      `.gamebuilder/insights.jsonl` (rule 19's lane), which has its own probes and bounds — still to do.
+- [ ] **The model card is a report nobody is obliged to read.** `docs/MODEL.md` is regenerated per feature
+      and names the unexplained facts, but no role's toolkit or brief is *driven* by it yet — the rework
+      brief carries the queue, the QA brief does not. If it stays unread, the fix is the blackboard's shared
+      brief (`core/blackboard.py`), not a new gate: a fact a role never sees is a fact the loop does not know.
+- [ ] **No operator door**, same one-command rule as `gaps work` and `perturb`: no `gamebuilder model` /
+      `gamebuilder hypotheses`. Auditing the loop's beliefs is reading `docs/MODEL.md` (generated) or
+      `.gamebuilder/hypotheses.jsonl` with `jq`. The closing cost block does now print
+      `questions  N queued, M asked — the loop's own, from measured absences` (and the `supervisor:hypothesis`
+      role row carries the boot count, sampled from the GPU seat), but the causal probe's own summary line
+      still only reaches the feed and the journal, not the block.
+- [ ] **The probe is one candidate per run and the best-ranked one at that.** Reasonable under one GPU seat,
+      but it means the queue drains slowly and a candidate that ranks second all run may never be asked. The
+      budget knob is `abduction_probe_per_run`; what is missing is a *policy* (round-robin over families,
+      or "never probe a family twice in a row") rather than more boots.
+- [ ] **Never proven end-to-end on a live unattended run.** `AbductiveLoopEngineTests` runs the outer loop
+      against the real binary on a fixture; what has not happened on this box is one `autodiscovery` session
+      where the loop invented a question nobody wrote, probed it, and the model card changed because of it.

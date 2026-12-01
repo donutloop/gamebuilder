@@ -1716,9 +1716,18 @@ class GodotCLI:
         # spec capture: an old experiment is not evidence about this feature, and the ledger believes
         # these bytes and nothing anyone said about them.
         slug = scene.split("/")[-1].replace(".tscn", "")
+        # Named by the *question set*, not only by the scene: the design's claims and a supervisor's
+        # ad-hoc probe are different experiments on the same scene, and letting the second overwrite the
+        # first would make QA's capture depend on which lane booted last. Same questions ⇒ same file ⇒
+        # a re-run is a recalibration, not a pile of near-duplicates.
+        slug = f"{slug}-{cf.fingerprint(*sorted(cf.question_fp(str(c.kind or ''), c.args) for c in parsed))}"
         art = out / f"{slug}.json"
         art.write_text(json.dumps({
             "kind": "perturb", "scene": scene, "seed": int(seed), "frames": int(frames),
+            # The bytes this experiment was run against. `core/abduction.py` re-asks a refuted claim
+            # only when those bytes have moved (§3.5), and it can only do that if the capture says what
+            # it was true of.
+            "subject_fp": cf.subject_fingerprint(proj),
             "claims": [c.as_dict() for c in parsed],
             "arms": facts.get("claims") or [],
             "verdicts": [x.as_dict() for x in verdicts], "summary": summary,

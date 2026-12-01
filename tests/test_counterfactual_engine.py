@@ -249,5 +249,103 @@ class CounterfactualEngineTests(unittest.TestCase):
                          "the run pressed nothing; that is a fact about the run, not a lost claim")
 
 
+@need_godot
+class AbductiveLoopEngineTests(unittest.TestCase):
+    """The whole outer loop on the real binary: measure, notice what is unexplained, propose, ask.
+
+    The offline file (`tests/test_abduction_lane.py`) proves the abductor's rules against fixtures I
+    wrote, which is exactly the kind of proof that hides a lane that could never run: a candidate whose
+    lever does not exist, whose value equals the file's, or whose action the engine cannot press would all
+    look fine offline and simply fail to produce an experiment. Here the proposal is built from the real
+    `.tscn`/`project.godot` the fixture writes, and the **real engine** answers it.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-abduce-engine-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.proj = build_project(self.tmp, MAIN_CAUSAL)
+        self.cli = make_cli(self.tmp, self.proj)
+        from gamebuilder.tools import godot_project as gp
+        pf = self.proj / "project.godot"
+        text, _msg = gp.bind_input_text(pf.read_text(encoding="utf-8"), "boost",
+                                       [gp.input_event_key_text(gp.key_constant("b"))], 0.5)
+        pf.write_text(text, encoding="utf-8")
+
+    def _perturb(self, claims, **over):
+        over.setdefault("seed", 11)
+        over.setdefault("frames", FRAMES)
+        return self.cli.perturb_check(scene="res://scenes/main.tscn", claims=claims, **over)
+
+    def _states(self, res):
+        return {v["id"]: v["state"] for v in res.data["verdicts"]}
+
+    def test_the_loop_proposes_its_own_question_and_the_engine_answers_it(self):
+        from gamebuilder.core import abduction as ab
+        from gamebuilder.core import counterfactual as cfx
+        from gamebuilder.tools import godot_project as gp
+
+        # 1. one question asked and answered: the game's gravity really does drive `fall`.
+        first = self._perturb([CLAIM_GRAVITY], feature="f1")
+        self.assertEqual(self._states(first)["gravity-drives-fall"], "held", first.content)
+
+        # 2. what the instruments saw, and what they left unexplained. `distance` and `score` both moved
+        #    during the run and nothing answered to them; `fall` has its cause.
+        obs = ab.observations(self.proj)
+        self.assertTrue(obs.has_any)
+        self.assertIn("fall", obs.explained)
+        self.assertIn("distance", obs.unexplained)
+
+        # 3. the proposal, built from the project's real forceable knobs — not from prose.
+        scan = gp.scan_project(self.proj)
+        cands, refused = ab.propose(scan, obs)
+        self.assertTrue(cands, refused)
+        self.assertTrue(all(c.origin == "unexplained-fact" for c in cands),
+                        "nothing was invented: every candidate is a moved fact with no known cause")
+        top = cands[0]
+        self.assertNotEqual(top.args.get("setting"), "physics/2d/default_gravity",
+                            "the question the ledger already answered is not a new one")
+
+        # 4. ask it for real, as its own pre-registered experiment: the loop's question is a different
+        #    experiment from the design's, and `core/protocol.py` rightly refuses a *rerun of the same
+        #    feature* that drops a rule (the supervisor's own probe widens instead — see
+        #    `GameFactory._widened_claims`).
+        second = self._perturb([top.as_claim_raw()], feature="f2")
+        self.assertNotEqual(second.kind, "protocol-drift", second.error)
+        states = set(self._states(second).values())
+        self.assertTrue(states & {"held", "refuted"},
+                        f"a self-proposed question came back unaskable: {second.content}")
+        art = self.proj / second.data["artefact"]
+        self.assertTrue(art.is_file(), "the experiment the loop invented is recorded like any other")
+        doc = json.loads(art.read_text(encoding="utf-8"))
+        self.assertTrue(doc["subject_fp"], "and it says which bytes it was true of")
+        self.assertEqual(doc["claims"][0]["kind"], top.kind)
+
+        # 5. the same question is never offered twice: the ledger's question identity, not the prose.
+        known = cfx.asked_questions(self.proj)
+        again, _ = ab.propose(scan, obs, known_fps=known)
+        self.assertNotIn(top.fp, {c.fp for c in again},
+                         "a question this run already put to the engine is not an open question")
+
+    def test_a_question_the_loop_invented_is_never_credited_as_an_answer(self):
+        # The proposal itself must buy nothing: a queue full of candidates leaves the model card's
+        # believed column empty, because only a capture moves a claim into it.
+        from gamebuilder.core import abduction as ab
+        from gamebuilder.core import model as ml
+        from gamebuilder.tools import godot_project as gp
+        ran = self._perturb([CLAIM_GRAVITY], feature="f1")
+        self.assertEqual(self._states(ran)["gravity-drives-fall"], "held", ran.content)
+        cands, refused = ab.propose(gp.scan_project(self.proj), ab.observations(self.proj))
+        self.assertTrue(cands, refused)
+        store = ab.HypothesisLedger(self.proj)
+        store.record(cands, feature="f1")
+        card = ml.ModelStore(self.proj).build(subject_fp="x:1:full", captures=[],
+                                              candidates=[c.brief() for c in store.queue()])
+        self.assertEqual(card.beliefs, [])
+        self.assertTrue(card.candidates)
+        text = card.render()
+        self.assertIn("not** findings", text)
+        self.assertIn("nothing yet: no controlled perturbation", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
