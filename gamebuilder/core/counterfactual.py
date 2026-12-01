@@ -1220,6 +1220,104 @@ def _open_from_record(rec: dict[str, Any]) -> OpenClaim:
 
 
 # --------------------------------------------------------------------- harvesting
+def repeatability(workspace: Path | str) -> dict[str, Any]:
+    """Group every captured answer by question and ask whether the box answers the same way twice.
+
+    Rule 22's epistemics, applied to causes instead of rules. A held claim used to be a single seed:
+    `deep=true` runs two arms, nothing compared the answers, so a claim that holds on seed 9 and would
+    not hold on seed 10 was invisible — and worse, the model card and the `aaa` bar believed it.
+
+    Two disagreements, two different owners, and the whole design of this function is keeping them
+    apart:
+
+    * **same protocol, same bytes, same seed, two answers** ⇒ a fault against the *instrument*. The
+      game did not change, the intervention did not change, the schedule did not change; only the
+      answer did. Nothing may be staffed against the game for that (rule 22 quarantines the gauge
+      rather than the code), and the claim is not believed either way.
+    * **same protocol, same bytes, different seeds, two answers** ⇒ the claim is *seed-sensitive*
+      (`flaky`). Not an instrument fault — a seeded play is one sample, and a causal claim that only
+      holds under one schedule has not been shown to be a cause. It stays open, unbelieved, and named.
+
+    `protocol` is deliberately the question set plus scene/frames/trials (the experiment, not the
+    project): re-running a wider experiment is a different question set, and comparing across it would
+    report an enlarged experiment as a contradiction. Absence of a second answer is *unknown*, printed
+    as such — one answer is never evidence of repeatability.
+    """
+    root = Path(workspace).expanduser()
+    out: dict[str, Any] = {"questions": {}, "instrument_faults": [], "flaky": [], "notes": []}
+    art_dir = root / ARTIFACTS
+    files = [p for p in sorted(art_dir.glob("*.json")) if p.name != CLAIMS_FILE] \
+        if art_dir.is_dir() else []
+    if not files:
+        out["notes"].append("no intervention experiment on disk (.gamebuilder/perturb/) — "
+                            "repeatability is unmeasured, not verified")
+        return out
+    for art in files:
+        try:
+            blob = json.loads(art.read_text(encoding="utf-8"))
+        except Exception as exc:                                   # noqa: BLE001 - torn ≠ absent
+            out["notes"].append(f"{art.name} could not be read ({exc}); its answers are not credited")
+            continue
+        if not isinstance(blob, dict) or not isinstance(blob.get("verdicts"), list):
+            continue
+        key = (str(blob.get("scene") or ""), int(blob.get("frames") or 0),
+               str(blob.get("protocol") or ""), str(blob.get("subject_fp") or ""))
+        seed = int(blob.get("seed") or 0)
+        for v in blob["verdicts"]:
+            if not isinstance(v, dict):
+                continue
+            state = str(v.get("state") or "")
+            if state not in (HELD, REFUTED):
+                # `unevidenced`/`inconclusive` are absences: two silences are not a disagreement, and
+                # a silence beside an answer is not one either (rule 22's `unevidenced is never an
+                # observation`, kept out of this lane by the same argument).
+                continue
+            qid = str(v.get("id") or "?")
+            row = out["questions"].setdefault(
+                qid, {"id": qid, "kind": str(v.get("kind") or ""),
+                      "observable": str(v.get("observable") or ""), "answers": {},
+                      "protocols": set(), "artefacts": []})
+            row["protocols"].add(key)
+            row["answers"].setdefault((key, seed), []).append(state)
+            if str(art.relative_to(root)) not in row["artefacts"]:
+                row["artefacts"].append(str(art.relative_to(root)))
+    for qid, row in out["questions"].items():
+        protocols = sorted({k[0] for k in row["answers"]})
+        row["protocols"] = [k[3] for k in protocols]
+        same_key: dict[str, set[str]] = {}
+        # The seed-dependent comparison is only meaningful inside **one** experiment: two captures
+        # recorded under different protocols (different scene, frame budget, or registered experiment)
+        # are different questions, and calling their disagreement "flaky" would report an enlargement of
+        # the experiment as a contradiction. Same-key self-contradiction still counts across protocols,
+        # because a same-key pair is by construction the same experiment run twice.
+        per_protocol: dict[tuple, set[str]] = {}
+        for (key, seed), states in row["answers"].items():
+            states = set(states)
+            same_key.setdefault(f"{key}|{seed}", set()).update(states)
+            per_protocol.setdefault(key, set()).update(states)
+        row["runs"] = len(row["answers"])
+        if any(len(states) > 1 for states in same_key.values()):
+            row["reliable"] = False
+            row["why"] = ("the same protocol on the same bytes and the same seed answered "
+                          + "/".join(sorted(set().union(*same_key.values()))) + " — the box disagrees "
+                          "with itself, so neither answer is a statement about the game")
+            out["instrument_faults"].append(qid)
+        elif any(len(states) > 1 for states in per_protocol.values()):
+            mixed = sorted(set().union(*[v for v in per_protocol.values() if len(v) > 1]))
+            row["reliable"] = False
+            row["why"] = ("answered " + "/".join(mixed) + " across "
+                          f"{len(row['answers'])} seeded run(s) of one experiment — the explanation "
+                          f"holds under one schedule and not another")
+            out["flaky"].append(qid)
+        else:
+            row["reliable"] = True if len(row["answers"]) > 1 else None
+            row["why"] = ("agreed on every run" if len(row["answers"]) > 1 else
+                          "one answer only: nobody has asked it twice, so repeatability is unknown")
+        row["answers"] = {f"{k[0][3]}|{k[1]}": sorted(v) for k, v in row["answers"].items()}
+    out["questions"] = {k: v for k, v in sorted(out["questions"].items())}
+    return out
+
+
 def harvest(workspace: Path | str, *, feature: str = "", role: str = "qa") -> dict[str, Any]:
     """Fold the newest captured experiments into the ledger — by reading the bytes the lane wrote.
 

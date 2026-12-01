@@ -1734,7 +1734,13 @@ class GodotCLI:
         # ad-hoc probe are different experiments on the same scene, and letting the second overwrite the
         # first would make QA's capture depend on which lane booted last. Same questions ⇒ same file ⇒
         # a re-run is a recalibration, not a pile of near-duplicates.
-        slug = f"{slug}-{cf.fingerprint(*sorted(cf.question_fp(str(c.kind or ''), c.args) for c in parsed))}"
+        # …and keyed by the **seed** as well. Two runs of one question set under one seed are the same
+        # experiment repeated, so they share a file (a recalibration, not a pile of near-duplicates);
+        # two runs under *different* seeds are different samples of the game, and letting the second
+        # overwrite the first would make seed-sensitivity unmeasurable by construction — the very thing
+        # `counterfactual.repeatability` exists to read (rule 22's `irreproducible`, applied to causes).
+        qfp = cf.fingerprint(*sorted(cf.question_fp(str(c.kind or ""), c.args) for c in parsed))
+        slug = f"{slug}-{qfp}-s{int(seed)}" + ("-deep" if deep else "")
         art = out / f"{slug}.json"
         art.write_text(json.dumps({
             "kind": "perturb", "scene": scene, "seed": int(seed), "frames": int(frames),

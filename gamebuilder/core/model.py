@@ -99,6 +99,11 @@ class ModelCard:
     open_refutations: list[str] = field(default_factory=list)
     candidates: list[str] = field(default_factory=list)      # proposed, never yet tested
     unexplained: list[str] = field(default_factory=list)     # moved, and nothing answers to it
+    #: claims the box would not answer twice: same protocol, same bytes, same seed, two answers (an
+    #: instrument fault), or the same question answered differently across seeds (a schedule-dependent
+    #: explanation). Neither is a belief and neither is a refutation — they are open questions, said.
+    flaky: list[str] = field(default_factory=list)
+    flaky_why: dict[str, str] = field(default_factory=dict)
     unreported: list[str] = field(default_factory=list)      # claimed, and the game never said
     missing: list[str] = field(default_factory=list)          # named absences in the record itself
 
@@ -114,6 +119,10 @@ class ModelCard:
             "unreported": len(self.unreported),
             "candidates": len(self.candidates),
             "open_refutations": len(self.open_refutations),
+            # Counted, and counted separately from `held`: a claim that would not answer twice is not
+            # in the believed column, and a card whose summary could not say "and two of your causes
+            # are flaky" is a card that flatters the loop that wrote it.
+            "flaky": len(self.flaky),
         }
         return d
 
@@ -154,6 +163,20 @@ class ModelCard:
                           "worth rereading after the next experiment."]
         lines.append("")
 
+        rows_flaky = []
+        for cid in self.flaky:
+            why = self.flaky_why.get(cid) or ""
+            rows_flaky.append(f"- `{cid}` was **asked more than once and did not answer the same way**"
+                              + (f": {why}" if why else "")
+                              + " — neither answer is believed here (a cause that shows up under one "
+                                "schedule and not another has not been shown to be a cause), and if the "
+                                "box contradicted itself on identical bytes the gauge, not the game, is "
+                                "what needs attention")
+        if rows_flaky:
+            lines += ["## Answers that did not repeat", ""]
+            lines += rows_flaky
+            lines.append("")
+
         lines += ["## Questions not yet asked (proposals, **not** findings)", ""]
         if self.candidates:
             lines += [f"- {c}" for c in self.candidates[:12]]
@@ -182,7 +205,8 @@ class ModelStore:
     def build(self, *, scan: Any = None, plan: Any = None, subject_fp: str = "",
               observations: Any = None, captures: list[dict[str, Any]] | None = None,
               open_refutations: list[str] | None = None,
-              candidates: list[str] | None = None) -> ModelCard:
+              candidates: list[str] | None = None,
+              repeatability: dict[str, Any] | None = None) -> ModelCard:
         """Assemble the card from what the instruments said. Absence is kept as absence.
 
         `captures` is `core/counterfactual.captures()`: every judged experiment on disk, each carrying the
@@ -190,6 +214,11 @@ class ModelStore:
         deleted — dropping it would make the model lose knowledge the moment anybody edited a file, and
         believing it without the label would be the same lie wearing a table.
         """
+        rep = repeatability if isinstance(repeatability, dict) else {}
+        unrepeatable: dict[str, str] = {}
+        for qid, row in (rep.get("questions") or {}).items():
+            if row.get("reliable") is False:
+                unrepeatable[str(qid)] = str(row.get("why") or "")
         card = ModelCard(game=str(getattr(plan, "description", "")
                                   or getattr(scan, "name", "") or ""),
                          built_ts=self._clock(),
@@ -214,10 +243,24 @@ class ModelStore:
                 entry = row(name)
                 state, cid = str(v.get("state")), str(v.get("id") or "?")
                 if state == "held":
-                    if cid not in entry.held:
+                    # A held answer the box cannot repeat is not a belief. `repeatability` says which
+                    # claims it would not answer twice (or answered differently across seeds), and a
+                    # cause that shows up under one schedule and not another has not been shown to be
+                    # a cause — it goes to `flaky` (an open question) rather than to `held`.
+                    if cid in (getattr(card, "flaky", None) or []) or cid in unrepeatable:
+                        if cid not in card.flaky:
+                            card.flaky.append(cid)
+                            card.flaky_why[cid] = str(unrepeatable.get(cid)
+                                                      or (v.get("evidence") or ""))[:220]
+                    elif cid not in entry.held:
                         entry.held.append(cid)
                 elif state == "refuted":
-                    if cid not in entry.refuted:
+                    if cid in (getattr(card, "flaky", None) or []) or cid in unrepeatable:
+                        if cid not in card.flaky:
+                            card.flaky.append(cid)
+                            card.flaky_why[cid] = str(unrepeatable.get(cid)
+                                                      or (v.get("evidence") or ""))[:220]
+                    elif cid not in entry.refuted:
                         entry.refuted.append(cid)
                 elif state == "unevidenced":
                     # The gauge worked and the game stayed silent: that is an unexplained fact, not a
@@ -285,7 +328,9 @@ class ModelStore:
 def summarise(card: ModelCard) -> str:
     """One feed line. Says what is unexplained, because that is the actionable half."""
     c = card.to_dict()["counts"]
-    return (f"{c['held']}/{c['observables']} observable(s) have a measured cause, "
+    return (f"{c['held']}/{c['observables']} observable(s) have a measured cause"
+            + (f" ({c['flaky']} claim(s) left out because the box would not answer them twice)"
+               if c.get("flaky") else "") + ", "
             f"{c['refuted']} have a measured non-cause, {c['unexplained']} moved with no known cause, "
             f"{c['unreported']} were claimed but never reported by the game, "
             f"{c['candidates']} question(s) queued for the next boot")

@@ -1305,11 +1305,24 @@ experiment itself when no role did, billed to the seat.
       is missing is the paper's design-of-experiments step: a small factorial (two levers, two levels,
       shared schedule) queued as a follow-up when `attribution()` calls a lever inert. Bounded, because
       each extra arm is another pass under the one GPU seat.
-- [ ] **A held claim is a single seed.** `deep=true` runs two trials, but nothing records *disagreement*
-      between causal verdicts the way `CounterexampleStore.note_observations` does for rules. A claim that
-      holds on seed 9 and would not hold on seed 10 is currently invisible. The shape of the fix already
-      exists (rule 22's `irreproducible`/`inconsistent`, with a bounded quarantine): wire the same
-      bookkeeping to `causal_claims.jsonl` so a flaky gauge is charged to the box, not to the game.
+- [x] **A held claim is a single seed** — closed 2026-12-01 (`AGENTS.md` rule 26).
+      `counterfactual.repeatability()` reads the captures already on disk and separates the two kinds of
+      disagreement the old code conflated: same protocol + same bytes + same seed answering twice is a
+      fault against the **gauge** (charged to the box, never staffed against the game), while the same
+      protocol answering differently across **seeds** makes the claim `flaky` — out of the believed
+      column of `docs/MODEL.md`, out of `causal_held`/`causal_held_engine`, and a breach of
+      `causal-claims-repeatable` (no `aaa=`: an answer nobody can repeat is not a measured cause). Asked
+      once is `unknown`, rendered as "nobody has asked it twice". Captures are keyed by seed so a second
+      sample is not overwritten, and comparison across protocols is refused. Proven on the real binary.
+      **What it still does not do:** it only sees what was *captured*. A run that never re-asks a question
+      keeps its claim in `unknown` forever, and nothing yet **pays** to re-ask — `deep=true` runs two arms
+      under one seed rather than two seeds, and there is no policy that spends a bounded engine boot on
+      "re-run the claim we are about to believe". Until that exists, repeatability is a property of
+      projects that happened to be probed twice, and the honest line in the card is the `unknown` one.
+      The quarantine shape rule 22 has (`QUARANTINE_MAX_S`, so one bad hour cannot bench the only engine)
+      is **not** wired here either: an `instrument_fault` is reported and believed, but it never parks the
+      perturb lane, so a genuinely wedged gauge keeps producing contradictions — each one cheap, none of
+      them counted against a budget.
 - [ ] **Nobody may propose a claim but the design call.** `from_plan()` derives nothing (rule 23), which
       is right — but it also means abduction (§3.1's *hypothesis generation*) is entirely the model's in
       one completion, and a run that resumes reuses that plan. A cheap, honest source of candidates exists

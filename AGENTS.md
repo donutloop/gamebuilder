@@ -31,10 +31,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1722 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1734 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **371s serial** and **292s wall / 393 worker-seconds** at that shape
-   (1722 tests; the spec lane gained two more engine cases with the same calibration),
+   Measured on this box: **379s serial** and **283s wall / 382 worker-seconds** at that shape
+   (1734 tests; the spec and causal engine modules gained three more engine cases with the same
+   calibration — `tests/lanes.json` was re-measured, not edited),
    box peak concurrency 1 (re-taken for the instrument half — `tests/test_counterfactual_engine.py` now
    boots the real binary 33 times with the sampler's own bound and the two lying/silent-game cases in it,
    so it stays a `box` module by measurement and the calibration was re-run rather than the table being
@@ -1286,6 +1287,51 @@ would mean the loop learned nothing, `fail` means the box caught the game breaki
 it check. Both of those were written *after* the first version of the test asserted the wrong thing
 (`fail` for the liar, which would have convicted a game on contradictory evidence), which is the usual
 sign that a fixture was telling the truth and the expectation was not.
+
+### 26. A causal claim is one seed's opinion until somebody asks it twice
+
+Rule 22 gave the *rule* lane `irreproducible`/`inconsistent`; the causal lane had neither. `held` was a
+single seeded play, believed by `docs/MODEL.md` and by the `aaa` bar alike, so a claim that survives seed 9
+and would not survive seed 10 was invisible — and "the score rises because pitch_scale drives distance"
+went into the model card on one good roll of the dice. §3.5's recalibration requires asking again, so now
+the loop asks, and reports honestly when the answer does not come back the same.
+
+`counterfactual.repeatability(workspace)` folds every capture under `.gamebuilder/perturb/` into a table
+keyed by question, grouped by experiment (`scene`, `frames`, `protocol`) and then by `seed`. Three rules,
+all asserted in `tests/test_counterfactual_lane.py::RepeatabilityTests`:
+
+* **same experiment, same bytes, same seed, two answers ⇒ a fault against the gauge.** Nothing about the
+  game changed; only the answer did. It is charged to the box (`instrument_faults`), never to the game —
+  the mirror of rule 22's quarantine, where a flaky rule must not staff a code fix. The claim is not
+  believed either way.
+* **same experiment, different seeds, two answers ⇒ `flaky`.** A cause that shows up under one input
+  schedule and not another has not been shown to be a cause. It leaves the believed column, appears under
+  *Answers that did not repeat* in `docs/MODEL.md`, and is named by `causal-claims-repeatable`.
+* **one answer ⇒ `unknown`, printed as such.** One sample is never evidence of repeatability, and
+  `reliable: None` is rendered as "nobody has asked it twice" rather than as a tick. Silence is not a
+  second opinion either: `unevidenced`/`inconclusive` answers are excluded from every comparison (rule 22's
+  `unevidenced is never an observation`, carried into this lane).
+
+Four consequences, each asserted where it lives:
+
+* `causal_held` and `causal_held_engine` **exclude** flaky claims (`GameFactory._causal_state`): an
+  unrepeated answer may not satisfy `observable-provenance`, which exists to ask "was this measured at
+  all". `causal-claims-repeatable` carries no `aaa=` — same argument as `causal-claims-falsified`: a claim
+  nobody can repeat is not polish.
+* `ModelStore.build(repeatability=…)` moves such claims out of `held`/`refuted` into `card.flaky` with the
+  reason, and `summarise()` says `1/2 observable(s) have a measured cause (1 claim(s) left out because the
+  box would not answer them twice)`. A summary that could not say that would flatter the loop that wrote it.
+* **Captures are now keyed by seed** (`main-<questions>-s9.json`). Two runs of one question set under one
+  seed share a file — a recalibration, not a pile of near-duplicates — while a different seed is a second
+  sample and keeps its own. Before this the second run silently overwrote the first, which made
+  seed-sensitivity unmeasurable *by construction*: the table could only ever answer "unknown".
+* Comparing across **protocols** is refused: widening the experiment (more frames, a wider claim set) is a
+  different question, and calling its disagreement "flaky" would report an enlargement as a lie.
+  Same-key self-contradiction still counts, because a same-key pair is the same experiment run twice.
+
+Proven against the real 4.7.2 binary in `test_the_loop_asks_the_same_question_twice_and_reports_whether_it_-
+answered_twice`: one run answers `unknown`, an identical rerun stays at one sample, a second seed produces
+two samples that agree, and the card refuses to believe the claim when the table says otherwise.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

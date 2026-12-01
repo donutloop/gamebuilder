@@ -43,7 +43,8 @@ from .counterexamples import harvest as harvest_counterexamples
 from .counterfactual import CLAIMS_FILE, CausalLedger
 from .counterfactual import harvest as harvest_causal
 from .counterfactual import captures as causal_captures
-from .counterfactual import asked_questions, question_fp, subject_fingerprint
+from .counterfactual import asked_questions, question_fp, repeatability as causal_repeatability, \
+    subject_fingerprint
 from .abduction import HypothesisLedger, observations as read_observations, propose as propose_hypotheses
 from .abduction import summarise as summarise_hypotheses
 from .model import ModelStore, summarise as summarise_model
@@ -1058,10 +1059,20 @@ class GameFactory:
             queued = [c.brief() for c in self.hypotheses.queue(status="proposed")]
         except Exception:                                                    # noqa: BLE001
             queued = list(self._hyp_lines)
+        # Would the box answer the same way twice? Read off the captures already on disk — no engine,
+        # no seat, no completion — and used for one thing only: a claim nobody could repeat is not
+        # allowed to sit in the *believed* column. That is rule 22's `irreproducible` applied to causes,
+        # and it is the difference between "the model explains the game" and "the model repeats itself".
+        try:
+            rep = causal_repeatability(self.workspace)
+        except Exception as exc:                                          # noqa: BLE001 - a display line
+            log.debug("repeatability could not be read for the model card", exc_info=True)
+            rep = {"notes": [f"repeatability unreadable ({type(exc).__name__}) — held claims are "
+                             f"unproven rather than proven repeatable"]}
         card = ModelStore(self.workspace).build(
             plan=plan, subject_fp=subject_fingerprint(self.workspace),
             observations=read_observations(self.workspace), captures=caps,
-            open_refutations=open_items, candidates=queued)
+            open_refutations=open_items, candidates=queued, repeatability=rep)
         try:
             ModelStore(self.workspace).save(card)
         except Exception as exc:                                             # noqa: BLE001 - a document
@@ -2987,6 +2998,17 @@ class GameFactory:
                                        f"{str(doc.get('protocol_registered') or '?')[:12]}) — its arms "
                                        f"belong to an experiment nobody agreed to")}
         summary = doc.get("summary") or {}
+        # Would the box answer this way twice? A held claim that only holds under one schedule, or that
+        # the same seed refused to reproduce, is not a measured cause and must not satisfy a bar that
+        # asks for one — while being *no such thing as a refutation*: the game is not on trial for the
+        # gauge contradicting itself (rule 22 charges an unreliable instrument to the box).
+        try:
+            rep = causal_repeatability(self.workspace)
+        except Exception as exc:                                          # noqa: BLE001 - gate stays closed
+            log.debug("the causal repeatability table could not be read", exc_info=True)
+            rep = {"instrument_faults": [], "flaky": [],
+                   "notes": [f"repeatability unreadable ({type(exc).__name__})"]}
+        unreliable = set(rep.get("instrument_faults") or []) | set(rep.get("flaky") or [])
         def _ids(state: str) -> list[str]:
             return [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
                     if str(v.get("state")) == state]
@@ -3004,13 +3026,25 @@ class GameFactory:
                           if str(v.get("state")) == "held"
                           and str(((v.get("detail") or {}).get("observable_via"))
                                   or "").startswith("engine"))
+        # …and a held claim that only survives one seed loses its provenance credit too: counting it
+        # toward `observable-provenance` would let an unreproducible single-schedule answer satisfy a
+        # gate that exists to ask "was this measured at all".
+        held_engine -= sum(1 for v in (doc.get("verdicts") or [])
+                           if str(v.get("state")) == "held"
+                           and str(v.get("id")) in unreliable
+                           and str(((v.get("detail") or {}).get("observable_via"))
+                                   or "").startswith("engine"))
         # Which claims the judge refused to settle because the game's own report and the node's own
         # value disagreed. Read from the verdicts, not from `summary`, for the same reason the held
         # count is: the bar needs the ids to name them in a breach, and a count cannot be quoted.
         conflicted = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
                       if "two instruments" in str(v.get("evidence") or "")]
+        held_now = _ids("held")
+        flaky_held = [c for c in held_now if c in unreliable]
         return {"causal_ran": True, "causal_path": str(path),
-                "causal_held": int((summary.get("held") or 0)),
+                "causal_held": int((summary.get("held") or 0)) - len(flaky_held),
+                "causal_flaky": flaky_held,
+                "causal_instrument_faults": sorted(set(rep.get("instrument_faults") or [])),
                 "causal_held_engine": held_engine,
                 "causal_conflicted": conflicted,
                 "causal_claims_expected": expected,

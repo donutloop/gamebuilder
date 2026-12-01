@@ -179,8 +179,9 @@ class SpecEngineTests(unittest.TestCase):
         lane exists to close. `fail` would also be wrong here (it would convict the game on evidence
         the box contradicts itself about), so the assertion is exact rather than "not pass".
         """
-        proj = build_project(self.tmp / "lyar", MAIN_LYAR)
-        cli = make_cli(self.tmp / "lyar", proj)
+        ws = self.tmp / "lyar"
+        proj = build_project(ws, MAIN_LYAR)
+        cli = make_cli(ws, proj)
         r = cli.spec_check(scene="res://scenes/main.tscn", invariants=RULE_VOLUME,
                            trials=2, seed=5, frames=40)
         v = {x["id"]: x for x in r.data["verdicts"]}["volume-never-falls"]
@@ -205,8 +206,9 @@ class SpecEngineTests(unittest.TestCase):
         is the whole point of the lane: `unevidenced` means the loop learned nothing, `fail` means the
         box caught the game breaking a promise nobody had to help it check.
         """
-        proj = build_project(self.tmp / "silent_buggy", MAIN_SILENT_BUGGY)
-        cli = make_cli(self.tmp / "silent_buggy", proj)
+        ws = self.tmp / "silent_buggy"
+        proj = build_project(ws, MAIN_SILENT_BUGGY)
+        cli = make_cli(ws, proj)
         r = cli.spec_check(scene="res://scenes/main.tscn", invariants=RULE_VOLUME,
                            trials=2, seed=5, frames=40)
         v = {x["id"]: x for x in r.data["verdicts"]}["volume-never-falls"]
