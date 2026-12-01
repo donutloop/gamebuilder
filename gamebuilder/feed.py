@@ -782,7 +782,11 @@ class FactoryFeed:
         with self._lock:
             if self._broken:
                 return
-            if self.enabled and self._live:
+            # Clear the line whenever it is *ours*, which is true before the first role as well:
+            # the design, backlog and checkpoint lines all land before `_live` turns on, and the
+            # input lane has already painted its prompt by then — so the clear used to be skipped
+            # for exactly the lines that appeared under the prompt.
+            if self.enabled and (self._live or self._lane_is_open()):
                 self.stream.write("\r\x1b[2K")
             t = self.t
             body = text if not stamp else f"{t.muted}[{self._stamp(self.clock())}]{t.reset} {text}"
@@ -792,11 +796,26 @@ class FactoryFeed:
             self._repaint_input_locked()
             self.stream.flush()
 
-    def _typing_locked(self) -> bool:
-        """True when the operator has a half-finished sentence on the volatile line."""
+    def _lane_is_open(self) -> bool:
+        """Is somebody able to type? Then the last line belongs to their prompt."""
         lane = self._input
         try:
-            return bool(lane is not None and lane.active and lane.redraw())
+            return bool(lane is not None and lane.active)
+        except Exception:                                          # noqa: BLE001
+            return False
+
+    def _typing_locked(self) -> bool:
+        """True when the operator has a half-finished sentence on the volatile line.
+
+        `typing()` when the lane has it (a bare prompt must not silence the heartbeat); the older
+        `redraw()`-non-empty question as the fallback for lanes that predate the distinction.
+        """
+        lane = self._input
+        try:
+            if lane is None or not lane.active:
+                return False
+            typer = getattr(lane, "typing", None)
+            return bool(typer()) if callable(typer) else bool(lane.redraw())
         except Exception:                                          # noqa: BLE001
             return False
 

@@ -19,6 +19,7 @@ import io
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -210,6 +211,134 @@ class KeysTests(unittest.TestCase):
         for word in ("/stop", "/feature", "/skip", "/extend", "ctrl-c"):
             self.assertIn(word, lines, f"an operator cannot use a command they were never told: {word}")
 
+
+class PromptOwnershipTests(unittest.TestCase):
+    """Two writers, one line — and until the fix the log always won.
+
+    A real run opened its input lane, painted `steer› `, and then printed the design, backlog and
+    checkpoint lines *over* it::
+
+        steer› [10:40:42] backlog: 10 open features · push off
+
+    because the clear-before-commit was gated on `_live`, which only turns on when a role starts —
+    and every one of those lines lands before the first role. The prompt never came back either,
+    because an empty buffer was read as "the lane wants nothing", so the operator was typing
+    guidance into a log line."""
+
+    class OpenLane:
+        """The real contract: while the lane is open, the last line is the prompt's — typed or not."""
+
+        def __init__(self, typed: str = "") -> None:
+            self.active = True
+            self.typed = typed
+
+        def typing(self) -> bool:
+            return bool(self.typed)
+
+        def redraw(self) -> str:
+            return f"steer› {self.typed}"
+
+    def _feed(self, *, live: bool = True):
+        s = io.StringIO()
+        f = FactoryFeed(stream=s, enabled=True, journal=False, runlog=False,
+                        heartbeat_s=3600.0)
+        f._live = live
+        return f, s
+
+    def test_a_line_before_the_first_role_clears_the_prompt_before_printing(self):
+        f, s = self._feed(live=False)                  # the design / backlog / checkpoint phase
+        f._input = self.OpenLane()
+        f._commit("backlog: 10 open features · push off")
+        written = s.getvalue()
+        self.assertIn("backlog:", written, "the log must still flow")
+        self.assertIn("\r\x1b[2K", written,
+                      "the line printed itself over the operator's prompt")
+        self.assertLess(written.index("\r\x1b[2K"), written.index("backlog:"),
+                        "the clear has to come before the text, not after it")
+
+    def test_the_bare_prompt_is_put_back_after_every_committed_line(self):
+        f, s = self._feed(live=False)
+        f._input = self.OpenLane()
+        f._commit("checkpoint cp-000001 · 3 files")
+        self.assertTrue(s.getvalue().endswith("steer› "), repr(s.getvalue()))
+
+    def test_a_typed_sentence_is_put_back_too(self):
+        f, s = self._feed(live=False)
+        f._input = self.OpenLane("make the food glow")
+        f._commit("feature 1 · Project Init")
+        out = s.getvalue()
+        self.assertIn("make the food glow", out, "their sentence was eaten by a feature line")
+        self.assertTrue(out.endswith("steer› make the food glow"), repr(out[-40:]))
+
+    def test_a_bare_prompt_does_not_silence_the_heartbeat(self):
+        """The trap on the way back: if "the prompt owns the line" also meant "somebody is typing",
+        the proof-of-life row would stop painting at the start of every session and a healthy run
+        would read as hung."""
+        f, s = self._feed(live=True)
+        f.role_start("engineer", "Engineer")          # the live row renders a role, so open one
+        f._painted = ""                                # forget what it already showed, and repaint
+        f._input = self.OpenLane()
+        s.truncate(0); s.seek(0)
+        f._paint_locked()
+        self.assertNotEqual(s.getvalue(), "", "the live line is the liveness signal; it must paint")
+
+    def test_a_half_typed_sentence_still_suppresses_the_heartbeat(self):
+        f, s = self._feed(live=True)
+        f._painted = ""
+        f._input = self.OpenLane("make the foo")
+        s.truncate(0); s.seek(0)
+        f._paint_locked()
+        self.assertEqual(s.getvalue(), "", "a repaint over a half-typed sentence loses their input")
+
+    def test_the_shipped_pair_on_one_stdout(self):
+        """The real lane and the real feed, one buffer, no fakes — the transcript the operator saw
+        was `steer› [10:40:42] backlog: 10 open features`, and every fake in this file could pass
+        while that happened."""
+        ws = _ws()
+        buf = io.StringIO()
+        f = FactoryFeed(stream=buf, enabled=True, journal=False, runlog=False,
+                        heartbeat_s=3600.0)
+        from gamebuilder.input_lane import SteerPrompt
+        # A real terminal that is simply idle: `reader()` returns "" (nothing typed) rather than
+        # None (stdin closed). An exhausted reader makes the lane close itself — the right answer to
+        # a dead pipe, and the wrong model of a person who has not typed yet.
+        lane = SteerPrompt(ws, SteerInbox(ws), feed=f, reader=lambda: "",
+                           stdin=io.StringIO(""), stdout=buf,
+                           on_stop=lambda why: None, poll_s=0.001)
+        self.assertTrue(lane.start(), lane.reason)
+        for _ in range(200):                                    # let the thread paint the prompt
+            if "steer" in buf.getvalue():
+                break
+            time.sleep(0.002)
+        f.attach_input(lane)             # the wiring autodiscovery does; without it the feed is deaf
+        try:
+            f._commit("seed: make a 3D neon snake")          # before any role: _live is still False
+            self.assertFalse(f._live, "the point of the test: this is the pre-role phase")
+            written = buf.getvalue()
+            self.assertIn("\r\x1b[2K", written,
+                          "the prompt was overwritten rather than cleared")
+            self.assertLess(written.index("\r\x1b[2K"), written.index("seed:"),
+                            "the clear has to come before the line, not after it")
+            self.assertTrue(written.rstrip().endswith("steer›"), repr(written[-60:]))
+        finally:
+            lane.stop()
+
+    def test_the_real_lane_answers_the_two_questions_separately(self):
+        """Not only the feed's idea of the lane: the shipped lane really distinguishes 'open' from
+        'being typed into', and really hands the prompt back."""
+        ws = _ws()
+        lane = _lane(ws)
+        lane._active = True
+        try:
+            self.assertEqual(lane.redraw().strip(), "steer›", "an open lane wants its prompt back")
+            self.assertFalse(lane.typing(), "an untouched prompt is not somebody typing")
+            lane._buf = "make the food glow"
+            self.assertTrue(lane.typing())
+            self.assertIn("make the food glow", lane.redraw())
+        finally:
+            lane._active = False
+        self.assertEqual(lane.redraw(), "", "a closed lane must stop wanting the last line")
+        self.assertFalse(lane.typing())
 
 class FeedCoexistenceTests(unittest.TestCase):
     """The part that makes 'type while it logs' possible at all: one line, two writers."""

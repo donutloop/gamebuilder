@@ -491,8 +491,15 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
     )
     t0 = time.time()
     try:
+        # NOTE the `model=` that is *not* here. `LLMClient.complete` has never accepted one — this
+        # box serves one resident set of weights, and the model is the config's to choose — so every
+        # design run in the field died on `TypeError: complete() got an unexpected keyword argument
+        # 'model'`, which the broad except below turned into a tidy "refused" line and the loop
+        # quietly built to the default plan. The tests missed it because their stub took `**kw`.
+        # `AskTests.test_the_call_matches_the_real_clients_own_signature` now checks it against
+        # `inspect.signature`, which is the only thing in the room that knows the truth.
         res = client.complete(prompt, system=PLAN_SYSTEM, thinking=False,
-                              max_tokens=max_tokens, model=model or None,
+                              max_tokens=max_tokens,
                               extra={"response_format": {
                                   "type": "json_schema",
                                   "json_schema": {"name": "production_plan",
@@ -500,7 +507,10 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
     except Exception as exc:                                    # noqa: BLE001 - no answer is one
         return None, [f"the design call failed: {exc}"]
     usage = getattr(res, "usage", None)
+    # Named by whoever answered, not by whoever asked: a cost block claiming a model nobody queried
+    # is the same fiction as a token count invented for a contributor that reported none.
     cost = {"calls": 1,
+            "model": model or str(getattr(res, "model", "") or ""),
             "tokens_in": int(getattr(usage, "prompt_tokens", 0) or 0),
             "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
             "wall_s": round(time.time() - t0, 2)}

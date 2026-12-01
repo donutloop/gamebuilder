@@ -9,6 +9,7 @@ as a named refusal (`core/art_direction.py`), a missing measurement is a breach 
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 import unittest
@@ -17,20 +18,44 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gamebuilder.core import production as pr  # noqa: E402
+from gamebuilder.llm.client import LLMClient            # noqa: E402  (the signature is the contract)
+
+
+_REAL_COMPLETE = inspect.signature(LLMClient.complete)
 
 
 class StubClient:
-    """An endpoint with a fixed answer and a counter — the counter is what proves reuse."""
+    """An endpoint with a fixed answer and a counter — the counter is what proves reuse.
 
-    def __init__(self, text: str = "") -> None:
+    It is a contract, not a convenience. `complete` takes `**kw` only so it can *forward* them, and
+    every call is first bound against the real `LLMClient.complete`'s own signature: a stub that
+    swallows an argument the real client never had is how the design phase asked for `model=` for
+    the entire life of this feature, died with a TypeError in every real run, and still reported
+    green here. See `ClientCallSignatureDriftTests` in tests/test_core.py for the same net cast
+    over the shipped source rather than the test doubles.
+    """
+
+    def __init__(self, text: str = "", *, model: str = "stub-resident",
+                 usage: dict | None = None) -> None:
         self.text = text
         self.calls = 0
         self.seen_prompt = ""
+        self.seen_kwargs: dict = {}
+        self.model = model
+        self.usage = usage
 
     def complete(self, prompt, **kw):                     # noqa: ANN001, D102
+        try:
+            _REAL_COMPLETE.bind(self, prompt, **kw)
+        except TypeError as exc:
+            raise AssertionError(
+                f"the design lane calls the client in a way the client does not accept: {exc}"
+            ) from exc
         self.calls += 1
         self.seen_prompt = prompt
-        return type("R", (), {"text": self.text})()
+        self.seen_kwargs = dict(kw)
+        return type("R", (), {"text": self.text, "model": self.model,
+                              "usage": self.usage})()
 
 
 def good_raw(**over) -> dict:
@@ -119,6 +144,37 @@ class ValidateTests(unittest.TestCase):
 
 
 class AskTests(unittest.TestCase):
+    def test_the_design_actually_reaches_the_model(self):
+        """The one test that would have failed for the life of this feature: a plan whose `source`
+        is "model" is only real if the completion call itself is legal."""
+        client = StubClient(json.dumps(good_raw()), usage={"prompt_tokens": 1800,
+                                                           "completion_tokens": 420})
+        plan, problems = pr.ask(client, description="a neon snake")
+        self.assertEqual(problems, [])
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.source, "model")
+        self.assertEqual(client.calls, 1)
+        self.assertEqual(client.seen_kwargs.get("model", "<<absent>>"), "<<absent>>",
+                         "the design lane is naming a model the client cannot be asked to choose")
+
+    def test_the_call_matches_the_real_clients_own_signature(self):
+        """Drift, caught against `inspect.signature` rather than against somebody's memory."""
+        with self.assertRaises(AssertionError):
+            StubClient("{}").complete("p", model="anything")     # the fake is strict, by design
+
+    def test_the_strict_json_contract_survives_the_call(self):
+        client = StubClient("{}")
+        pr.ask(client, description="a neon snake")
+        fmt = client.seen_kwargs.get("extra", {}).get("response_format", {})
+        self.assertEqual(fmt.get("type"), "json_schema")
+        self.assertTrue(fmt.get("json_schema", {}).get("strict"),
+                        "a design asked for as prose is a design nobody can gate on")
+
+    def test_the_model_that_answered_is_recorded_by_name(self):
+        client = StubClient(json.dumps(good_raw()), model="qwen3.8-flash-next")
+        plan, _ = pr.ask(client, description="a neon snake")
+        self.assertEqual((plan.cost or {}).get("model"), "qwen3.8-flash-next")
+
     def test_prose_is_no_answer_at_all_and_never_a_half_plan(self):
         client = StubClient("I'd say a moody neon affair with cinematic lighting.")
         plan, problems = pr.ask(client, description="a neon snake")
