@@ -137,6 +137,102 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(s["passed"], 0)
         self.assertFalse(s["green"])
 
+    def test_the_sampler_overrules_a_report_that_says_the_counter_never_fell(self):
+        """A rule is judged on what the node did, not on what the game said it did.
+
+        The reported series is monotone (`0,1,2`) — the transcript the author wrote — while the
+        harness's own reading of the same name falls (`0,1,2,1`). Passing on the report is the exact
+        theatre this lane existed to close: the falsification must come from the instrument, and the
+        evidence has to say which witness convicted the game.
+        """
+        v = I.evaluate([rule("monotonic", "score never falls", subject="score")],
+                       {"values": {"score": [0, 1, 2]},
+                        "observed": {"Arena/Score.score": [0, 1, 2, 1]}}, frames_seen=4)[0]
+        self.assertEqual(v.state, I.FAIL, v.evidence)
+        self.assertIn("2.0 → 1.0", v.evidence)
+        self.assertIn("measured by the harness", v.evidence)
+        self.assertEqual(v.via, "engine")
+
+    def test_a_rule_the_sampler_could_not_read_is_a_statement_and_says_which(self):
+        """`via` is the verdict's provenance, and it is rendered into the evidence line.
+
+        Two witnesses, two sentences: a node-read pass must not read like a reported one, because at
+        the `aaa` bar only the first is evidence (`rules-observed`). The list-valued half of the test
+        is the honest remainder — the sampler stores scalars, so `distinct_members` keeps an empty
+        `via`: **unknown**, which the bar neither credits as measured nor accuses of being a
+        confession (an old capture must not be breached for a feature that never had the instrument).
+        """
+        node_read = I.evaluate([rule("monotonic", "score never falls", subject="score")],
+                               {"values": {},                    # no transcript at all: the node is the only witness
+                                "observed": {"Arena/Score.score": [0, 1, 2]}}, frames_seen=3)[0]
+        reported = I.evaluate([rule("monotonic", "score never falls", subject="score")],
+                              {"values": {"score": [0, 1, 2]}}, frames_seen=3)[0]
+        self.assertEqual((node_read.via, reported.via), ("engine", "game"))
+        self.assertIn("measured by the harness", node_read.evidence)
+        self.assertIn("Arena/Score.score", node_read.evidence)
+        self.assertIn("reported by the game only", reported.evidence)
+        listed = I.evaluate([rule("distinct_members", "no self-overlap", subject="cells")],
+                            {"lists": {"cells": [["0,0"], ["1,0"]]},
+                             "observed": {"Arena/Score.score": [0, 1]}}, frames_seen=2)[0]
+        self.assertEqual(listed.state, I.PASS)
+        self.assertEqual(listed.via, "", "a list fact is outside the sampler's reach — unknown, not judged")
+        self.assertEqual(I.summarise([node_read, reported, listed])["passed_engine"], 1)
+
+    def test_a_report_the_node_contradicts_refuses_the_rule_rather_than_choosing(self):
+        """Two instruments, two answers: the rule is unverifiable, and the game is not on trial.
+
+        Not a falsification (the node might be the liar), not a pass (the report might be). The verdict
+        is `unevidenced` — never a tick — naming both readings and the fix: make the reported value the
+        field the node holds. This is the spec lane's copy of the counterfactual lane's
+        `inconclusive`, and it is the same judge's rule, reached through one shared matcher.
+        """
+        v = I.evaluate([rule("monotonic", "score never falls", subject="score")],
+                       {"values": {"score": [0, 500, 500]},
+                        "observed": {"Arena/Score.score": [0, 1, 2]}}, frames_seen=3)[0]
+        self.assertEqual(v.state, I.UNEVIDENCED, v.evidence)
+        self.assertIn("two instruments", v.evidence)
+        self.assertIn("Arena/Score.score", v.evidence)
+        self.assertIn("the same field the node holds", v.hint)
+        # …and it never buys a pass at the bar: an unevidenced rule is what `rules-measured` breaches on.
+        from gamebuilder.core.quality import Evidence, QualityBar
+        sc = QualityBar("aaa").assess(Evidence(
+            verify_tool="t", verdict="1 passed, 0 failed", tests_passed=1, changed_code=1,
+            spec_ran=True, spec_rules=1, spec_unevidenced=["score-never-falls"]))
+        self.assertTrue(any("rules nobody could measure" in b for b in sc.breaches), sc.breaches)
+
+    def test_a_conservation_law_is_falsified_on_the_readings_a_report_cannot_rescue(self):
+        """The law is checked between two instruments, and a transcript cannot vote.
+
+        The game *reported* a consistent pair (`distance == travelled`, both 2) and the node says the
+        two diverged (2 vs 9). One side contradicting its own report is a contradiction — refused, not
+        decided — so this fixture reports one side faithfully and stays silent about the other: what
+        remains is the instrument's own pair, and the instrument says the law broke. Passing on the
+        report would ship a game whose conservation law is fiction, which is the whole reason the
+        sampler exists.
+        """
+        inv = rule("conservation", "distance is speed times time", lhs="distance", rhs="travelled")
+        v = I.evaluate([inv], {"values": {"distance": [2.0, 2.0]},                    # never lied about
+                               "observed": {"Main.A.distance": [2.0, 2.0],
+                                            "Main.A.travelled": [2.0, 9.0]}}, frames_seen=2)[0]
+        self.assertEqual(v.state, I.FAIL, v.evidence)
+        self.assertIn("travelled", v.evidence)
+        self.assertEqual(v.via, "engine")
+
+    def test_a_conservation_law_about_a_contradicted_side_is_refused_not_decided(self):
+        """If one side of the law is a fact two instruments disagree about, the law is unverifiable.
+
+        Not a falsification: the disagreement may be a stale reporter, and the game must not be
+        convicted of breaking a law on evidence the box contradicts itself about. `unevidenced`, both
+        numbers named, the fix stated — and never a pass.
+        """
+        inv = rule("conservation", "distance is speed times time", lhs="distance", rhs="travelled")
+        v = I.evaluate([inv], {"values": {"distance": [2.0, 2.0], "travelled": [2.0, 2.0]},
+                               "observed": {"Main.A.distance": [2.0, 2.0],
+                                            "Main.A.travelled": [5.0, 9.0]}}, frames_seen=2)[0]
+        self.assertEqual(v.state, I.UNEVIDENCED, v.evidence)
+        self.assertIn("two instruments", v.evidence)
+        self.assertIn("Main.A.travelled", v.evidence)
+
     def test_a_list_that_duplicates_itself_is_the_snake_eating_itself(self):
         v = I.evaluate([rule("distinct_members", "no self-overlap", subject="cells")],
                        {"lists": {"cells": [["0,0", "1,0"], ["0,0", "0,0"]]}}, frames_seen=2)[0]

@@ -1399,7 +1399,12 @@ class GodotCLI:
             # happened" (a broken promise) and "the game never reported anything" (no measurement).
             report = {"values": t.get("values") or {}, "lists": t.get("lists") or {},
                       "states": t.get("states") or {}, "events": t.get("events") or [],
-                      "reported": bool(t.get("recorder"))}
+                      "reported": bool(t.get("recorder")),
+                      # What the sampler read off the live tree for this trial. It travels in its own bag
+                      # all the way to the judge, because a rule decided on the game's transcript alone
+                      # is a rule the game can satisfy by echoing a lever into a reporter (rule 25).
+                      "observed": t.get("observed") or {},
+                      "observed_capped": bool(t.get("observed_capped"))}
             seq = list(t.get("schedule") or [])
             for verdict in inv.evaluate(rules, report, sequence=seq,
                                         engine_errors=engine_errors, mapped_actions=mapped,
@@ -1487,6 +1492,15 @@ class GodotCLI:
         art.write_text(json.dumps({
             "scene": scene, "seed": int(seed), "trials": len(facts.get("trials") or []),
             "frames": int(frames), "rules": [r.as_dict() for r in rules],
+            # The samples themselves, not only the verdicts they produced. `core/abduction.py` reads
+            # this file for facts that moved with no known cause, and it cannot do that from a summary:
+            # a verdict says what was decided, the series says what was seen. `trials` above stays the
+            # count (readers depend on it), so this is additive — `sampled` by name, never confused
+            # with the number of trials.
+            "sampled": [{k: t.get(k) for k in
+                         ("trial", "frames", "schedule", "values", "lists", "states", "events",
+                          "recorder", "nodes", "observed", "observed_capped")}
+                        for t in (facts.get("trials") or []) if isinstance(t, dict)],
             "verdicts": [x.as_dict() for x in verdicts], "summary": summary,
             "source": source, "problems": problems, "replays": replays,
             "instrumented": bool(facts.get("instrumented")),
@@ -1716,9 +1730,18 @@ class GodotCLI:
         # spec capture: an old experiment is not evidence about this feature, and the ledger believes
         # these bytes and nothing anyone said about them.
         slug = scene.split("/")[-1].replace(".tscn", "")
+        # Named by the *question set*, not only by the scene: the design's claims and a supervisor's
+        # ad-hoc probe are different experiments on the same scene, and letting the second overwrite the
+        # first would make QA's capture depend on which lane booted last. Same questions ⇒ same file ⇒
+        # a re-run is a recalibration, not a pile of near-duplicates.
+        slug = f"{slug}-{cf.fingerprint(*sorted(cf.question_fp(str(c.kind or ''), c.args) for c in parsed))}"
         art = out / f"{slug}.json"
         art.write_text(json.dumps({
             "kind": "perturb", "scene": scene, "seed": int(seed), "frames": int(frames),
+            # The bytes this experiment was run against. `core/abduction.py` re-asks a refuted claim
+            # only when those bytes have moved (§3.5), and it can only do that if the capture says what
+            # it was true of.
+            "subject_fp": cf.subject_fingerprint(proj),
             "claims": [c.as_dict() for c in parsed],
             "arms": facts.get("claims") or [],
             "verdicts": [x.as_dict() for x in verdicts], "summary": summary,

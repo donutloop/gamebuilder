@@ -872,6 +872,44 @@ class CostDisplayTests(_Case):
                       "who was left out and why is the number an optimisation is judged on")
         self.assertIn("memory", block)
 
+    def test_the_block_says_what_the_loop_wants_to_ask_and_what_it_paid_to_ask(self):
+        """The question queue is the newest cost an operator cannot see anywhere else: the supervisor
+        probe boots the engine on a hypothesis *the loop invented*, and today that only shows up as a
+        `supervisor:hypothesis` role row. Two rules, both the ones this file already enforces on the
+        other display lines: an empty queue prints nothing (curiosity is not wallpaper), and the
+        printed figure distinguishes what was queued from what was actually put to the experiment —
+        30 questions with one boot is not thirty answers."""
+        from gamebuilder.core.abduction import HypothesisLedger
+        cfg, ledger, gf = self._feat(title="Player can jump")
+        m = self._m()
+        m.feature(feature="f1", title="Player can jump", status="done", roles=["supervisor:hypothesis"],
+                  turns=0, tool_calls=1, wall_s=12.0)
+        m.role(feature="f1", role="supervisor:hypothesis", turns=0, tool_calls=1, wall_s=12.0,
+               engine_passes=1, boots_from_names=False, calls=["godot_cli_perturb"])
+        block = "\n".join(report.cost_lines(gf))
+        self.assertNotIn("queued", block, "an empty queue must not print a line about curiosity")
+        store = HypothesisLedger(self.tmp)
+        one = self._candidate("speed")
+        two = self._candidate("lives")
+        store.record([one, two], feature="f1")
+        store.note_asked(one.fp, state="asked")
+        block = "\n".join(report.cost_lines(gf))
+        self.assertIn("2 queued, 1 asked", block)
+        self.assertIn("supervisor:hypothesis", block)
+        self.assertIn("1 boots", block.replace("boots", "boots"),
+                      "the boot the loop spent on its own question is billed by the seat, not the name")
+
+    def _candidate(self, prop):
+        from gamebuilder.core.abduction import Candidate
+        from gamebuilder.core.counterfactual import question_fp
+        args = {"kind": "property_effect", "node": "Arena/Snake", "property": prop,
+                "value": 4, "observable": "score", "predict": "increase"}
+        return Candidate(id=f"{prop}-raises-score", kind="property_effect",
+                         text=f"raising {prop} raises score", args=args, observable="score",
+                         why="score moved and nothing answers to it", origin="unexplained-fact",
+                         gain=1.0, complexity=9, cost_boots=1, posterior=None, score=0.2,
+                         fp=question_fp("property_effect", args))
+
     def test_the_block_bills_inference_and_says_so_when_nobody_measured_it(self):
         """The terminal has always shown a live `N tok`; the closing block used to print nothing, and
         the ledger behind it said `0` for every team session. A figure nobody measured is said out

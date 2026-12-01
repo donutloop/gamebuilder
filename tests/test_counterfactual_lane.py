@@ -105,6 +105,82 @@ def judge(claim, *, mapped=None, **arm_over):
                        mapped_actions=mapped)[0]
 
 
+# ------------------------------------------------------- what the harness read itself
+class InstrumentProvenanceTests(unittest.TestCase):
+    """The judge's rule when a fact has two sources: prefer the reading nobody authored.
+
+    Every verdict here is about *provenance*, which is the difference between a measured cause and a
+    confessed one. Before `gb_spec.gd` grew `sample_tree`, an observable was whatever
+    `GBSpec.report` was handed; a game could satisfy `increase` by echoing the lever into the
+    reporter, and the loop would have committed the story.
+    """
+
+    def setUp(self):
+        self.claim = cf.validate(raw())
+
+    def _judge(self, **over):
+        base_facts = {"values": {}, "observed": over.pop("base_observed", {}),
+                      "observed_capped": over.pop("capped", False)}
+        pert_facts = {"values": {}, "observed": over.pop("pert_observed", {}),
+                      "observed_capped": over.pop("capped", False)}
+        for bag, key in ((base_facts, "base"), (pert_facts, "pert")):
+            if over.get(key + "_values") is not None:
+                bag["values"] = over.pop(key + "_values")
+        rec = record_for(self.claim, base_facts=base_facts, pert_facts=pert_facts, **over)
+        return cf.evaluate([self.claim], capture(rec))[0]
+
+    def test_a_node_reading_alone_is_enough_to_hold_and_says_where_the_number_came_from(self):
+        v = self._judge(base_observed={"score": [0.0, 1.0, 2.0]},
+                        pert_observed={"score": [0.0, 3.0, 9.0]})
+        self.assertEqual(v.state, cf.HELD)
+        self.assertIn("observed via engine", v.evidence)
+        self.assertTrue(str(v.detail["observable_via"]).startswith("engine"))
+
+    def test_the_verdict_cites_the_node_when_the_reporter_only_disagrees_by_rounding(self):
+        """Which series a verdict cites, when both instruments are believed.
+
+        No conflict here: the reporter is a hair off the node (a lagged copy, a rounded float), which
+        is ordinary, and the pair is still usable. The test pins the *choice* — the evidence quotes
+        the instrument's 2.02, not the reporter's flattering 2.0 — because which series a verdict
+        cites is the difference between a measurement and a confession, and the answer must always be
+        the one the game did not write.
+        """
+        v = self._judge(base_values={"score": [0.0, 2.0, 2.0]},
+                        pert_values={"score": [0.0, 9.0, 9.0]},
+                        base_observed={"Arena/HUD.score": [0.0, 2.02, 2.02]},
+                        pert_observed={"Arena/HUD.score": [0.0, 9.0, 9.0]})
+        self.assertEqual(v.state, cf.HELD, v.evidence)
+        self.assertIn("observed via engine", v.evidence)
+        self.assertIn("2.02", v.evidence, v.evidence)
+        self.assertIn("Arena/HUD.score", v.evidence)
+
+    def test_two_instruments_answering_different_numbers_freeze_the_judge_not_the_game(self):
+        v = self._judge(base_values={"score": [0.0, 4.0, 4.0]},
+                        pert_values={"score": [0.0, 9.0, 9.0]},
+                        base_observed={"Arena/HUD.score": [0.0, 1.0, 2.0]},
+                        pert_observed={"Arena/HUD.score": [0.0, 3.0, 9.0]})
+        self.assertEqual(v.state, cf.INCONCLUSIVE, v.evidence)
+        self.assertIn("two instruments", v.evidence)
+        # It accuses the instruments, not the game: no `refuted`, no `held`, both numbers shown.
+        self.assertNotIn("the game ignores", v.evidence)
+
+    def test_an_ambiguous_property_name_refuses_to_guess_which_node_answered(self):
+        v = self._judge(base_observed={"A.score": [0.0, 1.0], "B.score": [5.0, 5.0]},
+                        pert_observed={"A.score": [0.0, 9.0], "B.score": [5.0, 6.0]})
+        self.assertEqual(v.state, cf.UNEVIDENCED, v.evidence)
+        self.assertIn("score", v.evidence)
+
+    def test_a_capped_inventory_is_said_rather_than_read_as_an_absence(self):
+        # The cap is a bound the sampler imposes on itself; a verdict must never let it look like
+        # "there is nothing else in the scene".
+        v = self._judge(base_observed={"Player.pitch_scale": [1.0]}, capped=True)
+        self.assertIn("score", v.evidence)                         # the named missing measurement
+        v2 = self._judge(base_observed={"score": [0.0, 1.0, 2.0]},
+                         pert_observed={"score": [0.0, 4.0, 9.0]}, capped=True)
+        self.assertEqual(v2.state, cf.HELD)
+        self.assertTrue(v2.detail.get("observed_capped"), "the artefact must carry the cap it hit")
+
+
 # --------------------------------------------------------------------- the vocabulary
 class VocabularyTests(unittest.TestCase):
     def test_every_kind_names_an_instrument_and_is_actually_executed_by_the_harness(self):
@@ -203,15 +279,27 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(claims, [])
         self.assertTrue(any("unmeasured, not verified" in p for p in problems), problems)
 
-    def test_the_loop_derives_no_hypotheses_of_its_own(self):
-        # An invented causal story is "work invented to look busy" with a lab coat on: the boots are
-        # paid for and nobody actually holds the explanation being tested.
+    def test_the_design_derives_no_hypotheses_of_its_own(self):
+        # An invented causal story in the *design* is "work invented to look busy" with a lab coat on: the
+        # boots are paid for and nobody actually holds the explanation being tested. Note the division of
+        # labour the abductor adds (`core/abduction.py`): the design still states only what it was told,
+        # and the only place a new question may come from is an instrument-recorded absence — where a
+        # candidate comes from the model's imagination instead of a capture, it is not queued at all
+        # (`test_nothing_unexplained_proposes_nothing`, and the pair below).
         from gamebuilder.core import production as P
         plan = P.validate(P.defaults("make a neon snake"), description="make a neon snake",
                           source="test")
         derived, _ = cf.from_plan(plan, "make a neon snake")
         self.assertEqual(derived, [])
         self.assertEqual(plan.causal_claims, [])
+        # …and the abductor, facing the same project with no captures on disk, proposes nothing either:
+        # it has no observation to be curious about.
+        from gamebuilder.core import abduction as ab
+        with tempfile.TemporaryDirectory() as blank:
+            obs = ab.observations(blank)
+            cands, refused = ab.propose(None, obs)
+            self.assertEqual(cands, [])
+            self.assertTrue(any("no captured experiment" in r for r in refused), refused)
 
 
 # --------------------------------------------------------------------------- the judge
@@ -582,6 +670,45 @@ class QualityBarTests(unittest.TestCase):
         sc = self._bar("aaa").assess(self._ev(causal_refuted=[], causal_unmeasured=[]))
         self.assertFalse(any("falsified by a controlled" in b for b in sc.breaches))
         self.assertFalse(any("claims nobody could test" in b for b in sc.breaches))
+
+    def test_a_fact_two_instruments_disagree_about_is_refused_at_both_bars(self):
+        """The contradiction gate is an honesty gate, not polish — so no `aaa=` on it.
+
+        The distinction the bar has to keep: a *falsified* explanation accuses the game, an
+        *inconclusive* one accuses the gauge, and a *contradicted* fact accuses the record. None of the
+        three is a pass, and the third is the one a project could hide behind — a reporter that prints
+        whatever it likes while the node holds something else. `inconclusive` from the judge must not
+        become silence at the bar.
+        """
+        ev = self._ev(causal_refuted=[], causal_unmeasured=[],
+                      causal_conflicted=["hype-drives-combo"])
+        for bar in ("slice", "aaa"):
+            with self.subTest(bar=bar):
+                sc = self._bar(bar).assess(ev)
+                self.assertIn("observable-contradicted", sc.gates)
+                self.assertTrue(any("two instruments" in b for b in sc.breaches),
+                                f"{bar}: a contradicted fact is not a shippable explanation")
+        self.assertIn("observable-contradicted", self._bar("aaa").demands(criteria=1))
+
+    def test_a_held_cause_measured_only_by_the_accused_breaches_at_aaa_and_is_a_note_below_it(self):
+        """The observability gate: `aaa` asks for an instrument, `slice` settles for a confession.
+
+        Both are honest, and the bar must say which one it scored — a breach at the top tier and a note
+        below it, never a silent pass at either. `causal_held_engine` absent means *unknown*, which the
+        gate treats as unmeasured rather than as zero-satisfying, the way every other counter here does.
+        """
+        confessed = self._ev(causal_refuted=[], causal_unmeasured=[],
+                             causal_held=2, causal_held_engine=0)
+        aaa = self._bar("aaa").assess(confessed)
+        self.assertIn("observable-provenance", aaa.gates)
+        self.assertTrue(any("reported about itself" in b for b in aaa.breaches), aaa.breaches)
+        slice_sc = self._bar("slice").assess(confessed)
+        self.assertFalse(any("reported about itself" in b for b in slice_sc.breaches),
+                         "the slice tier never asked for an instrument; a wall here is unclimbable")
+        measured = self._ev(causal_refuted=[], causal_unmeasured=[],
+                            causal_held=2, causal_held_engine=2)
+        self.assertFalse(any("reported about itself" in b for b in self._bar("aaa").assess(measured).breaches))
+        self.assertIn("observable-provenance*", self._bar("slice").demands(criteria=1))
 
     def test_the_bar_publishes_the_gate_it_will_score(self):
         gates = self._bar("aaa").demands(criteria=1)
@@ -958,9 +1085,39 @@ class ToolTests(unittest.TestCase):
         doc = json.loads(claims.read_text(encoding="utf-8"))
         self.assertEqual(doc[0]["kind"], "property_effect")
         self.assertEqual(doc[0]["value"], 4, "a numeric lever must not reach the engine as a string")
-        capture = proj / ".gamebuilder" / "perturb" / "main.json"
-        self.assertTrue(capture.is_file(),
-                        "the tool's own capture is what the ledger and the bar will believe")
+        captures = list((proj / ".gamebuilder" / "perturb").glob("*.json"))
+        captures = [c for c in captures if c.name != cf.CLAIMS_FILE]
+        self.assertEqual(len(captures), 1,
+                         "the tool's own capture is what the ledger and the bar will believe")
+        blob = json.loads(captures[0].read_text(encoding="utf-8"))
+        self.assertTrue(blob.get("subject_fp"),
+                        "an experiment that does not say what bytes it was true of cannot be aged out")
+
+    def test_two_different_question_sets_never_overwrite_each_other(self):
+        # QA runs the design's claims; the supervisor probes a candidate the abductor invented. Same
+        # scene, different experiments: if the second capture overwrote the first, whether the ledger
+        # believes QA depends on which lane booted last — and the bar's evidence would be a race result.
+        self._save_plan(self.GOOD)
+        first = self.cli.perturb_check(seed=1, feature="f1")
+        self.assertTrue(first.ok, first.error)
+        res = self.cli.perturb_check(seed=1, feature="f2", claims=[
+            {"kind": "property_effect", "text": "raising speed raises score",
+             "node": "Arena/Hat", "property": "speed", "value": 9, "observable": "score",
+             "predict": "increase"}])
+        self.assertTrue(res.ok, res.error)
+        proj = Path(self.cli.cfg.godot.project_path)
+        captures = [c for c in (proj / ".gamebuilder" / "perturb").glob("*.json")
+                    if c.name != cf.CLAIMS_FILE]
+        self.assertEqual(len(captures), 2,
+                         f"two question sets wrote one file: {[c.name for c in captures]}")
+        # …and asking the *same* question set again is a recalibration, not a second file.
+        self.cli.perturb_check(seed=1, feature="f2", claims=[
+            {"kind": "property_effect", "text": "raising speed raises score",
+             "node": "Arena/Hat", "property": "speed", "value": 9, "observable": "score",
+             "predict": "increase"}])
+        again = [c for c in (proj / ".gamebuilder" / "perturb").glob("*.json")
+                 if c.name != cf.CLAIMS_FILE]
+        self.assertEqual(len(again), 2, "re-running the same question set must not pile up duplicates")
 
 
 class ChipTests(unittest.TestCase):
@@ -979,6 +1136,59 @@ class ChipTests(unittest.TestCase):
                      data={"summary": {"held": 2, "total": 3, "inconclusive": 1}})
         self.assertIn("causal ✓ 2/3", green)
         self.assertIn("1 untestable", green)
+
+
+    def test_the_chip_says_who_measured_the_number_because_two_thirds_held_is_two_facts(self):
+        """"2/3 held" from the node and "2/3 held" from the game's own reports are not one fact.
+
+        The rule this holds: one renderer per claim, and the claim here is *causal*, so the chip has to
+        carry the provenance or the feed shows a green that means "the accused confessed". Said only
+        when it differs — a fully node-measured run gets `node-measured`, not a fraction that reads as
+        a warning, and an unheld run says nothing about a provenance nobody earned.
+        """
+        from gamebuilder.chips import chip
+        partial = chip("godot_cli_perturb", ok=True, kind="ok",
+                       data={"summary": {"held": 3, "total": 3, "held_engine": 1}})
+        self.assertIn("1/3 node-measured", partial, partial)
+        clean = chip("godot_cli_perturb", ok=True, kind="ok",
+                     data={"summary": {"held": 3, "total": 3, "held_engine": 3}})
+        self.assertIn("node-measured", clean)
+        self.assertNotIn("3/3 node-measured", clean, "a full mark must not look like a breach")
+        none = chip("godot_cli_perturb", ok=True, kind="ok",
+                    data={"summary": {"held": 0, "total": 2, "inconclusive": 2}})
+        self.assertNotIn("node-measured", none,
+                         "nothing held, so there is no provenance to advertise")
+        contradicted = chip("godot_cli_perturb", ok=True, kind="ok",
+                            data={"summary": {"held": 2, "total": 3, "held_engine": 2,
+                                              "conflicted": 1}})
+        self.assertIn("1 contradicted", contradicted,
+                      "a fact two instruments disagree about is visible on the screen, not only in json")
+
+class AbductionHandoffTests(_FactoryCase):
+    """The queue reaches the fixer as data, and grants nothing on the way."""
+
+    def test_the_rework_brief_carries_the_unasked_questions_and_says_they_are_untested(self):
+        f = self.feature()
+        role = self.gf.roles["engineer"]
+        before = set(role.allow)
+        self.gf._hyp_lines = ["arena-snake-speed-score: raising Arena/Snake.speed (1 → 2) is what "
+                              "raises score — score moved and nothing answers to it; prior (unmeasured), "
+                              "1 boot, complexity 11, untested"]
+        brief = self.gf._rework_brief(f, "", [])
+        self.assertIn("Arena/Snake.speed", brief,
+                      "the fixer is the one person who can make an unreported fact reportable")
+        self.assertIn("untested hypotheses, not", brief,
+                      "a hypothesis in a brief without its status reads like a finding")
+        self.assertEqual(set(role.allow), before, "a queued question widened a role")
+
+    def test_the_proposal_pass_boots_nothing(self):
+        # The probe costs a boot and is rationed; proposing is free. If the proposal ever needs an engine,
+        # the lane stops being something the loop can afford to think with.
+        import inspect
+        from gamebuilder.core.factory import GameFactory
+        body = inspect.getsource(GameFactory._abduction_lane)
+        self.assertNotIn("_tool_call", body,
+                         "an engine call belongs in the probe, which is billed and bounded")
 
 
 if __name__ == "__main__":

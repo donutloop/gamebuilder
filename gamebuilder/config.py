@@ -324,6 +324,24 @@ class AutopilotConfig:
     #: How many times the same open refutation set may buy a repair pass. 0 disables the guard, -1 is
     #: unbounded; either way the repeat is still said out loud, like the counterexample ledger's.
     causal_repair_max: int = 2
+    # ---- the abductive lane (core/abduction.py + core/model.py). The paper's third instrument (§3.1:
+    # "the deeper epistemic leap occurs with abduction — the generation of new, causally plausible
+    # explanations") and the outer loop's model updating (§3.5). The loop had observation, falsification
+    # and intervention but no generator: every question it ever asked came from a design brief written
+    # once. Proposals are free to make (an offline scan plus captures already on disk); only boots are
+    # rationed, and nothing here can make a feature pass.
+    abduction_lane: bool = True             # propose, rank, queue, brief; never decide
+    #: The dovetail bound (§3.1: bounded search "to avoid infinite regress while maintaining epistemic
+    #: openness"). An unbounded enumeration is a queue nobody drains and a brief nobody reads.
+    abduction_candidates: int = 12
+    #: A hypothesis that has to name more than this is not worth the boot it would ask for.
+    abduction_max_complexity: int = 40
+    #: Boots the supervisor may spend on a queued candidate no role tested (0 = never boot). One boot is
+    #: one two-arm experiment; the same candidate is never asked twice in a run.
+    abduction_probe_per_run: int = 1
+    #: Regenerate `docs/MODEL.md` + `.gamebuilder/model.json` at each feature boundary. A render of files
+    #: already on disk: no engine, no GPU seat, no completion.
+    model_card: bool = True
     repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
     #: A named repair pass has one file to change. Giving it the feature's whole wall clock is
     #: what let a live run spend seven minutes on 13 reads and 0 writes; these bound the pass.

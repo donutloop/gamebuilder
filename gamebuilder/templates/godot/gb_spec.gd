@@ -30,6 +30,11 @@ extends Node
 # Keep the method names and `dump()` if you ship it as an autoload — the lane reads your instance
 # instead of making one, exactly like `GBFeel`.
 
+# Properties that are node plumbing rather than game state: sampling them every frame would fill the
+# harness-read inventory with wallpaper and hide the facts.
+var SKIP_PROPS: Array = ["name", "parent", "owner", "process_mode", "process_thread_mode",
+                         "physics_interpolation_mode", "auto_translate_mode", "script"]
+
 var latest: Dictionary = {}          # name -> last reported scalar
 var latest_lists: Dictionary = {}    # name -> last reported Array
 var latest_states: Dictionary = {}   # name -> last reported state String
@@ -40,6 +45,92 @@ var series_states: Dictionary = {}   # name -> [per sampled frame]
 
 var events: Array = []               # {name, frame, at_ms, ...payload}
 var reported_any := false
+
+# ---- what the HARNESS read off the live node tree (not what the game chose to say) ------------------
+#
+# Every other number in this file is a sentence the game authored: `report("score", 999)` is as good a
+# fact as the recorder can tell, and a game that mirrors a lever into an observable satisfies a causal
+# claim with theatre. `observed` is different in kind — the sampler walks the live tree and reads the
+# node's own property, so the value was not produced by a reporting call. Two things that buys:
+#
+#   * a claim can be measured in a game that never adopted the recorder contract at all (the lane still
+#     gets a series, and `via` says where it came from);
+#   * when the game's reported copy and the node's own value disagree, neither is believed: the judge
+#     calls the observable untrustworthy and names both numbers. A lie is caught by comparing two
+#     instruments, not by trusting the polite one.
+#
+# The key set is discovered on the first sampled frame and refreshed every `REFRESH_EVERY` frames (so a
+# node spawned mid-run still gets in), bounded by MAX_OBSERVED_KEYS: an unbounded inventory of a big
+# scene sampled every frame is a memory hazard on a box with no usable OOM-killer, and the cap is said
+# in `dump()` rather than silently truncating.
+var observed: Dictionary = {}        # "Arena/Snake.score" -> [per sampled frame], harness-read
+var observed_capped := false
+
+const MAX_OBSERVED_KEYS := 400
+const REFRESH_EVERY := 30
+
+var _probes: Array = []              # [[node, property_name, key], …] — cached so a frame is reads only
+var _sample_count := 0
+
+
+func sample_tree(root: Node) -> void:
+	if root == null:
+		return
+	_sample_count += 1
+	if _probes.is_empty() or _sample_count % REFRESH_EVERY == 1:
+		_discover(root)
+	for probe in _probes:
+		var node: Object = probe[0]
+		if not is_instance_valid(node):
+			continue
+		var key := String(probe[2])
+		if not observed.has(key):
+			observed[key] = []
+		(observed[key] as Array).append(node.get(String(probe[1])))
+
+
+func _discover(root: Node) -> void:
+	var seen: Dictionary = {}
+	for probe in _probes:
+		seen[String(probe[2])] = true
+	var stack: Array = [root]
+	while stack.size() > 0:
+		var node: Node = stack.pop_back()
+		for child in node.get_children():
+			stack.append(child)
+		for info in node.get_property_list():
+			var pname := String(info.get("name", ""))
+			if pname == "" or pname.begins_with("_") or pname in SKIP_PROPS:
+				continue
+			var usage := int(info.get("usage", 0))
+			if usage & (PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_EDITOR) == 0:
+				continue
+			var value = node.get(pname)
+			var t := typeof(value)
+			if t != TYPE_INT and t != TYPE_FLOAT and t != TYPE_BOOL and t != TYPE_STRING:
+				continue
+			if t == TYPE_STRING and (String(value).length() > 48
+			                          or String(value).begins_with("res://")):
+				continue
+			var key := _rel_path(root, node) + "." + pname
+			if seen.has(key):
+				continue
+			if _probes.size() >= MAX_OBSERVED_KEYS:
+				observed_capped = true                      # said in dump(): the inventory stopped early
+				return
+			seen[key] = true
+			_probes.append([node, pname, key])
+			if not observed.has(key):
+				observed[key] = []
+
+
+func _rel_path(root: Node, node: Node) -> String:
+	var out := String(node.name)
+	var parent: Node = node.get_parent()
+	while parent != null and parent != root:
+		out = String(parent.name) + "/" + out
+		parent = parent.get_parent()
+	return out
 
 
 func report(name: String, value) -> void:
@@ -91,7 +182,10 @@ func snapshot(frame: int) -> void:
 
 func dump() -> Dictionary:
 	return {"values": series, "lists": series_lists, "states": series_states,
-	        "events": events, "reported": reported_any}
+	        "events": events, "reported": reported_any,
+	        # The harness-read inventory. `observed_capped` travels with it: an inventory that stopped
+	        # covering nodes halfway through must never be able to answer "nothing else exists".
+	        "observed": observed, "observed_capped": observed_capped}
 
 
 # Convenience for a project that prefers one call per frame over per-write calls.
@@ -99,3 +193,4 @@ func reset_for_trial() -> void:
 	latest.clear(); latest_lists.clear(); latest_states.clear()
 	series.clear(); series_lists.clear(); series_states.clear()
 	events.clear(); reported_any = false
+	observed.clear(); _probes.clear(); observed_capped = false; _sample_count = 0

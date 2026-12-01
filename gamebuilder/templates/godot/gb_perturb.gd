@@ -250,6 +250,12 @@ func _arm(claim: Dictionary, schedule: Array, trial: int, perturb_it: bool) -> D
 		await process_frame
 		if recorder.has_method("snapshot") and f % _sample_every == 0:
 			recorder.snapshot(f)
+			# The harness reads the live node tree itself. Why both samplers exist: `snapshot` records
+			# what the game chose to say, and a game that mirrors a lever into an observable satisfies a
+			# claim with theatre. A value read off the node was not authored by a reporting call, so the
+			# judge can prefer it — and can refuse to believe either when the two disagree.
+			if recorder.has_method("sample_tree"):
+				recorder.sample_tree(game)
 
 	if perturb_it:
 		if kind == "property_effect":
@@ -282,6 +288,12 @@ func _arm(claim: Dictionary, schedule: Array, trial: int, perturb_it: bool) -> D
 		"lists": data.get("lists", {}),
 		"states": data.get("states", {}),
 		"events": data.get("events", []),
+		# What the harness read off the live tree, kept in a *separate* bag from the game's own reports
+		# on purpose: merging them would let a reporting call overwrite an instrument reading, which is
+		# the exact confusion this exists to detect. `observed_capped` travels with it so a truncated
+		# inventory can never be read as "there is nothing else in the scene".
+		"observed": data.get("observed", {}),
+		"observed_capped": bool(data.get("observed_capped", false)),
 		"schedule": schedule,
 		"applied": attempt["applied"],
 		"error": attempt["error"],

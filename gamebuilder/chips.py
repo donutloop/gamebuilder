@@ -209,7 +209,14 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             un = int(s.get("unevidenced") or 0)
             return f"rules ✗ {tag}{tail}" + (f" · {un} unmeasured" if un else "") \
                 if tag else f"rules ✗ {un or '?'} unmeasured"
-        return (f"rules ✓ {s.get('passed', '?')}/{s.get('total', '?')}"
+        passed = s.get("passed", "?")
+        engine = int(s.get("passed_engine") or 0)
+        # Same rule as the causal chip: "all rules held" is two different facts depending on who
+        # measured them, and the operator cannot tell them apart from the artefact. Said only when it
+        # differs — a fully node-read run gets the plain word, not a fraction that reads as a warning.
+        provenance = ("" if not isinstance(passed, int) or passed == 0 else
+                      f" · {engine}/{passed} node-read" if engine < passed else " · node-read")
+        return (f"rules ✓ {passed}/{s.get('total', '?')}" + provenance
                 + (f" · {s['unevidenced']} unevidenced" if s.get("unevidenced") else ""))
 
     if name == "godot_cli_perturb":
@@ -223,7 +230,17 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             untested = int(s.get("unevidenced") or 0) + int(s.get("inconclusive") or 0)
             return f"causal ✗ {tag}{tail}" + (f" · {untested} untested" if untested else "") \
                 if tag else f"causal ? {untested or '?'} untested"
-        return (f"causal ✓ {s.get('held', '?')}/{s.get('total', '?')}"
+        held = s.get("held", "?")
+        engine = int(s.get("held_engine") or 0)
+        # "3/3 held" is two different facts depending on who measured the number, and the operator
+        # cannot tell them apart without opening the artefact — so the chip says which it is. Only said
+        # when something held, and only spelled out when the instrument did not do all of it: a run that
+        # was fully node-measured needs no asterisk to look as good as one that was.
+        provenance = ("" if not isinstance(held, int) or held == 0 else
+                      f" · {engine}/{held} node-measured" if engine < (held if isinstance(held, int) else 0)
+                      else " · node-measured")
+        return (f"causal ✓ {held}/{s.get('total', '?')}" + provenance
+                + (f" · {s['conflicted']} contradicted" if s.get("conflicted") else "")
                 + (f" · {s['inconclusive']} untestable" if s.get("inconclusive") else "")
                 + (f" · {s['unevidenced']} unreported" if s.get("unevidenced") else ""))
 

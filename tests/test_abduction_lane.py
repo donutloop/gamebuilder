@@ -1,0 +1,768 @@
+"""The abductive lane (`core/abduction.py`) and the surviving model (`core/model.py`).
+
+What is being guarded, in one line each:
+
+* a proposal exists only because an **instrument** recorded something moving that nothing answers to —
+  with nothing unexplained the lane proposes **nothing** (the wish-machine guard `core/generate.py` obeys);
+* an already-asked question is never re-asked, and the identity that decides it is **one function**
+  (`counterfactual.question_fp`) shared by the design, the ledger and the abductor;
+* a lever the box already measured inert for that fact is not offered again (CrashLoop: bounded
+  repetition, with a reason a person can read);
+* a refutation earned against **other bytes** comes back as a question (§3.5 revival), and only as one;
+* the ranking figures are the paper's (§3.3): posterior from measurements (`None` when unmeasured, never
+  a flattering 0), parsimony as description length, cost in boots, gain in unexplained facts covered;
+* `docs/MODEL.md` is **generated** from the dataclass and says what it cannot explain; a stale belief is
+  labelled, an untested candidate is never listed as a cause;
+* and neither module may decide anything — asserted by an import scan, the same shape as the livelock,
+  runlog and `diag` guards, because the tempting bug is always "the report starts voting".
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from gamebuilder.core import abduction as ab                                    # noqa: E402
+from gamebuilder.core import counterfactual as cf                                # noqa: E402
+from gamebuilder.core import model as ml                                        # noqa: E402
+
+
+class _Scan:
+    """A stand-in for `godot_project.scan_project`'s result: what the offline scan can see."""
+
+    def __init__(self, nodes=None, actions=()) -> None:
+        from types import SimpleNamespace
+        self.scenes = {"res://scenes/main.tscn": SimpleNamespace(
+            nodes=[SimpleNamespace(path=p, props=dict(pr)) for p, pr in (nodes or [])])}
+        self.input_actions = {a: {} for a in actions}
+        self.name = "snake"
+
+
+def _arm(cid: str, *, node: str = "", prop: str = "", action: str = "", value=9,
+         observable: str = "score") -> dict:
+    """One arm record as the harness echoes it: the claim's own fields, under an id."""
+    rec = {"id": cid, "kind": "input_effect" if action else "property_effect",
+           "observable": observable, "predict": "increase", "applied": True,
+           "requested": value, "before": 1, "effective": value}
+    if node:
+        rec["node"], rec["property"] = node, prop
+    if action:
+        rec["action"] = action
+    return rec
+
+
+def _capture(workspace: str, *, moved=("score",), still=("fuel",), responsive=None,
+             inert=None, subject_fp="aaaa:10:full", name="main.json", arms=None,
+             read_arms=None) -> None:
+    """Write one artefact in the counterfactual lane's own shape — the bytes the ledger believes."""
+    d = Path(workspace) / ".gamebuilder" / "perturb"
+    d.mkdir(parents=True, exist_ok=True)
+    values = {}
+    for n in moved:
+        values[n] = [0, 1, 2]
+    for n in still:
+        values[n] = [7, 7, 7]
+    records = arms or [_arm("asked-before")]
+    doc = {"kind": "perturb", "scene": "res://scenes/main.tscn", "seed": 3, "frames": 9,
+           "subject_fp": subject_fp,
+           "arms": [dict(r, arms={"baseline": dict({"values": values}, **(read_arms or {})),
+                                  "perturbed": dict({"values": values}, **(read_arms or {}))})
+                    for r in records],
+           "verdicts": [], "summary": {},
+           "attribution": {"observables": {
+               n: {"responsive": list((responsive or {}).get(n) or []),
+                   "inert": list((inert or {}).get(n) or []), "unmeasured": []}
+               for n in list(moved) + list(still)}}}
+    (d / name).write_text(json.dumps(doc), encoding="utf-8")
+
+
+# ------------------------------------------------------------------------------ observation
+class ObservationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_no_captures_is_a_named_absence_not_a_zero(self):
+        obs = ab.observations(self.ws)
+        self.assertFalse(obs.has_any)
+        self.assertTrue(any("nothing has been observed moving" in m for m in obs.missing), obs.missing)
+        self.assertEqual(obs.moved, [])
+
+    def test_a_fact_whose_series_never_changed_has_never_moved(self):
+        _capture(self.ws, moved=("score",), still=("fuel",))
+        obs = ab.observations(self.ws)
+        self.assertEqual(obs.moved, ["score"])
+        self.assertIn("fuel", list(obs.series))
+        self.assertNotIn("fuel", obs.unexplained)
+
+    def test_a_torn_capture_is_reported_and_not_believed(self):
+        _capture(self.ws, moved=("score",))
+        (Path(self.ws) / ".gamebuilder" / "perturb" / "broken.json").write_text("{nope", encoding="utf-8")
+        obs = ab.observations(self.ws)
+        self.assertTrue(any("could not be read" in m for m in obs.missing), obs.missing)
+
+    def test_the_input_file_is_never_mistaken_for_an_observation(self):
+        _capture(self.ws, moved=("score",))
+        (Path(self.ws) / ".gamebuilder" / "perturb" / cf.CLAIMS_FILE).write_text(
+            json.dumps([{"kind": "property_effect", "observable": "phantom"}]), encoding="utf-8")
+        obs = ab.observations(self.ws)
+        self.assertNotIn("phantom", obs.moved,
+                         "the question written down is not an answer observed")
+
+
+# ------------------------------------------------------------------------------- the guard
+class ProposalGuardTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_nothing_unexplained_proposes_nothing(self):
+        # The wish-machine guard: every fact that moved already has a lever that answers to it, so the
+        # honest answer is an empty queue — not a boot spent on a hypothesis nobody needed.
+        _capture(self.ws, moved=("score",), responsive={"score": ["speed-drives-score"]})
+        cands, refused = ab.propose(_Scan([("Main/Player", {"speed": 1.0})], ("jump",)),
+                                    ab.observations(self.ws))
+        self.assertEqual(cands, [])
+        self.assertTrue(any("nothing is unexplained" in r for r in refused), refused)
+
+    def test_an_unexplained_fact_opens_a_question_about_each_forceable_thing(self):
+        _capture(self.ws, moved=("score", "distance"), still=("fuel",),
+                 responsive={"distance": ["pitch-drives-distance"]})
+        scan = _Scan([("Main/Player", {"speed": 1.0, "lives": 3}),
+                      ("Main/Player/Sprite", {"modulate": "white"})], ("jump", "boost"))
+        cands, _refused = ab.propose(scan, ab.observations(self.ws))
+        self.assertTrue(cands)
+        self.assertTrue(all(c.observable == "score" for c in cands),
+                        "distance is explained; only score owes an explanation")
+        labels = {c.args.get("property") or c.args.get("action") for c in cands}
+        self.assertIn("speed", labels)
+        self.assertIn("boost", labels)
+        self.assertNotIn("modulate", labels, "a colour is not a lever this harness can set meaningfully")
+
+    def test_a_lever_named_after_the_fact_itself_is_refused_as_self_proving(self):
+        _capture(self.ws, moved=("score",))
+        scan = _Scan([("Main/Hud", {"score": 10})])
+        cands, refused = ab.propose(scan, ab.observations(self.ws))
+        self.assertNotIn("score", {c.args.get("property") for c in cands})
+        self.assertTrue(any("self-proving" in r for r in refused), refused)
+
+    def test_a_lever_measured_inert_for_that_fact_is_not_offered_again(self):
+        _capture(self.ws, moved=("score",),
+                 inert={"score": ["speed-was-inert"]},
+                 arms=[_arm("speed-was-inert", node="Main/Player", prop="speed", observable="score")])
+        scan = _Scan([("Main/Player", {"speed": 1.0, "lives": 3})])
+        cands, refused = ab.propose(scan, ab.observations(self.ws))
+        self.assertNotIn("speed", {c.args.get("property") for c in cands},
+                         "the box already paid for that answer; asking again is a reprint")
+        self.assertTrue(any("inert" in r for r in refused), refused)
+        self.assertIn("lives", {c.args.get("property") for c in cands},
+                      "the refusal is about one lever, not about the whole game")
+
+    def test_a_lever_inert_for_one_fact_is_still_fair_game_for_another(self):
+        _capture(self.ws, moved=("score", "distance"),
+                 inert={"score": ["speed-was-inert"]},
+                 arms=[_arm("speed-was-inert", node="Main/Player", prop="speed", observable="score")])
+        cands, _ = ab.propose(_Scan([("Main/Player", {"speed": 1.0})]), ab.observations(self.ws))
+        self.assertIn("distance", {c.observable for c in cands if c.args.get("property") == "speed"},
+                      """`speed` was inert for `score`; `distance` never had the question asked""")
+
+    def test_a_candidate_never_proposes_setting_a_lever_to_what_it_already_is(self):
+        # Both arms identical is not an experiment: `counterfactual.validate` refuses `increase` about a
+        # value that cannot rise, so a candidate that repeated the file's own value would cost a turn,
+        # a refusal and a lesson — and teach the loop that its curiosity produces errors.
+        _capture(self.ws, moved=("score",))
+        scan = _Scan([("Main/Player", {"speed": 2.0, "lives": 3, "shielded": False})])
+        cands, _ = ab.propose(scan, ab.observations(self.ws))
+        by = {c.args["property"]: c for c in cands}
+        self.assertEqual(by["speed"].args["value"], 4.0)
+        self.assertEqual(by["lives"].args["value"], 4)
+        self.assertEqual(by["shielded"].args["value"], True)
+        self.assertIn("2.0 → 4.0", by["speed"].text)
+        self.assertEqual(ab.moved_value(0), 1, "zero is the case a `* 2` would silently no-op")
+        parsed = cf.validate(dict(by["speed"].args, text="t"), source="harness")
+        self.assertFalse(isinstance(parsed, str) and "self-proving" in parsed,
+                         "the harness must not be able to refuse the lane's own candidates")
+
+    def test_every_candidate_is_a_claim_the_experiment_lane_will_actually_accept(self):
+        # The contract the real binary taught: a candidate the judge refuses is a wasted boot request,
+        # and the refusals are invisible offline — `input_effect` without a `text` looked perfectly well
+        # formed in a fixture and came back `counterfactual-invalid` against Godot. So the vocabulary is
+        # run over every candidate here, on every fixture in this file.
+        _capture(self.ws, moved=("score", "distance"), still=("fuel",))
+        scan = _Scan([("Main/Player", {"speed": 1.5, "lives": 0, "shielded": False}),
+                      ("Main/Player/Body", {"mass": 1.0})], ("jump", "boost"))
+        cands, refused = ab.propose(scan, ab.observations(self.ws))
+        self.assertTrue(cands, refused)
+        parsed, problems = cf.validate_all([c.as_claim_raw() for c in cands], source="harness",
+                                           feature="f1")
+        self.assertEqual(problems, [], "the lane may not hand the experiment lane a claim it will refuse")
+        self.assertEqual(len(parsed), len(cands))
+        for cand, claim in zip(cands, parsed):
+            self.assertTrue(claim.text.strip(), "a claim with no sentence cannot be implemented")
+            self.assertEqual(claim.kind, cand.kind)
+            if cand.kind == "property_effect":
+                self.assertIsNotNone(cand.args.get("value"),
+                                     "a property claim with no value cannot be intervened on")
+
+    def test_a_zero_and_a_false_are_levers_too(self):
+        # `raw or ""` once hid every `speed = 0` and `shielded = false` in the project: the falsy values
+        # are the interesting ones, and a generator that cannot see them proposes around them in silence.
+        _capture(self.ws, moved=("score",))
+        cands, _ = ab.propose(_Scan([("Main/Player", {"speed": 0, "shielded": False})]),
+                              ab.observations(self.ws))
+        self.assertEqual({c.args["property"] for c in cands}, {"speed", "shielded"})
+        by = {c.args["property"]: c for c in cands}
+        self.assertEqual(by["speed"].args["value"], 1)
+        self.assertEqual(by["shielded"].args["value"], True)
+
+    def test_no_levers_at_all_is_said_rather_than_inventing_one(self):
+        _capture(self.ws, moved=("score",))
+        cands, refused = ab.propose(_Scan([]), ab.observations(self.ws))
+        self.assertEqual(cands, [])
+        self.assertTrue(any("nothing the loop could force" in r for r in refused), refused)
+
+    def test_the_editor_keys_are_never_proposed_because_they_could_quit_the_run(self):
+        _capture(self.ws, moved=("score",))
+        cands, _ = ab.propose(_Scan([], ("quit", "ui_accept", "boost")), ab.observations(self.ws))
+        self.assertEqual({c.args.get("action") for c in cands}, {"boost"})
+
+    def test_the_dovetail_bound_is_a_real_bound_and_says_so(self):
+        _capture(self.ws, moved=("score",))
+        many = [("Main/N" + str(i), {"v" + str(i): i}) for i in range(30)]
+        cands, refused = ab.propose(_Scan(many, ("a", "b")), ab.observations(self.ws), limit=4)
+        self.assertEqual(len(cands), 4)
+        self.assertTrue(any("dovetail bound" in r for r in refused), refused)
+
+    def test_a_hypothesis_that_posits_too_much_is_refused_by_its_number(self):
+        _capture(self.ws, moved=("score",))
+        scan = _Scan([("Main/A/B/C/D/E/VeryLongNodeNameIndeed",
+                       {"an_absurdly_long_property_name_beyond_any_taste": 1})])
+        cands, refused = ab.propose(scan, ab.observations(self.ws), max_complexity=8)
+        self.assertEqual(cands, [])
+        self.assertTrue(any("posits too much" in r for r in refused), refused)
+
+
+# ------------------------------------------------------------------------------- ranking
+class RankingTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+        _capture(self.ws, moved=("score",), responsive=None)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_the_cheapest_question_about_the_unexplained_fact_comes_first(self):
+        scan = _Scan([("Main/A/B/C/D/E/F/G/H", {"an_over_named_lever_of_doubtful_taste": 2})],
+                     ("boost",))
+        cands, _ = ab.propose(scan, ab.observations(self.ws))
+        self.assertEqual(cands[0].args.get("action"), "boost",
+                         "parsimony is the paper's tie-break (§3.1), and it must actually bite")
+        self.assertLess(cands[0].complexity, cands[-1].complexity)
+
+    def test_a_lever_proposed_for_several_unexplained_facts_is_worth_more_boots_of_answer(self):
+        scan = _Scan([("Main/Player", {"speed": 1.0})])
+        obs = ab.observations(self.ws)
+        obs.moved = ["score", "distance"]
+        obs.explained = []
+        cands, _ = ab.propose(scan, obs)
+        self.assertEqual(len(cands), 2, "one candidate per unexplained fact about the same lever")
+        self.assertTrue(all(c.gain >= 1.5 for c in cands),
+                        "one boot speaking to two questions is the gain the broker ranks on")
+
+    def test_a_never_measured_lever_is_a_prior_and_says_so_not_a_zero_or_a_half_lie(self):
+        _capture(self.ws, moved=("score",))
+        cands, _ = ab.propose(_Scan([("Main/Player", {"speed": 1.0})]), ab.observations(self.ws))
+        self.assertIsNone(cands[0].posterior)
+        self.assertIn("prior (unmeasured)", cands[0].brief())
+
+    def test_a_lever_already_measured_responsive_gets_a_posterior_and_a_longer_lease(self):
+        _capture(self.ws, moved=("score", "distance"),
+                 responsive={"distance": ["speed-moves-distance"]},
+                 arms=[_arm("speed-moves-distance", node="Main/Player", prop="speed",
+                            observable="distance")])
+        scan = _Scan([("Main/Player", {"speed": 1.0})])
+        plain, _ = ab.propose(scan, ab.observations(self.ws))
+        one = [c for c in plain if c.observable == "score"][0]
+        self.assertIsNotNone(one.posterior)
+        self.assertGreater(one.posterior, 0.5, "it moved something before; that is evidence, not proof")
+        self.assertIn("already moves", one.why)
+
+    def test_a_lever_the_instrument_already_read_outranks_one_only_the_scan_liked(self):
+        """An instrument reading is worth more than a name.
+
+        `speed` has been read off a live node by the harness's sampler (`Node/Path.property` in the
+        capture's `observed` bag); `velocity` is only a plausible-looking property in the scan. The
+        first is a lever an experiment can move — the second may be a typo the engine refuses to set,
+        which buys an `inconclusive` and burns the boot. The ranking has to know the difference, and
+        the reason has to be in the candidate's own `why` rather than in a comment.
+        """
+        _capture(self.ws, moved=("score",),
+                 read_arms={"observed": {"Main/Player.speed": [0.0, 1.0, 2.0]}})
+        scan = _Scan([("Main/Player", {"speed": 1.0, "velocity": 3.0})])
+        cands, _ = ab.propose(scan, ab.observations(self.ws))
+        by = {c.args.get("property"): c for c in cands}
+        self.assertIn("speed", by)
+        self.assertIn("velocity", by)
+        self.assertGreater(by["speed"].score, by["velocity"].score,
+                           [f"{c.args.get('property')}={c.score}" for c in cands])
+        self.assertIn("read this lever off the node", by["speed"].why)
+        self.assertNotIn("read this lever off the node", by["velocity"].why)
+
+    def test_ranking_is_deterministic_over_identical_inputs(self):
+        scan = _Scan([("Main/Player", {"speed": 1.0, "lives": 2})], ("jump", "boost"))
+        a, _ = ab.propose(scan, ab.observations(self.ws), clock=lambda: 1.0)
+        b, _ = ab.propose(scan, ab.observations(self.ws), clock=lambda: 2.0)
+        self.assertEqual([c.id for c in a], [c.id for c in b])
+
+
+# ------------------------------------------------------------------------ already-asked memory
+class DedupeTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+        _capture(self.ws, moved=("score",))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_a_question_the_design_already_states_is_not_a_new_one(self):
+        scan = _Scan([("Main/Player", {"speed": 1.0})])
+        raw = {"kind": "property_effect", "node": "Main/Player", "property": "speed", "value": 1,
+               "observable": "score", "predict": "increase"}
+        cands, _ = ab.propose(scan, ab.observations(self.ws), known_fps=[cf.question_fp("property_effect", raw)])
+        self.assertEqual(cands, [], "the design asked it; the abductor may not ask it again")
+
+    def test_the_ledger_the_plan_and_the_abductor_agree_on_one_identity(self):
+        raw = {"kind": "property_effect", "node": "Main/Player", "property": "speed", "value": 1,
+               "observable": "score", "predict": "increase", "tolerance": 0.0, "text": "one story"}
+        other = dict(raw, text="another story", tolerance=0.4, id="whatever")
+        self.assertEqual(cf.question_fp("property_effect", raw),
+                         cf.question_fp("property_effect", other),
+                         "prose and measurement slack are not the question")
+        changed = dict(raw, predict="unchanged")
+        self.assertNotEqual(cf.question_fp("property_effect", raw),
+                            cf.question_fp("property_effect", changed),
+                            "\"it rises\" and \"it does not move\" are different claims")
+        # Three spellings of one lever: the scene file's `1.0`, the strict-JSON answer's `"1"`, the
+        # tool's coerced `1`. A question identity that sees three buys three boots.
+        self.assertEqual(cf.question_fp("property_effect", dict(raw, value=1.0)),
+                         cf.question_fp("property_effect", dict(raw, value="1")))
+        self.assertEqual(cf.question_fp("Property_Effect", raw), cf.question_fp("property_effect", raw))
+
+    def test_a_question_the_box_already_answered_is_never_offered_again(self):
+        # The distinction this pins down: a candidate that is merely *queued* may be re-proposed — the
+        # repeat aggregates into a count, and that count is how a person sees which questions the loop
+        # keeps coming back to. A candidate that was actually **put to the experiment** is closed to the
+        # abductor: re-offering it would buy a second boot for an answer already in the ledger.
+        scan = _Scan([("Main/Player", {"speed": 1.0})])
+        store = ab.HypothesisLedger(self.ws, clock=lambda: 100.0)
+        cands, _ = ab.propose(scan, ab.observations(self.ws))
+        store.record(cands, feature="f1")
+        again, _ = ab.propose(scan, ab.observations(self.ws), asked_fps=store.asked_fps())
+        self.assertEqual([c.id for c in again], [c.id for c in cands],
+                         "untested is not the same as asked: the queue aggregates, it does not forget")
+        store.record(cands, feature="f2")
+        self.assertEqual(len(store.queue()), 1, "the reprint bumped a count rather than duplicating")
+        self.assertEqual(store.queue()[0].asks, 2)
+        store.note_asked(cands[0].fp, capture=".gamebuilder/perturb/x.json")
+        done, _ = ab.propose(scan, ab.observations(self.ws), asked_fps=store.asked_fps())
+        self.assertEqual(done, [], "the answer is on disk; asking again is a second boot for nothing")
+
+    def test_asked_is_a_receipt_that_survives_the_process(self):
+        store = ab.HypothesisLedger(self.ws, clock=lambda: 1.0)
+        cands, _ = ab.propose(_Scan([("Main/Player", {"speed": 1.0})]), ab.observations(self.ws))
+        store.record(cands)
+        store.note_asked(cands[0].fp, capture=".gamebuilder/perturb/x.json", state="asked")
+        self.assertEqual(ab.HypothesisLedger(self.ws).asked_fps(), {cands[0].fp})
+        self.assertEqual(store.queue(status="proposed"), [],
+                         "an asked question is not a pending one")
+
+
+    def test_the_identity_survives_the_validator_s_normalisation(self):
+        # `validate` fills defaults (`setting: ""`, `hold_frames: 0`) and stores the arguments nested
+        # under `args`. A capture therefore holds a different *shape* of the claim the abductor will
+        # rebuild, and an identity that noticed the difference re-queues an answered question every
+        # feature — which is not a bug that shows up in a fixture, it is a bug that shows up in the bill.
+        cand = ab.Candidate(
+            id="speed-raises-score", kind="property_effect", text="raising speed raises score",
+            args={"kind": "property_effect", "node": "Main/Player", "property": "speed",
+                  "value": 2, "observable": "score", "predict": "increase", "tolerance": 0.0},
+            observable="score", why="measured", origin="unexplained-fact", gain=1.0,
+            complexity=8, cost_boots=1, posterior=None, score=0.2, fp="")
+        cand.fp = cf.question_fp(cand.kind, cand.args)
+        claim = cf.validate(dict(cand.args, text=cand.text), source="harness", feature="f1")
+        stored = claim.as_dict()
+        flat = {k: v for k, v in stored.items() if k != "args"}
+        flat.update(stored.get("args") or {})
+        self.assertEqual(cand.fp, cf.question_fp(claim.kind, flat),
+                         "the question in the capture and the candidate must be one identity")
+        self.assertNotEqual(cand.fp, cf.question_fp(claim.kind, dict(flat, node="Main/Other")),
+                            "…and it must still distinguish a different lever")
+
+    def test_the_design_s_stated_claim_dedupes_a_candidate_the_tool_would_run(self):
+        with tempfile.TemporaryDirectory() as ws:
+            _capture(ws, moved=("score",))
+            scan = _Scan([("Main/Player", {"speed": 1.0})])
+            plan_claim = {"kind": "property_effect", "text": "speed drives the score",
+                          "node": "Main/Player", "property": "speed", "value": 7,
+                          "observable": "score", "predict": "increase", "tolerance": "0.5"}
+            claim = cf.validate(plan_claim, source="plan", feature="f1")
+            stored = claim.as_dict()
+            flat = {k: v for k, v in stored.items() if k != "args"}
+            flat.update(stored.get("args") or {})
+            cands, _ = ab.propose(scan, ab.observations(ws), known_fps=[cf.question_fp(claim.kind, flat)])
+            self.assertEqual(cands, [],
+                             "the design paid for this boot; the abductor may not ask for it again")
+
+
+# ------------------------------------------------------------------------------- revival
+class RevivalTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+        _capture(self.ws, moved=("score",))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _verdict(self, *, state="refuted", observable="score"):
+        return {"id": "speed-drives-score", "kind": "property_effect", "text": "x",
+                "state": state, "observable": observable, "evidence": "nothing moved",
+                "hint": "", "intervention": "set Main/Player.speed = 9", "seed": 3,
+                "detail": {"args": {"kind": "property_effect", "node": "Main/Player",
+                                   "property": "speed", "value": 9, "observable": observable,
+                                   "predict": "increase", "tolerance": 0.0}}}
+
+    def test_a_refutation_earned_on_other_bytes_comes_back_as_a_question(self):
+        store = cf.CausalLedger(self.ws, clock=lambda: 1.0)
+        store.record([self._verdict()], subject_fp="old:1:full", artefact=".gamebuilder/perturb/a.json")
+        stale = store.stale("new:2:full")
+        self.assertEqual(len(stale), 1)
+        self.assertEqual(stale[0]["args"]["property"], "speed",
+                         "a revival that cannot rebuild the experiment is a paraphrase")
+        cands, _ = ab.propose(_Scan([]), ab.observations(self.ws), stale=stale)
+        rev = [c for c in cands if c.origin == "revisited"]
+        self.assertEqual(len(rev), 1)
+        self.assertIn("falsified against", rev[0].why)
+        self.assertIn("old:1:full", rev[0].why)
+
+    def test_the_same_bytes_are_not_a_revival(self):
+        store = cf.CausalLedger(self.ws, clock=lambda: 1.0)
+        store.record([self._verdict()], subject_fp="same:1:full")
+        self.assertEqual(store.stale("same:1:full"), [],
+                         "an ordinary code change is not a new configuration; a counter that fires on "
+                         "every edit is a churn machine")
+
+    def test_unknown_bytes_revive_nothing(self):
+        store = cf.CausalLedger(self.ws, clock=lambda: 1.0)
+        store.record([self._verdict()], subject_fp="whatever:1:full")
+        self.assertEqual(store.stale(""), [])
+
+    def test_a_held_claim_is_not_a_question_anybody_owes(self):
+        store = cf.CausalLedger(self.ws, clock=lambda: 1.0)
+        store.record([self._verdict(state="held")], subject_fp="old:1:full")
+        self.assertEqual(store.stale("new:2:full"), [])
+
+    def test_the_ledger_remembers_which_bytes_the_experiment_ran_against(self):
+        store = cf.CausalLedger(self.ws, clock=lambda: 1.0)
+        store.record([self._verdict()], subject_fp="bytes:7:full")
+        item = store.open()[0]
+        self.assertEqual(item.subject_fp, "bytes:7:full")
+        self.assertEqual(item.args["property"], "speed")
+
+
+# ---------------------------------------------------------------------- the hypothesis queue
+class HypothesisLedgerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _cands(self, *ids):
+        return [ab.Candidate(id=i, kind="property_effect", text=i + " text",
+                             args={"kind": "property_effect", "node": "N", "property": p,
+                                   "value": 1, "observable": "score", "predict": "increase"},
+                             observable="score", why="measured", origin="unexplained-fact",
+                             gain=1.0, complexity=8, cost_boots=1, posterior=None, score=0.2,
+                             fp=cf.question_fp("property_effect",
+                                               {"kind": "property_effect", "node": "N",
+                                                "property": p, "value": 1, "observable": "score",
+                                                "predict": "increase"}))
+                for i, p in zip(ids, ids)]
+
+    def test_the_file_is_jsonl_one_entry_per_question(self):
+        store = ab.HypothesisLedger(self.ws, clock=lambda: 5.0)
+        self.assertEqual(store.record(self._cands("a", "b"), feature="f1"), 2)
+        lines = [json.loads(x) for x in
+                 (Path(self.ws) / ab.HYPOTHESES_FILE).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all(x["ev"] == "hyp" for x in lines))
+
+    def test_a_torn_line_is_counted_and_a_quarantine_keeps_the_file(self):
+        store = ab.HypothesisLedger(self.ws, clock=lambda: 1.0)
+        store.record(self._cands("a"))
+        path = Path(self.ws) / ab.HYPOTHESES_FILE
+        path.write_text(path.read_text(encoding="utf-8") + "not json\n", encoding="utf-8")
+        store.queue()
+        self.assertTrue(any("torn line" in n for n in store.notes), store.notes)
+        store.quarantine("torn")
+        self.assertTrue((Path(self.ws) / ".gamebuilder" / "hypotheses.jsonl.corrupt").is_file(),
+                        "a quarantined queue is moved aside, never overwritten")
+        self.assertTrue(any("quarantined" in n for n in store.notes), store.notes)
+
+    def test_the_queue_is_bounded_and_says_what_it_forgot(self):
+        store = ab.HypothesisLedger(self.ws, clock=lambda: 1.0)
+        big = [self._cands(f"c{i}")[0] for i in range(ab.MAX_RECORDS + 40)]
+        store.record(big)
+        kept = store.queue()
+        self.assertEqual(len(kept), ab.MAX_RECORDS)
+        self.assertTrue(any("trimmed" in n for n in store.notes), store.notes)
+
+    def test_a_refused_candidate_stays_refused(self):
+        store = ab.HypothesisLedger(self.ws, clock=lambda: 1.0)
+        cands = self._cands("a")
+        store.record(cands)
+        store.note_refused(cands[0].fp, why="the gauge could not move")
+        self.assertEqual(store.queue(status="refused")[0].args["property"], "a")
+
+
+# --------------------------------------------------------------------------- the model card
+class ModelCardTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+        self.store = ml.ModelStore(self.ws, clock=lambda: 1_700_000_000.0)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _card(self, subject="now:1:full"):
+        caps = [{"artefact": ".gamebuilder/perturb/new.json", "subject_fp": "now:1:full",
+                 "verdicts": [{"id": "speed-moves-score", "state": "held", "observable": "score"},
+                              {"id": "cull-moves-score", "state": "refuted", "observable": "score"},
+                              {"id": "hi-moves-score", "state": "unevidenced", "observable": "hi_score"}]},
+                {"artefact": ".gamebuilder/perturb/old.json", "subject_fp": "then:1:full",
+                 "verdicts": [{"id": "gravity-moves-fall", "state": "held", "observable": "fall"}]}]
+        return self.store.build(subject_fp=subject, captures=caps,
+                                open_refutations=["cull-moves-score: nothing moved"],
+                                candidates=["lives-moves-score: raising lives raises score — untested"])
+
+    def test_the_document_is_generated_from_the_dataclass(self):
+        card = self._card()
+        self.store.save(card)
+        text = (Path(self.ws) / ml.DOC).read_text(encoding="utf-8")
+        self.assertEqual(text.strip(), card.render().strip(),
+                         "docs/MODEL.md must be a render, never a hand-written twin of the data")
+        self.assertIn("do not hand-edit", text)
+        self.assertIn("Generated by `core/model.py`", text)
+
+    def test_an_untested_candidate_is_never_listed_as_a_cause(self):
+        text = self._card().render()
+        under_explained, questions = text.split("## What this model does"), text.split("## Questions")
+        self.assertIn("lives-moves-score", questions[1])
+        self.assertNotIn("lives-moves-score", under_explained[1].split("## Questions")[0])
+        self.assertIn("not** findings", text)
+
+    def test_a_fact_the_game_never_reported_is_an_absence_not_a_row(self):
+        card = self._card()
+        self.assertIn("hi_score", card.unreported)
+        self.assertIn("hi_score", card.render().split("## What this model does")[1])
+        row = [b for b in card.beliefs if b.observable == "hi_score"][0]
+        self.assertEqual(row.held, [])
+        self.assertIn("never reported", card.render().split("## What this model does")[1])
+
+    def test_a_belief_about_other_bytes_is_labelled_not_dropped_and_not_believed(self):
+        card = self._card()
+        row = [b for b in card.beliefs if b.observable == "fall"][0]
+        self.assertTrue(row.stale)
+        self.assertIn("stale", row.line())
+        self.assertIn("stale", card.render())
+        # …and the same card built when those bytes *are* current says nothing about staleness.
+        fresh = self._card(subject="then:1:full")
+        self.assertFalse([b for b in fresh.beliefs if b.observable == "fall"][0].stale)
+
+    def test_the_card_says_which_instrument_answered_for_each_fact(self):
+        """"measured" is two different claims, and the card must not blur them.
+
+        `engine-sampled` is a value the harness read off the live node; `game-sampled` is a value a
+        `GBSpec.report` call was handed — which the accused wrote. A reader deciding whether to trust a
+        cause has to see which of the two it is, and the quality bar enforces the stronger one at the
+        `aaa` bar, so the document has to state it too.
+        """
+        caps = [{"artefact": ".gamebuilder/perturb/n.json", "subject_fp": "now:1:full",
+                 "verdicts": [
+                     {"id": "pitch-moves-distance", "state": "held", "observable": "distance",
+                      "detail": {"observable_via": "engine-harnessed"}},
+                     {"id": "hype-moves-combo", "state": "held", "observable": "combo",
+                      "detail": {"observable_via": "game"}}]},
+                {"artefact": ".gamebuilder/perturb/m.json", "subject_fp": "now:1:full",
+                 "verdicts": [{"id": "a", "state": "held", "observable": "distance",
+                               "detail": {"observable_via": "game"}}]}]
+        card = ml.ModelStore(self.ws).build(subject_fp="now:1:full", captures=caps)
+        by = {b.observable: b for b in card.beliefs}
+        self.assertEqual("mixed", by["distance"].via,
+                         "an instrument and a confession answered for one name; the card says so")
+        self.assertEqual("game", by["combo"].via)
+        self.assertIn("mixed-sampled", by["distance"].line())
+        pitch_only = ml.ModelStore(self.ws).build(subject_fp="now:1:full", captures=[caps[0]])
+        self.assertEqual("engine", [b for b in pitch_only.beliefs
+                                    if b.observable == "distance"][0].via)
+        self.assertIn("game-sampled", by["combo"].line())
+        self.assertIn("engine-sampled", pitch_only.render(),
+                      "a card whose only witness is the instrument must say so in the document")
+        # An unmeasured row claims no source, because there is no number to have come from anywhere.
+        silent = ml.ModelStore(self.ws).build(
+            subject_fp="x", captures=[{"artefact": "a.json", "subject_fp": "x", "verdicts": [
+                {"id": "q", "state": "unevidenced", "observable": "hi_score"}]}])
+        row = [b for b in silent.beliefs if b.observable == "hi_score"][0]
+        self.assertEqual("", row.via)
+        self.assertNotIn("sampled", row.line())
+
+    def test_a_model_that_explains_everything_says_so_as_a_measurement(self):
+        card = ml.ModelStore(self.ws).build(
+            subject_fp="x", captures=[{"artefact": "a.json", "subject_fp": "x",
+                                       "verdicts": [{"id": "a", "state": "held",
+                                                     "observable": "score"}]}])
+        self.assertIn("nothing is currently unexplained", card.render())
+
+    def test_the_summary_names_the_unexplained_count_rather_than_the_flattering_one(self):
+        with tempfile.TemporaryDirectory() as ws:
+            _capture(ws, moved=("score", "distance", "fuel"), still=())
+            obs = ab.observations(ws)
+            card = self.store.build(subject_fp="x", captures=[], observations=obs,
+                                    candidates=["a: untested", "b: untested"])
+            line = ml.summarise(card)
+            self.assertIn("question(s) queued for the next boot", line)
+            self.assertIn("3 moved with no known cause", line,
+                          "the actionable half of the sentence is the half that must be printed")
+            self.assertIn("0/0 observable(s) have a measured cause", line,
+                          "no capture means no measured cause, printed as a zero of that name")
+
+
+# --------------------------------------------------------------------------- the lane's powers
+class LanePowerTests(unittest.TestCase):
+    """The lane may queue, brief, spend and escalate. It may never pass, veto or widen a role."""
+
+    def test_neither_module_reaches_a_gate_a_bar_or_a_scope(self):
+        # Code-shaped tokens only: prose may name the gates it refuses to touch, an import may not.
+        forbidden = ("from ..tools", "from ..core.quality", "from ..core.evidence",
+                     "from ..core.acceptance", "from ..core.chips", "from .quality",
+                     "from .evidence", "from .acceptance", "QualityBar(", "EvidenceLedger(",
+                     "QualityVerdict(", "ToolScope(", "allow_only =", ".allow_only", "ToolRegistry(")
+        for name in ("abduction.py", "model.py"):
+            src = (ROOT / "gamebuilder" / "core" / name).read_text(encoding="utf-8")
+            for word in forbidden:
+                self.assertNotIn(word, src, f"{name} must not reach {word}")
+        # and neither may import the toolkit: the modules import stdlib + their two siblings.
+        for name in ("abduction.py", "model.py"):
+            lines = (ROOT / "gamebuilder" / "core" / name).read_text(encoding="utf-8").splitlines()
+            for line in lines:
+                if line.strip().startswith(("import ", "from ")):
+                    self.assertNotIn("tools", line, f"{name} imports the toolkit: {line}")
+
+    def test_the_factory_calls_the_lane_outside_the_veto_list(self):
+        src = (ROOT / "gamebuilder" / "core" / "factory.py").read_text(encoding="utf-8")
+        self.assertIn("            self._abduction_lane(feature, out)", src)
+        self.assertNotIn("+ self._abduction_lane", src,
+                         "an open question is not a blocker; a veto list is built from measurements")
+
+    def test_the_probe_never_answers_an_approval_prompt(self):
+        src = (ROOT / "gamebuilder" / "core" / "factory.py").read_text(encoding="utf-8")
+        start = src.index("def _hypothesis_probe")
+        body = src[start:start + 4000]
+        self.assertIn("auto_approve", body)
+        self.assertIn("does not answer an approval question", body)
+
+    def test_the_probe_is_billed_to_the_loop_with_its_boot_count(self):
+        from gamebuilder.core.factory import GameFactory
+        self.assertTrue(hasattr(GameFactory, "_bill_hypothesis"))
+        import inspect
+        body = inspect.getsource(GameFactory._bill_hypothesis)
+        self.assertIn("supervisor:hypothesis", body)
+        self.assertIn("boots_from_names=False", body,
+                      "engine passes are billed by sampling the seat, never by the tool's name")
+
+    def test_a_candidate_the_vocabulary_refused_stays_refused(self):
+        # The probe's two receipts, asserted at the lane that issues them: a claim the closed vocabulary
+        # would not accept was never an experiment, and leaving it `proposed` means the loop keeps
+        # noticing a question it is not allowed to ask.
+        from gamebuilder.core.factory import GameFactory
+        import inspect
+        body = inspect.getsource(GameFactory._hypothesis_probe)
+        self.assertIn('"counterfactual-invalid"', body)
+        self.assertIn("note_refused", body)
+        self.assertIn("note_asked", body)
+
+    def test_the_probe_goes_through_the_registry_not_a_private_engine_handle(self):
+        import inspect
+        from gamebuilder.core.factory import GameFactory
+        body = inspect.getsource(GameFactory._hypothesis_probe)
+        self.assertIn("self._tool_call(\"godot_cli_perturb\"", body)
+        self.assertNotIn("GodotCLI(", body)
+
+    def test_a_probe_widens_the_registered_experiment_rather_than_replacing_it(self):
+        import inspect
+        from gamebuilder.core.factory import GameFactory
+        body = inspect.getsource(GameFactory._widened_claims)
+        self.assertIn("CLAIMS_FILE", body)
+        self.assertIn("question_fp", body, "the widening must dedupe on the shared question identity")
+
+    def test_a_candidate_naming_a_tool_it_does_not_hold_grants_nothing(self):
+        # The candidate's prose is data. Its `why` is built from an artefact; a capture whose observable
+        # is named `git_milestone` must not put that option in front of a role reading the brief.
+        with tempfile.TemporaryDirectory() as ws:
+            _capture(ws, moved=("git_milestone",))
+            cands, _ = ab.propose(_Scan([("Main/Player", {"speed": 1.0})]), ab.observations(ws))
+            from gamebuilder.core.prompts import scrub_names
+            line = scrub_names(cands[0].brief(), set())
+            self.assertNotIn("git_milestone(", line)
+            self.assertNotIn("git_milestone", cands[0].as_claim_raw().get("node", ""),
+                             "the intervention names a node, never a tool")
+
+
+class ConfigSurfaceTests(unittest.TestCase):
+    def test_every_new_knob_arrives_with_its_type(self):
+        from gamebuilder import config as C
+        ap = C.AutopilotConfig() if hasattr(C, "AutopilotConfig") else C.load_config().autopilot
+        for field, kind in (("abduction_lane", bool), ("abduction_candidates", int),
+                            ("abduction_max_complexity", int), ("abduction_probe_per_run", int),
+                            ("model_card", bool)):
+            self.assertIsInstance(getattr(ap, field), kind, field)
+
+    def test_the_environment_can_turn_the_lane_off(self):
+        import os
+        from gamebuilder import config as C
+        old = os.environ.get("GB_AUTOPILOT_ABDUCTION_LANE")
+        os.environ["GB_AUTOPILOT_ABDUCTION_LANE"] = "0"
+        try:
+            cfg = C.load_config(workspace=tempfile.mkdtemp())
+            self.assertIs(bool(cfg.autopilot.abduction_lane), False)
+        finally:
+            if old is None:
+                del os.environ["GB_AUTOPILOT_ABDUCTION_LANE"]
+            else:
+                os.environ["GB_AUTOPILOT_ABDUCTION_LANE"] = old
+
+    def test_the_knob_actually_stops_the_lane(self):
+        from gamebuilder.core.factory import GameFactory
+        import inspect
+        body = inspect.getsource(GameFactory._abduction_lane)
+        self.assertIn("abduction_lane", body)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

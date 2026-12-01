@@ -209,6 +209,12 @@ func _play_trial(trial: int, schedule: Array) -> Dictionary:
 		await process_frame
 		if recorder.has_method("snapshot") and f % _sample_every == 0:
 			recorder.snapshot(f)
+			# The harness reads the live node tree itself. Why both samplers exist: `snapshot` records
+			# what the game chose to say, and a game that mirrors a lever into an observable satisfies a
+			# claim with theatre. A value read off the node was not authored by a reporting call, so the
+			# judge can prefer it — and can refuse to believe either when the two disagree.
+			if recorder.has_method("sample_tree"):
+				recorder.sample_tree(game)
 
 	var data: Dictionary = {}
 	if recorder.has_method("dump"):
@@ -249,6 +255,11 @@ func _play_trial(trial: int, schedule: Array) -> Dictionary:
 		"lists": data.get("lists", {}),
 		"states": data.get("states", {}),
 		"events": data.get("events", []),
+		# Separate from `values` for the same reason the perturb lane keeps them apart: one bag is the
+		# game's account of itself, the other is the harness reading the node. Merged, a reporting call
+		# could overwrite an instrument, and the disagreement is the thing worth detecting.
+		"observed": data.get("observed", {}),
+		"observed_capped": bool(data.get("observed_capped", false)),
 	}
 
 
