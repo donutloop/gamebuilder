@@ -47,6 +47,13 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from .invariants import VOCAB as _INV_VOCAB, from_plan as rules_from_plan
+from .invariants import validate_all as validate_rules
+
+#: the falsifiable rule kinds the design phase may ask for. Exported so a prompt, a refusal message
+#: and the playtest lane all name the same closed vocabulary rather than three near-copies of it.
+INVARIANT_KINDS = tuple(sorted(_INV_VOCAB))
+
 PATH = ".gamebuilder/production.json"
 DOC = "docs/PRODUCTION.md"
 
@@ -72,14 +79,18 @@ PLAN_SYSTEM = (
     "a number a playtest samples, a triangle budget a file is measured against, a licence an\n"
     "allowlist either contains or does not, an input action the engine can parse, an acceptance\n"
     "criterion a reviewer can answer yes or no to. Anything you cannot picture a machine checking\n"
-    "must not be in the answer. Answer with the requested JSON object and nothing else."
+    "must not be in the answer. `invariants` are the rules the game must obey, and they are what\n"
+    "separates a game that passes tests from a game whose logic is right: name only rules an\n"
+    "instrument can falsify (see the listed kinds), and state them so one randomised playtest could\n"
+    "prove you wrong. A rule you cannot falsify must not be in the answer. Answer with the requested\n"
+    "JSON object and nothing else."
 )
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "required": ["title", "logline", "look", "palette", "post", "perf", "feel",
-                 "assets", "tech", "milestones"],
+                 "assets", "tech", "milestones", "invariants"],
     "properties": {
         "title": {"type": "string"},
         "logline": {"type": "string"},
@@ -113,6 +124,24 @@ SCHEMA: dict[str, Any] = {
             "properties": {"name": {"type": "string"}, "playable_claim": {"type": "string"},
                            "acceptance": {"type": "array", "items": {"type": "string"}},
                            "verify": {"type": "string"}}}},
+        # One flat object per rule, every field a string. Not taste: a strict json_schema needs a
+        # closed shape, and the closed shape here is the union of the vocabulary's fields —
+        # `core/invariants.py` decides which of them a given `kind` actually requires, and refuses
+        # the rule when the field it measures is missing. Lists arrive comma-separated.
+        "invariants": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["kind", "text", "subject", "forbidden", "actions", "nodes",
+                         "lhs", "rhs", "offset", "from_state", "to_state", "guard",
+                         "event", "within_frames", "min"],
+            "properties": {
+                "kind": {"type": "string"}, "text": {"type": "string"},
+                "subject": {"type": "string"}, "forbidden": {"type": "string"},
+                "actions": {"type": "string"}, "nodes": {"type": "string"},
+                "lhs": {"type": "string"}, "rhs": {"type": "string"},
+                "offset": {"type": "string"}, "from_state": {"type": "string"},
+                "to_state": {"type": "string"}, "guard": {"type": "string"},
+                "event": {"type": "string"}, "within_frames": {"type": "string"},
+                "min": {"type": "string"}}}},
     },
 }
 
@@ -180,6 +209,10 @@ class Plan:
     assets: Assets
     tech: Tech
     milestones: list[Milestone]
+    #: the rules the game must obey, already validated against `core/invariants.VOCAB`. Empty is
+    #: legal (a non-interactive demo has none) but not flattering: the quality bar reads absence as
+    #: an unpoliced game, never as a game with nothing to break.
+    invariants: list[dict[str, Any]] = field(default_factory=list)
     description: str = ""
     source: str = "model"                 # model | default | file
     problems: list[str] = field(default_factory=list)
@@ -216,6 +249,9 @@ class Plan:
             f"input {', '.join(self.tech.input_actions) or 'none named'}",
             f"plan    {len(self.milestones)} milestones, first is "
             f"{self.milestones[0].name if self.milestones else '—'}",
+            f"rules   {len(self.invariants)} falsifiable "
+            f"({', '.join(sorted({r.get('kind', '?') for r in self.invariants})) or 'none'}) "
+            f"· {len(self.problems)} refused",
         ]
 
 
@@ -383,12 +419,42 @@ def validate(raw: dict[str, Any], *, description: str = "",
                   "at least one milestone, each with a playable claim, ≥1 acceptance criterion and "
                   "a way to verify it")
 
-    return Plan(title=title, logline=logline, look=look, palette=palette, post=post, perf=perf,
+    # ------------------------------------------------------------------ the rules the game obeys
+    # The paper's neurosymbolic scaffold, applied here: a claim about game logic that no instrument
+    # can falsify is refused at the moment it is designed, not absorbed as a vibe and enforced as a
+    # gate later. Rules the plan's own fields imply (a named action that must be mapped, a promised
+    # score that must not fall) are added by `core/invariants.from_plan`.
+    inv_raw = raw.get("invariants") or []
+    if not isinstance(inv_raw, list):
+        raise bad("invariants", "must be an array of rules, each naming a kind and the subject an "
+                               "instrument reads")
+    rules, inv_problems = validate_rules(inv_raw, source=source)
+    if inv_raw and not rules:
+        raise bad("invariants", "every rule was refused — " + " | ".join(inv_problems[:3]),
+                  "each rule must use a kind with an instrument ("
+                  + ", ".join(sorted(INVARIANT_KINDS)) + ") and name the thing it measures")
+
+    plan = Plan(title=title, logline=logline, look=look, palette=palette, post=post, perf=perf,
                 feel=feel, assets=Assets(generate=generate, borrow=borrow, blockout=blockout,
                                          licences=licences),
                 tech=Tech(scenes=scenes, systems=systems, data=data, input_actions=actions),
                 milestones=milestones, description=" ".join(description.split())[:300],
                 source=source)
+    derived, derived_problems = rules_from_plan(plan, description)
+    # `seen` starts empty on purpose. Pre-seeding it with the authored rules' own keys made every
+    # authored rule look like a duplicate of itself and silently dropped all of them — a plan could
+    # then report three rules in its answer and enforce one derived one, which is exactly the
+    # quiet-authority bug this lane exists to prevent.
+    seen: set[str] = set()
+    for rule in [r.as_rule() for r in rules] + [r.as_rule() for r in derived]:
+        key = rule["kind"] + "|" + json.dumps(rule.get("args") or {}, sort_keys=True, default=str)
+        if key in seen:
+            continue
+        seen.add(key)
+        plan.invariants.append(rule)
+    plan.problems.extend(inv_problems)
+    plan.problems.extend(derived_problems)
+    return plan
 
 
 # --------------------------------------------------------------------- defaults
@@ -429,6 +495,24 @@ def defaults(description: str) -> dict[str, Any]:
              "acceptance": ["vision_inspect reports the accent hue and no flat grey box",
                             "the frame meets the perf numbers in this plan"],
              "verify": "godot_cli_screenshot then vision_inspect"},
+        ],
+        # Nothing invented to look thorough: each rule below is the falsifiable form of a claim this
+        # default plan already makes (a score that is visible, a lose state that is reachable, the
+        # actions it named). A generator of rules for an unknown game is the wish machine.
+        "invariants": [
+            {"kind": "monotonic", "text": "the score never falls during a run",
+             "subject": "score", "forbidden": "", "actions": "", "nodes": "", "lhs": "", "rhs": "",
+             "offset": "", "from_state": "", "to_state": "", "guard": "", "event": "",
+             "within_frames": "", "min": ""},
+            {"kind": "reachable", "text": "the lose state is reachable while the schedule is played",
+             "subject": "", "forbidden": "", "actions": "", "nodes": "", "lhs": "", "rhs": "",
+             "offset": "", "from_state": "", "to_state": "", "guard": "", "event": "died",
+             "within_frames": "240", "min": ""},
+            {"kind": "input_mapped",
+             "text": "every action this design names is mapped in the engine",
+             "subject": "", "forbidden": "", "actions": "move_left,move_right,confirm,pause",
+             "nodes": "", "lhs": "", "rhs": "", "offset": "", "from_state": "", "to_state": "",
+             "guard": "", "event": "", "within_frames": "", "min": ""},
         ],
     }
 
@@ -487,7 +571,14 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
         "- `assets.borrow` only if you also list licences the project allowlists; otherwise make it.\n"
         "- `tech.input_actions` are the mapped action names the engine will parse.\n"
         "- Every milestone states what the player can do, ≥1 acceptance criterion a reviewer can "
-        "answer, and how it gets verified."
+        "answer, and how it gets verified.\n"
+        "- `invariants` are the logic rules a randomised playtest must not be able to break. Use "
+        "only these kinds: monotonic, conservation, forbidden_value, distinct_members, "
+        "guarded_transition, event_after_input, reachable, input_mapped, nodes_exist, "
+        "no_project_errors — and fill the fields that kind reads (`subject`, `lhs`/`rhs`, "
+        "`forbidden`, `actions`, `nodes`, `from_state`/`to_state`/`guard`, `event`, "
+        "`within_frames`); leave the rest \"\". Two rules about the same thing is worse than one: "
+        "a rule that cannot fail is refused."
     )
     t0 = time.time()
     try:
@@ -594,7 +685,22 @@ class PlanStore:
                   f"- systems: {', '.join(plan.tech.systems)}",
                   f"- data: {', '.join(plan.tech.data) or '—'}",
                   f"- input actions: {', '.join(plan.tech.input_actions)}", "",
-                  "## Milestones", ""]
+                  "## Rules the engine can falsify", "",
+                  ("_Nobody designed any, so nothing about this game's logic is policed. That is a "
+                   "gap in the design, not a clean bill of health._"
+                   if not plan.invariants else
+                   "Each rule below is checked by `godot_cli_spec` against a seeded randomised "
+                   "playtest; a rule the game never reports on comes back "
+                   "`unevidenced` — never a pass."),
+                  ""]
+        for r in plan.invariants:
+            args = ", ".join(f"{k}={v}" for k, v in sorted((r.get("args") or {}).items())
+                             if v not in (None, "", [], {}))
+            lines += [f"- **{r.get('id') or r.get('kind')}** ({r.get('kind')}, measured by "
+                      f"{r.get('instrument') or _INV_VOCAB.get(str(r.get('kind')), ('', '', '', '?'))[3]})"
+                      f" — {r.get('text')}"
+                      + (f" `({args})`" if args else "")]
+        lines += ["", "## Milestones", ""]
         for i, m in enumerate(plan.milestones, 1):
             lines += [f"{i}. **{m.name}** — {m.playable_claim}",
                       f"   - verify: `{m.verify}`"]

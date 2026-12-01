@@ -75,6 +75,17 @@ class Evidence:
     playtest_failed: list[str] = field(default_factory=list)
     playtest_unevidenced: list[str] = field(default_factory=list)
     playtest_summary: str = ""
+    # ---- the invariant lane (`godot_cli_spec`): the rules the design claimed about the game's
+    # *logic*, falsified by playing it on seeded random input. A falsified rule breaches at every bar
+    # (we measured the thing broken); a game whose logic was never measured breaches only at `aaa`,
+    # where an absent measurement has always been a breach rather than a pass.
+    spec_ran: bool = False
+    spec_path: str = ""
+    spec_rules: int = 0
+    spec_failed: list[str] = field(default_factory=list)
+    spec_unevidenced: list[str] = field(default_factory=list)
+    spec_summary: str = ""
+    spec_seed: int = 0
     env_report_ran: bool = False
     env_report_path: str = ""
     env_ok: bool = False
@@ -195,7 +206,8 @@ class QualityBar:
                  max_draw_calls: float = 400_000.0, require_frame_for_visual: bool = True,
                  min_frame_bytes: int = 4096, blocking: str = "slice",
                  min_polish: int = 3, require_asset_budget: bool = True,
-                 require_lighting: bool = True, require_playtest: bool = True):
+                 require_lighting: bool = True, require_playtest: bool = True,
+                 require_rules: bool = True):
         self.bar = (bar or "slice").lower()
         self.min_fps = min_fps
         self.max_frame_ms = max_frame_ms
@@ -207,6 +219,10 @@ class QualityBar:
         self.require_asset_budget = require_asset_budget
         self.require_lighting = require_lighting
         self.require_playtest = require_playtest
+        #: A 2D project with no designed rules is not a broken one: this bar flag exists for the same
+        #: reason `require_playtest` does — a gate that does not apply to the thing must not be able to
+        #: fail it, and it is a constructor argument, never a string a model can pass.
+        self.require_rules = require_rules
 
     # ---------------------------------------------------------------- assess
     def assess(self, ev: Evidence, feature_visual: bool = False) -> Scorecard:
@@ -320,6 +336,30 @@ class QualityBar:
                          "the game's own GBFeel.sfx() says which action made which sound; wire it "
                          "rather than hoping the bar looks the other way"),
               aaa=aaa_only, applies=applies_play and ev.playtest_ran)
+        # ---- the logic gates: a rule an instrument broke is not a shippable defect -------------
+        # Deliberately *not* aaa-only: "the score can fall", "food landed inside the snake" and "the
+        # lose state is unreachable" are honesty facts about a game, not polish. They apply only when
+        # the lane ran, so a feature that was never spec-checked cannot be failed by an empty list --
+        # and at `aaa`, not running it is itself the breach.
+        check("rules-falsified", not ev.spec_failed,
+              lambda: ("a rule the design promised was falsified by a seeded playtest: "
+                       + ", ".join(ev.spec_failed[:4])
+                       + (f"  (seed {ev.spec_seed}, repro in .gamebuilder/counterexamples.jsonl)"
+                          if ev.spec_failed else "")),
+              # No `aaa=` here on purpose: `aaa_only` makes a gate *advisory* below the AAA bar, and a
+              # measured-broken rule is an honesty fact. Advisory is right for the absence gate below,
+              # and wrong for this one.
+              applies=bool(ev.spec_ran and ev.spec_rules))
+        check("rules-measured",
+              bool(ev.spec_ran and ev.spec_rules) and not ev.spec_unevidenced,
+              lambda: (("rules nobody could measure: " + ", ".join(ev.spec_unevidenced[:4])
+                        + "  — the game never reported those facts, so the lane learned nothing; "
+                          "silence is not a pass")
+                       if (ev.spec_ran and ev.spec_unevidenced) else
+                       ("the game's logic has never been falsified against the design — run "
+                        "godot_cli_spec: an unpoliced game is not a correct one")),
+              aaa=aaa_only,          # advisory below the AAA bar; at `aaa`, absence is a breach
+              applies=bool(self.bar == "aaa" and self.require_rules))
         check("asset-hygiene",
               ev.pbr_materials >= ev.materials or not ev.materials,
               (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "

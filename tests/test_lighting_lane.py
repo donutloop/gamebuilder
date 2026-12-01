@@ -413,12 +413,12 @@ class QualityGateWiringTests(unittest.TestCase):
         return Evidence(**{**self.BASE, **kw})
 
     def test_absence_of_the_read_back_is_the_breach_at_aaa(self):
-        sc = QualityBar("aaa").assess(self._ev())
+        sc = QualityBar("aaa", require_rules=False).assess(self._ev())
         self.assertFalse(sc.ok)
         self.assertTrue(any("never read back from the engine" in b for b in sc.breaches), sc.breaches)
 
     def test_a_measured_lit_scene_clears_the_gate(self):
-        sc = QualityBar("aaa").assess(self._ev(env_report_ran=True, env_ok=True,
+        sc = QualityBar("aaa", require_rules=False).assess(self._ev(env_report_ran=True, env_ok=True,
                                                env_summary="tonemap=ACES"))
         self.assertTrue(sc.ok, sc.breaches)
         self.assertIn("lighting-in-scene", sc.passed)
@@ -426,7 +426,7 @@ class QualityGateWiringTests(unittest.TestCase):
     def test_the_gate_can_be_turned_off_honestly_but_not_by_a_model(self):
         """A flag on the bar, for a 2D project where the gate does not apply — never a string the
         model can pass, and never a config knob that quietly launders an unlit scene."""
-        sc = QualityBar("aaa", require_lighting=False).assess(self._ev())
+        sc = QualityBar("aaa", require_lighting=False, require_rules=False).assess(self._ev())
         self.assertTrue(sc.ok, sc.breaches)
         self.assertNotIn("lighting-in-scene", sc.passed)
 

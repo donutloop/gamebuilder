@@ -195,6 +195,23 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             bits.append(f"{len(d['unevidenced'])} unevidenced")
         return "feel ✓ " + ", ".join(bits) if bits else "feel ✓"
 
+    if name == "godot_cli_spec":
+        s = d.get("summary") if isinstance(d.get("summary"), dict) else {}
+        failed = [str(x) for x in (d.get("failed_rules") or []) if x]
+        if not ok:
+            shown = failed[:2]
+            # Counted against the *summary*, not against the ids handed over: the chip shows two and
+            # the summary knows there were five, and "two shown, nothing said about the rest" is the
+            # silent truncation AGENTS.md rule 20 forbids.
+            total = int(s.get("failed") or 0) or len(failed)
+            tag = ", ".join(shown)
+            tail = f" (+{total - len(shown)} more)" if total > len(shown) else ""
+            un = int(s.get("unevidenced") or 0)
+            return f"rules ✗ {tag}{tail}" + (f" · {un} unmeasured" if un else "") \
+                if tag else f"rules ✗ {un or '?'} unmeasured"
+        return (f"rules ✓ {s.get('passed', '?')}/{s.get('total', '?')}"
+                + (f" · {s['unevidenced']} unevidenced" if s.get("unevidenced") else ""))
+
     if name == "godot_cli_environment":
         lights = d.get("lights")
         n = len(lights) if isinstance(lights, list) else None

@@ -128,7 +128,7 @@ class RunMetrics:
              tool_calls: int = 0, calls: list[str] | None = None, wall_s: float = 0.0,
              tokens: int | None = 0, reads: int | None = None,
              engine_passes: int | None = None, box_tools: dict[str, int] | None = None,
-             note: str = "") -> dict[str, Any]:
+             note: str = "", boots_from_names: bool = True) -> dict[str, Any]:
         """One session's cost. `calls` are the tool ids it called, so reads are measurable.
 
         `reads` may be stated outright: an oracle step is one instrument reading the project, and
@@ -150,7 +150,7 @@ class RunMetrics:
         calls = list(calls or [])
         if reads is None:
             reads = sum(1 for c in calls if c in OBSERVE_CALLS)
-        if engine_passes is None:
+        if engine_passes is None and boots_from_names:
             engine_passes = sum(1 for c in calls
                                 if c.startswith(("godot_cli_", "blender_cli_"))
                                 and c not in OBSERVE_CALLS)
@@ -158,7 +158,9 @@ class RunMetrics:
                "role": role, "ok": bool(ok), "turns": int(turns),
                "tokens": None if tokens is None else int(tokens),
                "tool_calls": int(tool_calls), "reads": int(reads),
-               "engine_passes": int(engine_passes),
+               # `None` is kept, not zeroed: a caller that passed `boots_from_names=False` is saying the
+               # seat never answered, and a boot count we could not observe is not a boot count of none.
+               "engine_passes": (None if engine_passes is None else int(engine_passes)),
                "wall_s": round(float(wall_s), 2), "note": (note or "")[:200]}
         if box_tools:
             rec["heavy"] = {str(k): int(v) for k, v in box_tools.items()}

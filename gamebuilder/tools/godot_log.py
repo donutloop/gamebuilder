@@ -175,6 +175,10 @@ class GodotVerdict:
     #: the instrumented playtest lane's payload (`templates/godot/gb_playtest.gd`): injected input,
     #: per-frame samples, and the GBFeel events the game reported about itself
     playtest: dict[str, Any] = field(default_factory=dict)
+    #: the invariant lane's payload (`templates/godot/gb_specrun.gd`): seeded randomised schedules
+    #: and what GBSpec said the game did about itself on each one. Data only — the verdicts are
+    #: made once, in `core/invariants.py`, so the box never has two judges of the same run.
+    spec: dict[str, Any] = field(default_factory=dict)
     crashes: list[str] = field(default_factory=list)
     #: the harness's own words (GB_* lines and the engine's ERROR/SCRIPT ERROR lines), kept so a
     #: failed lane can show *why* — an exit code alone is not a diagnosis the model can act on
@@ -347,6 +351,16 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
                         file=raw.get("scene", "scene"),
                         message=f"playtest: steps pressed action '{e.get('action')}', which the "
                                 "InputMap does not have"))
+            continue
+        if raw.get("kind") == "spec":
+            v.spec = raw
+            # `ok` here is about the *run*, never about a rule: a falsified invariant is a good
+            # measurement, and turning it into a failed engine pass would let the harness's exit code
+            # disagree with the verdict the ledger binds.
+            v.ok = v.ok and bool(raw.get("ok"))
+            for w in raw.get("warnings") or []:
+                v.errors.append(GodotError(file=raw.get("scene", "scene"),
+                                           message=f"spec: {w}"))
             continue
         if "has_world_environment" in raw:
             v.env = raw

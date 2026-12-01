@@ -77,6 +77,30 @@ def _playtest_report(root: Path, scene: str = "main", **over) -> Path:
     return f
 
 
+def _spec_report(root: Path, scene: str = "main", **over) -> Path:
+    """Drop a `godot_cli_spec` artefact where the bar looks for it.
+
+    Same reason the playtest fixture exists: the gates read files, not kwargs, so a green logic bar
+    has to be earned by an artefact the lane could have written.
+    """
+    import json as _json
+    doc = {"scene": f"res://scenes/{scene}.tscn", "seed": 7, "trials": 4, "frames": 180,
+           "rules": [{"id": "score-never-falls", "kind": "monotonic"},
+                     {"id": "cells-distinct", "kind": "distinct_members"}],
+           "verdicts": [{"id": "score-never-falls", "kind": "monotonic", "state": "pass",
+                         "evidence": "held across 180 samples"},
+                        {"id": "cells-distinct", "kind": "distinct_members", "state": "pass",
+                         "evidence": "no duplicate in 4 trial(s)"}],
+           "summary": {"total": 2, "passed": 2, "failed": 0, "unevidenced": 0, "green": True},
+           "instrumented": True}
+    doc.update(over)
+    d = root / ".gamebuilder" / "spec"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{scene}.json"
+    f.write_text(_json.dumps(doc), encoding="utf-8")
+    return f
+
+
 def _env_report(root: Path, scene: str = "arena", **over) -> Path:
     """Drop a `godot_cli_environment` read-back where the bar looks for it."""
     import json as _json
@@ -252,6 +276,9 @@ class FactoryEvidenceTests(unittest.TestCase):
         # gate can be satisfied by anything that merely looks like a measurement.
         _env_report(self.tmp)
         _playtest_report(self.tmp)
+        # …and so is the logic bar: the two new gates read `.gamebuilder/spec/*.json`, which only
+        # `godot_cli_spec` writes in production.
+        _spec_report(self.tmp)
         ev = gf._evidence(F.RoleRun(role="qa", verdict="godot_cli_test: 12 passed, 0 failed",
                                     verify_tool="godot_cli_test", ok=True), "", 0.0,
                          ledger.features[0])
@@ -261,7 +288,8 @@ class FactoryEvidenceTests(unittest.TestCase):
         self.assertTrue(sc.ok, sc.breaches)
         for gate in ("asset-budget", "asset-hygiene", "look-target-palette",
                      "look-target-lighting", "look-target-polish", "lighting-in-scene",
-                     "playtest-ran", "feel-contract", "feel-no-unevidenced"):
+                     "playtest-ran", "feel-contract", "feel-no-unevidenced",
+                     "rules-falsified", "rules-measured"):
             self.assertIn(gate, sc.passed)
         self.assertIn("tonemap=ACES", ev.env_summary)
 

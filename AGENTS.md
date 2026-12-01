@@ -31,13 +31,16 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1443 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1506 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **288s serial** and **211s wall / 304 worker-seconds** at that shape,
-   box peak concurrency 1 (re-taken when the diagnostics lane landed; the shape before it was 1391
-   tests at **290s serial / 213s wall / 305 worker-seconds**, before that 1358 at 280s serial /
-   200s wall / 291 worker-seconds, and originally 584s serial until the duplicated engine work was
-   removed).
+   Measured on this box: **326s serial** and **228s wall / 323 worker-seconds** at that shape,
+   box peak concurrency 1 (re-taken for the invariant lane: `tests/test_spec_engine.py` boots the real
+   4.7.2 binary 21 times and takes the seat 18, and `tests/test_spec_lane.py` turns out to take the
+   seat too — the parallel runner refused to run it as `light` and said the table was stale, which is
+   the classifier earning its keep rather than a flag you forget. The shape before it was 1443 tests
+   at **288s serial / 211s wall / 304 worker-seconds**, before that 1391 at 290s serial / 213s wall /
+   305 worker-seconds, then 1358 at 280s serial / 200s wall / 291 worker-seconds, and originally 584s
+   serial until the duplicated engine work was removed).
    The floor
    left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
@@ -927,6 +930,60 @@ applied one level earlier and to more than the look.
 7. **A dry run may not spend what it is describing.** `--dry-run` designs with `client=None` — it
    shows the plan on disk or the enforceable default, never a completion.
 
+
+### 21. The invariant lane: the game is played to try to break it, and the model is not the referee
+
+Logic was the last quality the loop could only *describe*. `core/production.py` now asks the design
+for **rules the engine can falsify**, `godot_cli_spec` plays the game to break them, and
+`core/counterexamples.py` remembers what broke. The shape is the closed-loop-AI argument (README
+*Reference*: a generator must not grade its own hypotheses) applied to the one claim the earlier
+lanes could only take on faith — "the gameplay works". These hold, and each is asserted:
+
+* **A rule is data from a closed vocabulary, or it is refused.** `core/invariants.py`'s `VOCAB` is
+  the whole language (monotonic, conservation, forbidden_value, distinct_members,
+  guarded_transition, event_after_input, reachable, input_mapped, nodes_exist,
+  no_project_errors). An invented kind, a missing subject, an empty forbidden set, a `conservation`
+  whose lhs *is* its rhs at offset 0, or a liveness window of zero frames all come back
+  `invariant-invalid` naming the rule — the same discipline `art_direction` imposes on a look target
+  that cannot be measured, because a rule that cannot fail is a green tick with a sentence attached.
+  The strict-schema design call carries them flat (every field a string) because
+  `chat(json_schema=…)` needs a closed shape; the validator interprets them, the model does not.
+* **One judge.** The GDScript harness prints *facts only* (`GB_RESULT` with `kind:"spec"`), and
+  `invariants.evaluate()` decides `pass | fail | unevidenced`. The chip, the quality bar and the
+  ledger all read that one verdict — a second implementation of "did the rule hold" in the feed would
+  be the two-voices-one-fact bug here, and this project has been bitten by it three times.
+* **`unevidenced` is never a pass.** A game that never reports the fact a rule needs gets a named
+  missing measurement ("the game never reports `score` — report it from the game loop with
+  `GBSpec.report`/`report_list`/`report_state`/`event`"), not a tick; at the `aaa` bar that absence is
+  a breach (`rules-measured`), and a falsified rule breaches at *both* bars (`rules-falsified`). The
+  fixtures keep a rules-less fixture beside a rules-full one for exactly this reason.
+* **The experiment is reproducible.** The random schedule is drawn from the project's own `InputMap`
+  (`action_get_action_list()`, never a hardcoded list, never `ui_*`/`builtin_*` so the harness cannot
+  quit the run it is measuring); the game's RNG is frozen per trial so rule-breaking randomness is
+  frozen too; the **live** node tree is sampled per frame, which is how the snake project's boot test
+  finally told the truth (its `Arena`/`Snake`/`HUD` are created in `_ready()`, so a file scan found
+  them and a play saw nothing). An action that is not mapped exits 5 — "we pressed nothing and
+  measured nothing" is a failure of the run, never a pass.
+* **A counterexample is a machine-captured fact.** Fingerprinted on `(rule, kind, subject, args)` —
+  deliberately *excluding* the repro, so shrinking a sequence is the same bug — it records the seed,
+  the schedule, the frame and the observed value. Its `repro` is shrunk by prefix-trim (free: later
+  frames cannot un-break a rule once the harness freezes RNG per trial) and, on request, by
+  delta-debug, which costs engine boots and is therefore bounded (`spec_replays`, `max_replays`).
+  It is settled **only** by a later capture that stops reporting it: no "I fixed it", no model
+  sentence, closes a counterexample.
+* **The lane may refuse, staff, brief and escalate; it may never pass a feature.** `_spec_lane()`
+  sits where the pre-QA structural gate sits (a commit veto), queues a priority-0 fix naming the
+  repro (`_staff_counterexample_fixes`, one per rule, deduped), puts the repro into the rework brief
+  beside the reviewer's diagnosis, and books a repair pass **per counterexample-set fingerprint** —
+  a second pass against an unchanged set is refused and goes to `NEEDS_OPERATOR.md` beside the
+  livelock escalation. Nothing in `invariants.py`/`counterexamples.py` can make a feature succeed,
+  and the stuck ladder does not re-run the team for a broken rule.
+* **Tests**: `tests/test_spec_lane.py` (vocabulary refusals, unevidenced-not-pass, ledger dedupe and
+  settlement, shrink correctness, veto, staffed fix, repair budget, the two bar gates, the chip, and
+  the design call round-tripping rules through the strict schema) and `tests/test_spec_engine.py`
+  (the real 4.7.2 arm64 binary: the capture is written, **the harness really pressed the project's
+  mapped actions**, and the lane tells a violation from an unreported fact against a recorder-less
+  game rather than calling both green).
 
 ## Godot gotchas already paid for (do not re-learn them)
 
