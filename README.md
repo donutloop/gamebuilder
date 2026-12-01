@@ -428,7 +428,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 1506 tests, no endpoint needed, ~4 min
+make test                                              # 1509 tests, no endpoint needed, ~4 min
 make test-serial                                       # the same suite in one process, ~5½ min
 make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)
