@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from tests.test_playtest_lane import build_project                                    # noqa: E402
 from tests.test_godot_lane import make_cli, need_godot                                # noqa: E402
+from gamebuilder.core import counterfactual as cf                                                    # noqa: E402
 
 # The game under test. Every claim below is about a node or setting this game really has, and the
 # observables are facts it reports to GBSpec from its own loop.
@@ -105,6 +106,38 @@ CLAIM_BROKEN_GAUGE = {"id": "nope-lever", "kind": "property_effect",
                       "observable": "score", "predict": "increase", "tolerance": "0.5"}
 
 
+# ------------------------------------------------------------------ fixtures --
+# Two games that exist only to be distrusted. Everything above is an honest reporter; these are the
+# cases an instrument is actually for: a source that lies, and a source that says nothing.
+LIAR_SCRIPT = """extends Node3D
+# A project that talks about a stat it does not have: it tells the recorder the mixer is cranked to
+# 500 while the player node's own `volume_db` never leaves its default. An observer that trusts the
+# reporter believes the intervention worked (or failed) on a number nobody can check; the harness
+# reads the tree, and the judge refuses to settle a cause on a fact two instruments disagree about.
+func _ready() -> void:
+\trandomize()
+
+func _process(_delta: float) -> void:
+\tvar rec := get_node_or_null("/root/GBSpec")
+\tif rec != null:
+\t\trec.call("report", "volume_db", 500.0)
+"""
+
+SILENT_SCRIPT = """extends Node3D
+# A project that says nothing about itself: no reporter, no contract, no events. Everything it does
+# lives in node properties — which is what a harness that reads the live tree can still measure, and
+# the reason a game does not have to cooperate with the lane to be testable by it.
+var _distance := 0.0
+
+func _ready() -> void:
+\trandomize()
+
+func _process(delta: float) -> void:
+\tvar speed := float(get_node("Player").get("pitch_scale"))
+\t_distance += speed * 10.0 * delta
+\tget_node("Player").set("volume_db", _distance)   # the only place the number exists
+"""
+
 @need_godot
 class CounterfactualEngineTests(unittest.TestCase):
     def setUp(self):
@@ -141,6 +174,115 @@ class CounterfactualEngineTests(unittest.TestCase):
 
     def _states(self, res):
         return {v["id"]: v["state"] for v in res.data["verdicts"]}
+
+    @need_godot
+    def test_a_game_that_lies_about_its_own_stat_is_not_believed(self):
+        """Two instruments for one name, and the judge believes neither while they disagree.
+
+        Every lane before the sampler had this hole: an observable was whatever `GBSpec.report` was
+        handed, so a project could satisfy — or falsify — a causal claim by echoing a lever into the
+        reporter. Here the game reports `volume_db = 500` every frame while the node's own
+        `volume_db` sits at its default. The claim must not be HELD on the game's say-so and must not
+        be REFUTED on a number the node contradicts: it is `inconclusive`, naming both readings.
+        """
+        proj = build_project(self.tmp / "lier", LIAR_SCRIPT)
+        cli = make_cli(self.tmp / "lier", proj)
+        cli._ensure_imported = lambda: None
+        def doc(res):
+            art = proj / res.data["artefact"]
+            self.assertTrue(art.is_file(), f"{res.data['artefact']} was never written")
+            return json.loads(art.read_text(encoding="utf-8"))
+        claims = [{
+            "id": "pitch-lies", "kind": "property_effect", "text": "pitch drives the reported volume",
+            "node": "Player", "property": "pitch_scale", "value": 6,
+            "observable": "volume_db", "predict": "increase", "tolerance": "0.5",
+        }]
+        res = cli.perturb_check(scene="res://scenes/main.tscn", claims=claims, seed=3, frames=12)
+        self.assertTrue(res.ok, res.error)
+        capture = doc(res)
+        v = {x["id"]: x for x in capture["verdicts"]}["pitch-lies"]
+        self.assertEqual(cf.INCONCLUSIVE, v["state"], v)
+        self.assertIn("two instruments", v["evidence"], v["evidence"])
+        self.assertIn("the node itself", v["evidence"], v["evidence"])
+        # Both accounts survive in the artefact: the lie and the reading, rather than a smoothed-over
+        # verdict a person cannot audit without booting the engine again.
+        base = {c["id"]: c for c in capture["arms"]}["pitch-lies"]["arms"]["baseline"]
+        self.assertEqual([500.0], [round(float(x)) for x in (base["values"]["volume_db"] or [])][:1])
+        self.assertTrue(any(str(k).endswith(".volume_db") for k in (base.get("observed") or {})),
+                        sorted(base.get("observed") or {})[:8])
+
+    @need_godot
+    def test_the_sampler_is_bounded_and_the_bound_is_said(self):
+        """An inventory that stopped covering nodes halfway through must never answer "nothing else".
+
+        The cap exists because this box has no usable OOM-killer and the sampler walks every node's
+        every stored property every sampled frame — an unbounded bag in a real scene is a hang, not a
+        leak. The failure mode the test guards is subtler than memory: a truncated inventory reads as
+        "no node holds that fact", which the judge would answer with `unevidenced` — a verdict about
+        the game, built on the harness's own budget. So the cap travels in the artefact and the judge
+        says so in the verdict.
+        """
+        proj = build_project(self.tmp / "cap", SILENT_SCRIPT)
+        cli = make_cli(self.tmp / "cap", proj)
+        cli._ensure_imported = lambda: None
+        # A fact nobody reports is `unevidenced`, which makes the *tool* red — that verdict is the
+        # point of the test, so `ok` is not asserted here; the artefact is what must survive it.
+        res = cli.perturb_check(scene="res://scenes/main.tscn",
+                                claims=[dict(CLAIM_PITCH, id="cap-probe",
+                                             observable="no_such_fact_anywhere",
+                                             node="Player", property="pitch_scale", value=6)],
+                                seed=5, frames=30)
+        art = proj / res.data["artefact"]
+        self.assertTrue(art.is_file(), f"{res.data.get('artefact')} was never written: {res.error}")
+        capture = json.loads(art.read_text(encoding="utf-8"))
+        self.assertEqual("unevidenced", capture["verdicts"][0]["state"], res.content)
+        base = {c["id"]: c for c in capture["arms"]}["cap-probe"]["arms"]["baseline"]
+        self.assertIn("observed_capped", base, sorted(base))
+        # The same flag on both sides of the artefact: `arms` is the harness's own record (what the
+        # engine saw), `verdicts` is the judge's, and a reader auditing either must see the budget the
+        # other one ran under.
+        self.assertIn("observed_capped", capture["arms"][0]["arms"]["baseline"],
+                      sorted(capture["arms"][0]))
+        self.assertFalse(base["observed_capped"], "a three-node fixture must not need the cap")
+        keys = sorted((base.get("observed") or {}).keys())
+        self.assertTrue(keys, "the sampler filled nothing")
+        self.assertTrue(all("." in k for k in keys), keys[:6])
+
+    @need_godot
+    def test_a_game_that_says_nothing_is_still_measured_because_the_harness_reads_the_node(self):
+        """The instrument half: no reporter in the project, and a real claim still gets judged.
+
+        `SILENT_SCRIPT` never calls into `GBSpec`, which used to make every causal claim about it
+        `unevidenced` — correct while the game's own mouth was the only source, no longer true now
+        that the harness samples node properties itself. A held claim whose evidence says
+        `observed via engine` is the strongest causal statement this box can make about a game that
+        documents nothing about itself, and the phrase has to be in the artefact: "the node said so"
+        and "the game said so" may not read identically on the feed.
+        """
+        proj = build_project(self.tmp / "dumb", SILENT_SCRIPT)
+        cli = make_cli(self.tmp / "dumb", proj)
+        cli._ensure_imported = lambda: None
+        def doc(res):
+            art = proj / res.data["artefact"]
+            self.assertTrue(art.is_file(), f"{res.data['artefact']} was never written")
+            return json.loads(art.read_text(encoding="utf-8"))
+        claims = [{
+            "id": "pitch-drives-volume", "kind": "property_effect",
+            "text": "pitch_scale drives how fast the player's volume climbs",
+            "node": "Player", "property": "pitch_scale", "value": 6,
+            "observable": "volume_db", "predict": "increase", "tolerance": "1.0",
+        }]
+        res = cli.perturb_check(scene="res://scenes/main.tscn", claims=claims, seed=11, frames=24)
+        self.assertTrue(res.ok, res.error)
+        capture = doc(res)
+        v = {x["id"]: x for x in capture["verdicts"]}["pitch-drives-volume"]
+        base = {c["id"]: c for c in capture["arms"]}["pitch-drives-volume"]["arms"]["baseline"]
+        self.assertTrue(any(str(k).endswith(".volume_db") for k in (base.get("observed") or {})),
+                        sorted(base.get("observed") or {})[:8])
+        self.assertFalse(base.get("values"), "a game with no reporter must not produce a report bag")
+        self.assertEqual(cf.HELD, v["state"], v)
+        self.assertIn("observed via engine", v["evidence"], v["evidence"])
+        self.assertIn("Player.volume_db", v["detail"]["observable_key"], v["detail"])
 
     def test_a_lever_the_game_is_wired_to_holds_and_the_engine_saw_it_move(self):
         r = self._perturb([CLAIM_PITCH])

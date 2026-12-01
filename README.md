@@ -61,6 +61,7 @@ model. It is **context management, toolchain integration and verification**. So:
 | Observation is not explanation | A loop that only ever watches the game fits its own observations: two variables that always move together make a confident, wrong story. `godot_cli_perturb` runs the same seeded play twice with **one thing changed on purpose**, and an explanation the design relies on, measured broken, refuses the commit at both bars. |
 | Curiosity is a lane, not a mood | The loop had observation, falsification and intervention but no *generator*: the only causal questions it ever asked were the ones a design completion wrote once, at the start of the session. `core/abduction.py` now proposes the next experiment — but only about a fact an instrument recorded **moving with no known cause**, ranked by gain-over-cost, and believed by nobody until a capture decides. |
 | A model has to be written down | `docs/MODEL.md` is generated from the captures: which levers the game answers to, which were measured inert, which facts it never reports, and what remains unexplained. Beliefs measured against other bytes are labelled stale rather than silently believed or quietly dropped. |
+| The instrument does not take statements from the accused | Every observable used to be whatever `GBSpec.report` was handed, so a game could satisfy a causal claim by echoing its own lever into a reporter. The harness now reads the live node tree itself (`observed`), decides on that reading when it exists, refuses the pair when the two disagree, and says `observed via engine` when the number was measured rather than confessed. |
 
 ## The shape of a run
 
@@ -376,9 +377,10 @@ did the loop, forever. The only way a new question appeared was a human typing i
 
 ```
    .gamebuilder/perturb/*.json      the instruments' own captures: which facts MOVED during a
-   .gamebuilder/spec/*.json         seeded play (a series with two different values in it),
-        │                            and — from the attribution table — which of them some
-        │                            lever has already been shown to answer to
+   .gamebuilder/spec/*.json         seeded play (a series with two different values in it — the
+        │                            game's own reports *and* the harness's node readings), and — from
+        │                            the attribution table — which of them some lever has already been
+        │                            shown to answer to
         ▼
    godot_project.scan_project       the inventory of what could be forced at all, read from the
         │                            project rather than imagined: scalar node properties in the
@@ -453,6 +455,58 @@ engine for real, and refuse to re-queue it afterwards. That file paid for itself
 the first version of a candidate reached Godot as `input_effect` with no `text` and came back
 `counterfactual-invalid` — perfectly well formed in every offline fixture, unrunnable against a real
 engine, which is exactly the class of bug fixtures hide.
+
+## The instrument half: the harness reads the node itself
+
+Everything above had one hole you could drive a project through. Every *observable* — the `score`
+a rule is about, the `fall` a claim predicts will rise — was whatever a `GBSpec.report(...)` call was
+handed. The instrument that decides whether a rule held and whether a cause was real was therefore
+reading a transcript written by the thing under test. A game could `report("score", 999)`, or mirror
+the lever straight into the reporter, and collect green ticks for the trouble: observability theatre,
+with a sha on it.
+
+`templates/godot/gb_spec.gd` now carries a second sampler, and it is the one the game cannot speak
+for. On every sampled frame the harness walks the live tree and reads the nodes' own stored scalars
+(int/float/bool/short string) into a separate bag, keyed `Arena/Snake.score`, on both sides of every
+arm of every experiment:
+
+```
+GB_RESULT {"kind":"spec", "values":{"score":[0,1,2]}, "observed":{"Arena/Snake.score":[0,1,9]}}
+```
+
+`values` is the game's account of itself. `observed` is what the instrument saw. They are never
+merged — merging them would let a reporting call overwrite a reading, which is the exact confusion the
+lane exists to detect — and `core/counterfactual.py` is still the only judge. Three rules fall out of
+having two instruments for one name, and they are the judge's, not the harness's:
+
+* **the reading beats the confession.** A claim whose observable a node holds is decided on the
+  node's series, and the verdict says `observed via engine (Arena/Snake.score)` in the sentence a
+  person reads, not only in the json. "The node said so" and "the game said so" may not look alike.
+* **when they disagree, neither is believed.** Same arm, same name, two numbers ⇒ `inconclusive`,
+  naming both readings. A lie is caught by comparing instruments, never by trusting the polite one —
+  and a contradicted fact is *not* a refutation, because the game is not on trial for a gauge problem.
+* **a game that says nothing can still be measured.** A project with no reporter, no contract and no
+  events is no longer `unevidenced` by default: if the fact lives in a node property, the loop can
+ intervene on a lever and read the answer off the tree. This is the strongest causal statement one
+  GB10 can make about an undocumented game.
+
+Two gates came out of this, both climbable and both named with the fix:
+
+| gate | bar | refuses |
+|---|---|---|
+| `observable-contradicted` | both | a claim the judge could not settle because the report and the node gave two answers |
+| `observable-provenance` | `aaa` (note below) | an explanation that held on facts only the accused ever produced |
+
+The chip says `causal ✓ 3/3 · 1/3 node-measured` rather than printing the same green for a measured
+run and a confessed one, `docs/MODEL.md` labels every belief `engine-sampled` / `game-sampled` /
+`mixed-sampled`, and the sampler's own budget is a fact in the artefact (`observed_capped`) — a bag
+that stopped covering nodes at 400 keys must never be able to answer *"nothing else holds that fact"*,
+because that answer would be a verdict about the game built on the harness's memory ceiling.
+
+Proven on the real 4.7.2 binary, both directions: `test_a_game_that_lies_about_its_own_stat_is_not_-
+believed` ships a project that reports `volume_db = 500` every frame while the node sits at its
+default, and the judge must refuse to hold *or* refute it; `test_a_game_that_says_nothing_is_still_-
+measured…` ships a project with no recorder at all whose claim still HELDS, on the node's numbers.
 
 ## The loop's beliefs have a provenance
 

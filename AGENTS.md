@@ -31,12 +31,15 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1700 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1715 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **359s serial** and **281s wall / 380 worker-seconds** at that shape,
-   box peak concurrency 1 (re-taken for the abductive lane — `tests/test_counterfactual_engine.py` now
-   boots the real binary 29 times and takes the seat 26 with the whole outer loop in it, so it stays a
-   `box` module by measurement and the calibration was re-run rather than the table being edited;
+   Measured on this box: **371s serial** and **287s wall / 387 worker-seconds** at that shape,
+   box peak concurrency 1 (re-taken for the instrument half — `tests/test_counterfactual_engine.py` now
+   boots the real binary 33 times with the sampler's own bound and the two lying/silent-game cases in it,
+   so it stays a `box` module by measurement and the calibration was re-run rather than the table being
+   edited; the previous shape, 1702 at **376s serial / 283s wall / 388 worker-seconds**, was the abductive
+   lane's — `tests/test_counterfactual_engine.py`
+   booted 29 times and took the seat 26 with the whole outer loop in it;
    `tests/test_abduction_lane.py` is `light` because everything it asserts is offline — that is the
    lane's own promise, and a module that booted Godot would fail the run and say the table is stale.
    The counterfactual shape was 1643 at **374s serial / 288s wall / 386 worker-seconds**
@@ -1210,6 +1213,58 @@ untested, and — the section that makes it honest — *what it does not explain
   ("report it from the game loop with `GBSpec.report`/`report_state`");
 * and no gate, bar, ledger or scope reads it: it is instrumentation of the kind rule 5 protects, and
   `LanePowerTests` fails the run if an import of `quality`/`evidence`/`acceptance`/the toolkit ever appears.
+
+### 25. The instrument half: what the harness reads off the node outranks what the game reports
+
+Rules 21–24 gave the loop an instrument for logic, an instrument for cause and a document for belief, and
+all three were reading a **transcript the accused wrote**: every observable was whatever a
+`GBSpec.report(name, value)` call was handed. `report("score", 999)` is as good a fact as that recorder can
+tell, and a game that mirrors a lever into the reporter satisfies a causal claim with theatre — green ticks,
+a sha, and nothing measured. §3.2's instrumented measurement means the instrument samples, so now it does.
+
+`templates/godot/gb_spec.gd` grew a second sampler next to `snapshot()`, and both harnesses call it on every
+sampled frame of every arm (`gb_specrun.gd`, `gb_perturb.gd`): it walks the live tree and reads the nodes'
+own stored scalars into `observed`, keyed `Arena/Snake.score`. The rules, all asserted:
+
+* **Two bags, never merged.** `values` is the game's account of itself, `observed` is the instrument's.
+  Merging them would let a reporting call overwrite a reading, which is the one confusion the lane exists to
+  detect — so the merge is refused at the template, not corrected in the judge.
+* **The reading decides.** `_observed_observable` matches an observable by whole key, then by trailing
+  property name on a single node; a hit means the verdict is computed on the node's series and stamped
+  `detail.observable_via = "engine"`, and the *sentence* carries `observed via engine (Arena/Snake.score)`
+  because a person reading the feed cannot open the artefact. Zero hits is not a guess: two nodes holding a
+  `score` is **ambiguous**, and ambiguity returns no value (`unevidenced`) rather than the judge choosing
+  which node tells the truth.
+* **Disagreement is refused, not averaged.** Same arm, same name, two answers ⇒ `inconclusive` naming both
+  numbers and both sources. `_conflicts` compares within an arm (game-vs-node for *that* arm) on range and
+  ending, with slack for a one-frame lag — comparing the game's baseline against the node's perturbed arm
+  would report the experiment's own result as a lie, which is the false accusation this judge must never
+  make. `refuted` requires the instrument's numbers; a contradicted fact accuses the record, not the game.
+* **The sampler's budget is a fact, not an implementation detail.** It discovers keys on the first sampled
+  frame and refreshes every `REFRESH_EVERY` (so a node spawned mid-run still gets in), caps at
+  `MAX_OBSERVED_KEYS`, and carries `observed_capped` into the artefact — an inventory that stopped covering
+  nodes at the cap must never be able to answer "nothing else holds that fact", because that answer would be
+  a verdict about the game built on this box's memory ceiling (the cap exists for that ceiling, not for taste).
+* **Two gates, both climbable, both naming the fix.** `observable-contradicted` refuses at *both* bars
+  (an unverifiable fact is an honesty fact, so it carries no `aaa=` — same argument as
+  `causal-claims-falsified`); `observable-provenance` breaches at `aaa` and is a note below it, because a
+  `slice` feature never promised an instrument and an unclimbable wall is rule 19's failure. The counts come
+  from the artefact's verdicts in `GameFactory._causal_state`, never from a session's summary of them, and
+  `demands()` publishes both because it runs the real `assess`.
+* **One rendering per fact, including who measured it.** `summarise()` gained `held_engine`/`conflicted`; the
+  chip prints `causal ✓ 3/3 · 1/3 node-measured` (and never the fraction when the instrument did all of it);
+  `docs/MODEL.md` labels each belief `engine-sampled` / `game-sampled` / `mixed-sampled`; the abductor ranks a
+  lever the sampler has already read above one only the scan liked — an instrument reading is evidence the
+  experiment can be run, not a flavour of the same guess.
+* **The abductor reads the instrument's bag separately too** (`Observations.read`), so a proposal can be
+  graded on what was measured rather than on what was asserted — and it still cannot pass anything: rule 24's
+  import scan covers `model.py` and `abduction.py` alike.
+
+Two engine tests pay for the whole idea, both against the real 4.7.2 binary (`tests/test_counterfactual_engine.py`):
+a project that reports `volume_db = 500` every frame while the node sits at its default must come back
+neither HELD nor REFUTED but `inconclusive` with both readings in the sentence, and a project with **no
+recorder at all** must still produce a HELD claim whose evidence says `observed via engine`. A third pins the
+bound: `observed_capped` reaches the artefact, and a three-node fixture must not need the cap.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

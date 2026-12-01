@@ -60,10 +60,18 @@ class Belief:
     captures: list[str] = field(default_factory=list)       # artefact paths, for the reader to check
     subject_fp: str = ""                                    # bytes the experiment was run against
     stale: bool = False                                     # those bytes are not the current bytes
+    #: Where the number for this observable came from: `engine` (the harness read the node), `game`
+    #: (a `GBSpec.report` call), `mixed`, or `""` when nothing was measured at all. The distinction is
+    #: the difference between a measurement and a confession, and a reader of the card has to be able
+    #: to tell them apart — which is why it is in the line, not only in the json.
+    via: str = ""
 
     def line(self) -> str:
+        measured = bool(self.held or self.refuted)
         state = ("stale — measured against other bytes" if self.stale else
-                 "measured" if (self.held or self.refuted) else "not measured")
+                 "measured" if measured else "not measured")
+        if measured and self.via:
+            state += f", {self.via}-sampled"
         parts = [f"`{self.observable}` ({state})"]
         if self.held:
             parts.append("answers to: " + ", ".join(f"`{x}`" for x in self.held[:6]))
@@ -225,6 +233,18 @@ class ModelStore:
                     entry.subject_fp = cap_fp
                 if path and path not in entry.captures:
                     entry.captures.append(path)
+                # Where this verdict's number came from. Only a measured verdict gets to say: an
+                # `unevidenced` row has no number to have come from anywhere, and labelling it `game`
+                # would claim a source for an absence.
+                if state in ("held", "refuted"):
+                    raw_via = str(((v.get("detail") or {}).get("observable_via")) or "")
+                    kind = "engine" if raw_via.startswith("engine") else "game"
+                    # The instrument outranks the confession, and mixing is *said*: a card that quietly
+                    # kept the better label would let a card full of reported numbers read as measured.
+                    if not entry.via:
+                        entry.via = kind
+                    elif entry.via != kind:
+                        entry.via = "mixed"
         for b in by_obs.values():
             b.stale = bool(b.subject_fp and subject_fp and b.subject_fp != subject_fp)
         card.beliefs = list(by_obs.values())

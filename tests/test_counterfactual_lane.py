@@ -105,6 +105,82 @@ def judge(claim, *, mapped=None, **arm_over):
                        mapped_actions=mapped)[0]
 
 
+# ------------------------------------------------------- what the harness read itself
+class InstrumentProvenanceTests(unittest.TestCase):
+    """The judge's rule when a fact has two sources: prefer the reading nobody authored.
+
+    Every verdict here is about *provenance*, which is the difference between a measured cause and a
+    confessed one. Before `gb_spec.gd` grew `sample_tree`, an observable was whatever
+    `GBSpec.report` was handed; a game could satisfy `increase` by echoing the lever into the
+    reporter, and the loop would have committed the story.
+    """
+
+    def setUp(self):
+        self.claim = cf.validate(raw())
+
+    def _judge(self, **over):
+        base_facts = {"values": {}, "observed": over.pop("base_observed", {}),
+                      "observed_capped": over.pop("capped", False)}
+        pert_facts = {"values": {}, "observed": over.pop("pert_observed", {}),
+                      "observed_capped": over.pop("capped", False)}
+        for bag, key in ((base_facts, "base"), (pert_facts, "pert")):
+            if over.get(key + "_values") is not None:
+                bag["values"] = over.pop(key + "_values")
+        rec = record_for(self.claim, base_facts=base_facts, pert_facts=pert_facts, **over)
+        return cf.evaluate([self.claim], capture(rec))[0]
+
+    def test_a_node_reading_alone_is_enough_to_hold_and_says_where_the_number_came_from(self):
+        v = self._judge(base_observed={"score": [0.0, 1.0, 2.0]},
+                        pert_observed={"score": [0.0, 3.0, 9.0]})
+        self.assertEqual(v.state, cf.HELD)
+        self.assertIn("observed via engine", v.evidence)
+        self.assertTrue(str(v.detail["observable_via"]).startswith("engine"))
+
+    def test_the_verdict_cites_the_node_when_the_reporter_only_disagrees_by_rounding(self):
+        """Which series a verdict cites, when both instruments are believed.
+
+        No conflict here: the reporter is a hair off the node (a lagged copy, a rounded float), which
+        is ordinary, and the pair is still usable. The test pins the *choice* — the evidence quotes
+        the instrument's 2.02, not the reporter's flattering 2.0 — because which series a verdict
+        cites is the difference between a measurement and a confession, and the answer must always be
+        the one the game did not write.
+        """
+        v = self._judge(base_values={"score": [0.0, 2.0, 2.0]},
+                        pert_values={"score": [0.0, 9.0, 9.0]},
+                        base_observed={"Arena/HUD.score": [0.0, 2.02, 2.02]},
+                        pert_observed={"Arena/HUD.score": [0.0, 9.0, 9.0]})
+        self.assertEqual(v.state, cf.HELD, v.evidence)
+        self.assertIn("observed via engine", v.evidence)
+        self.assertIn("2.02", v.evidence, v.evidence)
+        self.assertIn("Arena/HUD.score", v.evidence)
+
+    def test_two_instruments_answering_different_numbers_freeze_the_judge_not_the_game(self):
+        v = self._judge(base_values={"score": [0.0, 4.0, 4.0]},
+                        pert_values={"score": [0.0, 9.0, 9.0]},
+                        base_observed={"Arena/HUD.score": [0.0, 1.0, 2.0]},
+                        pert_observed={"Arena/HUD.score": [0.0, 3.0, 9.0]})
+        self.assertEqual(v.state, cf.INCONCLUSIVE, v.evidence)
+        self.assertIn("two instruments", v.evidence)
+        # It accuses the instruments, not the game: no `refuted`, no `held`, both numbers shown.
+        self.assertNotIn("the game ignores", v.evidence)
+
+    def test_an_ambiguous_property_name_refuses_to_guess_which_node_answered(self):
+        v = self._judge(base_observed={"A.score": [0.0, 1.0], "B.score": [5.0, 5.0]},
+                        pert_observed={"A.score": [0.0, 9.0], "B.score": [5.0, 6.0]})
+        self.assertEqual(v.state, cf.UNEVIDENCED, v.evidence)
+        self.assertIn("score", v.evidence)
+
+    def test_a_capped_inventory_is_said_rather_than_read_as_an_absence(self):
+        # The cap is a bound the sampler imposes on itself; a verdict must never let it look like
+        # "there is nothing else in the scene".
+        v = self._judge(base_observed={"Player.pitch_scale": [1.0]}, capped=True)
+        self.assertIn("score", v.evidence)                         # the named missing measurement
+        v2 = self._judge(base_observed={"score": [0.0, 1.0, 2.0]},
+                         pert_observed={"score": [0.0, 4.0, 9.0]}, capped=True)
+        self.assertEqual(v2.state, cf.HELD)
+        self.assertTrue(v2.detail.get("observed_capped"), "the artefact must carry the cap it hit")
+
+
 # --------------------------------------------------------------------- the vocabulary
 class VocabularyTests(unittest.TestCase):
     def test_every_kind_names_an_instrument_and_is_actually_executed_by_the_harness(self):
@@ -595,6 +671,45 @@ class QualityBarTests(unittest.TestCase):
         self.assertFalse(any("falsified by a controlled" in b for b in sc.breaches))
         self.assertFalse(any("claims nobody could test" in b for b in sc.breaches))
 
+    def test_a_fact_two_instruments_disagree_about_is_refused_at_both_bars(self):
+        """The contradiction gate is an honesty gate, not polish — so no `aaa=` on it.
+
+        The distinction the bar has to keep: a *falsified* explanation accuses the game, an
+        *inconclusive* one accuses the gauge, and a *contradicted* fact accuses the record. None of the
+        three is a pass, and the third is the one a project could hide behind — a reporter that prints
+        whatever it likes while the node holds something else. `inconclusive` from the judge must not
+        become silence at the bar.
+        """
+        ev = self._ev(causal_refuted=[], causal_unmeasured=[],
+                      causal_conflicted=["hype-drives-combo"])
+        for bar in ("slice", "aaa"):
+            with self.subTest(bar=bar):
+                sc = self._bar(bar).assess(ev)
+                self.assertIn("observable-contradicted", sc.gates)
+                self.assertTrue(any("two instruments" in b for b in sc.breaches),
+                                f"{bar}: a contradicted fact is not a shippable explanation")
+        self.assertIn("observable-contradicted", self._bar("aaa").demands(criteria=1))
+
+    def test_a_held_cause_measured_only_by_the_accused_breaches_at_aaa_and_is_a_note_below_it(self):
+        """The observability gate: `aaa` asks for an instrument, `slice` settles for a confession.
+
+        Both are honest, and the bar must say which one it scored — a breach at the top tier and a note
+        below it, never a silent pass at either. `causal_held_engine` absent means *unknown*, which the
+        gate treats as unmeasured rather than as zero-satisfying, the way every other counter here does.
+        """
+        confessed = self._ev(causal_refuted=[], causal_unmeasured=[],
+                             causal_held=2, causal_held_engine=0)
+        aaa = self._bar("aaa").assess(confessed)
+        self.assertIn("observable-provenance", aaa.gates)
+        self.assertTrue(any("reported about itself" in b for b in aaa.breaches), aaa.breaches)
+        slice_sc = self._bar("slice").assess(confessed)
+        self.assertFalse(any("reported about itself" in b for b in slice_sc.breaches),
+                         "the slice tier never asked for an instrument; a wall here is unclimbable")
+        measured = self._ev(causal_refuted=[], causal_unmeasured=[],
+                            causal_held=2, causal_held_engine=2)
+        self.assertFalse(any("reported about itself" in b for b in self._bar("aaa").assess(measured).breaches))
+        self.assertIn("observable-provenance*", self._bar("slice").demands(criteria=1))
+
     def test_the_bar_publishes_the_gate_it_will_score(self):
         gates = self._bar("aaa").demands(criteria=1)
         self.assertIn("causal-claims-falsified", gates)
@@ -1022,6 +1137,32 @@ class ChipTests(unittest.TestCase):
         self.assertIn("causal ✓ 2/3", green)
         self.assertIn("1 untestable", green)
 
+
+    def test_the_chip_says_who_measured_the_number_because_two_thirds_held_is_two_facts(self):
+        """"2/3 held" from the node and "2/3 held" from the game's own reports are not one fact.
+
+        The rule this holds: one renderer per claim, and the claim here is *causal*, so the chip has to
+        carry the provenance or the feed shows a green that means "the accused confessed". Said only
+        when it differs — a fully node-measured run gets `node-measured`, not a fraction that reads as
+        a warning, and an unheld run says nothing about a provenance nobody earned.
+        """
+        from gamebuilder.chips import chip
+        partial = chip("godot_cli_perturb", ok=True, kind="ok",
+                       data={"summary": {"held": 3, "total": 3, "held_engine": 1}})
+        self.assertIn("1/3 node-measured", partial, partial)
+        clean = chip("godot_cli_perturb", ok=True, kind="ok",
+                     data={"summary": {"held": 3, "total": 3, "held_engine": 3}})
+        self.assertIn("node-measured", clean)
+        self.assertNotIn("3/3 node-measured", clean, "a full mark must not look like a breach")
+        none = chip("godot_cli_perturb", ok=True, kind="ok",
+                    data={"summary": {"held": 0, "total": 2, "inconclusive": 2}})
+        self.assertNotIn("node-measured", none,
+                         "nothing held, so there is no provenance to advertise")
+        contradicted = chip("godot_cli_perturb", ok=True, kind="ok",
+                            data={"summary": {"held": 2, "total": 3, "held_engine": 2,
+                                              "conflicted": 1}})
+        self.assertIn("1 contradicted", contradicted,
+                      "a fact two instruments disagree about is visible on the screen, not only in json")
 
 class AbductionHandoffTests(_FactoryCase):
     """The queue reaches the fixer as data, and grants nothing on the way."""

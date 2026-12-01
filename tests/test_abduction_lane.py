@@ -57,7 +57,8 @@ def _arm(cid: str, *, node: str = "", prop: str = "", action: str = "", value=9,
 
 
 def _capture(workspace: str, *, moved=("score",), still=("fuel",), responsive=None,
-             inert=None, subject_fp="aaaa:10:full", name="main.json", arms=None) -> None:
+             inert=None, subject_fp="aaaa:10:full", name="main.json", arms=None,
+             read_arms=None) -> None:
     """Write one artefact in the counterfactual lane's own shape — the bytes the ledger believes."""
     d = Path(workspace) / ".gamebuilder" / "perturb"
     d.mkdir(parents=True, exist_ok=True)
@@ -69,8 +70,9 @@ def _capture(workspace: str, *, moved=("score",), still=("fuel",), responsive=No
     records = arms or [_arm("asked-before")]
     doc = {"kind": "perturb", "scene": "res://scenes/main.tscn", "seed": 3, "frames": 9,
            "subject_fp": subject_fp,
-           "arms": [dict(r, arms={"baseline": {"values": values},
-                                    "perturbed": {"values": values}}) for r in records],
+           "arms": [dict(r, arms={"baseline": dict({"values": values}, **(read_arms or {})),
+                                  "perturbed": dict({"values": values}, **(read_arms or {}))})
+                    for r in records],
            "verdicts": [], "summary": {},
            "attribution": {"observables": {
                n: {"responsive": list((responsive or {}).get(n) or []),
@@ -296,6 +298,27 @@ class RankingTests(unittest.TestCase):
         self.assertIsNotNone(one.posterior)
         self.assertGreater(one.posterior, 0.5, "it moved something before; that is evidence, not proof")
         self.assertIn("already moves", one.why)
+
+    def test_a_lever_the_instrument_already_read_outranks_one_only_the_scan_liked(self):
+        """An instrument reading is worth more than a name.
+
+        `speed` has been read off a live node by the harness's sampler (`Node/Path.property` in the
+        capture's `observed` bag); `velocity` is only a plausible-looking property in the scan. The
+        first is a lever an experiment can move — the second may be a typo the engine refuses to set,
+        which buys an `inconclusive` and burns the boot. The ranking has to know the difference, and
+        the reason has to be in the candidate's own `why` rather than in a comment.
+        """
+        _capture(self.ws, moved=("score",),
+                 read_arms={"observed": {"Main/Player.speed": [0.0, 1.0, 2.0]}})
+        scan = _Scan([("Main/Player", {"speed": 1.0, "velocity": 3.0})])
+        cands, _ = ab.propose(scan, ab.observations(self.ws))
+        by = {c.args.get("property"): c for c in cands}
+        self.assertIn("speed", by)
+        self.assertIn("velocity", by)
+        self.assertGreater(by["speed"].score, by["velocity"].score,
+                           [f"{c.args.get('property')}={c.score}" for c in cands])
+        self.assertIn("read this lever off the node", by["speed"].why)
+        self.assertNotIn("read this lever off the node", by["velocity"].why)
 
     def test_ranking_is_deterministic_over_identical_inputs(self):
         scan = _Scan([("Main/Player", {"speed": 1.0, "lives": 2})], ("jump", "boost"))
@@ -571,6 +594,43 @@ class ModelCardTests(unittest.TestCase):
         # …and the same card built when those bytes *are* current says nothing about staleness.
         fresh = self._card(subject="then:1:full")
         self.assertFalse([b for b in fresh.beliefs if b.observable == "fall"][0].stale)
+
+    def test_the_card_says_which_instrument_answered_for_each_fact(self):
+        """"measured" is two different claims, and the card must not blur them.
+
+        `engine-sampled` is a value the harness read off the live node; `game-sampled` is a value a
+        `GBSpec.report` call was handed — which the accused wrote. A reader deciding whether to trust a
+        cause has to see which of the two it is, and the quality bar enforces the stronger one at the
+        `aaa` bar, so the document has to state it too.
+        """
+        caps = [{"artefact": ".gamebuilder/perturb/n.json", "subject_fp": "now:1:full",
+                 "verdicts": [
+                     {"id": "pitch-moves-distance", "state": "held", "observable": "distance",
+                      "detail": {"observable_via": "engine-harnessed"}},
+                     {"id": "hype-moves-combo", "state": "held", "observable": "combo",
+                      "detail": {"observable_via": "game"}}]},
+                {"artefact": ".gamebuilder/perturb/m.json", "subject_fp": "now:1:full",
+                 "verdicts": [{"id": "a", "state": "held", "observable": "distance",
+                               "detail": {"observable_via": "game"}}]}]
+        card = ml.ModelStore(self.ws).build(subject_fp="now:1:full", captures=caps)
+        by = {b.observable: b for b in card.beliefs}
+        self.assertEqual("mixed", by["distance"].via,
+                         "an instrument and a confession answered for one name; the card says so")
+        self.assertEqual("game", by["combo"].via)
+        self.assertIn("mixed-sampled", by["distance"].line())
+        pitch_only = ml.ModelStore(self.ws).build(subject_fp="now:1:full", captures=[caps[0]])
+        self.assertEqual("engine", [b for b in pitch_only.beliefs
+                                    if b.observable == "distance"][0].via)
+        self.assertIn("game-sampled", by["combo"].line())
+        self.assertIn("engine-sampled", pitch_only.render(),
+                      "a card whose only witness is the instrument must say so in the document")
+        # An unmeasured row claims no source, because there is no number to have come from anywhere.
+        silent = ml.ModelStore(self.ws).build(
+            subject_fp="x", captures=[{"artefact": "a.json", "subject_fp": "x", "verdicts": [
+                {"id": "q", "state": "unevidenced", "observable": "hi_score"}]}])
+        row = [b for b in silent.beliefs if b.observable == "hi_score"][0]
+        self.assertEqual("", row.via)
+        self.assertNotIn("sampled", row.line())
 
     def test_a_model_that_explains_everything_says_so_as_a_measurement(self):
         card = ml.ModelStore(self.ws).build(

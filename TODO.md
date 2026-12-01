@@ -1155,14 +1155,21 @@ a falsification carries a shrunk repro that reproduces; the commit veto, the sta
 the per-set repair budget and the supervisor's own boot (billed by the seat, unknown when the seat
 will not answer) all behave.
 
-- [ ] **The recorder is model-authored, so a rule can be satisfied by theatre.** `GBSpec.report("score",
-      score)` is a sentence the author chose to say: a game that reports a constant `score` passes
-      `monotonic` while being broken. `nodes_exist`, `input_mapped` and `event_after_input` are safe
-      because the harness reads the live tree and the `InputMap` itself; `monotonic`, `conservation`,
-      `forbidden_value`, `distinct_members` and `guarded_transition` are only as good as the reports.
-      The fix is a report the harness can check: `GBSpec.report_node(path, property)` reading the value
-      off the node (and a QA rule that a rule whose subject is only report-visible cannot clear the
-      `aaa` bar alone). Until then the design should prefer subjects the box can observe.
+- [x] **The recorder is model-authored, so a rule can be satisfied by theatre** — *half closed
+      2026-12-01 by the harness's own sampler; the remaining half is named below.* `GBSpec.report("score",
+      score)` used to be the only channel: a game that reported a constant `score` passed `monotonic`
+      while being broken. `templates/godot/gb_spec.gd` now also samples the live tree itself
+      (`observed`, keyed `Arena/Snake.score`), both harnesses call it per sampled frame, and
+      `core/counterfactual.py` prefers that reading, refuses the pair when the two disagree, and stamps
+      `observable_via` on every verdict (`core/quality.py` gates on it, `chips.py` and `docs/MODEL.md`
+      say it). `nodes_exist`, `input_mapped` and `event_after_input` were already safe.
+      **Still open:** `core/invariants.py` judges its rule kinds (`monotonic`, `conservation`,
+      `forbidden_value`, `distinct_members`, `guarded_transition`) off `dump()["values"]` alone — the
+      spec lane has not been pointed at the `observed` bag yet, so an invariant can still be satisfied by
+      a transcript the author wrote. The fix is the same two lines the counterfactual judge already has
+      (`_observed_observable` + the provenance stamp) plus an `aaa` rule that a rule whose subject is
+      only report-visible cannot clear the bar alone; `invariants.evaluate` takes a `capture` dict today
+      and can be given both bags without a new argument.
 - [ ] **The `slice` bar does not breach on unmeasured rules** — deliberate (slice is the honesty floor,
       and a 2D prototype with no designed rules must still ship), but it means a `--bar slice` run can
       ship unpoliced logic. Decide whether "the plan states ≥1 rule" should make `rules-measured`
@@ -1275,14 +1282,22 @@ back by the engine, so *the gauge could not move* (`inconclusive`) is never repo
 priority-0 fix, the per-set repair budget and `NEEDS_OPERATOR.md` all behave; the supervisor boots the
 experiment itself when no role did, billed to the seat.
 
-- [ ] **The observables are still model-reported, so an explanation can be satisfied by theatre.** The
-      same hole the invariant lane carries: `GBSpec.report("score", score)` is a sentence the author chose
-      to say. A game that reports `score = speed` makes `raising speed raises the score` HOLD without any
-      mechanism behind it. The read-back proves the *lever* moved, not that the observable is a fact about
-      the game. The fix is the same one the spec lane needs: `GBSpec.report_node(path, property)` (a value
-      the harness reads off the engine itself), plus a bar rule that a claim whose observable is only
-      report-visible cannot carry the `aaa` gate alone. Until then, prefer observables the harness already
-      samples itself (live node tree, `InputMap`, scene counts).
+- [x] **The observables are still model-reported, so an explanation can be satisfied by theatre** — closed
+      2026-12-01 (`AGENTS.md` rule 25). The harness now reads the live node tree itself (`observed` in
+      `.gamebuilder/perturb/*.json` and `.gamebuilder/spec/*.json`, kept in its own bag so a `report()`
+      call can never overwrite an instrument), the judge decides on that series when a node holds the
+      name, refuses to settle a claim whose two instruments disagree, and stamps `observable_via`;
+      `observable-provenance` breaches the `aaa` bar when every held claim rests on the game's own
+      reports, and `observable-contradicted` refuses at both bars. Proven on the real binary in both
+      directions (a project that reports `volume_db = 500` while the node holds its default; a project
+      with no recorder at all whose claim still HELDS on the node's numbers).
+      **What it did not buy:** the sampler reads *stored scalars off nodes*. A fact that exists only as a
+      local in a function (`var c = 0; ...; score += 1` in a loop, never on a node) is still invisible to
+      the instrument, so `unevidenced` remains the right answer for it and the game still has to put the
+      fact somewhere a node can hold. Ranking a lever the sampler has seen above one it has not is a
+      heuristic, labelled as one in the candidate's own `why`, not a probability. And the sampler's key
+      spelling (`Node/Path.property`) is now part of the claim language: an observable that matches two
+      nodes is refused as ambiguous rather than guessed, so the design has to name the node to be believed.
 - [ ] **One lever at a time: no interaction effects.** Every claim intervenes on a single variable, which
       is the right first instrument and the wrong one for a coupling — a lever that only matters while
       another is set a particular way reads `inert`, and the loop correctly reports it as decorative. What
@@ -1359,3 +1374,37 @@ its artefacts, labels stale beliefs and lists what it cannot explain.
 - [ ] **Never proven end-to-end on a live unattended run.** `AbductiveLoopEngineTests` runs the outer loop
       against the real binary on a fixture; what has not happened on this box is one `autodiscovery` session
       where the loop invented a question nobody wrote, probed it, and the model card changed because of it.
+
+## The instrument half: the harness reads the node itself (2026-12-01, fifth pass on the paper) — proven, and what it still cannot see
+
+§3.2's instrument is the one that samples, and until now ours transcribed. Every observable the invariant
+lane, the counterfactual lane and the model card reasoned about was whatever a `GBSpec.report` call was
+handed — the accused's own transcript, read by the judge. `gb_spec.gd` now walks the live tree on every
+sampled frame of every arm and records the nodes' own stored scalars under `Node/Path.property`, in a bag
+that is never merged with the game's reports. `counterfactual.py` prefers it, refuses the pair when the two
+disagree, and says which one it believed. `quality.py`, `chips.py`, `docs/MODEL.md` and the abductor's
+ranking all read that provenance; `tests/test_counterfactual_engine.py` proves it on the 4.7.2 binary
+against a game that lies and a game that says nothing.
+
+What is still not bought, kept here rather than in a commit message:
+
+- [ ] **The spec lane has not been pointed at the instrument yet.** `core/invariants.py` still judges
+      `monotonic`/`conservation`/`forbidden_value`/`distinct_members`/`guarded_transition` off the reported
+      `values` bag only, so a *rule* (as opposed to a causal claim) can still be satisfied by a transcript.
+      The parts exist — `_observed_observable`, the provenance stamp, the contradiction rule — and taking
+      the second bag as an argument is a small change to `invariants.evaluate` plus the same `aaa` gate
+      shape as `observable-provenance`. Until then, prefer rule subjects the box can already observe
+      (live node tree, `InputMap`, scene counts).
+- [ ] **Facts that live only inside a function are still invisible.** The sampler reads stored properties off
+      nodes; a counter that exists as a local inside one method, or a value reconstructed per call, is not in
+      the tree and comes back `unevidenced` — correctly, but the loop cannot tell the author "expose it as a
+      node property" any more precisely than "the harness found no such key". Listing the keys the sampler
+      *did* fill in the `unevidenced` hint (nearest-name suggestions) is the missing ergonomics.
+- [ ] **Ambiguity is a refusal, not a resolution.** Two nodes holding a property named `score` means the
+      judge declines to pick one. That is the honest call and an annoying one: the remedy a role gets is
+      "name the node", so the design phase should be able to ask for `Node/Path.property` spellings —
+      `production.py` validates claims today but does not check the observable against a scanned tree.
+- [ ] **`observed` is not yet part of the shrinker or the ledger.** `counterexamples.py` fingerprints a
+      rule violation from reported values; an instrument-read contradiction is not recorded as an
+      instrument fault (`note_inconsistency`) even though it is exactly the case rule 22 describes — the
+      game and the node are two instruments, and one of them is wrong about the game.

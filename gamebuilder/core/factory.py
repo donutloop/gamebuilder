@@ -2996,7 +2996,23 @@ class GameFactory:
             expected = len(list(getattr(plan, "causal_claims", None) or [])) if plan else 0
         except Exception:                                          # noqa: BLE001 - a count, not a gate
             expected = 0
+        # How many of the held claims were measured by the instrument rather than by the game's own
+        # reporter. The bar cannot derive this from `summary` (a count of states says nothing about
+        # where the number came from), and the artefact is the only place the provenance was stamped
+        # at the moment the arms ran — so the supervisor reads it here, from the bytes.
+        held_engine = sum(1 for v in (doc.get("verdicts") or [])
+                          if str(v.get("state")) == "held"
+                          and str(((v.get("detail") or {}).get("observable_via"))
+                                  or "").startswith("engine"))
+        # Which claims the judge refused to settle because the game's own report and the node's own
+        # value disagreed. Read from the verdicts, not from `summary`, for the same reason the held
+        # count is: the bar needs the ids to name them in a breach, and a count cannot be quoted.
+        conflicted = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
+                      if "two instruments" in str(v.get("evidence") or "")]
         return {"causal_ran": True, "causal_path": str(path),
+                "causal_held": int((summary.get("held") or 0)),
+                "causal_held_engine": held_engine,
+                "causal_conflicted": conflicted,
                 "causal_claims_expected": expected,
                 "causal_claims": int(summary.get("total") or len(doc.get("verdicts") or [])),
                 "causal_refuted": _ids("refuted"),

@@ -110,6 +110,20 @@ class Evidence:
     causal_unmeasured: list[str] = field(default_factory=list)
     causal_inconclusive: list[str] = field(default_factory=list)
     causal_summary: str = ""
+    #: held claims whose observable the harness read off the live node tree (`observable_via: engine*`).
+    #: A cause measured by the accused is weaker than a cause measured by the instrument, and at the
+    #: `aaa` bar the difference is a gate rather than a shade of opinion. Absent = unknown, which is
+    #: the same rule every other counter here obeys: an unmeasured 0 never satisfies a bar.
+    causal_held: int = 0
+    causal_held_engine: int = 0
+    #: claims the judge refused to settle because the game's report and the node's own value disagree.
+    #: Not a refutation (the game is not on trial for a gauge problem) and not a pass — a fact two
+    #: instruments contradict each other about, which the bar refuses rather than averages.
+    causal_conflicted: list[str] = field(default_factory=list)
+    #: held claims whose observable the harness read off the live node tree (`observable_via: engine*`).
+    #: A cause measured by the accused is weaker than a cause measured by the instrument, and at the
+    #: `aaa` bar the difference is a gate rather than a shade of opinion.
+    causal_held_engine: int = 0
     causal_protocol: str = ""
     causal_protocol_registered: str = ""
     causal_agreed: bool = False
@@ -397,6 +411,14 @@ class QualityBar:
         # variables are responsible; the instrument that does it is the controlled perturbation. So a
         # claim the box *measured broken* blocks at every bar, and the chip/feed/ledger all read this
         # one verdict rather than re-deciding it ("two voices, one fact").
+        check("observable-contradicted", not ev.causal_conflicted,
+              lambda: ("two instruments gave two answers for " + ", ".join(ev.causal_conflicted[:4])
+                       + " — the game reports one number and its own node holds another. The loop will "
+                       + "not judge a cause on a fact its own instrument contradicts; make the reported "
+                       + "value the field the node holds (or stop reporting a copy of it)"),
+              # No `aaa=` on purpose, for the same reason a falsified explanation has no `aaa=`: an
+              # unverifiable fact is an honesty fact, and `inconclusive` is not a pass either.
+              applies=bool(ev.causal_ran and ev.causal_claims))
         check("causal-claims-falsified", not ev.causal_refuted,
               lambda: ("an explanation the design relies on was falsified by a controlled "
                        + "perturbation: " + ", ".join(ev.causal_refuted[:4])
@@ -405,6 +427,7 @@ class QualityBar:
                           if ev.causal_seed else "")),
               # No `aaa=` on purpose: an explanation measured broken is an honesty fact, not polish.
               applies=bool(ev.causal_ran and ev.causal_claims))
+        self._observability_gate(ev, check)
         check("causal-claims-tested",
               bool(ev.causal_ran and ev.causal_claims) and not ev.causal_unmeasured,
               lambda: (("claims nobody could test: " + ", ".join(ev.causal_unmeasured[:4])
@@ -474,6 +497,34 @@ class QualityBar:
                          "verified is not a budget"),
               aaa=aaa_only, applies=applies_lib)
         return sc
+
+    def _observability_gate(self, ev: Evidence, check) -> None:
+        """At the `aaa` bar, a held cause must be measured off the node, not off the game's mouth.
+
+        Why this is a gate at all: until `gb_spec.gd` grew a sampler, an *observable* was whatever a
+        `GBSpec.report` call was handed — so a project could satisfy a causal claim by echoing the
+        lever into a reporter, and the loop could ship "pitch_scale drives difficulty" on a number only
+        the accused ever produced. Now the harness walks the live tree itself and stamps each verdict
+        `observable_via`: `engine`/`engine-harnessed` is an instrument reading, `game` is a statement.
+
+        `aaa=True` is the whole policy: a breach at the top bar, a note below it, because a jam of
+        statements is still a jam but the `slice` tier never asked for an instrument. The fix is named
+        and climbable — keep the fact where a node can hold it — and an empty held set is vacuously
+        fine, since `causal-claims-tested` is the gate that punishes having measured nothing.
+        """
+        held = int(ev.causal_held or 0)
+        engine = int(ev.causal_held_engine or 0)
+        check("observable-provenance",
+              held == 0 or engine >= held,
+              lambda: (f"{held} explanation(s) held on facts the game reported about itself, with "
+                       f"{engine} read off the node by the harness (seed {ev.causal_seed}, both arms "
+                       f"in {ev.causal_path or '.gamebuilder/perturb/'}) — the game's account of its "
+                       f"own numbers is a statement, not a measurement. Keep the fact in a node "
+                       f"property the harness can sample (gb_spec.gd walks the live tree each sampled "
+                       f"frame and records scalars under `Node/Path.property`), or report the same "
+                       f"field the node holds"),
+              aaa=True,
+              applies=bool(self.require_causal and ev.causal_ran and ev.causal_claims))
 
     def demands(self, *, feature_visual: bool = False, criteria: int = 0,
                 assets_added: int = 0, library_vendored: int = 0,

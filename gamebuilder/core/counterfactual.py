@@ -646,6 +646,59 @@ def _compare(predict: str, b: dict[str, Any], p: dict[str, Any], *, expect: Any,
             "" if ok else "the value settled somewhere else")
 
 
+def _conflicts(a: dict[str, Any] | None, b: dict[str, Any] | None, tol: float = 0.05) -> bool:
+    """Do two instruments' series for one name disagree?
+
+    Compared on the shape that carries the information — the range and the ending value — rather than
+    texel by texel: a game that reports the same counter one frame late is not contradicting the node,
+    and calling that a lie would make every lagged reporter untrustworthy. A 5% relative slack (and an
+    absolute one for counters that never leave single digits) keeps rounding and a one-frame lag from
+    reading as dishonesty; anything larger means two instruments watched the same name and wrote down
+    different games.
+    """
+    if not a or not b:
+        return False
+    for ka, kb in (("max", "max"), ("min", "min"), ("last", "last")):
+        x, y = a.get(ka), b.get(kb)
+        if x is None or y is None:
+            continue
+        spread = max(abs(float(x)), abs(float(y)), 1.0)
+        if abs(float(x) - float(y)) > max(1.0, tol * spread):
+            return True
+    return False
+
+
+def _observed_observable(arm: dict[str, Any], observable: str) -> tuple[dict[str, Any] | None, str, bool]:
+    """Match an observable against what the HARNESS read off the live node tree.
+
+    Returns `(stats, key, capped)`. Matching is deliberately two-tier and both tiers are named in the
+    evidence, because "which node did you read?" is a question a reader has to be able to answer:
+
+    1. the whole key — the claim named `Arena/Snake.score` and the harness read exactly that;
+    2. the trailing property name on any node — `score` matches `Arena/Snake.score`. If several nodes
+       carry a `score`, the match is **ambiguous** and returns nothing: believing one of them would be
+       the judge choosing a story, and the honest answer is `inconclusive` naming the candidates.
+
+    A scalar observable reported by the game as a number and sampled by the harness as a string is not
+    the same fact; `_num` returning None for every sample also means no match.
+    """
+    bag = arm.get("observed")
+    if not isinstance(bag, dict) or not bag:
+        return None, "", bool(arm.get("observed_capped"))
+    capped = bool(arm.get("observed_capped"))
+    name = str(observable).strip()
+    if name in bag:
+        st = stats(bag.get(name))
+        return (st, name, capped) if st is not None else (None, name, capped)
+    hits = [k for k in bag if str(k).rsplit(".", 1)[-1] == name]
+    if len(hits) == 1:
+        st = stats(bag.get(hits[0]))
+        return (st, str(hits[0]), capped) if st is not None else (None, str(hits[0]), capped)
+    if len(hits) > 1:
+        return None, "ambiguous:" + ",".join(sorted(str(h) for h in hits)[:4]), capped
+    return None, "", capped
+
+
 def _arm_observable(arm: dict[str, Any], observable: str) -> dict[str, Any] | None:
     """Pull one observable's series out of one arm's facts, whatever recorder channel it came from."""
     for key in ("values", "lists", "states"):
@@ -721,9 +774,37 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
                                     "the lever real before believing the answer"))
             continue
 
-        # 2. the game's silence. Absence is never a pass and never a refutation.
-        b = _arm_observable(baseline, claim.observable)
-        p = _arm_observable(perturbed, claim.observable)
+        # 2. the game's silence — and the instrument's opinion. Absence is never a pass and never a
+        # refutation, and a fact the game *reports* may still be a fact the harness declines to believe:
+        # `observed` is what the sampler read off the live node tree, which the game did not author.
+        # Two rules follow from having two instruments for one name, and both are the judge's, not the
+        # harness's: prefer the reading nobody could have written a line about, and refuse the pair when
+        # they disagree — a lie is caught by comparing instruments, never by trusting the polite one.
+        ob, ob_key, capped = _observed_observable(baseline, claim.observable)
+        op, op_key2, _c2 = _observed_observable(perturbed, claim.observable)
+        gb = _arm_observable(baseline, claim.observable)
+        gp = _arm_observable(perturbed, claim.observable)
+        prov = "game"
+        # An arm's two instruments describe one arm, so that is the comparison: the game's account of
+        # *this* arm against the node's reading of *this* arm. Comparing the game's baseline against
+        # the node's perturbed arm would report the experiment's own result as a contradiction — which
+        # is exactly the kind of false accusation this judge must never make.
+        if ob is not None and op is not None and gb is not None and gp is not None \
+                and (_conflicts(ob, gb) or _conflicts(op, gp)):
+            out.append(Verdict(**base, state=INCONCLUSIVE,
+                               evidence=(f"the game reports `{claim.observable}` as {_fmt(gb)} in the "
+                                         f"baseline while the node itself ({ob_key}) reads {_fmt(ob)} — "
+                                         f"two instruments, two answers"),
+                               hint=f"one of them is a copy nobody keeps current. Report the real thing "
+                                    f"(GBSpec.report('{claim.observable}', …) reading the same field the "
+                                    f"node holds) or drop the claim — the loop will not judge a cause on "
+                                    f"a fact two instruments disagree about"))
+            continue
+        if ob is not None and op is not None:
+            b, p, prov = ob, op, ("engine-harnessed" if ob_key else "engine")
+        else:
+            b, p = gb, gp
+            prov = "game"
         if b is None:
             out.append(Verdict(**base, state=UNEVIDENCED,
                                evidence=(f"the game never reported `{claim.observable}` in the baseline "
@@ -753,21 +834,41 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
                   "applied": bool(rec.get("applied")), "requested": rec.get("requested"),
                   "before": rec.get("before"), "effective": rec.get("effective"),
                   "frames": {"baseline": baseline.get("frames"), "perturbed": perturbed.get("frames")}}
+        detail["observable_via"] = prov
+        if ob_key:
+            detail["observable_key"] = ob_key
+        if capped:
+            detail["observed_capped"] = True
         out.append(Verdict(**base, state=state,
                            evidence=f"{evidence} | baseline {_fmt(b)} | perturbed {_fmt(p)}"
                                     f" | intervention {claim.intervention} landed="
-                                    f"{bool(rec.get('applied'))}",
+                                    f"{bool(rec.get('applied'))}"
+                                    # the provenance travels in the sentence, not only in the json: a
+                                    # person reading the feed must be able to tell "the node said so"
+                                    # from "the game said so" without opening the artefact
+                                    f" | observed via {prov}"
+                                    + (f" ({ob_key})" if ob_key else ""),
                            hint=hint, detail=detail))
     return out
 
 
 def summarise(verdicts: Iterable[Verdict]) -> dict[str, Any]:
     v = list(verdicts or [])
+    held = [x for x in v if x.state == HELD]
     return {"total": len(v),
-            "held": sum(1 for x in v if x.state == HELD),
+            "held": len(held),
             "refuted": sum(1 for x in v if x.state == REFUTED),
             "unevidenced": sum(1 for x in v if x.state == UNEVIDENCED),
-            "inconclusive": sum(1 for x in v if x.state == INCONCLUSIVE)}
+            "inconclusive": sum(1 for x in v if x.state == INCONCLUSIVE),
+            # How many of the holds rest on a value the harness read off the live node rather than on a
+            # `GBSpec.report` call. It is a count of *provenance*, not of outcome: a held claim whose
+            # number the accused wrote is a weaker fact, and the chip has to be able to show the
+            # difference instead of printing the same green `3/3` for both.
+            "held_engine": sum(1 for x in held
+                               if str(((x.detail or {}).get("observable_via"))
+                                      or "").startswith("engine")),
+            "conflicted": sum(1 for x in v
+                              if "two instruments" in (x.evidence or ""))}
 
 
 # -------------------------------------------------------------------- attribution

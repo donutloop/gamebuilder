@@ -103,6 +103,11 @@ class Observations:
     lever_inert: dict[str, list[str]] = field(default_factory=dict)   # lever label -> inert ids
     sources: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)                  # named absences, never silent
+    #: What the harness read off the live node tree itself (`Node/Path.property` -> samples), as
+    #: opposed to what a `GBSpec.report` call was handed. Not the game's account of itself, so it earns
+    #: a ranking say in `propose`: a lever the instrument has already seen is a lever an experiment can
+    #: move, and a candidate built on one is a cheaper question than a guess at a property name.
+    read: dict[str, list[float]] = field(default_factory=dict)
     subject_fp: str = ""
 
     @property
@@ -195,6 +200,10 @@ def observations(workspace: Path | str) -> Observations:
                 for arm in (rec.get("arms") or {}).values():
                     if isinstance(arm, dict):
                         _merge_series(obs.series, arm.get("values"))
+                        # The instrument's own inventory travels alongside the game's reports. It is
+                        # kept in a separate bag for the same reason the judge keeps them separate:
+                        # merging them would let a reporting call overwrite an instrument reading.
+                        _merge_series(obs.read, arm.get("observed"))
             for trial in (blob.get("trials") or []):
                 if isinstance(trial, dict):
                     _merge_series(obs.series, trial.get("values"))
@@ -469,6 +478,10 @@ def propose(scan: Any, obs: Observations, *, known_fps: Iterable[str] = (),
         candidates.append(cand)
         known.add(fp)
 
+    # Which levers the instrument has already seen on a live node. A candidate whose lever was read by
+    # the sampler cannot be a typo, and cannot be a property the engine would refuse to set: that is
+    # worth more than a name the offline scan happened to like, so it leads the sort.
+    seen_levers = {str(k).rsplit(".", 1)[-1] for k in obs.read}
     lever_pool = levers(scan)
     if not lever_pool:
         refused.append("no scalar node property and no mapped action anywhere in the project — "
@@ -502,7 +515,12 @@ def propose(scan: Any, obs: Observations, *, known_fps: Iterable[str] = (),
             held = len({c for c in (obs.lever_moves.get(lever.label) or [])}) or \
                 sum(1 for x in obs.levers_moving if lever.label.lower() in x.lower())
             post = _posterior(held, 0) if held else None
-            gain = 1.0 + (0.5 if held else 0.0) + (0.5 if _near(lever, observable) else 0.0)
+            # An instrument reading is worth more than a name: a lever the sampler has already read off
+            # a live node cannot be a typo and cannot be a property the engine would refuse to set, so
+            # the boot spent on it is less likely to come back `inconclusive`.
+            seen = lever.prop in seen_levers or lever.action in seen_levers
+            gain = 1.0 + (0.5 if held else 0.0) + (0.5 if _near(lever, observable) else 0.0) \
+                + (0.75 if seen else 0.0)
             complexity = _complexity(lever, observable)
             if complexity > max_complexity:
                 refused.append(f"{observable} ← {lever.label}: posits too much to be worth the boot "
@@ -522,7 +540,8 @@ def propose(scan: Any, obs: Observations, *, known_fps: Iterable[str] = (),
                      f"no lever tested so far moves it"
                      + (f"; {lever.label} already moves "
                         f"{', '.join(sorted({k for k, v in obs_by_name.items() if lever.label in v})[:2])}"
-                        if held else "")),
+                        if held else "")
+                     + ("; the harness has read this lever off the node itself" if seen else "")),
                 origin="unexplained-fact", gain=gain, complexity=complexity, cost_boots=1,
                 posterior=post, score=0.0, fp=fp, ts=now))
 

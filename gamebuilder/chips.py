@@ -223,7 +223,17 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             untested = int(s.get("unevidenced") or 0) + int(s.get("inconclusive") or 0)
             return f"causal ✗ {tag}{tail}" + (f" · {untested} untested" if untested else "") \
                 if tag else f"causal ? {untested or '?'} untested"
-        return (f"causal ✓ {s.get('held', '?')}/{s.get('total', '?')}"
+        held = s.get("held", "?")
+        engine = int(s.get("held_engine") or 0)
+        # "3/3 held" is two different facts depending on who measured the number, and the operator
+        # cannot tell them apart without opening the artefact — so the chip says which it is. Only said
+        # when something held, and only spelled out when the instrument did not do all of it: a run that
+        # was fully node-measured needs no asterisk to look as good as one that was.
+        provenance = ("" if not isinstance(held, int) or held == 0 else
+                      f" · {engine}/{held} node-measured" if engine < (held if isinstance(held, int) else 0)
+                      else " · node-measured")
+        return (f"causal ✓ {held}/{s.get('total', '?')}" + provenance
+                + (f" · {s['conflicted']} contradicted" if s.get("conflicted") else "")
                 + (f" · {s['inconclusive']} untestable" if s.get("inconclusive") else "")
                 + (f" · {s['unevidenced']} unreported" if s.get("unevidenced") else ""))
 
