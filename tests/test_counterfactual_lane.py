@@ -181,6 +181,100 @@ class InstrumentProvenanceTests(unittest.TestCase):
         self.assertTrue(v2.detail.get("observed_capped"), "the artefact must carry the cap it hit")
 
 
+# --------------------------------------------------------------- repeatability (rule 22 for causes)
+class RepeatabilityTests(unittest.TestCase):
+    """A held claim is one seed's opinion until somebody asks it twice.
+
+    The failure this guards is the quietest one in the repo: a causal verdict that survives seed 9 and
+    would not survive seed 10 was invisible, believed by the model card and by the `aaa` bar alike. Two
+    kinds of disagreement, two different owners — the box contradicting *itself* (same protocol, same
+    bytes, same seed) is an instrument fault and must never staff a fix against the game; a claim that
+    only holds under one schedule is `flaky` and is simply not a belief.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self._tmp.name)
+        self.dir = self.ws / ".gamebuilder" / "perturb"
+        self.dir.mkdir(parents=True)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _capture(self, name, states, *, seed=9, scene="res://scenes/main.tscn", frames=40,
+                 fp="bbbb:12:full", protocol="pp" ):
+        (self.dir / name).write_text(json.dumps({
+            "kind": "perturb", "scene": scene, "seed": seed, "frames": frames,
+            "subject_fp": fp, "protocol": protocol,
+            "claims": [{"id": k, "kind": "property_effect"} for k in states],
+            "arms": [{"id": k, "arms": {"baseline": {"frames": 4}, "perturbed": {"frames": 4}}}
+                     for k in states],
+            "verdicts": [{"id": k, "kind": "property_effect", "state": st, "observable": "score",
+                          "intervention": "set X.y = 2"} for k, st in states.items()],
+            "summary": {}, "attribution": {},
+        }), encoding="utf-8")
+
+    def test_one_answer_is_unknown_never_a_proof_of_repeatability(self):
+        self._capture("a.json", {"a": cf.HELD})
+        rep = cf.repeatability(self.ws)
+        self.assertIsNone(rep["questions"]["a"]["reliable"])
+        self.assertIn("nobody has asked it twice", rep["questions"]["a"]["why"])
+        self.assertEqual([], rep["flaky"], "one sample is not a disagreement either way")
+
+    def test_the_same_seed_answering_twice_is_a_fault_against_the_gauge(self):
+        self._capture("a.json", {"a": cf.HELD})
+        self._capture("b.json", {"a": cf.REFUTED})          # same scene, frames, protocol, bytes, seed
+        rep = cf.repeatability(self.ws)
+        self.assertEqual(["a"], rep["instrument_faults"], rep)
+        self.assertEqual([], rep["flaky"], "nothing about the game changed; the box contradicts itself")
+        self.assertIn("the box disagrees with itself", rep["questions"]["a"]["why"])
+
+    def test_different_seeds_answering_differently_is_a_flaky_claim_not_a_fault(self):
+        self._capture("a.json", {"a": cf.HELD}, seed=9)
+        self._capture("b.json", {"a": cf.REFUTED}, seed=10)
+        rep = cf.repeatability(self.ws)
+        self.assertEqual(["a"], rep["flaky"], rep)
+        self.assertEqual([], rep["instrument_faults"],
+                         "different inputs are not a contradiction; charging this to the gauge would "
+                         "quarantine a working instrument over an ordinary rerun")
+        self.assertIn("one schedule", rep["questions"]["a"]["why"])
+
+    def test_agreeing_twice_is_the_only_answer_called_repeatable(self):
+        self._capture("a.json", {"a": cf.HELD}, seed=9)
+        self._capture("b.json", {"a": cf.HELD}, seed=10)
+        rep = cf.repeatability(self.ws)
+        self.assertTrue(rep["questions"]["a"]["reliable"])
+        self.assertEqual([], rep["flaky"] + rep["instrument_faults"])
+
+    def test_a_wider_experiment_is_a_different_question_not_a_contradiction(self):
+        self._capture("a.json", {"a": cf.HELD}, frames=40)
+        self._capture("b.json", {"a": cf.REFUTED}, frames=120)      # the protocol widened
+        rep = cf.repeatability(self.ws)
+        self.assertEqual([], rep["flaky"] + rep["instrument_faults"],
+                         "comparing across a different experiment would report an enlargement as a lie")
+
+    def test_silence_never_counts_as_disagreement(self):
+        self._capture("a.json", {"a": cf.HELD}, seed=9)
+        self._capture("b.json", {"a": cf.UNEVIDENCED}, seed=9)
+        self._capture("c.json", {"a": cf.INCONCLUSIVE}, seed=9)
+        rep = cf.repeatability(self.ws)
+        self.assertEqual([], rep["flaky"] + rep["instrument_faults"],
+                         "the game going quiet is absence, not a second opinion (rule 22)")
+        self.assertEqual(1, rep["questions"]["a"]["runs"])
+
+    def test_no_captures_is_a_named_absence_rather_than_a_clean_billboard(self):
+        empty = Path(self._tmp.name) / "empty"
+        (empty / ".gamebuilder" / "perturb").mkdir(parents=True)
+        rep = cf.repeatability(empty)
+        self.assertEqual({}, rep["questions"])
+        self.assertTrue(any("unmeasured" in n for n in rep["notes"]), rep["notes"])
+
+    def test_a_torn_capture_is_said_and_the_rest_of_the_table_survives(self):
+        self._capture("a.json", {"a": cf.HELD}, seed=9)
+        (self.dir / "b.json").write_text("{not json", encoding="utf-8")
+        rep = cf.repeatability(self.ws)
+        self.assertIn("a", rep["questions"])
+        self.assertTrue(any("could not be read" in n for n in rep["notes"]), rep["notes"])
+
+
 # --------------------------------------------------------------------- the vocabulary
 class VocabularyTests(unittest.TestCase):
     def test_every_kind_names_an_instrument_and_is_actually_executed_by_the_harness(self):
@@ -1093,6 +1187,27 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(blob.get("subject_fp"),
                         "an experiment that does not say what bytes it was true of cannot be aged out")
 
+    def test_the_same_questions_under_a_different_seed_keep_their_own_capture(self):
+        """Different seeds are different samples, so they may not share a file.
+
+        The naming rule has to serve two masters: re-running one experiment under one seed is a
+        *recalibration* (same file, not a pile of near-duplicates), while re-running it under another
+        seed is a second sample of the game — and if the second overwrote the first, seed-sensitivity
+        would be unmeasurable by construction, so `repeatability` could only ever answer "unknown" and
+        a one-seed cause would be believed forever.
+        """
+        self._save_plan(self.GOOD)
+        one = self.cli.perturb_check(seed=3, feature="f1")
+        self.assertTrue(one.ok, one.error)
+        two = self.cli.perturb_check(seed=4, feature="f1")
+        self.assertTrue(two.ok, two.error)
+        proj = Path(self.cli.cfg.godot.project_path)
+        files = sorted(c.name for c in (proj / ".gamebuilder" / "perturb").glob("*.json")
+                       if c.name != cf.CLAIMS_FILE)
+        self.assertEqual(2, len(files), f"two seeds wrote one file: {files}")
+        self.assertTrue(all("-s3" in f or "-s4" in f for f in files), files)
+        self.assertTrue(two.data["artefact"] != one.data["artefact"])
+
     def test_two_different_question_sets_never_overwrite_each_other(self):
         # QA runs the design's claims; the supervisor probes a candidate the abductor invented. Same
         # scene, different experiments: if the second capture overwrote the first, whether the ledger
@@ -1193,3 +1308,41 @@ class AbductionHandoffTests(_FactoryCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnrepeatableBeliefTests(unittest.TestCase):
+    """The model card may not believe an answer the box would not give twice."""
+
+    def test_a_flaky_claim_is_left_out_of_the_believed_column_and_said_in_the_card(self):
+        from gamebuilder.core.model import ModelStore
+        caps = [{"artefact": ".gamebuilder/perturb/x.json", "subject_fp": "now:1:full",
+                 "verdicts": [{"id": "speed-moves-score", "state": "held", "observable": "score"},
+                              {"id": "steady-claim", "state": "held", "observable": "distance"}]}]
+        rep = {"questions": {"speed-moves-score": {"reliable": False,
+                                                   "why": "answered held/refuted across 2 seeded runs"},
+                             "steady-claim": {"reliable": True, "why": "agreed"}}}
+        card = ModelStore(tempfile.mkdtemp(prefix="gb-card-flaky-")).build(
+            subject_fp="now:1:full", captures=caps, repeatability=rep)
+        self.assertEqual(["speed-moves-score"], card.flaky)
+        held = {b.observable: b.held for b in card.beliefs}
+        self.assertEqual([], held["score"], "an unrepeated answer is not a measured cause")
+        self.assertEqual(["steady-claim"], held["distance"])
+        text = card.render()
+        self.assertIn("Answers that did not repeat", text)
+        self.assertIn("speed-moves-score", text.split("Answers that did not repeat")[1]
+                      .split("## Questions")[0],
+                      "the flaky claim must be visible as an open question, never as a belief")
+        self.assertIn("would not answer them twice",
+                      __import__("gamebuilder.core.model", fromlist=["summarise"]).summarise(card))
+
+    def test_the_bar_refuses_a_held_set_whose_claims_do_not_repeat(self):
+        from gamebuilder.core.quality import Evidence, QualityBar
+        ev = Evidence(verify_tool="godot_cli_test", verdict="1 passed, 0 failed", tests_passed=1,
+                      changed_code=1, causal_ran=True, causal_claims=3, causal_held=2,
+                      causal_flaky=["speed-moves-score"])
+        for bar in ("slice", "aaa"):
+            with self.subTest(bar=bar):
+                sc = QualityBar(bar).assess(ev)
+                self.assertIn("causal-claims-repeatable", sc.gates)
+                self.assertTrue(any("did not answer the same way" in b for b in sc.breaches),
+                                f"{bar}: a cause nobody can repeat is not polish")

@@ -128,6 +128,11 @@ class Evidence:
     #: Not a refutation (the game is not on trial for a gauge problem) and not a pass — a fact two
     #: instruments contradict each other about, which the bar refuses rather than averages.
     causal_conflicted: list[str] = field(default_factory=list)
+    #: claims the box would not answer twice. `causal_held` already excludes them (an unrepeated answer
+    #: is not a measured cause); these two lists exist so the *reason* reaches the feed, and the second
+    #: one names who to blame — the gauge, not the game.
+    causal_flaky: list[str] = field(default_factory=list)
+    causal_instrument_faults: list[str] = field(default_factory=list)
     #: held claims whose observable the harness read off the live node tree (`observable_via: engine*`).
     #: A cause measured by the accused is weaker than a cause measured by the instrument, and at the
     #: `aaa` bar the difference is a gate rather than a shade of opinion.
@@ -419,6 +424,21 @@ class QualityBar:
         # variables are responsible; the instrument that does it is the controlled perturbation. So a
         # claim the box *measured broken* blocks at every bar, and the chip/feed/ledger all read this
         # one verdict rather than re-deciding it ("two voices, one fact").
+        check("causal-claims-repeatable",
+              not ev.causal_flaky and not ev.causal_instrument_faults,
+              lambda: ("explanation(s) the loop believed were asked more than once and did not answer "
+                       + "the same way: "
+                       + ", ".join(ev.causal_instrument_faults[:3] or ev.causal_flaky[:3])
+                       + ("  (same seed, same bytes, two answers — the gauge, not the game, is what "
+                          "contradicts itself; re-run godot_cli_perturb and treat the answer as "
+                          "unknown until one number survives)"
+                          if ev.causal_instrument_faults else
+                          "  (held under one schedule, falsified under another — a cause that depends "
+                          "on which keys happened to be pressed has not been shown to be a cause)")),
+              # No `aaa=` on purpose, for the reason the other honesty gates have none: a claim nobody
+              # can repeat is not a measured cause, and calling that polish would ship it.
+              applies=bool(ev.causal_ran and ev.causal_claims
+                           and (ev.causal_flaky or ev.causal_instrument_faults)))
         check("observable-contradicted", not ev.causal_conflicted,
               lambda: ("two instruments gave two answers for " + ", ".join(ev.causal_conflicted[:4])
                        + " — the game reports one number and its own node holds another. The loop will "
@@ -591,6 +611,7 @@ class QualityBar:
                          spec_ran=bool(self.require_rules), spec_rules=1 if self.require_rules else 0,
                          spec_passed=1 if self.require_rules else 0,
                          spec_passed_engine=1 if self.require_rules else 0,
+                         causal_flaky=[], causal_instrument_faults=[],
                          causal_ran=bool(self.require_causal),
                          causal_claims=1 if self.require_causal else 0,
                          causal_claims_expected=1 if self.require_causal else 0,

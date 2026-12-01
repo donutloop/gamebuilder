@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 from tests.test_playtest_lane import build_project                                    # noqa: E402
 from tests.test_godot_lane import make_cli, need_godot                                # noqa: E402
 from gamebuilder.core import counterfactual as cf                                                    # noqa: E402
+from gamebuilder.core import model as ml                                                           # noqa: E402
 
 # The game under test. Every claim below is about a node or setting this game really has, and the
 # observables are facts it reports to GBSpec from its own loop.
@@ -176,6 +177,64 @@ class CounterfactualEngineTests(unittest.TestCase):
         return {v["id"]: v["state"] for v in res.data["verdicts"]}
 
     @need_godot
+    def test_the_loop_asks_the_same_question_twice_and_reports_whether_it_answered_twice(self):
+        """Repeatability measured on the real engine — including the answer "nobody asked twice".
+
+        The offline table can be satisfied by fixtures I wrote; this test pays for the real one: the
+        captures must carry the fields the table keys on (`protocol`, `subject_fp`, `seed`, `frames`,
+        `scene`), two runs of one question set must agree, and a single run must be reported as
+        **unknown** rather than as proof. The failure mode this pins is a claim believed forever because
+        one seed happened to cooperate — the model card and the `aaa` bar both read this table.
+        """
+        ws = self.tmp / "repeat"
+        proj = build_project(ws, MAIN_CAUSAL)
+        cli = make_cli(ws, proj)
+        cli._ensure_imported = lambda: None
+        first = cli.perturb_check(scene="res://scenes/main.tscn", claims=[CLAIM_GRAVITY],
+                                  seed=9, frames=FRAMES)
+        self.assertTrue(first.ok, first.error)
+        doc = json.loads((proj / first.data["artefact"]).read_text(encoding="utf-8"))
+        for field in ("protocol", "subject_fp", "seed", "frames", "scene"):
+            self.assertIn(field, doc, sorted(doc))
+
+        rep = cf.repeatability(proj)          # the ledger's and the bar's path: the project root
+        self.assertIn("gravity-drives-fall", rep["questions"])
+        self.assertIsNone(rep["questions"]["gravity-drives-fall"]["reliable"],
+                          "one answer is not evidence of repeatability")
+        self.assertIn("nobody has asked it twice",
+                      rep["questions"]["gravity-drives-fall"]["why"])
+
+        again = cli.perturb_check(scene="res://scenes/main.tscn", claims=[CLAIM_GRAVITY],
+                                  seed=9, frames=FRAMES)                  # identical experiment
+        self.assertTrue(again.ok, again.error)
+        rep_same = cf.repeatability(proj)
+        self.assertEqual(1, rep_same["questions"]["gravity-drives-fall"]["runs"],
+                         "re-running one experiment under one seed is a recalibration, not a second "
+                         "sample — and it must not be counted as proof that the answer repeats")
+
+        second = cli.perturb_check(scene="res://scenes/main.tscn", claims=[CLAIM_GRAVITY],
+                                   seed=10, frames=FRAMES)                # a different schedule
+        self.assertTrue(second.ok, second.error)
+        rep2 = cf.repeatability(proj)
+        row = rep2["questions"]["gravity-drives-fall"]
+        self.assertTrue(row["reliable"], row)
+        self.assertGreaterEqual(row["runs"], 2)
+        self.assertEqual([], rep2["flaky"] + rep2["instrument_faults"],
+                         "the same intervention under the same seed must not disagree, or the gauge is "
+                         "lying somewhere and this test is the witness")
+
+        # The card refuses to believe an answer the box would not give twice — measured here, asserted
+        # against the real captures rather than against a hand-written table.
+        card = ml.ModelStore(proj).build(
+            subject_fp=cf.subject_fingerprint(proj), captures=cf.captures(proj),
+            repeatability={"questions": {"gravity-drives-fall": {
+                "reliable": False, "why": "answered held/refuted across 2 seeded runs"}}})
+        self.assertEqual(["gravity-drives-fall"], card.flaky)
+        self.assertEqual([], [b for b in card.beliefs if b.observable == "fall"][0].held,
+                         "an unrepeated answer is not a measured cause")
+        self.assertIn("Answers that did not repeat", card.render())
+
+    @need_godot
     def test_a_game_that_lies_about_its_own_stat_is_not_believed(self):
         """Two instruments for one name, and the judge believes neither while they disagree.
 
@@ -185,8 +244,9 @@ class CounterfactualEngineTests(unittest.TestCase):
         `volume_db` sits at its default. The claim must not be HELD on the game's say-so and must not
         be REFUTED on a number the node contradicts: it is `inconclusive`, naming both readings.
         """
-        proj = build_project(self.tmp / "lier", LIAR_SCRIPT)
-        cli = make_cli(self.tmp / "lier", proj)
+        ws = self.tmp / "lier"
+        proj = build_project(ws, LIAR_SCRIPT)
+        cli = make_cli(ws, proj)
         cli._ensure_imported = lambda: None
         def doc(res):
             art = proj / res.data["artefact"]
@@ -222,8 +282,9 @@ class CounterfactualEngineTests(unittest.TestCase):
         the game, built on the harness's own budget. So the cap travels in the artefact and the judge
         says so in the verdict.
         """
-        proj = build_project(self.tmp / "cap", SILENT_SCRIPT)
-        cli = make_cli(self.tmp / "cap", proj)
+        ws = self.tmp / "cap"
+        proj = build_project(ws, SILENT_SCRIPT)
+        cli = make_cli(ws, proj)
         cli._ensure_imported = lambda: None
         # A fact nobody reports is `unevidenced`, which makes the *tool* red — that verdict is the
         # point of the test, so `ok` is not asserted here; the artefact is what must survive it.
@@ -259,8 +320,9 @@ class CounterfactualEngineTests(unittest.TestCase):
         documents nothing about itself, and the phrase has to be in the artefact: "the node said so"
         and "the game said so" may not read identically on the feed.
         """
-        proj = build_project(self.tmp / "dumb", SILENT_SCRIPT)
-        cli = make_cli(self.tmp / "dumb", proj)
+        ws = self.tmp / "dumb"
+        proj = build_project(ws, SILENT_SCRIPT)
+        cli = make_cli(ws, proj)
         cli._ensure_imported = lambda: None
         def doc(res):
             art = proj / res.data["artefact"]

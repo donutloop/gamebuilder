@@ -573,6 +573,34 @@ resolves while **this feature's captured** engine log says `Cannot open res://..
 would teach the loop to distrust an instrument that is working, so the guard is mutation-checked --
 delete it and a test dies.
 
+## A cause has to survive being asked twice
+
+`held` used to mean "one seeded play agreed". That is one roll of the dice: a claim about this box's
+physics that survives seed 9 and would not survive seed 10 was invisible, and both `docs/MODEL.md` and the
+`aaa` bar believed it. §3.5's recalibration requires asking again, so the loop asks — and now reports
+honestly when the answer does not come back the same.
+
+`counterfactual.repeatability()` folds every capture under `.gamebuilder/perturb/` into a table keyed by
+question, grouped by experiment (scene, frames, registered protocol) and then by seed. Three answers, three
+owners:
+
+| what happened | what it means | what the loop does |
+|---|---|---|
+| same experiment, same bytes, **same seed**, two answers | the **gauge** contradicts itself | charged to the box, never to the game; claim unbelieved |
+| same experiment, **different seeds**, two answers | the explanation is schedule-dependent | leaves the believed column, listed under *Answers that did not repeat*, breaches `causal-claims-repeatable` |
+| asked once | **unknown** | says "nobody has asked it twice", never a tick |
+
+Two things had to be true for that to be more than a table. **Captures are keyed by seed**
+(`main-<questions>-s9.json`): two runs of one question set under one seed share a file, because a
+recalibration is not a pile of near-duplicates, while a different seed is a second sample and keeps its own —
+before this, the second run overwrote the first and seed-sensitivity was unmeasurable *by construction*.
+And comparison across protocols is refused: widening an experiment is a different question, and reporting
+its disagreement as "flaky" would call an enlargement a lie.
+
+The engine test for all of it boots the real 4.7.2 binary, asks the same question twice under one seed (one
+sample — not proof), then under a second seed (two samples), and finally checks that the model card will not
+believe the claim when the table says it did not repeat.
+
 ## Commands
 
 There is **one command**. Everything else in this document describes lanes the loop runs, not
