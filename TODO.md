@@ -1179,6 +1179,53 @@ will not answer) all behave.
       a rule, played the game, found a real counterexample, staffed the fix and shipped the sha that
       settles it. Until it does, the lane is asserted, not demonstrated.
 
+### The epistemics lane (2026-12-01, second pass on the paper) — proven, and what is still thin
+
+`tests/test_closed_loop_lane.py` (51 tests) asserts the four mechanisms the paper asks for beyond a good
+instrument: pre-registration (`core/protocol.py`), `irreproducible`/`inconsistent` as knowledge states
+(`CounterexampleStore.note_observations`), recalibration of settled claims (`GapLedger.recalibrate`),
+and information-ranked experiment selection inside a cost tier (`Broker.gain`). Two things were learned
+the hard way while wiring them, and both are now asserted rather than assumed:
+
+* **`subject_fp` had no producer.** `GapLedger.recalibrate()` was dead code — nothing in the settle path
+  ever filled `settled_fp`, so every claim was "unrecorded" and none could ever be re-opened. The test
+  that appeared to cover it *hand-fed the field*, which is the exact failure this repository has been
+  bitten by three times (`budget.spend`, `metrics.role`, oracle billing). `ExecResult.subject_fp` now
+  carries the fingerprint from the four wired oracles through `Broker` into the ledger, and the test
+  drives the broker instead of setting the attribute.
+* **A quarantine with no exit is an unbounded gate.** The first draft benched an oracle permanently on a
+  single contradiction. `QUARANTINE_MAX_S` / `QUARANTINE_HEALSEC` bound it, and expiry erases nothing —
+  the fault stays readable in `faults()`.
+
+Still thin, kept here rather than papered over:
+
+- [ ] **Recalibration has never been observed firing on a real project.** It is asserted against
+      executors and stub fingerprints. The first live `gaps work` run must be checked for the
+      `recalibrated: N claim(s) re-opened` line; if it never appears across an afternoon of edits, the
+      fingerprint comparison is wrong in a way the doubles cannot show. The failure mode to look for is
+      two spellings of "the project" between producer and checker — both sides must call
+      `broker_lanes.project_fingerprint`.
+- [ ] **`inconsistent` covers one proposition only.** Scanner-vs-engine on unresolved `res://` is the
+      pair with a real contradiction test. Other useful pairs (`measure`'s fps against the playtest
+      sampler's, `offline-scan`'s test tally against QA's captured tally) are never compared, so the
+      register will stay nearly empty and must not be read as "the instruments agree".
+- [ ] **Nothing reconciles a contradiction.** A fault quarantines, expires and accumulates; no lane
+      re-asks the two oracles under one protocol and reports which one moved. Until something does, the
+      record is an operator's reading matter, not a step in the loop.
+- [ ] **`gain()` is a monotone stand-in, not Bayesian design.** It uses what the ledger already records
+      (open dependents in both directions, attempts so far, spine proximity). There is no posterior and
+      no utility model, so "expected epistemic gain" in the README means *a tie-break that names its own
+      inputs*. Going further needs a per-oracle hit-rate history, which the run does not keep yet.
+- [ ] **No operator door for protocols either** (the same one-command constraint as counterexamples): the
+      register is read as `.gamebuilder/protocols.jsonl`. A refused weakening is in the feed and in the
+      tool's own refusal; nothing yet summarises "what we agreed to measure, and did we measure it".
+- [ ] **Automation bias is unmeasured here.** The paper's own evidence is that AI help *degrades* some
+      humans (mammography: expert accuracy 82% → 45.5% under misleading cues), and our reviewer/QA
+      surfaces are written to be agreeable prose. No mechanism yet checks whether the operator is being
+      led — e.g. showing the capture beside every claim, or refusing to summarise a verdict without its
+      artefact. Start with the closing cost block: every visual claim already has to name its frame; the
+      same should apply to the words.
+
 ### The recovered `snake` run (2026-12-01, afternoon) — what the instruments said
 
 The 26-hour project was found with its `GodotProject/` gone and no commits: the only copy of the

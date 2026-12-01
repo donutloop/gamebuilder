@@ -620,7 +620,11 @@ class GameFactory:
             res = self._tool_call("godot_cli_spec", {
                 "trials": int(getattr(ap, "spec_trials", 4) or 4),
                 "frames": int(getattr(ap, "spec_frames", 180) or 180),
-                "deep_shrink": False})           # deep shrinking costs boots; a role may ask for it
+                "deep_shrink": False,           # deep shrinking costs boots; a role may ask for it
+                # The pre-registration has to say who asked and about what, or the audit trail cannot
+                # answer "which pass tried to weaken this experiment".
+                "feature": str(getattr(feature, "id", "") or ""),
+                "role": "supervisor"})
         except Exception as exc:                                      # scenery, not a gate
             log.debug("rules probe failed", exc_info=True)
             self._bill_probe(feature, started, seats_before)
@@ -1398,6 +1402,9 @@ class GameFactory:
             diff_text = self._working_diff(git)
             # The supervisor's own instrument gets the first veto: a structural error the offline scan
             # can name is a fact about the bytes, and no session's summary outvotes a measurement.
+            # Written before the veto, and never part of it: a fact about the loop's instruments,
+            # which no scorecard reads and no scope widens because of.
+            self._note_instrument_disagreement(feature, out)
             hard = self._structural_blockers() + self._spec_lane(feature, out)
             if hard:
                 out.status = "unverified"
@@ -1645,6 +1652,95 @@ class GameFactory:
                        "one, say so in one sentence and call `roadmap_skip` with the reason — an "
                        "honest skip costs a feature; another reading session costs the run's time "
                        "and changes nothing.")
+
+    #: Words in an engine log that mean "a reference did not resolve" — the only claim on which the
+    #: offline scanner and the engine can contradict each other (`_note_instrument_disagreement`).
+    _RESOLVE_WORDS = ("cannot open", "can't open", "failed loading", "can't load",
+                      "no such file or directory", "does not exist")
+
+    def _note_instrument_disagreement(self, feature: Feature, out: FeatureOutcome) -> None:
+        """Fill the `inconsistent` box when the scanner and the engine disagree about one fact.
+
+        The closed-loop paper sorts background knowledge into positive / negative / **inconsistent** /
+        irreproducible, and the failure it guards against is the loop quietly picking a winner — which
+        is exactly what "believe whatever ran last" does. When the offline scanner says every `res://`
+        in the tree resolves and this feature's captured engine pass says `Cannot open
+        res://scenes/x.tscn` on the same bytes, one of the two is wrong about a fact neither has an
+        opinion about. The right answer is a named record for a person, not a conclusion for the ledger.
+
+        **One direction only.** `scan broken + engine green` is the documented normal: an unreferenced
+        `.tscn` with a missing `[ext_resource]` exits 0 and prints nothing, which is the entire reason
+        the scanner exists (AGENTS.md). Recording that pair as a contradiction would teach the loop to
+        distrust an instrument that is working — the opposite of what the register is for.
+
+        Instrumentation, like the camera and the cost ledger: it may write a record, never a verdict.
+        Neither side is credited or disbelieved here, the commit veto is unchanged, and a lane that
+        cannot write the note costs the feature nothing.
+        """
+        if not getattr(self.cfg.autopilot, "precheck_before_qa", True):
+            return
+        try:
+            available, problems = self.board.blocking_problems()
+        except Exception as exc:                                # noqa: BLE001 - the note never wedges
+            log.debug("structural re-check unavailable for the inconsistency note: %s",
+                      type(exc).__name__)
+            return
+        if not available or problems:
+            # The scanner never claimed the tree resolves (or it said the tree breaks): no disagreement.
+            return
+        line = self._captured_resolve_failure(feature)
+        if not line:
+            return
+        try:
+            rec = self.counterexamples.note_inconsistency(
+                proposition="every res:// reference in this tree resolves",
+                a_oracle="offline-scan", b_oracle="engine-capture",
+                a_says="0 structural errors (every [ext_resource] target exists)",
+                b_says=line[:220])
+        except Exception as exc:                                  # noqa: BLE001 - a ledger is never a gate
+            log.debug("could not record the disagreement: %s", type(exc).__name__)
+            return
+        if rec:
+            out.flags.append("instruments disagree: the scanner says the tree resolves, this feature's "
+                             "captured engine log names a missing res:// — recorded, not judged")
+            self.progress.line("  ⚠ instruments disagree about whether the tree resolves "
+                               "(neither is credited until something reconciles them)")
+
+    def _captured_resolve_failure(self, feature: Feature) -> str:
+        """The engine's own words about an unresolved reference, from **this feature's** capture.
+
+        The currency rule as everywhere else (frames, lighting, playtest, acceptance): the words must
+        come from the evidence record written for the feature being decided, read out of the artefact
+        bytes that record hashed — not from a session's summary of a pass, and not from a log left over
+        from last week's build. A missing artefact is not evidence either way, so it yields nothing.
+        """
+        try:
+            records = self.evidence.records()
+        except Exception as exc:                                  # noqa: BLE001 - absence of notes is fine
+            log.debug("evidence ledger unreadable: %s", type(exc).__name__)
+            return ""
+        want = str(getattr(feature, "id", "") or "")
+        for rec in reversed(records or []):
+            if str(getattr(rec, "feature", "") or "") != want:
+                continue                                          # another feature's verdict is not this one's
+            if int(getattr(rec, "exit_code", 0) or 0) == 0:
+                continue                                          # a green capture names nothing
+            for art in (getattr(rec, "artefacts", None) or []):
+                raw_path = str(art.get("path") if isinstance(art, dict) else art)
+                path = Path(raw_path)
+                if not path.is_absolute():
+                    path = Path(self.workspace) / path
+                if not path.is_file():
+                    continue                                      # a vanished artefact proves nothing
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for raw in text.splitlines():
+                    low = raw.lower()
+                    if "res://" in low and any(w in low for w in self._RESOLVE_WORDS):
+                        return raw.strip()[:220]
+        return ""
 
     def _structural_blockers(self) -> list[str]:
         """What the engine-free scan still proves about the tree, for the commit gate.
@@ -2307,6 +2403,20 @@ class GameFactory:
         except Exception as exc:                                # noqa: BLE001 - the gate stays closed
             return {"spec_ran": False, "spec_rules": 0, "spec_path": str(path),
                     "spec_summary": f"invariant artefact unreadable: {type(exc).__name__}: {exc}"}
+        # An unagreed capture is not a green tick with an asterisk; it is *no capture at all*. The
+        # protocol it was run under must be the one registered before the run (core/protocol.py), or
+        # the verdicts belong to an experiment nobody agreed to — the paper's own safeguard against a
+        # loop that grades its own hypotheses is that the experiment is fixed in advance.
+        if doc.get("protocol_registered") and not bool(doc.get("agreed", True)):
+            return {"spec_ran": False, "spec_rules": 0, "spec_path": str(path),
+                    "spec_failed": [], "spec_unevidenced": [],
+                    "spec_protocol": str(doc.get("protocol") or ""),
+                    "spec_protocol_registered": str(doc.get("protocol_registered") or ""),
+                    "spec_agreed": False,
+                    "spec_summary": (f"the capture ({path.name}) is not the pre-registered experiment "
+                                     f"(protocol {str(doc.get('protocol') or '?')[:12]} ≠ "
+                                     f"{str(doc.get('protocol_registered') or '?')[:12]}) — its "
+                                     f"verdicts are unattributed, so nothing about this build was learned")}
         summary = doc.get("summary") or {}
         failed = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
                   if str(v.get("state")) == "fail"]
@@ -2316,6 +2426,7 @@ class GameFactory:
                 "spec_rules": int(summary.get("total") or len(doc.get("verdicts") or [])),
                 "spec_failed": failed, "spec_unevidenced": unmeasured,
                 "spec_seed": int(doc.get("seed") or 0),
+                "spec_protocol": str(doc.get("protocol") or ""),
                 "spec_summary": (f"{summary.get('passed', 0)}/{summary.get('total', 0)} rule(s) held"
                                  f" on {doc.get('trials', 0)} seeded trial(s), "
                                  f"{summary.get('failed', 0)} falsified, "

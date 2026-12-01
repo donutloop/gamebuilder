@@ -107,6 +107,7 @@ def build_executors(workspace: Path | str, *, cfg: Any = None, godot: Any = None
             emits.append(("structural", f"{p.file}:{p.line} {p.code}", "engine-verify",
                           f"{p.message} (found by offline scan)"))
         return ExecResult(ok=bool(scan.ok),
+                          subject_fp=project_fingerprint(ws),
                           note=(f"{len(scan.problems)} structural problem(s) in "
                                 f"{scan.counts.get('scenes', 0)} scene(s), "
                                 f"{scan.counts.get('scripts', 0)} script(s)"
@@ -118,10 +119,16 @@ def build_executors(workspace: Path | str, *, cfg: Any = None, godot: Any = None
 
     def measure_gap(gap: Gap) -> ExecResult:
         from .objective import measure                       # noqa: E402 - the index is the fact
-        from ..cli import _objective_records                 # noqa: E402  same reader as the screen
+        from .roadmap import Roadmap                         # noqa: E402 - same reader as `index()`
 
-        records = _objective_records(ws)
-        idx = measure(art, records=records, scan=None, features=[], ledger_path=str(art / "evidence.jsonl"))
+        # The same readers `index()` uses, and for the same reason (AGENTS.md, scheduler lane 8): the
+        # broker re-checks a settled gap against the index, so an index built with `scan=None` says
+        # "still broken" and the run settles the same gap again, billing itself for each re-settle.
+        # `from ..cli import _objective_records` lived here until the cockpit was deleted: the import
+        # raised ImportError into the caller's bare except, so the `measure` oracle had never once run.
+        idx = measure(art, records=_evidence_records(ws), scan=_offline_scan(ws),
+                      features=_feature_dicts(Roadmap(art)),
+                      ledger_path=str(art / "evidence.jsonl"))
         payload = {"gap": gap.id, "oracle": "measure", "facts": {m: f.value for m, f in idx.facts.items()
                                                                  if f.known},
                    "unknown": list(idx.unknown)}
@@ -130,7 +137,8 @@ def build_executors(workspace: Path | str, *, cfg: Any = None, godot: Any = None
             return ExecResult(unknown=True, evidence=_rel(ws, path),
                               note="no artefact on disk describes this project yet — the index "
                                    "measured nothing")
-        return ExecResult(ok=True, evidence=_rel(ws, path), note=idx.summary())
+        return ExecResult(ok=True, evidence=_rel(ws, path),
+                          subject_fp=project_fingerprint(ws), note=idx.summary())
 
     def asset_audit(gap: Gap) -> ExecResult:
         from .assets import audit_assets
@@ -144,6 +152,7 @@ def build_executors(workspace: Path | str, *, cfg: Any = None, godot: Any = None
                    "assets": len(getattr(audit, "assets", []) or [])}
         path = _write_artefact(ws, "asset-audit", payload, clock=clock)
         return ExecResult(ok=not problems, evidence=_rel(ws, path),
+                          subject_fp=project_fingerprint(ws),
                           note=(f"{len(problems)} budget/hygiene breach(es)" if problems else
                                 f"{len(getattr(audit, 'assets', []) or [])} asset(s) inside budget"),
                           emits=[("asset-budget", str(p)[:120], "asset-audit", str(p))
@@ -176,6 +185,10 @@ def build_executors(workspace: Path | str, *, cfg: Any = None, godot: Any = None
             path.write_text(json.dumps(payload, indent=1, sort_keys=True, default=str),
                             encoding="utf-8")
         return ExecResult(ok=bool(res.ok), evidence=evidence,
+                          # The engine's answer is about these bytes: take the fingerprint after the
+                          # pass (a validate may import), and only from the one function the
+                          # recalibration compares against, or every claim is permanently stale.
+                          subject_fp=project_fingerprint(ws),
                           note=(res.error or res.content or "")[:300].replace("\n", " · ")
                                or "the engine pass reported nothing")
 
@@ -194,6 +207,30 @@ def _project_root(ws: Path) -> Path | None:
 
     found = find_godot_projects(ws)
     return found[0] if len(found) == 1 else None
+
+
+def project_fingerprint(ws: Path) -> str:
+    """What a settled claim is **about**, in one place, so the claim and the recalibration agree.
+
+    The closed-loop literature's antidote to a loop reasoning forever on stale measurements is
+    recalibration against the bytes (`core/gaps.py: GapLedger.recalibrate`), and that only means
+    anything if the fingerprint written at settlement and the fingerprint compared at pick-time are
+    computed by the same function against the same directory. Two spellings would mean every claim is
+    either permanently stale or permanently fresh — the second is the dangerous one.
+
+    No project is `""`, which reads as *unknown*: a claim with no recorded subject is never drifted,
+    because "nobody looked" is not evidence that the thing moved.
+    """
+    try:
+        proj = _project_root(Path(ws).expanduser().resolve())
+        if proj is None:
+            return ""
+        from ..tools.godot_project import project_fingerprint as _bytes
+        from .gaps import fingerprint as _fp
+        return _fp("game", _bytes(proj))
+    except Exception as exc:                                        # noqa: BLE001 - unknown, never zero
+        log.debug("project fingerprint unavailable: %s", type(exc).__name__)
+        return ""
 
 
 def _find_log(res: Any, art: Path) -> Path | None:
@@ -401,10 +438,34 @@ def work(workspace: Path | str, *, oracles: Iterable[str] = (), steps: int = 0,
         return opened
 
     say = reporter or (lambda s: None)
+
+    # ---- the two hooks the broker is not allowed to compute for itself -----------------------
+    # The counterexample ledger is the only thing that knows which instrument contradicted itself;
+    # the broker must not import that judgement, and a quarantined oracle must not bench the gap it
+    # was supposed to prove (AGENTS.md: an unwired oracle is a receipt, not a `blocked`). Offline read
+    # of a JSONL file — no engine, no seat, no tokens.
+    def _quarantined() -> dict[str, str]:
+        try:
+            from .counterexamples import CounterexampleStore
+            return CounterexampleStore(art).quarantined()
+        except Exception as exc:                             # noqa: BLE001 - a blind judge is no judge
+            log.debug("quarantine unavailable: %s", type(exc).__name__)
+            return {}
+
+    # The fingerprint the objective index is keyed on: the offline scan, already the index this run
+    # passes to the broker. A claim settled against other bytes goes back in the queue rather than
+    # being remembered — that is the recalibration the closed-loop literature asks for, and the one
+    # thing standing between a long run and its own stale answers.
+    def _game_fingerprint() -> str:
+        # The same function the oracles bill their settlements to — two spellings would make every
+        # claim permanently stale or, worse, permanently fresh.
+        return project_fingerprint(ws)
+
     broker = Broker(ledger=led, book=book, plan=plan, executors=executors, index=index,
                     budget=Ration(), metrics=RunMetrics(art / "run_metrics.jsonl"), reporter=say,
                     max_steps=int(steps or 4), max_minutes=float(minutes or 0.0),
-                    max_waits=2, max_total_waits=6)
+                    max_waits=2, max_total_waits=6,
+                    quarantine=_quarantined, game_fp=_game_fingerprint)
     try:
         rep = broker.run(refill=refill)
     finally:

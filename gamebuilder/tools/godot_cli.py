@@ -1221,7 +1221,8 @@ class GodotCLI:
     # ------------------------------------------------------------- the invariant lane
     def spec_check(self, scene: str = "", invariants: Any = None, trials: int = 4,
                    seed: int = 0, frames: int = 180, steps: str = "",
-                   deep_shrink: bool = False, max_replays: int = 4) -> ToolResult:
+                   deep_shrink: bool = False, max_replays: int = 4,
+                   feature: str = "", role: str = "qa") -> ToolResult:
         """Play the scene on seeded random input and try to **break the rules the design promised**.
 
         The feel lane proves a game feels like something; this one proves it is *logically* the game
@@ -1334,6 +1335,37 @@ class GodotCLI:
                                       kind="not-found")
                 steps_arg = str(steps)
 
+        # ---- pre-registration: say what will be measured, then measure it ----------------------
+        # The paper's "unified formal language" applied to a tool call: the plan of the experiment is
+        # written down before the box runs, so a second call cannot quietly ask a weaker question
+        # after learning the answer. The check is deliberately *before* the boot — a refusal that
+        # arrives after the engine pass has burned the one GPU seat is a refusal that cost something.
+        from ..core.protocol import Protocol, ProtocolStore, capture_stamp, rule_fingerprint
+        ws_root = Path(getattr(self.cfg.paths, "workspace", ".")).expanduser()
+        scan0 = gp.scan_project(proj)
+        proto = Protocol(
+            scene=scene,
+            rules=sorted({rule_fingerprint(r.kind, r.id, r.args) for r in rules}),
+            trials=max(1, min(int(trials), 24)), frames=int(frames), seed=int(seed),
+            actions=sorted({str(a) for r in rules for a in (r.args.get("actions") or [])}),
+            deep_shrink=bool(deep_shrink),
+            project=self._fingerprint(proj))
+        store = ProtocolStore(ws_root)
+        ok_drift, drift_kind, drift_why = store.drift(proto, feature=feature)
+        if not ok_drift:
+            return ToolResult(False,
+                              error=(f"the experiment was pre-registered and this rerun weakens it: "
+                                     f"{drift_why}"),
+                              kind="protocol-drift",
+                              hint=("run the registered experiment (same rules, same trials/frames), "
+                                    f"or ask the operator to retire a rule — "
+                                    f"see .gamebuilder/protocols.jsonl"),
+                              meta={"drift": drift_kind, "registered": proto.fingerprint()})
+        registered = store.register(proto, feature=feature, role=role, lane="spec")
+        stamp = capture_stamp(proto, registered)
+        if drift_kind == "new-scene":
+            log.info("spec: %s", drift_why)
+
         self._ensure_script(SPEC_RECORDER_NAME)
         self._ensure_script(SPECRUN_NAME)
         self._ensure_imported()
@@ -1427,6 +1459,24 @@ class GodotCLI:
                     verdict.counterexample["sequence"] = small
                     verdict.counterexample["shrunk_by"] = f"delta-debug over {tried} replay(s)"
 
+        # The lane that ran the experiment is the one that records what it said — same principle as
+        # the evidence ledger, and the only way a contradiction becomes detectable at all: two runs of
+        # one protocol over one build answering differently is an instrument fault, not a bug report
+        # about the game (core/counterexamples.py, and the paper's `irreproducible` category).
+        #
+        # It may name a broken judge; it may never settle a counterexample. Everything here is a
+        # best-effort note, and a lane that cannot write the note still returns its measurement.
+        try:
+            from ..core.counterexamples import CounterexampleStore
+            CounterexampleStore(proj).note_observations(
+                [x.as_dict() for x in verdicts], protocol=proto.fingerprint(),
+                project=proto.project, seed=int(seed), scene=scene, oracle="engine",
+                feature=feature)
+        except Exception as exc:                                  # noqa: BLE001 - never a wedge
+            log.debug("could not record the observations", exc_info=True)
+            problems.append(f"observations not recorded ({type(exc).__name__}); reproducibility "
+                            f"cannot be checked for this capture")
+
         # The artefact — same currency discipline as the frame review and the playtest record: an
         # old verdict is not evidence about this feature.
         ev = proj / ".gamebuilder" / "spec"
@@ -1440,6 +1490,10 @@ class GodotCLI:
             "source": source, "problems": problems, "replays": replays,
             "instrumented": bool(facts.get("instrumented")),
             "actions": facts.get("actions") or [], "warnings": facts.get("warnings") or [],
+            # The receipt of the agreed experiment: which protocol ran, which was registered, and
+            # whether they are the same experiment. A reader that cannot tie a verdict to a registered
+            # protocol treats it as unattributed, never as green (core/protocol.py).
+            **(stamp if stamp else {}),
         }, indent=2, sort_keys=True), encoding="utf-8")
 
         ok = summary["failed"] == 0 and summary["unevidenced"] == 0
@@ -1815,7 +1869,16 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                                      "description": "delta-debug the counterexample with extra "
                                                     "engine boots (prefix trimming is always free)"},
                      "max_replays": {"type": "integer", "default": 4,
-                                     "description": "how many boots deep shrinking may spend"}},
+                                     "description": "how many boots deep shrinking may spend"},
+                     # The pre-registration stamp needs to know who is asking and about what, and the
+                     # schema says `additionalProperties: false` — so a field the lane reads has to be
+                     # a field the lane declares, or the registry refuses the call as bad-arguments.
+                     "feature": {"type": "string", "default": "",
+                                 "description": "feature this experiment is about (stamped into the "
+                                                "pre-registration, so a later pass cannot weaken it)"},
+                     "role": {"type": "string", "default": "",
+                              "description": "who asked (qa|supervisor|…) — bookkeeping on the "
+                                             "register, never a permission"}},
                   "additionalProperties": False},
                  cli.spec_check, tier=Tier.HEAVY, category="godot", requires=req,
                  when_to_use="Before anyone says the game's *logic* works — the tests check code you "
