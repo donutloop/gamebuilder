@@ -1399,7 +1399,12 @@ class GodotCLI:
             # happened" (a broken promise) and "the game never reported anything" (no measurement).
             report = {"values": t.get("values") or {}, "lists": t.get("lists") or {},
                       "states": t.get("states") or {}, "events": t.get("events") or [],
-                      "reported": bool(t.get("recorder"))}
+                      "reported": bool(t.get("recorder")),
+                      # What the sampler read off the live tree for this trial. It travels in its own bag
+                      # all the way to the judge, because a rule decided on the game's transcript alone
+                      # is a rule the game can satisfy by echoing a lever into a reporter (rule 25).
+                      "observed": t.get("observed") or {},
+                      "observed_capped": bool(t.get("observed_capped"))}
             seq = list(t.get("schedule") or [])
             for verdict in inv.evaluate(rules, report, sequence=seq,
                                         engine_errors=engine_errors, mapped_actions=mapped,
@@ -1487,6 +1492,15 @@ class GodotCLI:
         art.write_text(json.dumps({
             "scene": scene, "seed": int(seed), "trials": len(facts.get("trials") or []),
             "frames": int(frames), "rules": [r.as_dict() for r in rules],
+            # The samples themselves, not only the verdicts they produced. `core/abduction.py` reads
+            # this file for facts that moved with no known cause, and it cannot do that from a summary:
+            # a verdict says what was decided, the series says what was seen. `trials` above stays the
+            # count (readers depend on it), so this is additive — `sampled` by name, never confused
+            # with the number of trials.
+            "sampled": [{k: t.get(k) for k in
+                         ("trial", "frames", "schedule", "values", "lists", "states", "events",
+                          "recorder", "nodes", "observed", "observed_capped")}
+                        for t in (facts.get("trials") or []) if isinstance(t, dict)],
             "verdicts": [x.as_dict() for x in verdicts], "summary": summary,
             "source": source, "problems": problems, "replays": replays,
             "instrumented": bool(facts.get("instrumented")),

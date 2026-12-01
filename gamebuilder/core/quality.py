@@ -82,6 +82,14 @@ class Evidence:
     spec_ran: bool = False
     spec_path: str = ""
     spec_rules: int = 0
+    #: rules that passed, and how many of those the harness read off the node itself (rule 25). A rule
+    #: that passed because the game never said otherwise is a statement; a rule the sampler contradicted
+    #: nothing about is a measurement — and at `aaa` only the second one counts as evidence.
+    spec_passed: int = 0
+    spec_passed_engine: int = 0
+    #: passed rules that positively say `via: game` — i.e. were decided on the transcript. A capture
+    #: that predates the sampler says nothing, and "nothing" is unknown, not an accusation.
+    spec_passed_game: int = 0
     spec_failed: list[str] = field(default_factory=list)
     spec_unevidenced: list[str] = field(default_factory=list)
     spec_summary: str = ""
@@ -427,6 +435,7 @@ class QualityBar:
                           if ev.causal_seed else "")),
               # No `aaa=` on purpose: an explanation measured broken is an honesty fact, not polish.
               applies=bool(ev.causal_ran and ev.causal_claims))
+        self._rule_observability_gate(ev, check)
         self._observability_gate(ev, check)
         check("causal-claims-tested",
               bool(ev.causal_ran and ev.causal_claims) and not ev.causal_unmeasured,
@@ -498,6 +507,38 @@ class QualityBar:
               aaa=aaa_only, applies=applies_lib)
         return sc
 
+    def _rule_observability_gate(self, ev: Evidence, check) -> None:
+        """At the `aaa` bar, a passed rule must be one the instrument could check.
+
+        The last half of the theatre hole (rule 25): `godot_cli_spec` now samples the live node tree and
+        judges `monotonic` / `conservation` / `forbidden_value` on the node's own value when a node holds
+        it — but a rule whose subject exists only in a `GBSpec.report` call is still being passed on the
+        author's transcript. At the top bar "the game never said otherwise" is not evidence that a rule
+        held, so it is a breach; below it, a note, because the `slice` tier never promised an instrument
+        and an unclimbable wall is rule 19's failure.
+
+        Vacuous when nothing passed: `rules-measured` is the gate that punishes a game that reports
+        nothing, and double-punishing the same absence would hide the useful sentence.
+        """
+        # `spec_passed_engine` counts rows whose own verdict says the sampler decided them; a rule
+        # whose subject is a list (`distinct_members` on `report_list`) can never be node-read, so the
+        # capture's own counts are what this gate reads rather than a re-derivation from names — and a
+        # run that measured everything measurable passes with `passed_engine == passed` even while a
+        # list-valued rule sits in the set. The fix, when the numbers disagree, is the same sentence:
+        # hold the fact where the sampler can read it.
+        passed = int(ev.spec_passed or 0)
+        engine = int(ev.spec_passed_engine or 0)
+        check("rules-observed",
+              passed == 0 or int(ev.spec_passed_game or 0) == 0,
+              lambda: (f"{int(ev.spec_passed_game or 0)} of {passed} rule(s) passed on facts the "
+                       f"game reported about itself, with {engine} read off the node by the harness "
+                       f"(seed {ev.spec_seed}, trials in "
+                       f"{ev.spec_path or '.gamebuilder/spec/'}) — hold the fact in a node property "
+                       f"the sampler can read (it walks the live tree each sampled frame) so the rule "
+                       f"is measured rather than asserted"),
+              aaa=True,
+              applies=bool(self.require_rules and ev.spec_ran and ev.spec_rules))
+
     def _observability_gate(self, ev: Evidence, check) -> None:
         """At the `aaa` bar, a held cause must be measured off the node, not off the game's mouth.
 
@@ -547,6 +588,9 @@ class QualityBar:
                          # intervened would publish a contract with the gates missing — and the author
                          # would write code against a list the real bar does not score. Same reasoning
                          # as `asset_audit_ran=True` above: this is the contract of a *complete* pass.
+                         spec_ran=bool(self.require_rules), spec_rules=1 if self.require_rules else 0,
+                         spec_passed=1 if self.require_rules else 0,
+                         spec_passed_engine=1 if self.require_rules else 0,
                          causal_ran=bool(self.require_causal),
                          causal_claims=1 if self.require_causal else 0,
                          causal_claims_expected=1 if self.require_causal else 0,

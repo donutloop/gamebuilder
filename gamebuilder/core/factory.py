@@ -3084,8 +3084,24 @@ class GameFactory:
                   if str(v.get("state")) == "fail"]
         unmeasured = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
                       if str(v.get("state")) == "unevidenced"]
+        # How many of the *passed* rules the instrument itself was able to check (AGENTS rule 25): a
+        # rule that passed on the game's own transcript is a weaker green than one the sampler read off
+        # the node, and the `aaa` bar is where that difference stops being a nuance. Read from the
+        # verdicts, because `summary` counts states and says nothing about provenance.
+        # A verdict with no `via` at all is **unknown**, not `game`: captures written before the
+        # sampler existed, or by a lane that never filled `observed`, simply do not say. Unknown is
+        # never credited as measured (rule 22's absence rule) — but it is also never *accused* of
+        # being a confession, which is why the gate below counts only rows that positively say
+        # `via: game`. The distinction is the difference between "we did not look" and "we looked and
+        # the game was the only witness", and conflating them would breach an old capture for a
+        # feature that was never given the instrument.
+        passed = [v for v in (doc.get("verdicts") or []) if str(v.get("state")) == "pass"]
+        passed_engine = sum(1 for v in passed if str(v.get("via") or "").startswith("engine"))
+        passed_game = sum(1 for v in passed if str(v.get("via") or "") == "game")
         return {"spec_ran": True, "spec_path": str(path),
                 "spec_rules": int(summary.get("total") or len(doc.get("verdicts") or [])),
+                "spec_passed": len(passed), "spec_passed_engine": passed_engine,
+                "spec_passed_game": passed_game,
                 "spec_failed": failed, "spec_unevidenced": unmeasured,
                 "spec_seed": int(doc.get("seed") or 0),
                 "spec_protocol": str(doc.get("protocol") or ""),

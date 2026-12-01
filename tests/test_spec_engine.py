@@ -106,6 +106,53 @@ RULES = [
 ]
 
 
+# ------------------------------------------------------------------ lying / silent fixtures --
+# The reporter that talks its way out of a defect: `volume_db` never falls *in the transcript*, while
+# the player node's own value resets every third jump. Before the sampler the rule was judged entirely
+# on what the author chose to say, so a project could pass `monotonic` by reporting a smoothed copy of
+# a broken counter. What the judge must do with that pair is **refuse it** (it cannot tell which
+# witness lies), and refusing is the property that matters: a smoothed report may not buy a pass.
+MAIN_LYAR = """extends Node3D
+var _real := 0
+var _shown := 0
+
+func _ready() -> void:
+\tvar arena := Node3D.new()
+\tarena.name = "Arena"
+\tadd_child(arena)
+
+func _process(_delta: float) -> void:
+\tif not Input.is_action_just_pressed("jump"):
+\t\treturn
+\t_real += 1
+\tif _real >= 3:
+\t\t_real = 0                     # THE DEFECT, in the game state a reader can check
+\t_shown += 1                      # THE STORY: a counter that only ever climbs
+\tget_node("Player").set("volume_db", float(_real * 100))
+\tvar rec := get_node_or_null("/root/GBSpec")
+\tif rec != null:
+\t\trec.call("report", "volume_db", float(_shown))
+"""
+
+# The same defect with no reporter at all: the only place the counter exists is the node. Nothing can
+# pass this rule and nothing can blame the game for silence — the instrument reads the tree.
+MAIN_SILENT_BUGGY = """extends Node3D
+var _real := 0
+
+func _process(_delta: float) -> void:
+\tif not Input.is_action_just_pressed("jump"):
+\t\treturn
+\t_real += 1
+\tif _real >= 3:
+\t\t_real = 0
+\tget_node("Player").set("volume_db", float(_real * 100))
+"""
+
+RULE_VOLUME = [{"id": "volume-never-falls", "kind": "monotonic",
+                "text": "the mixer level never falls during a run",
+                "args": {"subject": "volume_db"}}]
+
+
 @need_godot
 class SpecEngineTests(unittest.TestCase):
     def setUp(self):
@@ -120,6 +167,55 @@ class SpecEngineTests(unittest.TestCase):
         kw.setdefault("frames", 60)
         kw.setdefault("invariants", RULES)
         return self.cli.spec_check(scene="res://scenes/main.tscn", **kw)
+
+    @need_godot
+    def test_a_reporter_that_smooths_a_broken_counter_cannot_buy_a_pass(self):
+        """Two witnesses, two stories: the rule is refused, and *refusing* is the property.
+
+        `MAIN_LYAR` reports a level that only climbs while the player node's own `volume_db` resets
+        every third jump. The judge may not call the node the liar and may not call the reporter the
+        liar, so it refuses the pair — `unevidenced`, naming both readings. What this test forbids is
+        the alternative: a `pass` earned by a transcript, which is the observability theatre the whole
+        lane exists to close. `fail` would also be wrong here (it would convict the game on evidence
+        the box contradicts itself about), so the assertion is exact rather than "not pass".
+        """
+        proj = build_project(self.tmp / "lyar", MAIN_LYAR)
+        cli = make_cli(self.tmp / "lyar", proj)
+        r = cli.spec_check(scene="res://scenes/main.tscn", invariants=RULE_VOLUME,
+                           trials=2, seed=5, frames=40)
+        v = {x["id"]: x for x in r.data["verdicts"]}["volume-never-falls"]
+        self.assertEqual("unevidenced", v["state"], v)
+        self.assertIn("two instruments", v["evidence"], v["evidence"])
+        self.assertIn("Player.volume_db", v["evidence"], v["evidence"])
+        art = self.proj / ".gamebuilder" / "spec" / "main.json"      # read this fixture's own bytes
+        art = proj / ".gamebuilder" / "spec" / "main.json"
+        import json as _json
+        doc = _json.loads(art.read_text(encoding="utf-8"))
+        trial = (doc.get("sampled") or [{}])[0]
+        keys = sorted((trial.get("observed") or {}).keys())
+        self.assertTrue(any(k.endswith("Player.volume_db") for k in keys), keys[:12])
+
+    @need_godot
+    def test_a_rule_is_falsified_from_the_node_alone_with_no_reporter_in_the_game(self):
+        """The instrument half on the real engine: a game that says nothing is still policed.
+
+        `MAIN_SILENT_BUGGY` never calls into the recorder — the counter exists only as a node property.
+        Judged on the transcript the rule would be `unevidenced` (correct but toothless); judged on the
+        sampler's own reading it is a **falsification** that carries the node it read. That difference
+        is the whole point of the lane: `unevidenced` means the loop learned nothing, `fail` means the
+        box caught the game breaking a promise nobody had to help it check.
+        """
+        proj = build_project(self.tmp / "silent_buggy", MAIN_SILENT_BUGGY)
+        cli = make_cli(self.tmp / "silent_buggy", proj)
+        r = cli.spec_check(scene="res://scenes/main.tscn", invariants=RULE_VOLUME,
+                           trials=2, seed=5, frames=40)
+        v = {x["id"]: x for x in r.data["verdicts"]}["volume-never-falls"]
+        self.assertEqual("fail", v["state"], v)
+        self.assertEqual("engine", v["via"], v)
+        self.assertIn("measured by the harness", v["evidence"], v["evidence"])
+        self.assertIn("Player.volume_db", v["evidence"], v["evidence"])
+        self.assertFalse(r.ok, "a falsified rule is never an ok result")
+        self.assertIn("repro:", r.content, "the feed line must carry the input that broke it")
 
     def test_the_lane_falsifies_what_the_game_actually_breaks(self):
         r = self._spec()

@@ -292,11 +292,16 @@ class Verdict:
     hint: str = ""
     counterexample: dict[str, Any] = field(default_factory=dict)
     measured_by: str = ""
+    #: which instrument the rule was judged on: `engine` (the sampler read the node), `mixed` (some
+    #: subjects were node-read, some are the game's account) or `game` (nothing was node-read).
+    #: Absence of a *measured* verdict is not `game`, it is no verdict at all — `unevidenced` rows
+    #: leave this empty, because there is no number to have come from anywhere.
+    via: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {"id": self.id, "kind": self.kind, "state": self.state, "evidence": self.evidence,
                 "hint": self.hint, "counterexample": self.counterexample,
-                "measured_by": self.measured_by}
+                "measured_by": self.measured_by, "via": self.via}
 
 
 def _num(value: Any) -> float | None:
@@ -305,6 +310,74 @@ def _num(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return f if f == f else None                  # NaN never proves anything
+
+
+#: rule kinds whose subject is a scalar the harness can read off a node itself. `distinct_members`
+#: is deliberately absent: its subject is a *list*, the sampler stores scalars only, and a rule that
+#: can only be read from the game's own `report_list` stays report-only — and says so, rather than
+#: quietly comparing a bag that never had the fact.
+SCALAR_RULES = ("monotonic", "conservation", "forbidden_value")
+
+
+def _provenance(report: dict[str, Any], *names: str) -> tuple[dict[str, Any], str]:
+    """Prefer the harness's own reading of each subject; answer `(overrides, via)`.
+
+    `overrides` maps a subject name to the series the sampler read off the live node tree, and is
+    consulted before the game's `report` bag by `_series`/`_has`. `via` is what the verdict carries:
+    `engine` (every scalar subject in this rule was node-read), `mixed` (some were), or `game`
+    (none were, i.e. the rule is being judged on the transcript the author wrote).
+
+    A subject the two instruments disagree about is **not** resolved here: the caller refuses the pair
+    (`unevidenced`, naming both numbers), because choosing between the accused's report and the node
+    is the judge deciding a story rather than reading a fact.
+    """
+    from .counterfactual import conflicts, observed_series, stats     # one matcher, one owner
+    observed = report.get("observed") if isinstance(report.get("observed"), dict) else {}
+    if not observed:
+        return {}, "game"
+    overrides: dict[str, Any] = {}
+    seen_engine = False
+    for name in names:
+        st, key, _capped = observed_series({"observed": observed}, name)
+        if st is None:
+            continue
+        reported = stats((report.get("values") or {}).get(name)
+                         or (report.get("states") or {}).get(name))
+        if reported is not None and conflicts(st, reported):
+            overrides[str(name)] = {"__contradicted__": {"key": key, "node": st, "report": reported}}
+            seen_engine = True
+            continue
+        overrides[str(name)] = {"__engine__": list(observed[key]), "__key__": key}
+        seen_engine = True
+    if not seen_engine:
+        return {}, "game"
+    # `engine` only when *every* scalar subject of the rule was node-read; anything less is `mixed`,
+    # which the bar reads as "this rule is still partly a confession" rather than as a pass.
+    via = "engine" if len(overrides) == len([n for n in names if n]) else "mixed"
+    return overrides, via
+
+
+def _keys_of(overrides: dict[str, Any], *names: str) -> list[str]:
+    """The node paths the instrument read for these subjects — the evidence's citation."""
+    return [str((overrides.get(n) or {}).get("__key__")) for n in names
+            if (overrides.get(n) or {}).get("__key__")]
+
+
+def _contradiction(overrides: dict[str, Any], name: str) -> dict[str, Any] | None:
+    hit = overrides.get(name) or {}
+    return hit.get("__contradicted__")
+
+
+def _series_from(overrides: dict[str, Any], report: dict[str, Any], name: str) -> list[Any]:
+    """The series this rule should be judged on: the instrument's if it read the name."""
+    hit = overrides.get(name) or {}
+    if "__engine__" in hit:
+        return list(hit["__engine__"])
+    return _series(report, name)
+
+
+def _has_any(overrides: dict[str, Any], report: dict[str, Any], name: str) -> bool:
+    return bool(overrides.get(name)) or _has(report, name)
 
 
 def _series(report: dict[str, Any], name: str) -> list[Any]:
@@ -318,6 +391,33 @@ def _series(report: dict[str, Any], name: str) -> list[Any]:
 
 def _has(report: dict[str, Any], name: str) -> bool:
     return any(name in (report.get(key) or {}) for key in ("values", "states", "lists"))
+
+
+def _witness(overrides: dict[str, Any], *names: str) -> str:
+    """The citation suffix: which instrument, and which node it read."""
+    keys = _keys_of(overrides, *names)
+    if keys:
+        return " | measured by the harness (" + ", ".join(keys) + ")"
+    return " | reported by the game only" if overrides or True else ""
+
+
+def _witness_suffix(overrides: dict[str, Any], *names: str) -> str:
+    return _witness(overrides, *names)
+
+
+def _pass(inv: "Invariant", evidence: str, via: str = "game",
+          keys: Sequence[str] = ()) -> "Verdict":
+    """Render a satisfied rule, saying which instrument was satisfied.
+
+    `measured_by` stays what the vocabulary says; `via` is the new half and it is rendered into the
+    *evidence*, not only into the json — a person reading one line on the feed has to be able to tell
+    "the box read the node and the counter never fell" from "the game never said otherwise".
+    """
+    where = f" | measured by the harness" + (f" ({', '.join(keys)})" if keys else "") \
+        if via == "engine" else (f" | partly reported by the game" if via == "mixed" else
+                                 f" | reported by the game only")
+    return Verdict(inv.id, inv.kind, PASS, evidence=evidence + where, measured_by=inv.measured_by,
+                   via=via)
 
 
 def _seq_frames(sequence: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -352,19 +452,51 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
         a = inv.args
         kind = inv.kind
 
+        # Which instrument the rule is judged on, decided once per rule from its own subjects, so a
+        # pass can say whether the box measured it or the game merely asserted it.
+        names = tuple(str(a[k]) for k in VOCAB[kind][1] if k in a) if kind in VOCAB else ()
+        scalar_subjects = tuple(n for n in names if kind in SCALAR_RULES)
+        overrides, via = _provenance(report, *scalar_subjects) if scalar_subjects else ({}, "game")
+
+        def contradicted(name: str) -> Verdict | None:
+            hit = _contradiction(overrides, name)
+            if not hit:
+                return None
+            # Not a pass, not a falsification: the rule is unverifiable while two instruments give two
+            # answers about the same name, and the game is not on trial for a gauge problem. Same
+            # reasoning as the counterfactual lane's `inconclusive`, and the same fix named.
+            return Verdict(inv.id, kind, UNEVIDENCED,
+                           evidence=(f"`{name}` cannot be judged: the game reports "
+                                     f"{hit['report']} while the node ({hit['key']}) holds "
+                                     f"{hit['node']} — two instruments, two answers"),
+                           hint=f"report the same field the node holds (GBSpec.report(\"{name}\", "
+                                f"node.{name})) or stop reporting a copy of it; the loop will not "
+                                f"pass a rule on a fact its own sampler contradicts",
+                           measured_by=inv.measured_by)
+
+        # The witness is appended centrally, so a falsification cites its instrument the same way a
+        # pass does — one renderer for one fact (rule 20's lesson, applied to the *why* of a verdict).
+        witness = _witness(overrides, *scalar_subjects) if scalar_subjects else ""
+
+        def cite(text: str) -> str:
+            return (text + witness) if (witness and witness not in text) else text
+
         if kind == "monotonic":
             subject = str(a["subject"])
-            if not _has(report, subject):
+            bad = contradicted(subject)
+            if bad:
+                out.append(bad); continue
+            if not _has_any(overrides, report, subject):
                 out.append(unevidenced(inv, subject)); continue
-            series = [v for v in (_num(x) for x in _series(report, subject)) if v is not None]
+            series = [v for v in (_num(x) for x in _series_from(overrides, report, subject)) if v is not None]
             drops = [(i, series[i - 1], series[i]) for i in range(1, len(series))
                      if series[i] < series[i - 1] - 1e-9]
             mn = a.get("min")
             below = [(i, v) for i, v in enumerate(series) if mn is not None and v < mn]
             if drops or below:
                 i, prev, val = drops[0] if drops else (below[0][0], below[0][1], below[0][1])
-                out.append(Verdict(inv.id, kind, FAIL,
-                                   evidence=(f"`{subject}` went {prev} → {val} at sample {i}"
+                out.append(Verdict(inv.id, kind, FAIL, via=via,
+                                   evidence=cite(f"`{subject}` went {prev} → {val} at sample {i}"
                                              + (f"; {len(below)} sample(s) below min {mn}" if below else "")),
                                    hint="a counter that can fall is either a reset path or a "
                                         "double-decrement; prove it with the shrunk sequence",
@@ -373,24 +505,32 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
                                                    "actual": val},
                                    measured_by=inv.measured_by))
             else:
-                out.append(Verdict(inv.id, kind, PASS,
-                                   evidence=f"`{subject}` held or rose across {len(series)} sample(s)",
-                                   measured_by=inv.measured_by))
+                out.append(_pass(inv, f"`{subject}` held or rose across {len(series)} sample(s)",
+                                 via, _keys_of(overrides, subject)))
 
         elif kind == "conservation":
             lhs, rhs = str(a["lhs"]), str(a["rhs"])
             offset = float(a.get("offset") or 0.0)
-            if not _has(report, lhs) or not _has(report, rhs):
-                missing = lhs if not _has(report, lhs) else rhs
+            bad = contradicted(lhs) or contradicted(rhs)
+            if bad:
+                out.append(bad); continue
+            if not _has_any(overrides, report, lhs) or not _has_any(overrides, report, rhs):
+                missing = lhs if not _has_any(overrides, report, lhs) else rhs
                 out.append(unevidenced(inv, missing)); continue
-            L = [v for v in (_num(x) for x in _series(report, lhs))]
-            R = [v for v in (_num(x) for x in _series(report, rhs))]
+            # A conservation law is one comparison between two *instruments*, not one between a
+            # reading and a story — but "the report disagrees with the node" is not automatically a
+            # falsification of the law, it is a contradiction about one side of it. So the pair that
+            # disagrees is refused (`unevidenced`, naming both numbers) exactly as `monotonic` refuses
+            # it, and only a law that both instruments agree on — or that the node itself breaks — is
+            # decided. Same judge, same rule, reached through the shared matcher.
+            L = [v for v in (_num(x) for x in _series_from(overrides, report, lhs))]
+            R = [v for v in (_num(x) for x in _series_from(overrides, report, rhs))]
             n = min(len(L), len(R))
             bad = next((i for i in range(n)
                         if L[i] is None or R[i] is None or abs(L[i] - (R[i] + offset)) > 1e-6), None)
             if bad is not None:
-                out.append(Verdict(inv.id, kind, FAIL,
-                                   evidence=(f"sample {bad}: `{lhs}`={L[bad]} but `{rhs}`={R[bad]}"
+                out.append(Verdict(inv.id, kind, FAIL, via=via,
+                                   evidence=cite(f"sample {bad}: `{lhs}`={L[bad]} but `{rhs}`={R[bad]}"
                                              f"{f' + {offset}' if offset else ''}"),
                                    hint="the two are computed from different state; make one the "
                                         "single source of truth and derive the other",
@@ -399,28 +539,31 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
                                                    "expected": f"{lhs} == {rhs} + {offset}"},
                                    measured_by=inv.measured_by))
             else:
-                out.append(Verdict(inv.id, kind, PASS,
-                                   evidence=f"`{lhs}` == `{rhs}` + {offset} across {n} sample(s)",
-                                   measured_by=inv.measured_by))
+                out.append(_pass(inv, f"`{lhs}` == `{rhs}` + {offset} across {n} sample(s)",
+                                 via, _keys_of(overrides, lhs, rhs)))
 
         elif kind == "forbidden_value":
             subject = str(a["subject"])
             forbidden = {str(x) for x in a["forbidden"]}
-            if not _has(report, subject):
+            bad = contradicted(subject)
+            if bad:
+                out.append(bad); continue
+            if not _has_any(overrides, report, subject):
                 out.append(unevidenced(inv, subject)); continue
-            seen = [str(v) for v in _series(report, subject)]
+            # Judged on the node's own value whenever the sampler read it: a game may report a state it
+            # never enters, and it may also report a state it *does* enter while swearing it never does.
+            seen = [str(v) for v in _series_from(overrides, report, subject)]
             hit = next((i for i, v in enumerate(seen) if v in forbidden), None)
             if hit is not None:
-                out.append(Verdict(inv.id, kind, FAIL,
-                                   evidence=f"`{subject}` held {seen[hit]} at sample {hit}",
+                out.append(Verdict(inv.id, kind, FAIL, via=via,
+                                   evidence=cite(f"`{subject}` held {seen[hit]} at sample {hit}"),
                                    counterexample={"sequence": _seq_frames(sequence),
                                                    "sample": hit, "forbidden": sorted(forbidden)},
                                    hint="the value is reachable — guard the write, not the read",
                                    measured_by=inv.measured_by))
             else:
-                out.append(Verdict(inv.id, kind, PASS,
-                                   evidence=f"`{subject}` never held {sorted(forbidden)} in "
-                                            f"{len(seen)} sample(s)", measured_by=inv.measured_by))
+                out.append(_pass(inv, f"`{subject}` never held {sorted(forbidden)} in "
+                                      f"{len(seen)} sample(s)", via, _keys_of(overrides, subject)))
 
         elif kind == "distinct_members":
             subject = str(a["subject"])
@@ -609,8 +752,13 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
 def summarise(verdicts: Sequence[Verdict]) -> dict[str, Any]:
     """The one dict every consumer reads: counts, and the falsifications that carry repros."""
     states = [v.state for v in verdicts]
+    passed = [v for v in verdicts if v.state == PASS]
     return {"total": len(verdicts),
-            "passed": states.count(PASS),
+            "passed": len(passed),
+            # How many of the passes the instrument was able to check itself. A pass is a green tick;
+            # a *node-read* pass is evidence, and the chip/bar must be able to tell the two apart
+            # without opening the capture (rule 25's one-renderer-per-fact rule).
+            "passed_engine": sum(1 for v in passed if str(v.via or "").startswith("engine")),
             "failed": states.count(FAIL),
             "unevidenced": states.count(UNEVIDENCED),
             "green": bool(verdicts) and states.count(PASS) == len(verdicts),

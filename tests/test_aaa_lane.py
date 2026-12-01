@@ -88,10 +88,22 @@ def _spec_report(root: Path, scene: str = "main", **over) -> Path:
            "rules": [{"id": "score-never-falls", "kind": "monotonic"},
                      {"id": "cells-distinct", "kind": "distinct_members"}],
            "verdicts": [{"id": "score-never-falls", "kind": "monotonic", "state": "pass",
-                         "evidence": "held across 180 samples"},
+                         # The honest shape of a pass at the `aaa` bar: the counter fell to the
+                         # *sampler*, not to the reporter — `via: engine` is what `rules-observed`
+                         # asks for, and a fixture that omitted it would be asserting a weaker bar
+                         # than production enforces.
+                         "evidence": "held across 180 samples | measured by the harness",
+                         "via": "engine"},
                         {"id": "cells-distinct", "kind": "distinct_members", "state": "pass",
-                         "evidence": "no duplicate in 4 trial(s)"}],
-           "summary": {"total": 2, "passed": 2, "failed": 0, "unevidenced": 0, "green": True},
+                         # A list-valued fact (`report_list("cells", …)`) is not something the scalar
+                         # sampler can read, and the judge says so by leaving `via` **empty**: unknown,
+                         # not `game`. `via: game` is a positive statement — "I judged this on the
+                         # transcript" — and only the judge may make it, so a fixture that filled it in
+                         # by hand would be asserting a breach the real lane never raises.
+                         "evidence": "no duplicate in 4 trial(s)",
+                         "via": ""}],
+           "summary": {"total": 2, "passed": 2, "passed_engine": 2, "failed": 0,
+                       "unevidenced": 0, "green": True},
            "instrumented": True}
     doc.update(over)
     d = root / ".gamebuilder" / "spec"

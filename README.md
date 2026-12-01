@@ -490,12 +490,20 @@ having two instruments for one name, and they are the judge's, not the harness's
  intervene on a lever and read the answer off the tree. This is the strongest causal statement one
   GB10 can make about an undocumented game.
 
-Two gates came out of this, both climbable and both named with the fix:
+Three gates came out of this, all climbable and all named with the fix — and the same preference now
+governs the *rule* lane, not only the causal one: `godot_cli_spec` hands the judge the sampled bag, so
+`monotonic`, `conservation` and `forbidden_value` are decided on the node's own value when a node holds it.
 
 | gate | bar | refuses |
 |---|---|---|
 | `observable-contradicted` | both | a claim the judge could not settle because the report and the node gave two answers |
 | `observable-provenance` | `aaa` (note below) | an explanation that held on facts only the accused ever produced |
+| `rules-observed` | `aaa` (note below) | a rule that passed with the game's transcript as its only witness |
+
+A verdict that says nothing (`via: ""`) is **unknown**, not `game`: captures written before the sampler
+existed, or rules whose subject is a list the scalar sampler cannot reach, are neither credited as
+measured nor accused of being a confession. Absence is unknown here too — an old capture must not be
+breached for a feature that never had the instrument.
 
 The chip says `causal ✓ 3/3 · 1/3 node-measured` rather than printing the same green for a measured
 run and a confessed one, `docs/MODEL.md` labels every belief `engine-sampled` / `game-sampled` /
@@ -503,10 +511,16 @@ run and a confessed one, `docs/MODEL.md` labels every belief `engine-sampled` / 
 that stopped covering nodes at 400 keys must never be able to answer *"nothing else holds that fact"*,
 because that answer would be a verdict about the game built on the harness's memory ceiling.
 
-Proven on the real 4.7.2 binary, both directions: `test_a_game_that_lies_about_its_own_stat_is_not_-
-believed` ships a project that reports `volume_db = 500` every frame while the node sits at its
-default, and the judge must refuse to hold *or* refute it; `test_a_game_that_says_nothing_is_still_-
-measured…` ships a project with no recorder at all whose claim still HELDS, on the node's numbers.
+Proven on the real 4.7.2 binary, in four shapes. Two in the causal lane: a project that reports
+`volume_db = 500` every frame while the node sits at its default is refused both ways (neither HELD nor
+REFUTED), and a project with no recorder at all still yields a HELD claim read off the node. Two in the
+rule lane: a game that reports a `volume_db` which only climbs while the player node's own value resets
+every third jump cannot buy a `pass` (the pair is refused, both readings named), and the same defect with
+the recorder unhooked is **falsified** from the node alone — `unevidenced` would have meant the loop
+learned nothing; `fail` means the box caught the game breaking a promise nobody helped it check.
+
+The spec capture now stores its samples (`sampled`) beside its verdicts for exactly that reason: a
+verdict says what was decided, the series says what was seen, and `core/abduction.py` reads the second.
 
 ## The loop's beliefs have a provenance
 

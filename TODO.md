@@ -1163,13 +1163,14 @@ will not answer) all behave.
       `core/counterfactual.py` prefers that reading, refuses the pair when the two disagree, and stamps
       `observable_via` on every verdict (`core/quality.py` gates on it, `chips.py` and `docs/MODEL.md`
       say it). `nodes_exist`, `input_mapped` and `event_after_input` were already safe.
-      **Still open:** `core/invariants.py` judges its rule kinds (`monotonic`, `conservation`,
-      `forbidden_value`, `distinct_members`, `guarded_transition`) off `dump()["values"]` alone — the
-      spec lane has not been pointed at the `observed` bag yet, so an invariant can still be satisfied by
-      a transcript the author wrote. The fix is the same two lines the counterfactual judge already has
-      (`_observed_observable` + the provenance stamp) plus an `aaa` rule that a rule whose subject is
-      only report-visible cannot clear the bar alone; `invariants.evaluate` takes a `capture` dict today
-      and can be given both bags without a new argument.
+      **Closed the same day** for the scalar kinds: `godot_cli_spec` hands the judge each trial's
+      `observed` bag, `core/invariants.py` reads it through the *same* matcher the causal judge uses
+      (`counterfactual.observed_series`/`conflicts`), and `rules-observed` refuses an `aaa` commit whose
+      rules passed with the transcript as their only witness. What is left open is the **sequence** half —
+      `distinct_members` and `guarded_transition` take their subjects from `report_list`/`report_state`,
+      which a scalar-only sampler cannot reach, so those two still rest on the author's word and carry an
+      empty `via` (*unknown*, neither credited nor accused). See the item below the instrument-half
+      section, which names the bound a sequence channel needs before it can be built.
 - [ ] **The `slice` bar does not breach on unmeasured rules** — deliberate (slice is the honesty floor,
       and a 2D prototype with no designed rules must still ship), but it means a `--bar slice` run can
       ship unpoliced logic. Decide whether "the plan states ≥1 rule" should make `rules-measured`
@@ -1388,13 +1389,29 @@ against a game that lies and a game that says nothing.
 
 What is still not bought, kept here rather than in a commit message:
 
-- [ ] **The spec lane has not been pointed at the instrument yet.** `core/invariants.py` still judges
-      `monotonic`/`conservation`/`forbidden_value`/`distinct_members`/`guarded_transition` off the reported
-      `values` bag only, so a *rule* (as opposed to a causal claim) can still be satisfied by a transcript.
-      The parts exist — `_observed_observable`, the provenance stamp, the contradiction rule — and taking
-      the second bag as an argument is a small change to `invariants.evaluate` plus the same `aaa` gate
-      shape as `observable-provenance`. Until then, prefer rule subjects the box can already observe
-      (live node tree, `InputMap`, scene counts).
+- [x] **The spec lane has not been pointed at the instrument yet** — closed 2026-12-01 (`AGENTS.md`
+      rule 25). `godot_cli_spec` hands the judge each trial's `observed` bag, `core/invariants.py` reads it
+      through `counterfactual.observed_series`/`conflicts` (one matcher, one owner) and decides
+      `monotonic`/`conservation`/`forbidden_value` on the node's own value when a node holds it; every
+      verdict carries `via`, the evidence line cites the node it read, `rules-observed` breaches the `aaa`
+      bar when a rule passed with the transcript as its only witness, and the capture stores its samples
+      (`sampled`) so the abductor can read what was seen and not only what was decided. Proven against the
+      real binary: a game reporting a counter that only climbs, while the player node's own value resets,
+      cannot buy a pass; the same defect with no recorder is falsified from the node.
+      **Still open, and it is not a small thing:** `distinct_members` and `guarded_transition` keep their
+      subjects in `report_list`/`report_state`, which the scalar sampler cannot reach — their `via` stays
+      empty (*unknown*), and the bar neither credits them as measured nor accuses them of being a
+      confession. A membership rule therefore still rests entirely on the author's word, and closing that
+      needs the sampler to store sequences (a node's child count, the members of an exported `Array`, the
+      elements of a `PackedStringArray`), which is a bigger bag than the 400-key scalar inventory and has
+      to be bounded before it is built.
+- [ ] **The rule lane's list-valued rules are still unpoliced.** As above: `distinct_members` (the snake
+      eating itself) and `guarded_transition` (dying without a hit) are judged on `report_list`/
+      `report_state`, so a game can report a clean `cells` list while the real one duplicates. The sampler
+      needs a sequence channel — `get_child_count()`, exported `Array`/`PackedStringArray` members, capped
+      per key and per bag — and the judge needs the same prefer/refuse/unevidenced shape it already has for
+      scalars. Until then `via` is empty for those two kinds and the honest statement is *nobody measured
+      it*, which the `aaa` bar already refuses as `rules-measured` when the design promised the rule.
 - [ ] **Facts that live only inside a function are still invisible.** The sampler reads stored properties off
       nodes; a counter that exists as a local inside one method, or a value reconstructed per call, is not in
       the tree and comes back `unevidenced` — correctly, but the loop cannot tell the author "expose it as a

@@ -31,9 +31,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1715 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1722 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **371s serial** and **287s wall / 387 worker-seconds** at that shape,
+   Measured on this box: **371s serial** and **292s wall / 393 worker-seconds** at that shape
+   (1722 tests; the spec lane gained two more engine cases with the same calibration),
    box peak concurrency 1 (re-taken for the instrument half — `tests/test_counterfactual_engine.py` now
    boots the real binary 33 times with the sampler's own bound and the two lying/silent-game cases in it,
    so it stays a `box` module by measurement and the calibration was re-run rather than the table being
@@ -1245,12 +1246,25 @@ own stored scalars into `observed`, keyed `Arena/Snake.score`. The rules, all as
   `MAX_OBSERVED_KEYS`, and carries `observed_capped` into the artefact — an inventory that stopped covering
   nodes at the cap must never be able to answer "nothing else holds that fact", because that answer would be
   a verdict about the game built on this box's memory ceiling (the cap exists for that ceiling, not for taste).
-* **Two gates, both climbable, both naming the fix.** `observable-contradicted` refuses at *both* bars
+* **Three gates, all climbable, all naming the fix.** `observable-contradicted` refuses at *both* bars
   (an unverifiable fact is an honesty fact, so it carries no `aaa=` — same argument as
-  `causal-claims-falsified`); `observable-provenance` breaches at `aaa` and is a note below it, because a
-  `slice` feature never promised an instrument and an unclimbable wall is rule 19's failure. The counts come
-  from the artefact's verdicts in `GameFactory._causal_state`, never from a session's summary of them, and
-  `demands()` publishes both because it runs the real `assess`.
+  `causal-claims-falsified`); `observable-provenance` and `rules-observed` breach at `aaa` and are notes
+  below it, because a `slice` feature never promised an instrument and an unclimbable wall is rule 19's
+  failure. **`via: ""` is unknown, not `game`** — a capture from before the sampler, or a rule whose
+  subject is a list the scalar sampler cannot reach, is neither credited as measured nor accused; the gate
+  fires on rows that positively say `via: game`. The counts come from the artefact's verdicts in
+  `GameFactory._causal_state`/`_spec_state`, never from a session's summary of them, and `demands()`
+  publishes all three because it runs the real `assess`.
+* **The rule lane reads through the same door.** `core/invariants.py` imports the matcher from
+  `core/counterfactual.py` (`observed_series`, `conflicts`, `stats`) rather than keeping its own copy —
+  two implementations of "does this node hold the fact the rule is about" is the two-voices-one-fact bug
+  with a GPU seat attached. `_provenance` returns per-rule overrides plus a `via`, and every scalar rule
+  (`monotonic`, `conservation`, `forbidden_value`) is judged on the node's series when the sampler read it,
+  cited centrally (`cite`) so a falsification names its witness the way a pass does. A rule whose two
+  witnesses disagree is `unevidenced` — never a pass, never a falsification, since the box cannot say
+  which instrument lied. `godot_cli_spec` therefore stores its per-trial samples under `sampled` (the
+  count stays `trials`): a verdict says what was decided, the series says what was seen, and the abductor
+  can only read facts that were kept.
 * **One rendering per fact, including who measured it.** `summarise()` gained `held_engine`/`conflicted`; the
   chip prints `causal ✓ 3/3 · 1/3 node-measured` (and never the fraction when the instrument did all of it);
   `docs/MODEL.md` labels each belief `engine-sampled` / `game-sampled` / `mixed-sampled`; the abductor ranks a
@@ -1260,11 +1274,18 @@ own stored scalars into `observed`, keyed `Arena/Snake.score`. The rules, all as
   graded on what was measured rather than on what was asserted — and it still cannot pass anything: rule 24's
   import scan covers `model.py` and `abduction.py` alike.
 
-Two engine tests pay for the whole idea, both against the real 4.7.2 binary (`tests/test_counterfactual_engine.py`):
-a project that reports `volume_db = 500` every frame while the node sits at its default must come back
-neither HELD nor REFUTED but `inconclusive` with both readings in the sentence, and a project with **no
-recorder at all** must still produce a HELD claim whose evidence says `observed via engine`. A third pins the
-bound: `observed_capped` reaches the artefact, and a three-node fixture must not need the cap.
+Four engine tests pay for the idea. In `tests/test_counterfactual_engine.py`: a project that reports
+`volume_db = 500` every frame while the node sits at its default must come back neither HELD nor REFUTED
+but `inconclusive` with both readings in the sentence; a project with **no recorder at all** must still
+produce a HELD claim whose evidence says `observed via engine`; and a third pins the bound —
+`observed_capped` reaches the artefact, and a three-node fixture must not need the cap. In
+`tests/test_spec_engine.py`: a game that reports a `volume_db` which only climbs while the player node's
+own value resets every third jump may not buy a `pass` (the pair is refused, both witnesses named), and
+the same defect with the recorder unhooked must be **falsified** from the node alone — `unevidenced` there
+would mean the loop learned nothing, `fail` means the box caught the game breaking a promise nobody helped
+it check. Both of those were written *after* the first version of the test asserted the wrong thing
+(`fail` for the liar, which would have convicted a game on contradictory evidence), which is the usual
+sign that a fixture was telling the truth and the expectation was not.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

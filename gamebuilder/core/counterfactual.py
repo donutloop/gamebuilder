@@ -646,6 +646,11 @@ def _compare(predict: str, b: dict[str, Any], p: dict[str, Any], *, expect: Any,
             "" if ok else "the value settled somewhere else")
 
 
+def conflicts(a: dict[str, Any] | None, b: dict[str, Any] | None, tol: float = 0.05) -> bool:
+    """Public form: does a report contradict the instrument, same name, same sample?"""
+    return _conflicts(a, b, tol)
+
+
 def _conflicts(a: dict[str, Any] | None, b: dict[str, Any] | None, tol: float = 0.05) -> bool:
     """Do two instruments' series for one name disagree?
 
@@ -666,6 +671,17 @@ def _conflicts(a: dict[str, Any] | None, b: dict[str, Any] | None, tol: float = 
         if abs(float(x) - float(y)) > max(1.0, tol * spread):
             return True
     return False
+
+
+def observed_series(sample: dict[str, Any], observable: str) -> tuple[dict[str, Any] | None, str, bool]:
+    """Public door onto the harness-read bag, for any lane that has a sampled bag to hand.
+
+    The invariant lane reads through this too (`core/invariants.py`): two lanes with two copies of
+    "how do I match a rule's subject against what the instrument read" is the two-voices-one-fact bug
+    waiting to be billed, and the matching rules (whole key, else one trailing-name hit, never a guess
+    between two nodes) are subtle enough that they must have exactly one owner.
+    """
+    return _observed_observable(sample, observable)
 
 
 def _observed_observable(arm: dict[str, Any], observable: str) -> tuple[dict[str, Any] | None, str, bool]:

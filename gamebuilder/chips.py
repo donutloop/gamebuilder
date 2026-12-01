@@ -209,7 +209,14 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
             un = int(s.get("unevidenced") or 0)
             return f"rules ✗ {tag}{tail}" + (f" · {un} unmeasured" if un else "") \
                 if tag else f"rules ✗ {un or '?'} unmeasured"
-        return (f"rules ✓ {s.get('passed', '?')}/{s.get('total', '?')}"
+        passed = s.get("passed", "?")
+        engine = int(s.get("passed_engine") or 0)
+        # Same rule as the causal chip: "all rules held" is two different facts depending on who
+        # measured them, and the operator cannot tell them apart from the artefact. Said only when it
+        # differs — a fully node-read run gets the plain word, not a fraction that reads as a warning.
+        provenance = ("" if not isinstance(passed, int) or passed == 0 else
+                      f" · {engine}/{passed} node-read" if engine < passed else " · node-read")
+        return (f"rules ✓ {passed}/{s.get('total', '?')}" + provenance
                 + (f" · {s['unevidenced']} unevidenced" if s.get("unevidenced") else ""))
 
     if name == "godot_cli_perturb":
