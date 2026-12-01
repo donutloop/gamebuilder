@@ -298,6 +298,19 @@ class AutopilotConfig:
     skip_designer_when_spec_ready: bool = True   # spec already agreed + criteria + verify named
     skip_reviewer_when_qa_failed: bool = True    # a reviewer can only block; QA already did
     precheck_before_qa: bool = True        # engine-free structural gate before QA buys GPU time
+    # ---- the invariant lane (core/invariants.py + godot_cli_spec). Logic is checked by playing the
+    # game on seeded random input and trying to falsify what the design claimed; these bound the cost,
+    # because a trial is frames pumped inside one engine boot, not another boot.
+    spec_lane: bool = True                 # falsified rules veto the commit and staff their own fix
+    spec_trials: int = 4                   # seeded schedules per call (one boot, not N boots)
+    spec_frames: int = 180                 # process frames pumped per trial
+    #: How many times the *same* set of open counterexamples may buy a repair pass before the loop
+    #: stops paying and tells a person. 0 disables the guard (every pass is bought), -1 is unbounded.
+    spec_repair_max: int = 2
+    # How often a run may boot the rules probe on the *supervisor's* account when no role called
+    # `godot_cli_spec` itself. A gate that depends on the model remembering to run it is a gate the
+    # model can forget, and an unpoliced game must not read as green by omission.
+    spec_probe_per_run: int = 4
     repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
     #: A named repair pass has one file to change. Giving it the feature's whole wall clock is
     #: what let a live run spend seven minutes on 13 reads and 0 writes; these bound the pass.

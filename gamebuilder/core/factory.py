@@ -38,6 +38,8 @@ from .acceptance import (
     load_report, path_for, summarise as summarise_acceptance, write_report)
 from .autopilot import Autopilot, FeatureOutcome, Progress
 from .blackboard import Blackboard
+from .counterexamples import CounterexampleStore
+from .counterexamples import harvest as harvest_counterexamples
 from .evidence import Artefact, EvidenceLedger
 from .lessons import LESSONS_FILE, LessonStore
 from .livelock import LivelockLedger, content_fingerprint
@@ -126,6 +128,7 @@ ROLES: dict[str, Role] = {
                    "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
                    "godot_cli_audit", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
                    "godot_cli_project_setting", "godot_cli_environment", "godot_cli_playtest",
+                   "godot_cli_spec",
                    "godot_cli_validate", "godot_cli_test", "godot_cli_import", "godot_cli_smoke",
                    "godot_cli_status",
                                       "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
@@ -190,7 +193,7 @@ ROLES: dict[str, Role] = {
             "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_inspect",
             "godot_cli_eval", "godot_cli_test", "godot_cli_smoke",
             "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
-            "godot_cli_environment", "godot_cli_playtest", "vision_inspect",
+            "godot_cli_environment", "godot_cli_playtest", "godot_cli_spec", "vision_inspect",
             "assets_audit", "art_status",
             "blender_cli_status", "roadmap_skip",
             # borrowed assets are part of the verdict: the receipt must still hash, the licence must
@@ -220,6 +223,12 @@ ROLES: dict[str, Role] = {
         "is checked rather than admired. `unevidenced` is not a pass — the headless Dummy driver will "
         "report `playing` without mixing anything, so a game that never called `GBFeel.sfx()` has not "
         "proved its actions have sounds; name that as a defect rather than rounding it up. "
+        "Run `godot_cli_spec` on the designed rules: it plays the scene on seeded random input and "
+        "tries to falsify what the plan claimed (the score cannot fall, food never lands on the "
+        "snake, dying requires a collision, the lose state is reachable). A falsified rule is a FAIL "
+        "with a repro sequence attached — hand that sequence to the fixer instead of describing the "
+        "bug; `unevidenced` means the game never reported the fact, which is a missing measurement "
+        "to name, not a pass. "
         "Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
@@ -416,6 +425,15 @@ class GameFactory:
         #: Cross-session memory of refusals (core/livelock.py). Not a gate: its powers are *stop the
         #: loop paying for a reprint*, queue real work, and tell the operator — never lift a verdict.
         self._livelock: LivelockLedger | None = None
+        #: Falsified rules kept as work items (`core/counterexamples.py`). Lazy for the same reason
+        #: the ledger is, and with the same limit on its powers: it can refuse a commit, queue real
+        #: work and hand a repro to the fixer — it can never make a feature pass.
+        self._counterexamples: CounterexampleStore | None = None
+        self._spec_probes = 0        # engine boots spent on rules the team did not measure
+        self._spec_probed: set[str] = set()      # features already asked, so one boot each
+        # A boot to re-measure what was measured a minute ago is waste: the supervisor only fills the
+        # gap the team left, so a capture written during *this* run means somebody already asked.
+        self._spec_since = time.time()
         # The loop's own camera (`core/shots.py`). Injectable for the same reason the ledger is, and
         # built lazily because a stub config in a unit test must not make the loop unconstructable.
         # It is instrumentation: nothing here reads it back to decide anything.
@@ -522,6 +540,241 @@ class GameFactory:
                 stall_threshold=int(getattr(self.cfg.autopilot, "stall_after_verdicts", 3) or 3),
                 no_progress_threshold=int(getattr(self.cfg.autopilot, "stall_after_attempts", 2) or 2))
         return self._livelock
+
+    @property
+    def counterexamples(self) -> CounterexampleStore:
+        """`.gamebuilder/counterexamples.jsonl` — what an instrument falsified, and how to replay it.
+
+        A paragraph about a bug is worth one session; a fingerprinted counterexample with an input
+        sequence is worth the repair pass, because the fixer starts from the repro rather than from a
+        description of the repro.
+        """
+        if self._counterexamples is None:
+            self._counterexamples = CounterexampleStore(self.workspace)
+        return self._counterexamples
+
+    def _spec_probe(self, feature: Feature) -> str:
+        """Boot the rules pass on the supervisor's account when no role ran it. Bounded, audited, ours.
+
+        A gate the model has to remember to invoke is a gate the model can forget, and `rules-measured`
+        breaching forever is not the same thing as the rules having been measured. So the loop asks the
+        instrument directly — through the registry, so the guard, the jail, memory admission and the
+        one GPU seat stay in front of it (`_tool_call`, the same door the camera uses) — under three
+        bounds, each asserted in `tests/test_spec_lane.py`:
+
+        * only when the design actually states falsifiable rules (a boot to falsify nothing is waste);
+        * never when a heavy pass would need a human's approval — this lane does not answer an
+          approval question on somebody's behalf, it reports that the measurement did not happen;
+        * `spec_probe_per_run` boots per run; after that the budget is spent and an unmeasured rule
+          stays unmeasured, which the quality bar reads as a breach rather than a pass.
+
+        It is instrumentation: it can produce facts, never a verdict about the feature. The word it
+        returns is for the feed; the bytes it produced are in `.gamebuilder/spec/`, and the ledger
+        believes only those.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "spec_lane", True):
+            return ""
+        limit = int(getattr(ap, "spec_probe_per_run", 0) or 0)
+        if limit <= 0:
+            return ""
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                             # unreadable plan: no boot
+            log.debug("plan unreadable for the rules probe", exc_info=True)
+            return ""
+        if plan is None or not getattr(plan, "invariants", ()):
+            return ""
+        if feature.id in self._spec_probed:
+            return ""
+        spec_dir = Path(self.workspace) / ".gamebuilder" / "spec"
+        if spec_dir.is_dir():
+            for art in spec_dir.glob("*.json"):
+                try:
+                    if art.stat().st_mtime >= self._spec_since - 1.0:
+                        return ""
+                except OSError:                                     # vanished between the two looks
+                    continue
+        if self._spec_probes >= limit:
+            return (f"rules probe budget spent ({self._spec_probes} of {limit} boots this run) — "
+                    f"unmeasured rules stay unmeasured, and an unmeasured rule is not a held one")
+        harness = getattr(self, "_release_harness", None)
+        safety = getattr(getattr(harness, "cfg", None), "safety", None)
+        if safety is not None and not getattr(safety, "auto_approve", True):
+            return ("no rules probe: the engine pass it needs would ask a human for approval, and this "
+                    "lane does not answer an approval question on somebody's behalf")
+        self._spec_probes += 1
+        self._spec_probed.add(feature.id)
+        started = time.time()
+        # Billed the way every other heavy pass is billed: by sampling the one GPU seat around the
+        # call (`safety/gpu.py`), not by the tool's name — a name table is what used to bill
+        # `godot_cli_inspect` as a boot and let `godot_cli_eval` go unbilled.
+        try:
+            from ..safety.gpu import GATE
+            seats_before = GATE.acquisitions()
+        except Exception:                                             # telemetry may not be fatal
+            log.debug("seat counter unreadable", exc_info=True)
+            seats_before = None
+        try:
+            res = self._tool_call("godot_cli_spec", {
+                "trials": int(getattr(ap, "spec_trials", 4) or 4),
+                "frames": int(getattr(ap, "spec_frames", 180) or 180),
+                "deep_shrink": False})           # deep shrinking costs boots; a role may ask for it
+        except Exception as exc:                                      # scenery, not a gate
+            log.debug("rules probe failed", exc_info=True)
+            self._bill_probe(feature, started, seats_before)
+            return f"rules probe unavailable ({type(exc).__name__}): the game's logic is unpoliced"
+        self._bill_probe(feature, started, seats_before)
+        data = getattr(res, "data", None) or {}
+        summ = data.get("summary") or {}
+        bits = [f"{summ.get('passed', 0)}/{summ.get('total', 0)} held"]
+        if summ.get("failed"):
+            bits.append(f"{summ['failed']} falsified")
+        if summ.get("unevidenced"):
+            bits.append(f"{summ['unevidenced']} unmeasured")
+        return f"rules probe: {', '.join(bits)} ({self._spec_probes}/{limit} boots used)"
+
+    def _bill_probe(self, feature: Feature, started: float, seats_before: int | None) -> None:
+        """Put the supervisor's boot in the cost ledger, where a person can see it.
+
+        This boot belongs to no role session, so without this line it is the one GPU spin that the
+        answer to "how many boots did this feature cost?" misses — the flattering zero this ledger has
+        been fixed for twice already (`budget.spend`, `metrics.role`). It is billed by the **seat**
+        moving around the call, so a probe that bailed before booting is a measured `0`, and a box
+        whose seat counter will not answer is `None` (unknown), never a guess.
+        """
+        took: int | None = None
+        if seats_before is not None:
+            try:
+                from ..safety.gpu import GATE
+                took = max(0, int(GATE.acquisitions()) - int(seats_before))
+            except Exception:                                         # noqa: BLE001 - telemetry
+                log.debug("could not read the seat counter after the probe", exc_info=True)
+        try:
+            self.metrics.role(feature=feature.id, role="supervisor:spec",
+                              ok=took is not None,
+                              turns=0, tool_calls=1, calls=["godot_cli_spec"], reads=0,
+                              wall_s=round(time.time() - started, 1), tokens=0,
+                              engine_passes=took, boots_from_names=False,
+                              box_tools=({"godot_cli_spec": took} if took else None),
+                              note="rules probe: the loop measured what it gates")
+        except Exception:                                             # a ledger is never a wedge
+            log.debug("could not bill the rules probe", exc_info=True)
+
+    def _spec_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
+        """Rules the design promised, that an instrument broke. Refuses the commit and staffs the fix.
+
+        The closed-loop paper's whole argument in one method: the thing that played the game is not
+        the thing that decided the rule, and its answer is a **falsification with a repro**, not an
+        opinion. Like `_structural_blockers`, this can only ever refuse — an open counterexample never
+        makes a feature pass, and an absent capture is reported as unmeasured rather than green.
+
+        Two bounded behaviours worth naming, both asserted in `tests/test_spec_lane.py`:
+
+        * **no reprint of a repair pass.** The open set has a fingerprint; when that same set has
+          already bought the repair budget, the loop says so and escalates to a person instead of
+          paying a third time for the same unchanged answer;
+        * **the named blocker becomes the next feature**, priority 0, carrying the seeded sequence and
+          the command that will stop reporting it — the `REPAIRS` rule from `core/stuck.py`, applied to
+          a logic bug instead of a missing scene.
+        """
+        if not getattr(self.cfg.autopilot, "spec_lane", True):
+            return []
+        probe = self._spec_probe(feature)
+        if probe:
+            out.flags.append(f"spec: {probe}")
+            self.progress.line(f"  {probe}")
+        try:
+            report = harvest_counterexamples(self.workspace, feature=feature.id)
+        except Exception as exc:                                  # noqa: BLE001 - never a wedge
+            log.warning("counterexample harvest unavailable: %s", type(exc).__name__)
+            self.progress.line(f"  spec lane unavailable ({type(exc).__name__}) — the game's logic "
+                               f"is unpoliced this feature")
+            return []
+        for note in (report.get("notes") or [])[:4]:
+            out.flags.append(f"spec lane: {note}")
+            log.debug("spec lane: %s", note)
+        store = self.counterexamples
+        try:
+            open_items = store.open(feature.id)
+        except Exception as exc:                                  # noqa: BLE001
+            log.warning("counterexample ledger unreadable: %s", type(exc).__name__)
+            return []
+        if not open_items:
+            try:
+                # The set closed (a later capture stopped reporting it): the operator note about it is
+                # stale the moment the instrument disagrees, and a stale note is a false alarm.
+                self.livelock.clear_operator_notes(lane="spec", target=feature.id)
+            except Exception:                                     # noqa: BLE001
+                log.debug("could not clear the operator note", exc_info=True)
+            if report.get("unmeasured"):
+                out.flags.append("spec lane: " + ", ".join(
+                    str(x) for x in report["unmeasured"][:4])
+                    + " — reported nothing, so nothing about those rules was learned")
+            return []
+
+        set_fp = store.set_fingerprint(feature.id)
+        bought = store.repairs_bought(feature.id, set_fp) if set_fp else 0
+        # 0 disables the guard (buy every pass anyway) and -1 is unbounded; both stay loud about the
+        # repeat, because a number that can be turned off must still tell the truth when it is on.
+        limit = int(getattr(self.cfg.autopilot, "spec_repair_max", 2) or 0)
+        try:
+            self.livelock.note_verdict("spec", "falsified-rule", feature.id,
+                                       inputs=self._feature_inputs(feature),
+                                       detail=open_items[0].brief())
+            self.lessons.note(kind="falsified-rule", tool="godot_cli_spec", role="engineer",
+                              summary=open_items[0].brief(), feature=feature.title)
+        except Exception:                                         # noqa: BLE001 - ledgers never wedge
+            log.debug("falsified-rule bookkeeping failed", exc_info=True)
+        self._staff_counterexample_fix(open_items)
+
+        lines = [c.brief() for c in open_items[:3]]
+        if len(open_items) > 3:
+            lines.append(f"+{len(open_items) - 3} more falsified rule(s) in "
+                         f".gamebuilder/counterexamples.jsonl")
+        if limit > 0 and bought >= limit:
+            lines.append(f"this same set has already bought {bought} repair pass(es) and has not "
+                         f"moved — the loop will not pay for it again; a person decides "
+                         f"(.gamebuilder/NEEDS_OPERATOR.md)")
+            try:
+                # One writer for `.gamebuilder/NEEDS_OPERATOR.md` (core/livelock.py). The lane supplies
+                # the reason; the ledger decides what the note says and when it is worth writing.
+                self.livelock.note_operator(
+                    lane="spec", target=feature.id,
+                    reason=(f"{len(open_items)} rule(s) the design promised are still falsified after "
+                            f"{bought} repair pass(es) bought against the identical counterexample set "
+                            f"(set {set_fp}). Repro: {open_items[0].brief()[:240]}"))
+                self.livelock.write_escalation()
+            except Exception:                                     # noqa: BLE001
+                log.debug("escalation write failed", exc_info=True)
+        return [f"{len(open_items)} rule(s) the design promised are falsified: "
+                + "; ".join(diag.clip(x, 300) for x in lines)]
+
+    def _staff_counterexample_fix(self, open_items: list) -> None:
+        """A falsified rule is staffed, not mourned: one priority-0 feature naming the repro."""
+        rm = getattr(self, "roadmap", None)
+        if rm is None or not hasattr(rm, "add"):
+            return
+        try:
+            existing = " ".join(str(getattr(f, "title", "")) + " " + str(getattr(f, "id", ""))
+                                for f in (getattr(rm, "features", None) or []))
+            for c in open_items[:3]:
+                marker = f"fix-{c.rule}-{c.id}"
+                if marker in existing:
+                    continue                                      # already staffed; do not spam
+                rm.add(title=f"fix {c.rule} ({c.kind})",
+                       detail=(f"{c.rule} [{c.kind}] was falsified by a seeded playtest: "
+                               f"{diag.clip(c.evidence, 240)}\n"
+                               f"Repro (seed {c.seed}): "
+                               + " → ".join(f"{s.get('action')}@{s.get('frame')}"
+                                             for s in c.sequence[:10])
+                               + f"\nFix it, then re-run `godot_cli_spec` with seed {c.seed} and the "
+                                 f"same schedule; the same capture must stop reporting it.\n"
+                                 f"Hint from the instrument: {diag.clip(c.hint, 180)}"),
+                       priority=0, origin="spec-lane")
+        except Exception:                                        # noqa: BLE001 - staffing, not a gate
+            log.debug("could not staff the counterexample fix", exc_info=True)
 
     def _feature_inputs(self, feature: Feature, qa_runs: list[RoleRun] | None = None) -> dict:
         """What a verdict is *about*: the agreed spec plus the project's bytes, read offline.
@@ -1034,6 +1287,15 @@ class GameFactory:
                         continue
                 extra = (self._rework_brief(review_ask, qa_runs) if round_no and name == "engineer"
                          else "")
+                if round_no and name == "engineer":
+                    # Book the repair pass *against the set it was handed*. This is the number
+                    # `_spec_lane` reads to refuse a third purchase of the same unchanged answer, so it
+                    # has to be written where the pass is actually bought — not where it is discussed.
+                    try:
+                        store = self.counterexamples
+                        store.note_repair(feature.id, store.set_fingerprint(feature.id))
+                    except Exception:                             # noqa: BLE001 - a ledger, not a gate
+                        log.debug("could not book the repair pass", exc_info=True)
                 run = self._run_role(ap, feature, seed, role, out, extra=extra)
                 qa_runs.append(run)
                 # What this session actually touched, judged by the calls it made. Recorded for the
@@ -1136,7 +1398,7 @@ class GameFactory:
             diff_text = self._working_diff(git)
             # The supervisor's own instrument gets the first veto: a structural error the offline scan
             # can name is a fact about the bytes, and no session's summary outvotes a measurement.
-            hard = self._structural_blockers()
+            hard = self._structural_blockers() + self._spec_lane(feature, out)
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)
@@ -1343,6 +1605,19 @@ class GameFactory:
         lines.append("Fix the named thing, then run the unfiltered test lane yourself before handing "
                      "over (`godot_cli_test` with no `only=`/`suite=`): QA re-runs it and the loop "
                      "commits on their capture, never yours.")
+        # The CEGIS handoff: a falsified rule arrives as the input sequence that reproduces it, which
+        # is the difference between "the score is wrong sometimes" and "press these four keys". The
+        # sequence is machine-captured (seeded run, frozen RNG), so re-running `godot_cli_spec` with
+        # the same seed is the check that the fix actually took.
+        try:
+            repros = self.counterexamples.brief(feature.id)
+        except Exception as exc:                                  # noqa: BLE001 - a lane, not a gate
+            repros = [f"the counterexample ledger could not be read ({type(exc).__name__}) — run "
+                      f"godot_cli_spec to find out what is broken"]
+        if repros:
+            lines.append("Rules the instrument already falsified, with the seeded input that breaks "
+                         "each one (re-run godot_cli_spec on the same seed to confirm the fix):\n"
+                         + "\n".join(f"  - {r}" for r in repros))
         return scrub_names("\n".join(lines), allow)
 
     def _repair_brief(self, problems: list[str], *, strict: bool = False) -> str:
@@ -1971,6 +2246,7 @@ class GameFactory:
                         **self._art_state(frame),
                         **self._lighting_state(t_start),
                         **self._playtest_state(t_start),
+                        **self._spec_state(t_start),
                         **self._asset_state(),
                         **self._library_state(t_start),
                         **self._acceptance_state(feature))
@@ -1991,6 +2267,59 @@ class GameFactory:
             return {"library_vendored": 0, "library_ok": False,
                     "library_unverified": [f"the receipt check could not run: "
                                            f"{type(exc).__name__}: {exc}"]}
+
+    def _spec_state(self, t_start: float) -> dict[str, Any]:
+        """The invariant lane's verdict, if one was captured for *this* feature.
+
+        Currency again (frames, lighting, playtest, acceptance all obey it): a falsification of last
+        week's build is not a statement about this one, and a green run from before the fix proves
+        nothing. The numbers come from the artefact the lane wrote, never from a session's summary of
+        it — and an unreadable artefact keeps the gate closed instead of open.
+        """
+        roots = [Path(self.workspace)]
+        proj = getattr(getattr(self.cfg, "godot", None), "project_path", "") or ""
+        if proj:
+            pp = Path(proj).expanduser()
+            roots.append(pp if pp.is_absolute() else Path(self.workspace) / pp)
+        best = None
+        for root in roots:
+            for f in sorted((root / ".gamebuilder" / "spec").glob("*.json")):
+                if f.name in ("steps.json", "candidate.json"):
+                    continue
+                try:
+                    m = f.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or m > best[0]:
+                    best = (m, f)
+        if best is None:
+            return {"spec_ran": False, "spec_rules": 0, "spec_failed": [],
+                    "spec_unevidenced": [],
+                    "spec_summary": "no invariant capture exists for any scene"}
+        mtime, path = best
+        if mtime < t_start:
+            return {"spec_ran": False, "spec_rules": 0, "spec_path": str(path),
+                    "spec_unevidenced": [],
+                    "spec_summary": f"the newest invariant capture ({path.name}) predates this "
+                                    f"feature — it says nothing about this build"}
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:                                # noqa: BLE001 - the gate stays closed
+            return {"spec_ran": False, "spec_rules": 0, "spec_path": str(path),
+                    "spec_summary": f"invariant artefact unreadable: {type(exc).__name__}: {exc}"}
+        summary = doc.get("summary") or {}
+        failed = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
+                  if str(v.get("state")) == "fail"]
+        unmeasured = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
+                      if str(v.get("state")) == "unevidenced"]
+        return {"spec_ran": True, "spec_path": str(path),
+                "spec_rules": int(summary.get("total") or len(doc.get("verdicts") or [])),
+                "spec_failed": failed, "spec_unevidenced": unmeasured,
+                "spec_seed": int(doc.get("seed") or 0),
+                "spec_summary": (f"{summary.get('passed', 0)}/{summary.get('total', 0)} rule(s) held"
+                                 f" on {doc.get('trials', 0)} seeded trial(s), "
+                                 f"{summary.get('failed', 0)} falsified, "
+                                 f"{summary.get('unevidenced', 0)} unevidenced")}
 
     def _playtest_state(self, t_start: float) -> dict[str, Any]:
         """The instrumented playtest's verdict, if one was captured for *this* feature.

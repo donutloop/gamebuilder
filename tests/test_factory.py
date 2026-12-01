@@ -1065,6 +1065,11 @@ class QualityBarTests(unittest.TestCase):
     PLAYTESTED = dict(playtest_ran=True, playtest_ok=True,
                       playtest_path=".gamebuilder/playtest/main.json",
                       playtest_summary="60 frames, hit-stop 66ms, shake peak 0.32, 1 sfx")
+    # …and the logic half: the design's rules falsified against the game on seeded play. The aaa bar
+    # refuses a game no instrument policed, so a fixture claiming that bar says it ran the lane.
+    RULES = dict(spec_ran=True, spec_rules=3, spec_failed=0, spec_unevidenced=0,
+                 spec_path=".gamebuilder/spec/main.json", spec_seed=20261201,
+                 spec_summary="3/3 held on 12 seeded trial(s)")
 
     def test_zero_tests_passing_is_not_green_at_any_bar(self):
         empty = replace(self.GREEN, tests_passed=0, tests_failed=0,
@@ -1092,7 +1097,7 @@ class QualityBarTests(unittest.TestCase):
 
     def test_measured_perf_inside_budget_clears_the_aaa_bar(self):
         ev = replace(self.GREEN, fps=60.0, frame_ms=16.0, draw_calls=1200.0, **self.LIT,
-                     **self.PLAYTESTED)
+                     **self.PLAYTESTED, **self.RULES)
         sc = QualityBar("aaa", min_fps=55.0, max_frame_ms=20.0).assess(ev)
         self.assertTrue(sc.ok, sc.breaches)
         self.assertEqual(sc.score, sc.possible)
@@ -1127,7 +1132,7 @@ class QualityBarTests(unittest.TestCase):
         sc = QualityBar("aaa").assess(no_frame, feature_visual=True)
         self.assertIn("visual feature with no captured frame", sc.breaches)
         ok = replace(self.GREEN, frame_bytes=9000, fps=60.0, frame_ms=16.0, draw_calls=1000.0,
-                     **self.LIT, **self.PLAYTESTED)
+                     **self.LIT, **self.PLAYTESTED, **self.RULES)
         self.assertTrue(QualityBar("aaa").assess(ok, feature_visual=True).ok)
 
     def test_an_unlit_scene_fails_the_aaa_bar_even_with_every_measurement_green(self):
@@ -1135,7 +1140,8 @@ class QualityBarTests(unittest.TestCase):
         all be perfect while the scene has no lighting at all — which is what most generated games
         actually look like. Absence of the read-back is the breach; a green exit code is not proof."""
         sc = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
-                                             draw_calls=1000.0, **self.LIT, **self.PLAYTESTED))
+                                             draw_calls=1000.0, **self.LIT, **self.PLAYTESTED,
+                                             **self.RULES))
         self.assertTrue(sc.ok, sc.breaches)
         never = QualityBar("aaa").assess(replace(self.GREEN, fps=60.0, frame_ms=16.0,
                                                 draw_calls=1000.0, env_report_ran=False))

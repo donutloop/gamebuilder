@@ -27,6 +27,16 @@ __all__ = ["theme_for", "machine_plane", "autopilot_setup", "make_feed", "feed_h
            "summary_lines", "cost_lines", "team_row"]
 
 
+def _boots(value: Any) -> str:
+    """How many times a session took the one GPU seat, printed honestly.
+
+    A role that never sampled the gate leaves the figure unknown (`metrics.role(...,
+    boots_from_names=False)`), and `?` is the truth; `0` would be the flattering zero this ledger has
+    already been corrected for twice (`budget.spend`, `metrics.role`).
+    """
+    return "?" if value is None else str(int(value))
+
+
 def theme_for(args: Any = None, stream: Any = None) -> Any:
     """A theme that matches the stream, honouring NO_COLOR/GB_NO_COLOR via `make_theme`."""
     forced = str(getattr(args, "color", "") or "").strip().lower()
@@ -193,14 +203,14 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
     out = [f"  {t.bold}team cost{t.reset}{t.muted}  {s['sessions']} role sessions · "
            f"{s['turns']} turns · {s['tool_calls']} tool calls "
            f"({s['reads']} of them reading the project) · "
-           f"{s.get('engine_passes', 0)} engine pass(es) · {figure}{t.reset}"]
+           f"{_boots(s.get('engine_passes'))} engine pass(es) · {figure}{t.reset}"]
     for role, row in sorted(s.get("by_role", {}).items()):
         rt = row.get("tokens")
         rt_txt = (f"{rt:,} tok" if isinstance(rt, int) and rt else
                   ("tok unknown" if rt is None else "0 tok"))
         out.append(f"    {t.cyan}{role:<9}{t.reset}{t.muted}{row['sessions']:>3} session(s) · "
                    f"{row['turns']:>4}t{row['tool_calls']:>5}c{row['reads']:>5} reads"
-                   f"{row.get('engine_passes', 0):>5} boots · "
+                   f"{_boots(row.get('engine_passes')):>5} boots · "
                    f"{rt_txt:>12}{t.reset}")
     for why, n in sorted(s.get("skips", {}).items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
         out.append(f"    {t.yellow}not convened{t.reset}{t.muted}  {why} ×{n}{t.reset}")

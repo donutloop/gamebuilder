@@ -1145,3 +1145,36 @@ swallowed exceptions and their tracebacks into the run log.
       (`brief(max_errors=…)`, `warnings[:5]`, `failures[:12]`) and now count what they drop, but a
       debug switch that raised those caps would be more honest than a switch that only un-clips
       strings after the lane has already chosen 12 of 20 failures.
+
+## The invariant lane (2026-12-01) — what is proven, and the hole that remains
+
+Proven by `tests/test_spec_lane.py` (56 tests) and `tests/test_spec_engine.py` (real 4.7.2 arm64
+boots): the closed vocabulary refuses an unmeasurable rule by name; `unevidenced` never reads as a
+pass; the seeded play really presses the project's own mapped actions (an unmapped action exits 5);
+a falsification carries a shrunk repro that reproduces; the commit veto, the staffed priority-0 fix,
+the per-set repair budget and the supervisor's own boot (billed by the seat, unknown when the seat
+will not answer) all behave.
+
+- [ ] **The recorder is model-authored, so a rule can be satisfied by theatre.** `GBSpec.report("score",
+      score)` is a sentence the author chose to say: a game that reports a constant `score` passes
+      `monotonic` while being broken. `nodes_exist`, `input_mapped` and `event_after_input` are safe
+      because the harness reads the live tree and the `InputMap` itself; `monotonic`, `conservation`,
+      `forbidden_value`, `distinct_members` and `guarded_transition` are only as good as the reports.
+      The fix is a report the harness can check: `GBSpec.report_node(path, property)` reading the value
+      off the node (and a QA rule that a rule whose subject is only report-visible cannot clear the
+      `aaa` bar alone). Until then the design should prefer subjects the box can observe.
+- [ ] **The `slice` bar does not breach on unmeasured rules** — deliberate (slice is the honesty floor,
+      and a 2D prototype with no designed rules must still ship), but it means a `--bar slice` run can
+      ship unpoliced logic. Decide whether "the plan states ≥1 rule" should make `rules-measured`
+      breach at `slice` too, once the reporter hole above is closed.
+- [ ] **Only the main scene is played.** `godot_cli_spec` takes `scene=`, and the design's later
+      milestones (pause, game-over, level complete) live in scenes the probe never boots unless a role
+      asks. The playtest lane has the same limit; both need the scene list from the production plan.
+- [ ] **No operator door for counterexamples** (one-command rule): the ledger is read as
+      `.gamebuilder/counterexamples.jsonl` or through the run's own feed and `NEEDS_OPERATOR.md`. That
+      is consistent with the deleted cockpit, but it means auditing a day of falsifications is `jq`
+      work until the run's closing block grows a rules line.
+- [ ] **Never proven end-to-end on a live run.** `test_spec_engine.py` boots the real engine against a
+      fixture; what has not yet happened on this box is one `autodiscovery` run where the loop designed
+      a rule, played the game, found a real counterexample, staffed the fix and shipped the sha that
+      settles it. Until it does, the lane is asserted, not demonstrated.

@@ -57,6 +57,200 @@ model. It is **context management, toolchain integration and verification**. So:
 | Memory is the real hazard | GB10 unified memory, no usable OOM-killer — an over-allocation hangs the box. Every heavy pass goes through an admission gate and a cgroup/`prlimit` cap, and the watchdog keeps `MemAvailable` above the floor. |
 | Docs are agent state, not prose | `docs/GDD.md`, `STATE.md`, `ERRORS.md`, `ASSETS.md` are what the agent resumes from after compaction and what a human audits. |
 | Stdlib only | The node may have no wheels. `psutil`/`rich` are optional; everything works without them. |
+| The model proposes, the instrument disposes | No model-authored claim can certify itself. Every "it works" must be matched by a capture the engine wrote — the closed-loop-science literature's own cure for a generator grading its own hypotheses (see *Reference* at the end). |
+
+## The shape of a run
+
+One command, five disposable sessions, one instrument that is allowed to say "yes".
+
+```
+   you, in one terminal
+   ───────────────────────────────────────────────────────────────────────────────
+   $ gamebuilder autodiscovery "make a 3D neon snake: 60fps, grid-locked AI food…"
+   typing here steers · Ctrl-C finishes this feature and stops · Ctrl-D detaches
+                                    │
+                                    ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ core/runs.py   a live run owns its directory: decided from /proc, never from a   │
+│                claim in run.json. Dead run → continued. Torn file → .corrupt.    │
+└────────────────────────────────────┬─────────────────────────────────────────────┘
+                                     ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ 1. DESIGN, ONCE                          core/production.py                      │
+│    one strict-schema completion → look · palette · perf · feel · assets+licences │
+│    · scenes/systems/input · milestones+acceptance · INVARIANTS (the rules the    │
+│    game must obey). Every field must name an instrument that can FAIL it, or the │
+│    whole plan is refused with [plan-invalid] naming the field.                   │
+│    → .gamebuilder/production.json (fingerprinted) → docs/PRODUCTION.md (rendered)│
+└────────────────────────────────────┬─────────────────────────────────────────────┘
+                                     ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ 2. PLAN THE WORK        core/roadmap.py + core/generate.py                       │
+│    the offline scan (no engine, no seat, no tokens) names measured absences →    │
+│    each becomes a feature carrying the command that will stop reporting it.      │
+│    Nothing invented to look busy; when the backlog is empty it is *produced*.    │
+└────────────────────────────────────┬─────────────────────────────────────────────┘
+                                     ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ 3. CONVENE A TEAM                  core/factory.py  (max_concurrent_sessions = 1) │
+│                                                                                    │
+│    designer → engineer → artist → QA → reviewer        one session at a time,     │
+│                                                            ever — one GB10, one    │
+│                                                            inference stream        │
+│    each one is disposable (no transcript carries over) and capability-scoped:     │
+│    ToolScope filters the wire schemas, the prompt catalogue AND every dispatch.   │
+│    QA cannot edit. The artist has no fs_edit. Nobody but the factory commits.     │
+│                                                                                    │
+│    shared brief (core/blackboard.py) is read ONCE per feature and handed to all   │
+│    five — fenced as data that grants nothing, scrubbed of tools the reader lacks. │
+└────────────────────────────────────┬─────────────────────────────────────────────┘
+                                     ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ 4. EVERY TOOL CALL THROUGH THE REGISTRY          gamebuilder/tools/*             │
+│    Guard → WorkspaceJail → capability probe → MemoryWatchdog.admission()          │
+│    → cgroup scope (systemd-run/prlimit) → the ONE GPU seat → process-group kill   │
+│                                                                                    │
+│    godot --headless (validate·lint·test·profile·smoke·playtest·spec·eval·scene)   │
+│    blender -b -P (mesh·texture·bake)   vision (VLM over the PNG bytes)            │
+└────────────────────────────────────┬─────────────────────────────────────────────┘
+                                     ▼
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ 5. THE HONESTY BOUNDARY          the only place a feature becomes "done"          │
+│    captured verify verdict · evidence ledger · acceptance report · quality bar    │
+│    structural pre-QA gate · library receipts · frame-review currency · feel ·     │
+│    falsified invariants.  All of them can only ever REFUSE. Nothing here makes    │
+│    a feature pass, and no model-written sentence is an input to any of them.      │
+└────────────────────────────────────┬─────────────────────────────────────────────┘
+                                     ▼
+             sha + captured verdict + Evidence-Id  →  commit  →  docs/STATE.md
+             (`git_rollback` is Tier.RISK: never automatic, always undoable)
+
+   what the run leaves behind in .gamebuilder/ (all append-only, all auditable):
+   evidence.jsonl · acceptance/ · frames/ · playtest/ · spec/ · counterexamples.jsonl
+   livelock.json · NEEDS_OPERATOR.md · insights.jsonl · lessons.json · run_metrics.jsonl
+   runlog/ · live/ · runs/ · env/ · checkpoints.jsonl        (and docs/ for the human)
+```
+
+## Who may decide what
+
+The whole design is this table. It comes from the same place as the closed-loop-science literature:
+**the thing that generated a claim may not be the thing that grades it** — "the same AI that
+generates a hypothesis may also judge its success, potentially collapsing the distinction between
+theory and experiment". So the model proposes, an instrument disposes, and the receipt is a file.
+
+```
+   the model                        the instrument                     the ledger
+   ────────────                     ──────────────                     ────────
+   "the feature works"      ──►     godot boots, compiles,      ──►    evidence.jsonl
+                                    runs the test lane                  sha256(verified by a
+                                                                         captured log)
+   "the look is neon"       ──►     the PNG bytes + VLM         ──►    review stamp
+                                    critique of those bytes             sha256 + target fp
+
+   "the score can't fall"   ──►     a SEEDED PLAYTEST of        ──►    counterexamples.jsonl
+   (never believed on its            what the game reports               one per rule broken,
+    own word)                        through GBSpec                      with a repro
+
+   "it is done, commit"     ─╳─     ── nothing in the model ──         the factory commits, on
+                                    column decides                      QA's capture or nothing
+```
+
+## The box (why so much of this is about resources)
+
+```
+   one NVIDIA DGX Spark · aarch64 · 20 cores · 121 GiB unified · NO USABLE OOM-KILLER
+   ┌────────────────────────────────────────────────────────────────────────────┐
+   │ inference: 127.0.0.1:8888 · 262 144-token window · MAX_NUM_SEQS=4          │
+   │            → the client's semaphore is load-bearing, not cosmetic          │
+   │ device:    safety/gpu.py = ONE seat. godot boot / blender bake / VLM frame │
+   │            review queue behind it and never overlap a live completion.     │
+   │            (tests/test_gpu.py measures max observed concurrency == 1.)     │
+   │ memory:    every heavy pass through MemoryWatchdog.admission() + cgroup,   │
+   │            keeps MemAvailable ≥ 10 GiB; over-allocation here HANGS the box │
+   │ output:    byte-capped tails, process-group kill, full log kept on disk    │
+   └────────────────────────────────────────────────────────────────────────────┘
+   The same one seat is what makes the parallel test lane serialise the modules that take it
+   (`tests/lanes.json`, measured by `make calibrate` — never hand-written).
+```
+
+## The closed loop, and what it does when it cannot get unstuck
+
+A real 26-hour run on this box ended with **0 features shipped, 0 tracebacks, 190 engine boots and
+10.4 M reviewer tokens spent asking the same question in the same way**. Nothing crashed; a default
+had quietly decided to quit on the operator's behalf, while the same named blocker was reported on
+every single feature and nobody was ever assigned to it. So stopping is a person's job, and a
+failure buys a *move*:
+
+```
+        a feature fails
+              │
+              ▼
+   ┌───────────────────────────────────────────────────────────────────────┐
+   │ retry → repair → decompose → rotate → breakout → rest                 │
+   │   each rung is bounded per target, entered at `repair`, and a stuck    │
+   │   feature is never the very next thing run (rotate goes via            │
+   │   roadmap.next(exclude=…)); a host refusal goes straight to `rest`.    │
+   │   `decide()` has NO `stop` answer for any signal shape — that is a     │
+   │   test, not a comment: the loop does not stop itself.                  │
+   └───────────────┬───────────────────────────────────────────────────────┘
+                   │ the only exits are a person's:
+                   │ /stop · .gamebuilder/AUTOSTOP · --features · --minutes ·
+                   │ --stop-after-failures N (default 0 = never quit on failures)
+                   ▼
+   four ledgers remember across the disposable sessions (core/livelock.py, counterexamples.py,
+   insights.py, lessons.py):
+
+     verdict ledger     same refusal + same bytes ⇒ stop paying for the reprint
+     wait-for graph     reviewer → release → reviewer is a deadlock; name it, do not wait
+     fixed point        inputs unchanged, nothing shipped, authors wrote nothing ⇒ reprint
+     escalation         .gamebuilder/NEEDS_OPERATOR.md — one writer, changes no verdict
+
+   Replayed against that real run, the reviewer guard alone would have declined to bill
+   6 577 457 of its 10 387 868 reviewer tokens (~63%) — and still refused every one of those
+   commits, because the standing objection is kept when the reprint is skipped.
+```
+
+## The invariant lane: rules as data, falsified by playing the game
+
+Logic was the last thing the loop could only *describe*. The design now states rules in a closed
+vocabulary, and an instrument tries to break them (the paper's neurosymbolic scaffold, applied to
+games — see the reference at the end).
+
+```
+   docs/PRODUCTION.md                the plan's `invariants`, each one already validated against
+   "the score never falls"           a closed vocabulary or refused at design time:
+   "the snake never overlaps           monotonic · conservation · forbidden_value · distinct_members
+   itself" (as data)                  guarded_transition · event_after_input · reachable
+                                       input_mapped · nodes_exist · no_project_errors
+                                     (a rule that cannot fail — `x == x`, an empty forbidden set,
+                                      a liveness window of 0 — is REFUSED, not credited)
+        │
+        ▼
+   godot_cli_spec  ──►  templates/godot/gb_specrun.gd        ONE boot, N seeded trials
+        │                · schedules drawn from the project's own InputMap
+        │                · the game's RNG frozen per trial (`seed()`) so a repro reproduces
+        │                · the LIVE node tree sampled, so a node built in _ready() exists
+        │                          (which is how the snake project's boot test lied)
+        │                templates/godot/gb_spec.gd  (GBSpec)
+        │                  the game reports its own facts: report / report_list /
+        │                  report_state / event
+        ▼
+   core/invariants.py       the ONLY judge (offline unit-testable, identical for the chip,
+        │                    the bar and the ledger — one voice per fact)
+        │                    pass · fail · **unevidenced** — and unevidenced is NEVER a pass:
+        │                    a game that never reported a fact gets a named missing
+        │                    measurement, not a green tick
+        ▼
+   core/counterexamples.py  .gamebuilder/counterexamples.jsonl
+        │                    · fingerprinted, deduped (a repeat bumps `count`)
+        │                    · carries the shrunk input sequence that breaks it
+        │                    · settles only when a LATER CAPTURE stops reporting it —
+        │                      nobody's "I fixed it" closes anything
+        ▼
+   the loop:  falsified rule → refuses the commit (both bars) · staffs a priority-0 fix
+              naming the repro → hands the repro to the fixer in the rework brief →
+              refuses to buy a second repair pass against an unchanged set → NEEDS_OPERATOR.md
+```
 
 ## Commands
 
@@ -94,12 +288,19 @@ was asked cannot be asked · `3` the box is not ready (the local model did not a
 
 One sentence in, and the first thing it does is **design the game** — not start writing scripts.
 Style, palette, the perf and feel budgets, what gets made versus borrowed (and under which licence),
-the scene/system/input architecture, and the milestone order with acceptance criteria and a verifier
-per milestone. It is one strict-schema call whose answer is validated field by field, and a field
+the scene/system/input architecture, the milestone order with acceptance criteria and a verifier per
+milestone, **and the rules the game must obey** (`core/invariants.py` — see *The invariant lane*: a
+rule no instrument can falsify is refused at design time, so a plan cannot smuggle "the logic is
+correct" into a gate). It is one strict-schema call whose answer is validated field by field, and a field
 that no instrument can fail is **refused** (`plan-invalid`, naming the field) rather than softened:
 "cinematic and AAA" cannot be checked, so it cannot be a target. Every number in the plan has an
 existing instrument attached to it — the quality bar, the asset audit, the instrumented playtest, the
 licence allowlist, the parsed `[input]` section, the acceptance lane.
+
+The rules are the newest part, and the one that changed the shape of "it works": logic used to be
+the only quality the loop could *describe* rather than measure. Per milestone it states things like
+"score never decreases", "the snake's segments are never doubled up", "death follows a wall hit
+within 240 frames", and the loop then plays the game with seeded random input to try to break them.
 
 It is written to `.gamebuilder/production.json` (fingerprinted) and rendered to `docs/PRODUCTION.md`
 (generated — never hand-written beside the data), and the shared brief hands the same bytes to all
@@ -131,9 +332,11 @@ only advances when the loop decides to advance it. Recorded in `TODO.md`; not pr
 ## What it will and won't pretend to do
 
 **Will:** build a polished, verified vertical slice in Godot (the engine lane, measured on this
-box); run validate/test/screenshot gates; generate parametric assets
+box); run validate/test/screenshot gates; **falsify the game's own logic rules on seeded, shrunk,
+reproducible play** (`godot_cli_spec` + the counterexample ledger); generate parametric assets
 through headless Blender; keep provenance for every asset; commit milestones with evidence; run
-unattended for days as a scoped team that refuses to ship what it cannot prove.
+unattended for days as a scoped team that refuses to ship what it cannot prove; and stop, loudly,
+when it is going in circles — into a file a person reads, not into a halt nobody explained.
 
 **Won't:** ship AAA scope on one node. AAA is hundreds of people, licensed middleware and petabytes
 of hand-authored art; what this delivers is a complete small-scope game built with AAA *technique*
@@ -141,41 +344,57 @@ hygiene — PBR with baked maps, compressed textures, R128 audio, perf budgets a
 verification, asset provenance. The AAA *bar* is measured and reported (`--bar aaa`), and the parts
 still missing are itemised in `TODO.md` (M-AAA-2027) rather than waved at.
 
+Nor will it certify its own claims. The loop can refuse a commit, staff a fix, hand the fixer a repro
+and escalate to you; it cannot mark its own work correct. When `--bar aaa` asks for a rule to be
+measured and no instrument has measured it, the answer is `unevidenced`, and `unevidenced` is a
+breach — never a tick that nobody looked at.
+
 ## Verification model
 
 ```
-Observe → Plan → Act → Verify
-                    │              │
-                    │              ├─ godot_cli_validate  (script-coverage lint + headless boot)
-                    │              ├─ godot_cli_test      (GB_RESULT tally; 0 tests ≠ green)
-                    │              ├─ godot_cli_screenshot(xvfb + GL, real PNG)
-                    │              └─ vision_inspect      (critique of those pixels, sha-bound)
-                    └─ batch your edits, then one verify pass
+Observe → Plan → Act → Verify → (refuse | commit)
+                    │            │
+                    │            ├─ godot_cli_validate    (script-coverage lint + headless boot)
+                    │            ├─ godot_cli_test        (GB_RESULT tally; 0 tests ≠ green)
+                    │            ├─ godot_cli_spec        (rules falsified on seeded play)
+                    │            ├─ godot_cli_playtest    (feel measured from pumped frames)
+                    │            ├─ godot_cli_profile     (fps / frame-time / draw calls)
+                    │            ├─ godot_cli_screenshot  (xvfb + GL, a real PNG)
+                    │            ├─ godot_cli_environment (light read back from the saved file)
+                    │            ├─ assets_audit /        (triangles, PBR maps, licences, receipts)
+                    │            │  assets_library
+                    │            └─ vision_inspect        (critique of those exact pixels, sha-bound)
+                    └─ batch your edits, then ONE verify pass
 ```
 
-`git_commit`/`git_milestone` require a verdict from a verify tool in the same session. The
-circuit breaker stops the loop after the *same* failure twice, writes the diagnostic to
-`docs/ERRORS.md`, and waits for `/strategy` — because an agent repeating a failing command
-against an engine is the single most expensive way to burn an afternoon.
+A milestone needs a verdict from a verify tool captured **in the same session**, and the reviewer's
+consent is a strict-JSON answer, not a tone: a dead endpoint, an exception or prose instead of JSON
+leaves the review *refused*, never `approve`. `godot_cli_test` is the author's inner loop and QA's
+capture — an author's own green reaches neither the bar nor the ledger.
 
-### Undo a feature (`gamebuilder snapshot`)
+The circuit breaker stops a *session* after the same failure twice and writes the diagnostic to
+`docs/ERRORS.md`; the cross-session memory of "this was already asked" is the livelock ledger plus the
+counterexample ledger (see *The closed loop* above). Neither can approve anything, and the stuck
+ladder's `decide()` has no `stop` answer for any signal shape — a person stops the run.
+
+### Undo a feature (`git_checkpoint` / `git_rollback`, the `--rollback-on-fail` lane)
 
 ```
-$ gamebuilder snapshot "before the shader rewrite"
-  checkpoint cp-000002 4f9c1ab23 — 118 files
-  roll back with: gamebuilder snapshot --rollback cp-000002
-$ gamebuilder snapshot --rollback cp-000002 --reason "shader rewrite tanked the frame rate"
-  restored cp-000002 — 118 files restored, 4 newer files left in place
-  the state before this rollback is cp-000003      ← the revert is itself undoable
+  checkpoint cp-000002 4f9c1ab23 — 118 files            ← git_checkpoint (Tier.WRITE)
+  restored cp-000002 — 118 files, 4 newer files left in place
+  the state before this rollback is cp-000003            ← the revert is itself undoable
 ```
 
-This is the case `git stash` cannot cover: untracked files — new scripts, downloaded assets — are exactly
-what a bad agent run leaves behind, and exactly what a checkpoint must keep. The checkpoint is built in a
+These are **agent tools and a loop lane**, not verbs you type (see *Where the other 23 commands
+went*): the loop checkpoints before each feature, `--rollback-on-fail` reverts on QA's captured
+non-zero engine exit, and a human drives the same lane through the agent. This is the case
+`git stash` cannot cover: untracked files — new scripts, downloaded assets — are exactly what a bad
+agent run leaves behind, and exactly what a checkpoint must keep. The checkpoint is built in a
 scratch git index, so your index and HEAD are never touched; rollback uses `git read-tree -u --reset`
 because `reset --hard` and `clean -fd` are guard-blocked and that block must not be walkable around. Only
 a *recorded* id can be restored, files created after the checkpoint are reported rather than deleted, and
 `.gamebuilder/**` (evidence ledger, checkpoint registry, engine logs) is neither snapshot material nor
-deletion material. `gamebuilder factory --rollback-on-fail` wires it into the loop — and reverts only on
+deletion material. `autodiscovery --rollback-on-fail` wires it into the loop — and reverts only on
 QA's captured non-zero engine exit; a feature that merely failed to prove itself keeps its work, because
 "we could not check" and "it is broken" are different facts.
 
@@ -186,12 +405,11 @@ engine pass returns, the Agent hashes the log that pass just wrote and appends a
 `.gamebuilder/evidence.jsonl`; the factory may not commit until those artefacts exist, hash, and
 still say what the pass said, and the commit carries `Evidence-Id:` beside `Verified-by:`.
 
-```bash
-gamebuilder evidence                  # the last few claims and their artefacts
-gamebuilder evidence --verify         # re-hash everything: exit 1 if a receipt no longer says it
-gamebuilder evidence --json           # for a supervising agent, not for colour
-gamebuilder acceptance "coin pickup"  # the criteria the plan set, and what answered them
-```
+The audit lane reads those receipts — `evidence(action="list")` for the last few claims, `evidence
+(action="verify")` to re-hash every artefact behind them, `acceptance(feature=…)` for the criteria the
+plan set and what answered them. None of those are things you type any more: the terminal shows the
+same facts in the live line and the closing cost block, and `.gamebuilder/runlog/*.jsonl` is what a
+supervising process reads.
 
 Four ways a milestone used to lie are now refusals that name themselves: nothing on disk behind
 "tests pass"; a log path the pass only claimed to write; a log edited or deleted after capture;
@@ -210,8 +428,8 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 1386 tests, no endpoint needed, ~4 min
-make test-serial                                       # the same suite in one process, ~5 min
+make test                                              # 1506 tests, no endpoint needed, ~4 min
+make test-serial                                       # the same suite in one process, ~5½ min
 make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout
@@ -235,3 +453,27 @@ in `tests/test_parallel_runner.py`. If `tests/lanes.json` has an entry missing f
 `HOST_RESERVE_GIB`, `GB_ALLOW_SHELL=1`, `GB_MAX_TURNS`. Defaults are the values verified on
 this machine: `http://127.0.0.1:8888/v1`, `qwen3.8-flash-next`, 262 144-token window,
 4 concurrent sequences, 26 GiB host reservation.
+
+## Reference
+
+Zenil, H., Tegnér, J., Abrahão, F. S., Lavin, A., Kumar, V., Frey, J. G., Weller, A., et al. (2026).
+**The future of fundamental science led by generative closed-loop artificial intelligence**.
+*Frontiers in Artificial Intelligence*, 9:1678539.
+doi:[10.3389/frai.2026.1678539](https://doi.org/10.3389/frai.2026.1678539) ·
+[PMCID PMC12932417](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC12932417/) · open access (CC-BY).
+
+This harness is that paper's argument applied to game development. Its diagnosis is the one this
+README keeps returning to: a closed loop stops being worth anything when *the model that generated a
+claim is also the model that grades it* — "the same AI that generates a hypothesis may also judge its
+success, potentially collapsing the distinction between theory and experiment". Its prescription is
+the shape of the code above: **multi-level validation** (a captured engine pass, then a review bound
+to those bytes, then a bar that refuses on absence), **graded autonomy** (the loop may build,
+measure, refuse and escalate; a person commits, pushes and stops the run), **neurosymbolic
+scaffolds** (a closed vocabulary of falsifiable invariants instead of prose about logic), and
+**plurality against recursive bias** (an unpoliced rule is a named gap, an unreported fact is
+`unevidenced`, and absence is never allowed to become a pass).
+
+Where this repo goes further than the paper — the anti-stuck ladder, the livelock ledger, the
+counterexample ledger with a repro that reproduces — is credited in `AGENTS.md` beside the invariants
+they are asserted by.
+

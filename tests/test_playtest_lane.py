@@ -319,19 +319,19 @@ class QualityGateTests(unittest.TestCase):
         return Evidence(**{**self.BASE, **kw})
 
     def test_a_feature_nobody_playtested_cannot_clear_the_aaa_bar(self):
-        sc = QualityBar("aaa").assess(self._ev())
+        sc = QualityBar("aaa", require_rules=False).assess(self._ev())
         self.assertFalse(sc.ok)
         self.assertTrue(any("never playtested" in b for b in sc.breaches), sc.breaches)
 
     def test_a_playtested_feature_with_the_contract_held_clears_it(self):
-        sc = QualityBar("aaa").assess(self._ev(playtest_ran=True, playtest_ok=True,
+        sc = QualityBar("aaa", require_rules=False).assess(self._ev(playtest_ran=True, playtest_ok=True,
                                                playtest_summary="60 frames, hit-stop 66ms"))
         self.assertTrue(sc.ok, sc.breaches)
         for gate in ("playtest-ran", "feel-contract", "feel-no-unevidenced"):
             self.assertIn(gate, sc.passed)
 
     def test_a_measured_refusal_names_the_failed_checks(self):
-        sc = QualityBar("aaa").assess(self._ev(playtest_ran=True, playtest_ok=False,
+        sc = QualityBar("aaa", require_rules=False).assess(self._ev(playtest_ran=True, playtest_ok=False,
                                                playtest_failed=["hit-stop"],
                                                playtest_summary="hit-stop=fail"))
         self.assertFalse(sc.ok)
@@ -339,7 +339,7 @@ class QualityGateTests(unittest.TestCase):
                             for b in sc.breaches), sc.breaches)
 
     def test_unevidenced_is_a_breach_at_aaa_because_nobody_looked(self):
-        sc = QualityBar("aaa").assess(self._ev(playtest_ran=True, playtest_ok=True,
+        sc = QualityBar("aaa", require_rules=False).assess(self._ev(playtest_ran=True, playtest_ok=True,
                                                playtest_unevidenced=["sfx-per-action"]))
         self.assertFalse(sc.ok)
         self.assertTrue(any("nobody could evidence" in b for b in sc.breaches), sc.breaches)
@@ -350,7 +350,10 @@ class QualityGateTests(unittest.TestCase):
         self.assertTrue(any("never playtested" in n for n in sc.notes), sc.notes)
 
     def test_the_gate_can_be_switched_off_without_earning_a_green_claim(self):
-        sc = QualityBar("aaa", require_playtest=False).assess(self._ev())
+        # This test is about the *playtest* gate: the rules gate is off so it cannot smuggle a second
+        # breach into the assertion. `require_rules=False` is a bar constructor flag — a model cannot
+        # pass it, and `test_the_aaa_bar_refuses_a_game_nothing_policed` keeps the gate's teeth honest.
+        sc = QualityBar("aaa", require_playtest=False, require_rules=False).assess(self._ev())
         self.assertTrue(sc.ok, sc.breaches)
         self.assertNotIn("playtest-ran", sc.passed)
 

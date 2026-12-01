@@ -187,6 +187,12 @@ class LivelockLedger:
         self._verdicts: dict[str, Verdict] = {}
         self._attempts: dict[str, list[dict[str, Any]]] = {}
         self._escalated: list[dict[str, Any]] = []
+        #: Things only a person can decide, queued for the operator note. The counterexample ledger and
+        #: the ladder both have reasons to call a human that this ledger has never seen; routing them
+        #: through here keeps ONE writer of `.gamebuilder/NEEDS_OPERATOR.md` instead of three authors of
+        #: one file (the two-voices-one-fact bug, in a markdown file).
+        self._escalated: list[dict[str, Any]] = []
+        self._notes: list[dict[str, Any]] = []
         self._corrupt: Path | None = None
         self._load()
 
@@ -213,6 +219,7 @@ class LivelockLedger:
             log.warning("livelock ledger unreadable (%s); restarted — the torn file is kept as %s",
                         type(exc).__name__, self._corrupt or "?")
             return
+        self._notes = [n for n in (raw.get("notes") or []) if isinstance(n, dict)][-25:]
         for row in (raw.get("verdicts") or []):
             try:
                 v = Verdict(**{k: row[k] for k in Verdict.__dataclass_fields__ if k in row})
@@ -224,6 +231,23 @@ class LivelockLedger:
                           for k, rows in (raw.get("attempts") or {}).items()}
         self._escalated = [d for d in (raw.get("escalations") or []) if isinstance(d, dict)]
 
+    def note_operator(self, *, lane: str, target: str, reason: str) -> None:
+        """Queue a decision the loop is not allowed to make. Facts in, verdicts untouched."""
+        self._notes = [n for n in self._notes
+                       if not (n.get("lane") == lane and n.get("target") == target)]
+        self._notes.append({"lane": lane, "target": target, "reason": reason[:600],
+                            "ts": self.clock()})
+        self._save()
+
+    def clear_operator_notes(self, *, lane: str = "", target: str = "") -> int:
+        """Forget queued notes when the thing they were about genuinely moved."""
+        before = len(self._notes)
+        self._notes = [n for n in self._notes
+                       if (lane and n.get("lane") != lane) or (target and n.get("target") != target)]
+        if len(self._notes) != before:
+            self._save()
+        return before - len(self._notes)
+
     def _save(self) -> None:
         # Bounded and pruned oldest-first by last-sight, because an unbounded ledger is just a slow one.
         keep = sorted(self._verdicts.values(), key=lambda v: v.last_ts)[-self.max_verdicts:]
@@ -231,6 +255,7 @@ class LivelockLedger:
             "verdicts": [v.__dict__ for v in keep],
             "attempts": {k: rows[-6:] for k, rows in self._attempts.items()},
             "escalations": self._escalated[-25:],
+            "notes": self._notes[-25:],
         }
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
@@ -418,7 +443,10 @@ class LivelockLedger:
             if len(v.seen_inputs) > 1:
                 lines.append(f"  inputs it has seen change: {len(v.seen_inputs)} — the last "
                              f"{len(v.seen_inputs) - 1} did not change its answer")
-        if not stuck and not cycle:
+        for n in self._notes[-8:]:
+            lines.append(f"- `{n.get('lane')}` needs a decision on **{n.get('target')}**: "
+                         f"{n.get('reason')}")
+        if not stuck and not cycle and not self._notes:
             return ""
         lines += ["", "The run keeps working on other backlog; it has stopped paying for the lane "
                       "above until its inputs change.",

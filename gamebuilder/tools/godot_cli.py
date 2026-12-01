@@ -41,6 +41,8 @@ SCENE_NAME = "gb_scene.gd"
 ENV_NAME = "gb_env.gd"
 PLAYTEST_NAME = "gb_playtest.gd"
 FEEL_NAME = "gb_feel.gd"
+SPEC_RECORDER_NAME = "gb_spec.gd"
+SPECRUN_NAME = "gb_specrun.gd"
 EVAL_TEMPLATE = "gb_eval.gd"
 EVAL_GEN = "gb_eval_gen.gd"
 SHOT_NAME = "gb_screenshot.gd"
@@ -1216,6 +1218,301 @@ class GodotCLI:
                               "the engine could not boot the scene — run godot_cli_validate"),
                           meta={"verdict": v, "playtest": facts, "feel": verdict})
 
+    # ------------------------------------------------------------- the invariant lane
+    def spec_check(self, scene: str = "", invariants: Any = None, trials: int = 4,
+                   seed: int = 0, frames: int = 180, steps: str = "",
+                   deep_shrink: bool = False, max_replays: int = 4) -> ToolResult:
+        """Play the scene on seeded random input and try to **break the rules the design promised**.
+
+        The feel lane proves a game feels like something; this one proves it is *logically* the game
+        that was designed. The rules come from the production plan (or from the caller), the engine
+        injects schedules drawn from the project's own `InputMap`, the game reports its own facts
+        through `GBSpec`, and `core/invariants.py` — in one place, offline-testable — decides.
+
+        Three properties that make this more than "the tool ran":
+
+        * a rule the game never reports on is **`unevidenced`, never passed** (GBFeel's rule, and the
+          one failure mode that would make the whole lane a costume);
+        * a falsification carries a **repro**: the schedule is seeded and the game's RNG is frozen
+          per trial, so the counterexample can be replayed — the counterexample *is* the work item;
+        * the engine's exit code is about the *run*, never about a rule. A broken rule is a good
+          measurement, and the verdict lives in the ledger, not in a return code.
+        """
+        from ..core import invariants as inv
+        from ..core.production import PlanStore
+
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error="no project.godot", kind="no-project",
+                              hint="godot_cli_new_project first")
+        if not scene:
+            import re
+            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
+            scene = f"res://{m.group(1)}" if m else ""
+        if not scene:
+            return ToolResult(False, error="no scene to play", kind="no-project",
+                              hint="pass scene='res://main.tscn'")
+        if not scene.startswith("res://"):
+            scene = "res://" + scene.lstrip("/")
+        scene_abs = gp.res_to_path(proj, scene)
+        if not self.jail.contains(scene_abs):
+            return ToolResult(False, error=f"{scene} resolves outside the workspace", kind="sandbox")
+        if not scene_abs.is_file():
+            return ToolResult(False, error=f"scene {scene} does not exist", kind="not-found",
+                              hint="godot_cli_scene can create it")
+
+        # ---- the rules: whose are they, and are any of them unmeasurable? --------------------
+        problems: list[str] = []
+        rules: list[inv.Invariant] = []
+        source = ""
+        if invariants:
+            raws = list(invariants) if isinstance(invariants, (list, tuple)) else [invariants]
+            rules, problems = inv.validate_all(raws, source="author")
+            source = "given rules"
+            if raws and not rules:
+                return ToolResult(False,
+                                  error=("".join(problems) or "no rule in that list can be checked"),
+                                  kind="invariant-invalid",
+                                  hint="each rule must name a kind the harness knows ("
+                                       + ", ".join(sorted(inv.VOCAB)) + ") and the subject "
+                                         "GBSpec reports — a rule nothing can falsify is not a gate")
+        else:
+            ws = Path(getattr(self.cfg.paths, "workspace", ".")).expanduser()
+            plan = PlanStore(ws).load()
+            if plan is None:
+                return ToolResult(False,
+                                  error="no design on disk, so there are no rules to hold the game "
+                                        "to",
+                                  kind="no-plan",
+                                  hint="the design phase writes `.gamebuilder/production.json`; "
+                                       "pass invariants=[{kind, text, args}] to check rules ad hoc")
+            rules, problems = inv.validate_all(list(plan.invariants or []), source="plan",
+                                               feature=str(plan.title or ""))
+            derived, dprob = inv.from_plan(plan, plan.description)
+            seen = {r.fingerprint() for r in rules}
+            for r in derived:
+                if r.fingerprint() not in seen:
+                    seen.add(r.fingerprint())
+                    rules.append(r)
+            problems.extend(dprob)
+            source = f"production plan ({plan.title or 'untitled'}, fp {plan.fingerprint()})"
+        if not rules:
+            return ToolResult(False,
+                              error="the plan states no falsifiable rule about this game's logic",
+                              kind="no-invariants",
+                              hint="an unpoliced game is not a correct one: add `invariants` to the "
+                                   "design (monotonic, conservation, forbidden_value, "
+                                   "distinct_members, guarded_transition, event_after_input, "
+                                   "reachable, input_mapped, nodes_exist, no_project_errors)")
+
+        # ---- the schedule: caller's steps, or the harness's seeded taps -------------------------
+        steps_arg = ""
+        if steps:
+            inline = str(steps).strip()[:1] in ("[", "{")
+            if inline:
+                try:
+                    parsed = json.loads(steps)
+                    if not isinstance(parsed, list):
+                        raise ValueError("steps must be a JSON array of steps")
+                except Exception as exc:                        # noqa: BLE001 - model-authored JSON
+                    return ToolResult(False, error=f"steps is not usable: {exc}",
+                                      kind="bad-arguments",
+                                      hint='[{"action":"move_left","frame":4,"press":true}, …] — '
+                                           'one object per injected press')
+                out = proj / ".gamebuilder" / "spec"
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "steps.json").write_text(json.dumps(parsed), encoding="utf-8")
+                steps_arg = ".gamebuilder/spec/steps.json"
+            else:
+                f = gp.res_to_path(proj, steps) if str(steps).startswith("res://") else (proj / steps)
+                if not self.jail.contains(f):
+                    return ToolResult(False, error="steps file resolves outside the workspace",
+                                      kind="sandbox")
+                if not f.is_file():
+                    return ToolResult(False, error=f"steps file {steps} does not exist",
+                                      kind="not-found")
+                steps_arg = str(steps)
+
+        self._ensure_script(SPEC_RECORDER_NAME)
+        self._ensure_script(SPECRUN_NAME)
+        self._ensure_imported()
+
+        wants: set[str] = set()
+        for r in rules:
+            for key in ("actions",):
+                wants.update(str(x) for x in (r.args.get(key) or []))
+        v, facts = self._spec_run(proj, scene, max(1, min(int(trials), 24)), int(seed),
+                                  int(frames), steps_arg, ",".join(sorted(wants)))
+        if facts is None:
+            return v
+
+        scan = gp.scan_project(proj)
+        mapped = sorted(scan.input_actions or {})
+        engine_errors = [e.message for e in v.errors]
+
+        # One judgement per trial, then combine: any trial that breaks a rule breaks it, and a rule
+        # no trial ever measured is `unevidenced` — the lane must not read its own silence as proof.
+        combined: dict[str, inv.Verdict] = {}
+        first_break: dict[str, tuple[dict[str, Any], inv.Verdict]] = {}
+        measured_ids: set[str] = set()
+        replays = 0
+        for t in (facts.get("trials") or []):
+            # `recorder` is the runner's own flag that the game called into GBSpec at all. Without it
+            # "no events" would be ambiguous between "the game reported facts and this one never
+            # happened" (a broken promise) and "the game never reported anything" (no measurement).
+            report = {"values": t.get("values") or {}, "lists": t.get("lists") or {},
+                      "states": t.get("states") or {}, "events": t.get("events") or [],
+                      "reported": bool(t.get("recorder"))}
+            seq = list(t.get("schedule") or [])
+            for verdict in inv.evaluate(rules, report, sequence=seq,
+                                        engine_errors=engine_errors, mapped_actions=mapped,
+                                        scene_nodes=list(t.get("nodes") or []),
+                                        frames_seen=int(t.get("frames") or 0)):
+                prev = combined.get(verdict.id)
+                if verdict.state == inv.FAIL and verdict.id not in first_break:
+                    first_break[verdict.id] = (t, verdict)
+                if verdict.state != inv.UNEVIDENCED:
+                    measured_ids.add(verdict.id)
+                if prev is None or (prev.state != inv.FAIL and verdict.state == inv.FAIL):
+                    combined[verdict.id] = verdict
+        verdicts = [combined[r.id] for r in rules if r.id in combined]
+        summary = inv.summarise(verdicts)
+
+        # Deep shrinking costs engine boots, so it is asked for rather than assumed. Prefix trimming
+        # (everything after the broken frame cannot have caused it) is free and always applied.
+        for rule in rules:
+            hit = first_break.get(rule.id)
+            if not hit:
+                continue
+            t, verdict = hit
+            frame = int((verdict.counterexample or {}).get("frame")
+                        or (verdict.counterexample or {}).get("sample") or 0) * 4
+            verdict.counterexample["sequence"] = inv.prefix_trim(
+                list(t.get("schedule") or []), frame)
+            verdict.counterexample["trial"] = t.get("trial")
+            verdict.counterexample["seed"] = int(seed)
+            verdict.counterexample["shrunk_by"] = "prefix-trim"
+            if deep_shrink and replays < max(0, int(max_replays)):
+                def fails(candidate: list[dict[str, Any]], _rule=rule, _t=t) -> bool:
+                    nonlocal replays
+                    # The budget is checked *before* the boot, not after: spending max_replays + 1
+                    # because the probe was counted as an exception is exactly the "a bound that is
+                    # not a bound" bug this box already got burned by.
+                    if replays >= max(0, int(max_replays)):
+                        return False                          # budget spent; keep the larger repro
+                    replays += 1
+                    out = proj / ".gamebuilder" / "spec"
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "candidate.json").write_text(json.dumps(candidate), encoding="utf-8")
+                    vv, ff = self._spec_run(proj, scene, 1, int(seed), int(frames),
+                                            ".gamebuilder/spec/candidate.json", "")
+                    if ff is None:
+                        return False
+                    one = (ff.get("trials") or [{}])[0]
+                    rep = {"values": one.get("values") or {}, "lists": one.get("lists") or {},
+                           "states": one.get("states") or {}, "events": one.get("events") or [],
+                           "reported": bool(one.get("recorder"))}
+                    again = inv.evaluate([_rule], rep, sequence=candidate,
+                                        mapped_actions=mapped,
+                                        scene_nodes=list(one.get("nodes") or []),
+                                        frames_seen=int(one.get("frames") or 0))
+                    return bool(again) and again[0].state == inv.FAIL
+                small, tried = inv.shrink(list(verdict.counterexample["sequence"]), fails,
+                                          max_steps=max(1, int(max_replays)))
+                if tried and small != verdict.counterexample["sequence"]:
+                    verdict.counterexample["sequence"] = small
+                    verdict.counterexample["shrunk_by"] = f"delta-debug over {tried} replay(s)"
+
+        # The artefact — same currency discipline as the frame review and the playtest record: an
+        # old verdict is not evidence about this feature.
+        ev = proj / ".gamebuilder" / "spec"
+        ev.mkdir(parents=True, exist_ok=True)
+        slug = scene.split("/")[-1].replace(".tscn", "")
+        art = ev / f"{slug}.json"
+        art.write_text(json.dumps({
+            "scene": scene, "seed": int(seed), "trials": len(facts.get("trials") or []),
+            "frames": int(frames), "rules": [r.as_dict() for r in rules],
+            "verdicts": [x.as_dict() for x in verdicts], "summary": summary,
+            "source": source, "problems": problems, "replays": replays,
+            "instrumented": bool(facts.get("instrumented")),
+            "actions": facts.get("actions") or [], "warnings": facts.get("warnings") or [],
+        }, indent=2, sort_keys=True), encoding="utf-8")
+
+        ok = summary["failed"] == 0 and summary["unevidenced"] == 0
+        word = "FAIL" if summary["failed"] else ("UNMEASURED" if summary["unevidenced"] else "PASS")
+        lines = [f"GODOT SPEC: {word}  {scene}  "
+                 f"({summary['total']} rule(s), {facts.get('trials') and len(facts.get('trials') or [])} "
+                 f"seeded trial(s), seed {seed}, from {source})"]
+        lines.append(v.brief(max_errors=6))
+        for x in verdicts:
+            if x.state == inv.PASS:
+                lines.append(f"  ✓ {x.id} [{x.kind}] {x.evidence}")
+            elif x.state == inv.FAIL:
+                seq = (x.counterexample or {}).get("sequence") or []
+                replay = " → ".join(f"{s.get('action')}@{s.get('frame')}" for s in seq) or "(no input "\
+                         f"was needed)"
+                lines.append(f"  ✗ {x.id} [{x.kind}] {x.evidence}")
+                lines.append(f"      repro: {replay}"
+                             f"  [seed {seed}, {(x.counterexample or {}).get('shrunk_by', '')}]")
+                if x.hint:
+                    lines.append(f"      fix: {x.hint}")
+            else:
+                lines.append(f"  ? {x.id} [{x.kind}] {x.evidence}")
+                if x.hint:
+                    lines.append(f"      fix: {x.hint}")
+        if summary["unevidenced"]:
+            lines.append("  unevidenced is not passed: the game never reported the facts these rules "
+                         "need — wire GBSpec.report/report_list/report_state/event where they change")
+        for p in problems:
+            lines.append(f"  refused rule: {p}")
+
+        return ToolResult(ok, content="\n".join(lines),
+                          data={"scene": scene, "seed": int(seed), "summary": summary,
+                                "verdicts": [x.as_dict() for x in verdicts],
+                                "counterexamples": [x.as_dict() for x in verdicts
+                                                    if x.state == inv.FAIL],
+                                # ids only: the feed line names *which* rules broke, the repro stays
+                                # in `counterexamples` / the artefact, not on the event plane
+                                "failed_rules": [x.id for x in verdicts if x.state == inv.FAIL],
+                                "unmeasured_rules": [x.id for x in verdicts
+                                                     if x.state == inv.UNEVIDENCED],
+                                "unmeasured": [x.as_dict() for x in verdicts
+                                               if x.state == inv.UNEVIDENCED],
+                                "rules": [r.as_dict() for r in rules], "source": source,
+                                "trials": len(facts.get("trials") or []), "replays": replays,
+                                "instrumented": bool(facts.get("instrumented")),
+                                "artefact": str(art)},
+                          kind="spec" if not ok else "ok",
+                          hint="" if ok else (
+                              "a rule the design promised is falsified: the repro sequence in this "
+                              "result is the bug report, and it reproduces" if summary["failed"] else
+                              "the game reports nothing about its own state, so no rule can be "
+                              "checked — instrument GBSpec first, then re-run"),
+                          meta={"verdict": v, "spec": facts})
+
+    def _spec_run(self, proj: Path, scene: str, trials: int, seed: int, frames: int,
+                  steps_arg: str, actions_csv: str):
+        """One boot, N seeded trials. Returns `(verdict, facts)` or `(ToolResult, None)` — the caller
+        never has to know how the harness was invoked, and a silent harness is a failure it can act
+        on rather than an empty list that reads as 'nothing broke'."""
+        argv = [self.binary(), "--headless", "--path", str(proj), "--script",
+                "res://tools/" + SPECRUN_NAME, "--",
+                f"--scene={scene}", f"--trials={trials}", f"--seed={seed}",
+                f"--frames={max(8, int(frames))}"]
+        if steps_arg:
+            argv.append(f"--steps={steps_arg}")
+        if actions_csv:
+            argv.append(f"--actions={actions_csv}")
+        v = self._run(argv, self.cfg.godot.validate_timeout_s * 2, "spec", "spec")
+        if not v.spec:
+            return ToolResult(False, content=v.brief(),
+                              error="the invariant harness reported nothing",
+                              kind="spec-silent",
+                              hint="run godot_cli_validate first; a scene that cannot boot produces "
+                                   "no samples — and no samples is not a pass", meta={"verdict": v}), None
+        return v, dict(v.spec)
+
     # ------------------------------------------------------- project settings
     def project_setting(self, op: str = "get", key: str = "", value: str = "",
                         action: str = "", key_name: str = "", ctrl: bool = False,
@@ -1486,6 +1783,41 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                  when_to_use="Before claiming a feature 'feels good': it is the only check that can "
                              "see a missing hit-stop or an over-shaking camera, and QA's AAA verdict "
                              "reads its artefact."),
+        ToolSpec("godot_cli_spec",
+                 "Try to break the rules the design promised. Plays the scene on seeded randomised "
+                 "input drawn from the project's own InputMap, reads the facts the game reports "
+                 "through GBSpec, and falsifies the plan's invariants (score monotonic, score=="
+                 "segments+offset, forbidden value, self-overlap, guarded transition, event-after-"
+                 "input, reachable, actions mapped, nodes present, no project errors). A broken rule "
+                 "comes back with a repro sequence that reproduces; a rule the game never reports on "
+                 "comes back `unevidenced`, never passed.",
+                 {"type": "object", "properties": {
+                     "scene": {"type": "string", "default": "",
+                               "description": "res://main.tscn (defaults to the project main scene)"},
+                     "invariants": {"type": "array",
+                                    "description": "rules to check instead of the plan's: "
+                                                   '[{"kind":"monotonic","text":"…",'
+                                                   '"args":{"subject":"score"}}]'},
+                     "trials": {"type": "integer", "default": 4,
+                                "description": "seeded schedules to play (one boot, not N boots)"},
+                     "seed": {"type": "integer", "default": 0,
+                              "description": "same seed + same game = same schedules, so a "
+                                             "counterexample replays"},
+                     "frames": {"type": "integer", "default": 180,
+                                "description": "process frames pumped per trial"},
+                     "steps": {"type": "string", "default": "",
+                               "description": 'fixed schedule played as trial 0: JSON array or an '
+                                              'in-project file'},
+                     "deep_shrink": {"type": "boolean", "default": False,
+                                     "description": "delta-debug the counterexample with extra "
+                                                    "engine boots (prefix trimming is always free)"},
+                     "max_replays": {"type": "integer", "default": 4,
+                                     "description": "how many boots deep shrinking may spend"}},
+                  "additionalProperties": False},
+                 cli.spec_check, tier=Tier.HEAVY, category="godot", requires=req,
+                 when_to_use="Before anyone says the game's *logic* works — the tests check code you "
+                             "wrote, this checks the rules the design claimed. QA reads its artefact "
+                             "at the bar; a falsified rule arrives as a repro sequence, not a vibe."),
         ToolSpec("godot_cli_eval",
                  "Run a GDScript snippet inside the running project and get the value back — the "
                  "fast way to answer 'what does this function actually return', 'is the input action "
