@@ -1,0 +1,944 @@
+"""Counterfactuals: the loop changes **one** thing on purpose and measures what moved.
+
+Why this exists
+---------------
+The closed-loop paper (Zenil et al. 2026, *Frontiers in AI*) lists four instruments of inference —
+deduction, induction, **abduction** and **counterfactual reasoning** — and insists the last two are
+where the epistemic leap lives: "the deeper epistemic leap occurs with abduction … and with
+counterfactual exploration, the construction of alternative worlds that could reveal latent causal
+mechanisms" (§3.1). §3.2 names the failure of a loop that never intervenes: deprived of
+instrumented interaction it "would therefore operate within a self-referential data loop, potentially
+leading to epistemic drift", and the cure is "controlled perturbation, measurement, and
+recalibration". §3.3 states the payoff — model selection by "the causal or algorithmic efficiency
+with which those models explain observations", and reduction to a minimal sufficient representation
+that reveals "which parameters and state variables were most responsible for emergent behavior".
+
+This harness already had observation (`godot_cli_playtest`), falsification of rules by playing
+(`godot_cli_spec`, `core/invariants.py`), pre-registration (`core/protocol.py`) and recalibration
+(`core/metrics.py`, `core/gaps.py`). What it never had was **intervention**: every causal statement
+in the loop — "the score goes up because eating makes you grow", "this lever is what controls the
+difficulty" — was prose from a model, believed by a model. That is the self-referential loop, one
+layer down from the one the paper is about.
+
+So a *causal claim* here is data with a closed vocabulary, and an experiment is two arms of the same
+seeded play: the same schedule, the same frozen RNG, one variable deliberately moved. The engine
+reports facts only; the judgement is in this file, in one place, offline-testable — the same
+"one judge" rule `core/invariants.py` obeys.
+
+What makes the experiment mean something
+----------------------------------------
+* **An intervention that did not land is `inconclusive`, never `refuted`.** The harness reads the
+  property back after setting it. If the engine could not set it — no such property, wrong node,
+  an action the project does not map, a setting the build refuses — then "nothing changed" is a fact
+  about the instrument. Reporting that as a refuted claim would make the game pay for a broken gauge,
+  which is the mistake `core/counterexamples.py` already quarantines an unreliable judge for.
+* **A fact the game never reported is `unevidenced`, never `held`.** Same rule as the feel lane and
+  the invariant lane: absence is named, not credited.
+* **`unevidenced` and `inconclusive` never settle anything either.** A claim closed by a capture that
+  could not measure it is a fail-open wearing a receipt. Only a re-measurement that stops refuting
+  the claim closes it.
+* **A claim that cannot fail is refused at design time**, naming the field: no observable, no
+  intervention, a magnitude prediction about a fact the game reports as text, `increase` caused by
+  setting a thing to the value it already has.
+
+Attribution is the §3.3 payoff, and it is a report, not a verdict: `attribution()` says which claims
+measurably moved which observable, which were inert, which are redundant with each other, and what
+the *minimal sufficient set* of levers is. Nothing here can make a feature pass; the quality bar and
+the factory read these verdicts, they do not write them.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+from .gaps import fingerprint
+
+log = logging.getLogger("gamebuilder.counterfactual")
+
+PATH = ".gamebuilder/causal.jsonl"
+ARTIFACTS = ".gamebuilder/perturb"
+#: The harness's *input*, written next to the captures. It is named here rather than spelled in two
+#: places because `harvest` must never read it as evidence: "I wrote down the question" is not
+#: "I have the answer", and a lane that confuses the two has invented a measurement.
+CLAIMS_FILE = "claims.json"
+MAX_RECORDS = 400
+
+#: The four knowledge states. `inconclusive` and `unevidenced` are both *refusals to conclude*, and
+#: they are distinct on purpose: one says "the gauge did not work", the other says "the game never
+#: told us", and the fix each names is different.
+HELD, REFUTED, UNEVIDENCED, INCONCLUSIVE = "held", "refuted", "unevidenced", "inconclusive"
+
+#: kind -> (lane, required args, optional args with defaults, one-line instrument)
+#:
+#: Adding a kind means adding the intervention to `templates/godot/gb_perturb.gd` as well; a kind
+#: listed here with no executor is the "capability invented by config" failure the broker lane
+#: refuses outright (`core/broker_lanes.py`), and `tests/test_counterfactual_lane.py` walks both.
+VOCAB: dict[str, tuple[str, tuple[str, ...], dict[str, Any], str]] = {
+    "property_effect": (
+        "engine", ("node", "property", "value", "observable", "predict"),
+        {"tolerance": 0.0},
+        "the node's own property, set in the live tree and read back, vs the GBSpec series"),
+    "setting_effect": (
+        "engine", ("setting", "value", "observable", "predict"), {"tolerance": 0.0},
+        "ProjectSettings.set_setting read back through the engine, vs the GBSpec series"),
+    "input_effect": (
+        "engine", ("action", "observable", "predict"), {"tolerance": 0.0, "hold_frames": 6},
+        "the action pressed in the perturbed arm only (never in the baseline), vs the GBSpec series"),
+}
+
+#: The closed set of predicted directions. Anything else is refused rather than guessed at.
+PREDICTS = ("increase", "decrease", "change", "unchanged", "above", "below", "equals")
+
+#: Args that must be lists of strings, so a typo is caught here rather than in the engine.
+_LIST_ARGS: tuple[str, ...] = ()
+
+#: Every field any kind uses. The design phase asks the model for a **flat** claim object (a strict
+#: json_schema needs a closed shape, and the closed shape is this union plus `kind`/`text`), while
+#: hand-written and file-loaded claims use a nested `args`. Both arrive here; the vocabulary decides.
+_ALL_FIELDS: tuple[str, ...] = tuple(sorted(
+    {n for (_lane, req, opt, _i) in VOCAB.values() for n in list(req) + list(opt)}))
+
+
+class CounterfactualError(ValueError):
+    """A claim that cannot be tested. `kind` is a stable string; the message names the field."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+# ------------------------------------------------------------------------ numbers
+def _num(value: Any) -> float | None:
+    """Coerce to a float or answer `None`. A value that is not a number is never read as zero."""
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _as_value(raw: Any) -> Any:
+    """The engine-side value for an intervention: int, float, bool or string — decided once, here.
+
+    The design schema is all-strings (a strict json_schema needs a closed shape), so `value: "2.5"`
+    has to become a float or the engine sets a string on a float property and the read-back disagrees
+    with the request — which this lane would then rightly call `inconclusive`.
+    """
+    if isinstance(raw, bool) or isinstance(raw, (int, float)):
+        return raw
+    text = str(raw if raw is not None else "").strip()
+    if text.lower() in ("true", "false"):
+        return text.lower() == "true"
+    num = _num(text)
+    if num is not None and text.lower() not in ("inf", "-inf", "nan"):
+        return int(num) if num == int(num) and "." not in text and "e" not in text.lower() else num
+    return text
+
+
+def _slug(text: str, fallback: str) -> str:
+    keep = "".join(ch.lower() if ch.isalnum() else "-" for ch in str(text).strip())
+    keep = "-".join(part for part in keep.split("-") if part)
+    return keep[:48] or fallback
+
+
+# ---------------------------------------------------------------------------- claim
+@dataclass
+class Claim:
+    """One falsifiable statement about what causes what in the running game."""
+
+    id: str
+    kind: str
+    text: str
+    args: dict[str, Any] = field(default_factory=dict)
+    source: str = "plan"                 # plan | author | default | harness
+    feature: str = ""
+
+    @property
+    def lane(self) -> str:
+        return VOCAB[self.kind][0]
+
+    @property
+    def instrument(self) -> str:
+        return VOCAB[self.kind][3]
+
+    @property
+    def observable(self) -> str:
+        return str(self.args.get("observable") or "")
+
+    @property
+    def intervention(self) -> str:
+        """How the claim is intervened on, in one line — for a brief, a feed or a ledger."""
+        if self.kind == "property_effect":
+            return f"set {self.args.get('node')}.{self.args.get('property')} = {self.args.get('value')!r}"
+        if self.kind == "setting_effect":
+            return f"set setting {self.args.get('setting')} = {self.args.get('value')!r}"
+        if self.kind == "input_effect":
+            return f"press {self.args.get('action')} (perturbed arm only)"
+        return f"?{self.kind}"
+
+    def fingerprint(self) -> str:
+        """Identity over the intervention and the prediction — never over the prose.
+
+        A reworded claim is the same claim (`core/counterexamples.py` makes the same argument about a
+        shrunk repro: a bug that got smaller is the same bug). The observable and the direction *do*
+        move it: a different prediction about the same lever is a different hypothesis.
+        """
+        blob = json.dumps({"id": self.id, "kind": self.kind, "args": self.args},
+                          sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:12]
+
+    def brief(self) -> str:
+        return (f"{self.id}: {self.text} — if you {self.intervention}, then `{self.observable}` "
+                f"must {self.args.get('predict')}"
+                + (f" {self.args.get('expect')}" if self.args.get("expect") not in (None, "") else ""))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "kind": self.kind, "text": self.text, "args": dict(self.args),
+                "source": self.source, "feature": self.feature, "lane": self.lane,
+                "instrument": self.instrument, "fp": self.fingerprint()}
+
+    def as_rule(self) -> dict[str, Any]:
+        """The storable form — what `.gamebuilder/production.json` keeps, so a reload re-validates
+        the claim instead of trusting a rendering of it."""
+        return {"id": self.id, "kind": self.kind, "text": self.text, "args": dict(self.args),
+                "source": self.source, "feature": self.feature}
+
+
+def _ident(text: Any, *, field_name: str) -> str:
+    name = str(text or "").strip()
+    if not name:
+        raise CounterfactualError("counterfactual-invalid", f"`{field_name}` is required")
+    return name
+
+
+def validate(raw: dict[str, Any], *, index: int = 0, source: str = "plan",
+             feature: str = "") -> Claim:
+    """One raw claim object (flat *or* nested) → a validated `Claim`, or a named refusal.
+
+    Refusals are the point. Every one of them is a claim that would otherwise "pass" by construction,
+    by measuring nothing, or by blaming the game for a gauge that could not move.
+    """
+    if not isinstance(raw, dict):
+        raise CounterfactualError("counterfactual-invalid",
+                                  f"claim {index} is {type(raw).__name__}, not an object")
+    kind = str(raw.get("kind") or "").strip()
+    if kind not in VOCAB:
+        raise CounterfactualError(
+            "counterfactual-invalid",
+            f"kind {kind!r} has no instrument — known kinds: {', '.join(sorted(VOCAB))}")
+    lane, required, optional, instrument = VOCAB[kind]
+
+    nested = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+    args: dict[str, Any] = {}
+    # The union across kinds, so a flat claim (the design schema is flat: a strict json_schema needs
+    # a closed shape) carries `expect`/`baseline` for the kinds that read them even though `expect` is
+    # required by no vocabulary entry. The per-kind check below is what decides what must be present.
+    for name in sorted(set(required) | set(optional) | set(_LIST_ARGS) | set(_ALL_FIELDS)
+                       | {"expect", "baseline"}):
+        if name in nested and nested[name] not in (None, ""):
+            args[name] = nested[name]
+        elif name in raw and raw[name] not in (None, ""):
+            args[name] = raw[name]
+        elif name in optional:
+            args[name] = optional[name]
+    # Drop what this kind does not read: a claim carrying another kind's arguments would fingerprint
+    # as a *different* hypothesis while being tested identically, and the ledger would count two.
+    allowed = set(required) | set(optional) | {"expect", "baseline"}
+    args = {k: v for k, v in args.items() if k in allowed}
+
+    for name in _LIST_ARGS:
+        if name in args and not isinstance(args[name], list):
+            args[name] = [str(x) for x in str(args[name]).split(",") if str(x).strip()]
+
+    missing = [n for n in required if args.get(n) in (None, "")]
+    if missing:
+        raise CounterfactualError(
+            "counterfactual-invalid",
+            f"{kind} is missing {', '.join(missing)} — this kind is measured by {instrument}")
+
+    # The design schema is all-strings (a strict json_schema needs a closed shape), so a lever has to
+    # become a number *here*: a harness handed `value: "4"` sets a string on a float property, the
+    # engine's read-back then disagrees with the request, and this lane would rightly call the claim
+    # inconclusive — a gauge problem invented by a type. Coercing once also makes `"4"` and `4` the
+    # same claim in the ledger instead of two.
+    for name in ("value", "baseline"):
+        if name in args and args[name] not in (None, ""):
+            args[name] = _as_value(args[name])
+
+    predict = str(args.get("predict") or "").strip().lower()
+    if predict not in PREDICTS:
+        raise CounterfactualError(
+            "counterfactual-invalid",
+            f"predict {predict!r} is not a direction the harness can check "
+            f"({', '.join(PREDICTS)}) — say what would count as the claim being wrong")
+    args["predict"] = predict
+
+    text = str(raw.get("text") or "").strip()
+    if not text:
+        # A claim with no prose cannot be implemented by the engineer or read by the reviewer; the
+        # invariant lane refuses the same shape for the same reason.
+        raise CounterfactualError("counterfactual-invalid",
+                                  f"{kind} needs `text`: what the game claims causes what")
+
+    # --- self-proving / unexecutable shapes, each refused rather than quietly passing -------------
+    observable = _ident(args.get("observable"), field_name="observable")
+    if kind == "property_effect":
+        prop = _ident(args.get("property"), field_name="property")
+        _ident(args.get("node"), field_name="node")
+        if observable.strip().lower() == prop.strip().lower():
+            raise CounterfactualError(
+                "counterfactual-self-proving",
+                f"the observable {observable!r} *is* the property being set — watching the lever move "
+                f"because you moved it proves nothing; name a fact the game reports that should move")
+        baseline = args.get("baseline")
+        if baseline not in (None, "") and _same(args.get("value"), baseline):
+            raise CounterfactualError(
+                "counterfactual-self-proving",
+                f"{prop} is being set to the value it already holds ({args.get('value')!r}) — an "
+                f"intervention that changes nothing measures nothing")
+    elif kind == "setting_effect":
+        _ident(args.get("setting"), field_name="setting")
+    elif kind == "input_effect":
+        action = _ident(args.get("action"), field_name="action")
+        if action.startswith("ui_") or action.startswith("builtin_"):
+            raise CounterfactualError(
+                "counterfactual-invalid",
+                f"action {action!r} is the editor's, not the game's — pressing it could quit the run "
+                f"being measured; map an action in [input] and press that")
+
+    if predict in ("above", "below", "equals"):
+        expect = args.get("expect")
+        if expect in (None, "") or _num(expect) is None:
+            raise CounterfactualError(
+                "counterfactual-invalid",
+                f"predict={predict} needs a numeric `expect` — otherwise nothing can fail the claim")
+        args["expect"] = _num(expect)
+
+    tol = _num(args.get("tolerance"))
+    args["tolerance"] = 0.0 if tol is None or tol < 0 else tol
+    if "hold_frames" in optional:
+        hold = _num(args.get("hold_frames"))
+        args["hold_frames"] = int(optional["hold_frames"] if hold is None else max(1, min(hold, 240)))
+
+    raw_id = str(raw.get("id") or "").strip()
+    cid = _slug(raw_id, _slug(f"{kind}-{observable}", f"claim-{index}"))
+    return Claim(id=cid, kind=kind, text=text, args=args, source=source, feature=feature)
+
+
+def _same(a: Any, b: Any) -> bool:
+    na, nb = _num(a), _num(b)
+    if na is not None and nb is not None:
+        return abs(na - nb) < 1e-9
+    return str(a).strip() == str(b).strip()
+
+
+def validate_all(raws: Iterable[dict[str, Any]], *, source: str = "plan",
+                 feature: str = "") -> tuple[list[Claim], list[str]]:
+    """Validate a batch, keeping the refusals instead of dropping them.
+
+    `problems` travels with the result: a plan that had four claims and kept two must *say* which two
+    were refused (rule 21's "a refused rule is kept as a problem rather than vanishing").
+    """
+    claims: list[Claim] = []
+    problems: list[str] = []
+    seen: set[str] = set()
+    for i, raw in enumerate(raws or []):
+        try:
+            claim = validate(raw, index=i, source=source, feature=feature)
+        except CounterfactualError as exc:
+            problems.append(f"[{exc.kind}] {exc}")
+            continue
+        fp = claim.fingerprint()
+        if fp in seen:
+            problems.append(f"[duplicate-claim] {claim.id} is already in the list — counted once")
+            continue
+        seen.add(fp)
+        claims.append(claim)
+    return claims, problems
+
+
+def from_plan(plan: Any, description: str = "") -> tuple[list[Claim], list[str]]:
+    """Claims the plan itself states. **Nothing is derived.**
+
+    `core/invariants.from_plan` may derive rules the plan's fields imply, because a named action that
+    is not mapped is a fact about the file. A causal implication is a different animal: inferring
+    "gravity causes the score to rise" from a plan that mentions both would be the loop inventing a
+    hypothesis to look busy — the exact failure `AGENTS.md` rule 18 refuses. A claim comes from the
+    design call or from a human; absence here is a named gap, not a generated guess.
+    """
+    raws = list(getattr(plan, "causal_claims", None) or [])
+    title = str(getattr(plan, "title", "") or "the game")
+    if not raws:
+        # A named absence, not an empty list that reads as "nothing left to test".
+        return [], [f"the design states no causal claim about {title} — the loop has no hypothesis "
+                    f"about what causes what, which is unmeasured, not verified"]
+    return validate_all(raws, source=str(getattr(plan, "source", "plan") or "plan"),
+                        feature=title)
+
+
+# ------------------------------------------------------------------------ judge
+@dataclass
+class Verdict:
+    """What the two arms said about one claim. The only place a claim's fate is decided."""
+
+    id: str
+    kind: str
+    text: str
+    state: str
+    evidence: str
+    hint: str = ""
+    observable: str = ""
+    intervention: str = ""
+    seed: int = 0
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def stats(values: Any) -> dict[str, Any] | None:
+    """Summarise one arm's per-frame series for an observable. `None` = never reported.
+
+    Three numbers carry every prediction, and each is printed in the evidence so a reader can check
+    the verdict without rerunning anything: `first`, `max`, `min`, `last`. A list-valued observable is
+    measured by its length (a cell list, an inventory); a string by its distinct values.
+    """
+    if values is None:
+        return None
+    series = list(values) if isinstance(values, (list, tuple)) else [values]
+    if not series:
+        return None
+    numeric = [n for n in (_num(v) for v in series) if n is not None]
+    kinds = {type(v).__name__ for v in series}
+    if len(numeric) == len(series):
+        return {"kind": "number", "first": numeric[0], "last": numeric[-1],
+                "max": max(numeric), "min": min(numeric), "n": len(numeric)}
+    lengths = [len(v) for v in series if isinstance(v, (list, tuple))]
+    if lengths and len(lengths) == len(series):
+        return {"kind": "count", "first": float(lengths[0]), "last": float(lengths[-1]),
+                "max": float(max(lengths)), "min": float(min(lengths)), "n": len(lengths)}
+    if len(kinds) == 1 and "str" in kinds:
+        uniq = sorted(set(series))
+        return {"kind": "text", "first": series[0], "last": series[-1], "max": None, "min": None,
+                "n": len(series), "distinct": uniq[:8]}
+    if len(kinds) == 1 and "bool" in kinds:
+        flags = [1.0 if v else 0.0 for v in series]
+        return {"kind": "bool", "first": flags[0], "last": flags[-1], "max": max(flags),
+                "min": min(flags), "n": len(flags)}
+    # Mixed or unparseable: honest `None` beats a comparison built on a guess about the type.
+    return None
+
+
+def _fmt(s: dict[str, Any] | None) -> str:
+    if not s:
+        return "(nothing reported)"
+    if s.get("kind") in ("text",):
+        return f"{s['n']} sample(s), first={s['first']!r} last={s['last']!r}"
+    return (f"{s['n']} sample(s): first={s['first']:g} max={s['max']:g} min={s['min']:g} "
+            f"last={s['last']:g}")
+
+
+def _compare(predict: str, b: dict[str, Any], p: dict[str, Any], *, expect: Any,
+             tol: float) -> tuple[str, str, str]:
+    """The one definition of each prediction. Kept in one function so the four callers (chip, bar,
+    ledger, feed) cannot drift into four opinions — and so a test can table every row."""
+    numeric = b.get("kind") in ("number", "count", "bool") and p.get("kind") in ("number", "count", "bool")
+    if predict in ("increase", "decrease", "above", "below") and not numeric:
+        return (INCONCLUSIVE,
+                "the observable is not numeric, so a magnitude prediction cannot be checked",
+                "report a number from the game loop (GBSpec.report) or predict `change`/`equals` instead")
+    if predict == "increase":
+        d = p["max"] - b["max"]
+        ok = d > tol
+        return ((HELD if ok else REFUTED),
+                f"max moved {b['max']:g} → {p['max']:g} (Δ{d:+g}, tolerance {tol:g})",
+                "" if ok else "the lever did not raise the ceiling: it is not the cause of that fact, "
+                              "or it is not wired to it")
+    if predict == "decrease":
+        d = b["min"] - p["min"]
+        ok = d > tol
+        return ((HELD if ok else REFUTED),
+                f"min moved {b['min']:g} → {p['min']:g} (Δ{-d:+g}, tolerance {tol:g})",
+                "" if ok else "the lever did not lower the floor: find what actually does")
+    if predict == "change":
+        moved = (abs(p["max"] - b["max"]) > tol or abs(p["min"] - b["min"]) > tol
+                 or abs(p["last"] - b["last"]) > tol) if numeric else (p["last"] != b["last"])
+        return ((HELD if moved else REFUTED),
+                f"{_fmt(b)} → {_fmt(p)} (tolerance {tol:g})",
+                "" if moved else "nothing measurable moved: the intervention is not connected to the "
+                                 "observable (or the game recomputes it from something else)")
+    if predict == "unchanged":
+        moved = (abs(p["max"] - b["max"]) > tol or abs(p["min"] - b["min"]) > tol
+                 or abs(p["last"] - b["last"]) > tol) if numeric else (p["last"] != b["last"])
+        return ((REFUTED if moved else HELD),
+                f"{_fmt(b)} → {_fmt(p)} — a change this large was *not* expected (tolerance {tol:g})",
+                "" if not moved else "something else reads this lever, or the two facts share state; "
+                                     "isolate them before shipping the coupling")
+    if predict == "above":
+        ok = p["max"] > float(expect)
+        return ((HELD if ok else REFUTED),
+                f"perturbed max {p['max']:g} vs expected > {float(expect):g}",
+                "" if ok else "the run never got there under the intervention")
+    if predict == "below":
+        ok = p["min"] < float(expect)
+        return ((HELD if ok else REFUTED),
+                f"perturbed min {p['min']:g} vs expected < {float(expect):g}",
+                "" if ok else "the run never got there under the intervention")
+    # equals
+    if numeric:
+        ok = abs(p["last"] - float(expect)) <= max(tol, 1e-9)
+        return ((HELD if ok else REFUTED),
+                f"perturbed last {p['last']:g} vs expected {float(expect):g} (tolerance {tol:g})",
+                "" if ok else "the value settled somewhere else: check the clamp, the tick order, or "
+                              "a competing writer")
+    ok = p["last"] == expect
+    return ((HELD if ok else REFUTED),
+            f"perturbed last {p['last']!r} vs expected {expect!r}",
+            "" if ok else "the value settled somewhere else")
+
+
+def _arm_observable(arm: dict[str, Any], observable: str) -> dict[str, Any] | None:
+    """Pull one observable's series out of one arm's facts, whatever recorder channel it came from."""
+    for key in ("values", "lists", "states"):
+        bag = arm.get(key)
+        if isinstance(bag, dict) and observable in bag:
+            return stats(bag.get(observable))
+    return None
+
+
+def evaluate(claims: list[Claim], capture: dict[str, Any], *,
+             mapped_actions: Iterable[str] | None = None,
+             engine_errors: Iterable[str] = ()) -> list[Verdict]:
+    """Judge every claim against one captured two-arm experiment. Order of checks matters:
+
+    the gauge first, then the game's silence, then the numbers — because a `refuted` verdict is an
+    accusation against the game, and it must never be issued on the strength of a run that never
+    intervened or never measured.
+    """
+    mapped = {str(a) for a in (mapped_actions or [])}
+    errors = [str(e) for e in engine_errors or ()]
+    by_id = {str(c.get("id")): c for c in (capture.get("claims") or []) if isinstance(c, dict)}
+    seed = int(capture.get("seed") or 0)
+    out: list[Verdict] = []
+    for claim in claims:
+        base = {"id": claim.id, "kind": claim.kind, "text": claim.text,
+                "observable": claim.observable, "intervention": claim.intervention, "seed": seed}
+        rec = by_id.get(claim.id)
+        if rec is None:
+            out.append(Verdict(**base, state=INCONCLUSIVE,
+                               evidence="the harness never ran this claim",
+                               hint="re-run godot_cli_perturb; a claim no arm tested is not a claim "
+                                    "that held"))
+            continue
+        arms = rec.get("arms") if isinstance(rec.get("arms"), dict) else {}
+        baseline = arms.get("baseline") or {}
+        perturbed = arms.get("perturbed") or {}
+        broken = [str(baseline.get("error") or ""), str(perturbed.get("error") or "")]
+        if int(baseline.get("frames") or 0) <= 0 or int(perturbed.get("frames") or 0) <= 0 \
+                or not baseline.get("loaded", True) or not perturbed.get("loaded", True):
+            why = next((b for b in broken if b), "an arm pumped no frames")
+            out.append(Verdict(**base, state=INCONCLUSIVE,
+                               evidence=f"the run itself failed: {why}",
+                               hint="godot_cli_validate first — a scene that cannot boot produces no "
+                                    "comparison, and no comparison is not a refutation"))
+            continue
+
+        # 1. the gauge. Did the intervention actually land, and stay landed?
+        if claim.kind == "input_effect":
+            action = str(claim.args.get("action") or "")
+            if mapped and action not in mapped:
+                out.append(Verdict(**base, state=INCONCLUSIVE,
+                                   evidence=f"project.godot does not map {action!r}, so no arm pressed it",
+                                   hint="map the action with godot_cli_project_setting(op='input', …) — "
+                                        "a run that presses nothing measures nothing"))
+                continue
+        if not bool(rec.get("applied", False)):
+            why = str(rec.get("error") or "the engine refused the intervention")
+            out.append(Verdict(**base, state=INCONCLUSIVE,
+                               evidence=f"the intervention never landed: {why}",
+                               hint="fix the intervention (node path, property name, setting key) — "
+                                    "'nothing changed' from a gauge that could not move is a fact "
+                                    "about the gauge"))
+            continue
+        if rec.get("effective") is not None and rec.get("before") is not None \
+                and _same(rec.get("effective"), rec.get("before")) \
+                and not _same(rec.get("requested"), rec.get("before")):
+            out.append(Verdict(**base, state=INCONCLUSIVE,
+                               evidence=(f"setting it to {rec.get('requested')!r} left it at "
+                                         f"{rec.get('effective')!r} (the read-back never moved off "
+                                         f"the value it already had)"),
+                               hint="the property is read-only, or `_process`/`_physics_process` writes "
+                                    "it back every frame, or it belongs to a different instance — make "
+                                    "the lever real before believing the answer"))
+            continue
+
+        # 2. the game's silence. Absence is never a pass and never a refutation.
+        b = _arm_observable(baseline, claim.observable)
+        p = _arm_observable(perturbed, claim.observable)
+        if b is None:
+            out.append(Verdict(**base, state=UNEVIDENCED,
+                               evidence=(f"the game never reported `{claim.observable}` in the baseline "
+                                         f"arm" + (f" ({why})" if (why := str(rec.get('error') or '')) else "")),
+                               hint=f"report it from the game loop with GBSpec.report('{claim.observable}', "
+                                    "value) (or report_list/report_state) — an unreported fact is not "
+                                    "a held one"))
+            continue
+        if p is None:
+            out.append(Verdict(**base, state=INCONCLUSIVE,
+                               evidence=(f"the baseline arm reported `{claim.observable}` but the "
+                                         f"perturbed arm stopped reporting it"),
+                               hint="the intervention appears to break the game before the fact is "
+                                    "ever produced" + (f"; engine said: {errors[0][:160]}" if errors else "")))
+            continue
+
+        # 3. the numbers, under one definition per prediction.
+        state, evidence, hint = _compare(str(claim.args.get("predict")), b, p,
+                                        expect=claim.args.get("expect"),
+                                        tol=float(claim.args.get("tolerance") or 0.0))
+        detail = {"baseline": b, "perturbed": p,
+                  "applied": bool(rec.get("applied")), "requested": rec.get("requested"),
+                  "before": rec.get("before"), "effective": rec.get("effective"),
+                  "frames": {"baseline": baseline.get("frames"), "perturbed": perturbed.get("frames")}}
+        out.append(Verdict(**base, state=state,
+                           evidence=f"{evidence} | baseline {_fmt(b)} | perturbed {_fmt(p)}"
+                                    f" | intervention {claim.intervention} landed="
+                                    f"{bool(rec.get('applied'))}",
+                           hint=hint, detail=detail))
+    return out
+
+
+def summarise(verdicts: Iterable[Verdict]) -> dict[str, Any]:
+    v = list(verdicts or [])
+    return {"total": len(v),
+            "held": sum(1 for x in v if x.state == HELD),
+            "refuted": sum(1 for x in v if x.state == REFUTED),
+            "unevidenced": sum(1 for x in v if x.state == UNEVIDENCED),
+            "inconclusive": sum(1 for x in v if x.state == INCONCLUSIVE)}
+
+
+# -------------------------------------------------------------------- attribution
+def attribution(claims: list[Claim], capture: dict[str, Any]) -> dict[str, Any]:
+    """§3.3's reduction: which levers actually carry the observable, and the fewest that explain it.
+
+    Returns data a human and a brief can read; it decides nothing. `minimal` is the smallest set of
+    *measured* claims that covers every observable the plan claimed — one per observable, the simplest
+    by what it posits — and the notes say what is unmeasured, because a "minimal sufficient
+    representation" built from half the observations is a story.
+    """
+    by_id = {str(c.get("id")): c for c in (capture.get("claims") or []) if isinstance(c, dict)}
+    out: dict[str, Any] = {"observables": {}, "minimal": [], "redundant": [], "notes": []}
+    seen_obs: set[str] = set()
+    for claim in claims:
+        rec = by_id.get(claim.id)
+        arms = (rec or {}).get("arms") if isinstance((rec or {}).get("arms"), dict) else {}
+        b = _arm_observable(arms.get("baseline") or {}, claim.observable) if arms else None
+        p = _arm_observable(arms.get("perturbed") or {}, claim.observable) if arms else None
+        applied = bool((rec or {}).get("applied", False))
+        entry = out["observables"].setdefault(claim.observable, {"responsive": [], "inert": [],
+                                                                 "unmeasured": []})
+        seen_obs.add(claim.observable)
+        if b is None or p is None or not applied:
+            entry["unmeasured"].append(claim.id)
+            continue
+        numeric = b.get("kind") in ("number", "count", "bool") and p.get("kind") in ("number", "count", "bool")
+        moved = ((abs(p["max"] - b["max"]) > 1e-9 or abs(p["min"] - b["min"]) > 1e-9
+                  or abs(p["last"] - b["last"]) > 1e-9) if numeric else (p["last"] != b["last"]))
+        if claim.args.get("predict") == "unchanged":
+            moved = not moved                          # for an invariance claim, "responsible" = it broke
+        entry["responsive" if moved else "inert"].append(claim.id)
+
+    # One lever per observable is the reduction; prefer the one positing the fewest things.
+    for obs, entry in sorted(out["observables"].items()):
+        pool = [c for c in claims if c.observable == obs and c.id in entry["responsive"]]
+        if not pool:
+            if entry["inert"]:
+                out["notes"].append(
+                    f"`{obs}`: no lever the plan named moved it — the cause is someone nobody asked")
+            continue
+        pool.sort(key=lambda c: (len([k for k, v in c.args.items()
+                                      if v not in (None, "", 0.0, 6)]), c.id))
+        chosen = pool[0]
+        out["minimal"].append(chosen.id)
+        if len(pool) > 1:
+            out["redundant"].append([chosen.id] + [c.id for c in pool[1:]])
+            out["notes"].append(
+                f"`{obs}`: {', '.join(c.id for c in pool[1:])} move it the way {chosen.id} does — "
+                f"{chosen.id} is the one the game is actually wired to")
+    unmeasured = sum(len(e["unmeasured"]) for e in out["observables"].values())
+    if unmeasured:
+        out["notes"].append(f"{unmeasured} claim(s) were never measured: the minimal set above covers "
+                            f"what was observed, not what was claimed")
+    if not seen_obs:
+        out["notes"].append("no causal claim was stated, so there is no attribution to report")
+    return out
+
+
+# ------------------------------------------------------------------------ ledger
+@dataclass
+class OpenClaim:
+    """A refuted claim as a work item, with the two arms that refuted it."""
+
+    id: str
+    fp: str
+    claim: str
+    kind: str
+    text: str
+    observable: str
+    intervention: str
+    evidence: str
+    hint: str = ""
+    scene: str = ""
+    seed: int = 0
+    feature: str = ""
+    role: str = ""
+    artefact: str = ""
+    status: str = "open"
+    count: int = 1
+    first_ts: float = 0.0
+    last_ts: float = 0.0
+    settled_by: str = ""
+
+    def brief(self) -> str:
+        return f"{self.claim} [{self.kind}] {self.evidence}"
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class CausalLedger:
+    """`.gamebuilder/causal_claims.jsonl` — what an intervention actually falsified.
+
+    Mirrors `core/counterexamples.py` where the semantics are the same (identity over bytes-not-prose,
+    repeats bump a count, a torn file is kept as `.corrupt`, a claim closes only when a *capture* stops
+    reporting it) and differs in one deliberate place: a claim covered as `unevidenced` or
+    `inconclusive` neither opens nor settles. Absence is not evidence in either direction, and this
+    ledger has to be able to say so without lying.
+    """
+
+    def __init__(self, workspace: Path | str, *, clock=None) -> None:
+        self.root = Path(workspace).expanduser()
+        self.path = self.root / ".gamebuilder" / "causal_claims.jsonl"
+        self._clock = clock or time.time
+        self.notes: list[str] = []
+
+    # ------------------------------------------------------------------ storage
+    def _read(self) -> tuple[list[dict[str, Any]], list[str]]:
+        if not self.path.is_file():
+            return [], []
+        out: list[dict[str, Any]] = []
+        notes: list[str] = []
+        dropped = 0
+        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:                                       # noqa: BLE001 - torn ≠ absent
+                dropped += 1
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+        if dropped:
+            notes.append(f"{dropped} torn line(s) dropped while reading the causal ledger — the file "
+                         f"is kept as-is; re-run godot_cli_perturb to refresh it")
+        return out, notes
+
+    def _rewrite(self, records: list[dict[str, Any]], notes: list[str]) -> None:
+        keep = records[-MAX_RECORDS:]
+        if len(records) > MAX_RECORDS:
+            notes.append(f"causal ledger trimmed to the newest {MAX_RECORDS} entries "
+                         f"({len(records) - MAX_RECORDS} oldest forgotten)")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for rec in keep:
+                fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
+        tmp.replace(self.path)                                      # atomic: no half-written ledger
+
+    def quarantine(self, why: str) -> None:
+        """A torn ledger is kept, not overwritten — its last good lines are somebody's evidence."""
+        if self.path.is_file():
+            try:
+                os.replace(self.path, self.path.with_suffix(self.path.suffix + ".corrupt"))
+            except OSError:
+                return
+        self.notes = list(self.notes) + [f"causal ledger quarantined: {why}"]
+
+    # ------------------------------------------------------------------- record
+    def record(self, verdicts: list[dict[str, Any]], *, scene: str = "", seed: int = 0,
+               feature: str = "", role: str = "", artefact: str = "") -> list[OpenClaim]:
+        """Fold one captured experiment in: refutations open, later measurements close."""
+        now = self._clock()
+        existing, notes = self._read()
+        by_fp = {str(r.get("fp")): r for r in existing if r.get("ev") == "cf" and r.get("fp")}
+        made: list[OpenClaim] = []
+        for v in verdicts or []:
+            if str(v.get("state")) != REFUTED:
+                continue
+            fp = fingerprint(str(v.get("id")), str(v.get("kind")), str(v.get("observable")),
+                             str(v.get("intervention")))
+            item = OpenClaim(
+                id=str(v.get("id") or "?"), fp=fp, claim=str(v.get("id") or "?"),
+                kind=str(v.get("kind") or "?"), text=str(v.get("text") or ""),
+                observable=str(v.get("observable") or ""),
+                intervention=str(v.get("intervention") or ""),
+                evidence=str(v.get("evidence") or ""), hint=str(v.get("hint") or ""),
+                scene=scene, seed=int(seed or 0), feature=feature, role=role, artefact=artefact,
+                first_ts=now, last_ts=now)
+            made.append(item)
+            hit = by_fp.get(fp)
+            if hit is not None:
+                hit["count"] = int(hit.get("count", 1)) + 1
+                hit["last_ts"] = now
+                hit["status"] = "open"                              # it broke again; it is not settled
+                hit["evidence"] = item.evidence or str(hit.get("evidence") or "")
+                hit["feature"] = feature or str(hit.get("feature") or "")
+                hit["artefact"] = artefact or str(hit.get("artefact") or "")
+            else:
+                d = item.as_dict()
+                d["ev"] = "cf"
+                by_fp[fp] = d
+        # A claim that was open, was *measured again*, and did not come back: settled by the capture.
+        # `unevidenced`/`inconclusive` are deliberately absent from `measured` — a gauge that could not
+        # move, or a game that stayed silent, closes nothing.
+        broken = {m.fp for m in made}
+        measured = {str(v.get("id")) for v in (verdicts or []) if str(v.get("state")) == HELD}
+        for fp, rec in by_fp.items():
+            if rec.get("status") == "open" and str(rec.get("claim")) in measured and fp not in broken:
+                rec["status"] = "settled"
+                rec["settled_by"] = artefact or "a later captured experiment"
+                rec["last_ts"] = now
+        self._rewrite(list(by_fp.values()) + [r for r in existing if r.get("ev") != "cf"], notes)
+        self.notes = notes
+        return made
+
+    # -------------------------------------------------------------------- query
+    def open(self, feature: str = "") -> list[OpenClaim]:
+        records, notes = self._read()
+        self.notes = notes                       # whoever asks about the open set hears about its holes
+        return [_open_from_record(rec) for rec in records
+                if rec.get("ev") == "cf" and rec.get("status") == "open"
+                and (not feature or str(rec.get("feature") or "") == feature)]
+
+    def unmeasured(self, verdicts: list[dict[str, Any]] | None) -> list[str]:
+        """Claim ids a capture could not evidence or could not trust. Said out loud, never zeroed."""
+        return [str(v.get("id")) for v in (verdicts or [])
+                if str(v.get("state")) in (UNEVIDENCED, INCONCLUSIVE)]
+
+    def set_fingerprint(self, feature: str = "") -> str:
+        """Identity of the open set — which claims are broken, not how many times.
+
+        Counting `count` here (the first draft) made the repair budget unreachable: every re-observation
+        bumps a count, which moves the fingerprint, which resets the count of repairs bought against it,
+        so the loop could buy a repair pass forever and still say it had bought none. "Same set" has to
+        mean the same claims are still broken, which is what a person reading NEEDS_OPERATOR means by it.
+        """
+        items = self.open(feature)
+        if not items:
+            return ""
+        return fingerprint(*sorted({x.fp for x in items}))
+
+    def note_repair(self, feature: str, set_fp: str, *, made_change: bool | None = None) -> int:
+        """Book a repair pass bought against this exact open set. Returns how many have now been bought."""
+        records, notes = self._read()
+        now = self._clock()
+        bought = 0
+        for rec in records:
+            if rec.get("ev") == "repair" and rec.get("lane") == "causal" \
+                    and str(rec.get("feature")) == feature and str(rec.get("set")) == set_fp:
+                bought += 1
+        records.append({"ev": "repair", "lane": "causal", "feature": feature, "set": set_fp,
+                        "at": now, "made_change": made_change})
+        self._rewrite(records, notes)
+        self.notes = notes
+        return bought + 1
+
+    def repairs_bought(self, feature: str, set_fp: str) -> int:
+        records, _notes = self._read()
+        return sum(1 for rec in records
+                   if rec.get("ev") == "repair" and rec.get("lane") == "causal"
+                   and str(rec.get("feature")) == feature and str(rec.get("set")) == set_fp)
+
+
+def _open_from_record(rec: dict[str, Any]) -> OpenClaim:
+    return OpenClaim(
+        id=str(rec.get("id") or ""), fp=str(rec.get("fp") or ""), claim=str(rec.get("claim") or ""),
+        kind=str(rec.get("kind") or ""), text=str(rec.get("text") or ""),
+        observable=str(rec.get("observable") or ""), intervention=str(rec.get("intervention") or ""),
+        evidence=str(rec.get("evidence") or ""), hint=str(rec.get("hint") or ""),
+        scene=str(rec.get("scene") or ""), seed=int(rec.get("seed") or 0),
+        feature=str(rec.get("feature") or ""), role=str(rec.get("role") or ""),
+        artefact=str(rec.get("artefact") or ""), status=str(rec.get("status") or "open"),
+        count=int(rec.get("count") or 1), first_ts=float(rec.get("first_ts") or 0.0),
+        last_ts=float(rec.get("last_ts") or 0.0), settled_by=str(rec.get("settled_by") or ""))
+
+
+# --------------------------------------------------------------------- harvesting
+def harvest(workspace: Path | str, *, feature: str = "", role: str = "qa") -> dict[str, Any]:
+    """Fold the newest captured experiments into the ledger — by reading the bytes the lane wrote.
+
+    Same principle as the evidence ledger and `counterexamples.harvest`: a refutation no engine run
+    produced does not exist, and an empty capture directory is *unmeasured*, never clean.
+    """
+    root = Path(workspace).expanduser()
+    store = CausalLedger(root)
+    out: dict[str, Any] = {"recorded": 0, "open": 0, "unmeasured": [], "notes": [],
+                           "experiments": 0, "artefacts": [], "attribution": {"minimal": [], "notes": []}}
+    art_dir = root / ARTIFACTS
+    if not art_dir.is_dir():
+        out["notes"].append("no intervention experiment on disk (.gamebuilder/perturb/) — the loop "
+                            "has never changed one thing on purpose to see what moved, which is "
+                            "unmeasured, not verified")
+        out["open"] = len(store.open(feature))
+        out["unmeasured"] = ["(no capture)"]
+        return out
+    for art in sorted(art_dir.glob("*.json")):
+        if art.name == CLAIMS_FILE:
+            # The claims file is the lane's *input* — the hypotheses it was asked to test. Reading it as
+            # a capture would turn "I asked the question" into "I have the answer", which is the whole
+            # failure mode of this lane in one filename.
+            continue
+        try:
+            blob = json.loads(art.read_text(encoding="utf-8"))
+        except Exception as exc:                                    # noqa: BLE001 - torn ≠ absent
+            out["notes"].append(f"{art.name} could not be read ({exc}); its refutations are not "
+                                f"credited")
+            continue
+        if not isinstance(blob, dict):
+            out["notes"].append(f"{art.name} is not an experiment record ({type(blob).__name__}); "
+                                f"nothing was credited from it")
+            continue
+        records = list(blob.get("claims") or [])
+        verdicts = list(blob.get("verdicts") or [])
+        if not records:
+            out["notes"].append(f"{art.name} holds no arms — an empty experiment record proves nothing")
+            continue
+        if not verdicts:
+            out["notes"].append(f"{art.name} was never judged (no verdicts): its arms are facts with "
+                                f"no reader, credited as nothing")
+            continue
+        out["experiments"] += 1
+        out["artefacts"].append(str(art))
+        made = store.record(verdicts, scene=str(blob.get("scene") or ""),
+                            seed=int(blob.get("seed") or 0), feature=feature, role=role,
+                            artefact=str(art.relative_to(root)))
+        out["recorded"] += len(made)
+        out["unmeasured"].extend(store.unmeasured(verdicts))
+        if blob.get("attribution"):
+            out["attribution"] = blob["attribution"]
+    out["open"] = len(store.open(feature))
+    out["notes"].extend(store.notes)
+    return out

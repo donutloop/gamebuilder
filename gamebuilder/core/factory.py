@@ -40,6 +40,8 @@ from .autopilot import Autopilot, FeatureOutcome, Progress
 from .blackboard import Blackboard
 from .counterexamples import CounterexampleStore
 from .counterexamples import harvest as harvest_counterexamples
+from .counterfactual import CLAIMS_FILE, CausalLedger
+from .counterfactual import harvest as harvest_causal
 from .evidence import Artefact, EvidenceLedger
 from .lessons import LESSONS_FILE, LessonStore
 from .livelock import LivelockLedger, content_fingerprint
@@ -128,7 +130,7 @@ ROLES: dict[str, Role] = {
                    "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
                    "godot_cli_audit", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
                    "godot_cli_project_setting", "godot_cli_environment", "godot_cli_playtest",
-                   "godot_cli_spec",
+                   "godot_cli_spec", "godot_cli_perturb",
                    "godot_cli_validate", "godot_cli_test", "godot_cli_import", "godot_cli_smoke",
                    "godot_cli_status",
                                       "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
@@ -193,7 +195,8 @@ ROLES: dict[str, Role] = {
             "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_inspect",
             "godot_cli_eval", "godot_cli_test", "godot_cli_smoke",
             "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
-            "godot_cli_environment", "godot_cli_playtest", "godot_cli_spec", "vision_inspect",
+            "godot_cli_environment", "godot_cli_playtest", "godot_cli_spec", "godot_cli_perturb",
+            "vision_inspect",
             "assets_audit", "art_status",
             "blender_cli_status", "roadmap_skip",
             # borrowed assets are part of the verdict: the receipt must still hash, the licence must
@@ -229,6 +232,12 @@ ROLES: dict[str, Role] = {
         "with a repro sequence attached — hand that sequence to the fixer instead of describing the "
         "bug; `unevidenced` means the game never reported the fact, which is a missing measurement "
         "to name, not a pass. "
+        "Run `godot_cli_perturb` when the build rests on an *explanation*: it runs the same seeded "
+        "play twice and changes exactly one thing between the arms (a node property, a project "
+        "setting, one extra button press), so 'raising speed raises the score' is measured rather "
+        "than believed. A falsified claim is a FAIL with both arms and the engine's read-back "
+        "attached; `inconclusive` means the lever could not be moved — an untested explanation is a "
+        "gap to name, never a held one. "
         "Read the code, do NOT edit it — you have no write tools and faking a "
         "pass is the one firing offence here. If it is broken, say exactly which file:line and why; "
         "if the project has no tests for it, say that too. Your final message must state PASS or "
@@ -429,6 +438,10 @@ class GameFactory:
         #: the ledger is, and with the same limit on its powers: it can refuse a commit, queue real
         #: work and hand a repro to the fixer — it can never make a feature pass.
         self._counterexamples: CounterexampleStore | None = None
+        self._causal: CausalLedger | None = None
+        self._causal_probes = 0        # boots spent on explanations the team did not test
+        self._causal_probed: set[str] = set()
+        self._causal_since = time.time()
         self._spec_probes = 0        # engine boots spent on rules the team did not measure
         self._spec_probed: set[str] = set()      # features already asked, so one boot each
         # A boot to re-measure what was measured a minute ago is waste: the supervisor only fills the
@@ -544,7 +557,6 @@ class GameFactory:
     @property
     def counterexamples(self) -> CounterexampleStore:
         """`.gamebuilder/counterexamples.jsonl` — what an instrument falsified, and how to replay it.
-
         A paragraph about a bug is worth one session; a fingerprinted counterexample with an input
         sequence is worth the repair pass, because the fixer starts from the repro rather than from a
         description of the repro.
@@ -665,6 +677,222 @@ class GameFactory:
                               note="rules probe: the loop measured what it gates")
         except Exception:                                             # a ledger is never a wedge
             log.debug("could not bill the rules probe", exc_info=True)
+
+    @property
+    def causal(self) -> CausalLedger:
+        """`.gamebuilder/causal_claims.jsonl` — explanations an intervention actually broke.
+
+        Kept beside the counterexample ledger because they are the two halves of the same argument:
+        one records a rule that broke under random input, this one records a *cause* that broke under
+        a controlled change. Both are settled only by a later capture, and neither can pass anything.
+        """
+        if self._causal is None:
+            self._causal = CausalLedger(self.workspace)
+        return self._causal
+
+    def _causal_probe(self, feature: Feature) -> str:
+        """Test the design's explanations on the supervisor's account when no role did. Bounded, ours.
+
+        The same argument as `_spec_probe`, aimed at the other half of the design: a lane the model
+        has to remember to invoke is a lane the model can forget, and `causal-claims-tested` breaching
+        forever is not the same thing as the claims having been tested. Booting the two-arm experiment
+        is the loop asking the game a question instead of only watching it — §3.2's "controlled
+        perturbation, measurement, and recalibration", and the only thing that stands between this
+        harness and a self-referential loop that reports its own observations back as understanding.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "causal_lane", True):
+            return ""
+        limit = int(getattr(ap, "causal_probe_per_run", 0) or 0)
+        if limit <= 0:
+            return ""
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                             # unreadable plan: no boot
+            log.debug("plan unreadable for the causal probe", exc_info=True)
+            return ""
+        if plan is None or not getattr(plan, "causal_claims", ()):
+            return ""                       # nobody stated a cause: there is nothing to intervene on
+        if feature.id in self._causal_probed:
+            return ""
+        art_dir = Path(self.workspace) / ".gamebuilder" / "perturb"
+        if art_dir.is_dir():
+            for art in art_dir.glob("*.json"):
+                if art.name == CLAIMS_FILE:
+                    continue
+                try:
+                    if art.stat().st_mtime >= self._causal_since - 1.0:
+                        return ""
+                except OSError:                                        # vanished between the two looks
+                    continue
+        if self._causal_probes >= limit:
+            return (f"causal probe budget spent ({self._causal_probes} of {limit} boots this run) — "
+                    f"untested explanations stay untested, and an untested explanation is not a held one")
+        harness = getattr(self, "_release_harness", None)
+        safety = getattr(getattr(harness, "cfg", None), "safety", None)
+        if safety is not None and not getattr(safety, "auto_approve", True):
+            return ("no causal probe: the engine pass it needs would ask a human for approval, and "
+                    "this lane does not answer an approval question on somebody's behalf")
+        self._causal_probes += 1
+        self._causal_probed.add(feature.id)
+        started = time.time()
+        try:
+            from ..safety.gpu import GATE
+            seats_before = GATE.acquisitions()
+        except Exception:                                                # telemetry may not be fatal
+            log.debug("seat counter unreadable", exc_info=True)
+            seats_before = None
+        try:
+            res = self._tool_call("godot_cli_perturb", {
+                "frames": int(getattr(ap, "causal_frames", 180) or 180),
+                "feature": str(getattr(feature, "id", "") or ""),
+                "role": "supervisor"})
+        except Exception as exc:                                            # scenery, not a gate
+            log.debug("causal probe failed", exc_info=True)
+            self._bill_causal(feature, started, seats_before)
+            return f"causal probe unavailable ({type(exc).__name__}): nothing was intervened on"
+        self._bill_causal(feature, started, seats_before)
+        data = getattr(res, "data", None) or {}
+        summ = data.get("summary") or {}
+        bits = [f"{summ.get('held', 0)}/{summ.get('total', 0)} held"]
+        if summ.get("refuted"):
+            bits.append(f"{summ['refuted']} falsified")
+        if summ.get("unevidenced"):
+            bits.append(f"{summ['unevidenced']} unreported")
+        if summ.get("inconclusive"):
+            bits.append(f"{summ['inconclusive']} untestable")
+        return (f"causal probe: {', '.join(bits)} "
+                f"(two arms per claim on seed {data.get('seed', 0)}; "
+                f"{self._causal_probes}/{limit} boots used)")
+
+    def _bill_causal(self, feature: Feature, started: float, seats_before: int | None) -> None:
+        """Put the supervisor's intervention experiment in the cost ledger, where a person sees it."""
+        took: int | None = None
+        if seats_before is not None:
+            try:
+                from ..safety.gpu import GATE
+                took = max(0, int(GATE.acquisitions()) - int(seats_before))
+            except Exception:                                            # noqa: BLE001 - telemetry
+                log.debug("could not read the seat counter after the causal probe", exc_info=True)
+        try:
+            self.metrics.role(feature=feature.id, role="supervisor:causal",
+                              ok=took is not None,
+                              turns=0, tool_calls=1, calls=["godot_cli_perturb"], reads=0,
+                              wall_s=round(time.time() - started, 1), tokens=0,
+                              engine_passes=took, boots_from_names=False,
+                              box_tools=({"godot_cli_perturb": took} if took else None),
+                              note="causal probe: the loop asked the game a question")
+        except Exception:                                                # a ledger is never a wedge
+            log.debug("could not bill the causal probe", exc_info=True)
+
+    def _causal_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
+        """Explanations the design relies on that a controlled perturbation broke.
+
+        The commit veto mirrors `_spec_lane`, and so does the shape of the honesty: an open refutation
+        can only ever refuse, a set that already spent its repair budget goes to a person instead of
+        buying the same opinion twice, and the named blocker becomes the next feature carrying the
+        two arms and the command that must stop reporting it.
+
+        One thing this lane has that the rules lane does not: **attribution**. When the experiment ran,
+        the loop reports which levers actually moved the observable and which were inert — §3.3's "which
+        parameters and state variables were most responsible", and the difference between a fixer being
+        handed a diagnosis and being handed another investigation.
+        """
+        if not getattr(self.cfg.autopilot, "causal_lane", True):
+            return []
+        probe = self._causal_probe(feature)
+        if probe:
+            out.flags.append(f"causal: {probe}")
+            self.progress.line(f"  {probe}")
+        try:
+            report = harvest_causal(self.workspace, feature=feature.id)
+        except Exception as exc:                                       # noqa: BLE001 - never a wedge
+            log.warning("causal ledger unavailable: %s", type(exc).__name__)
+            self.progress.line(f"  causal lane unavailable ({type(exc).__name__}) — nothing was "
+                               f"intervened on this feature")
+            return []
+        for note in (report.get("notes") or [])[:4]:
+            out.flags.append(f"causal lane: {note}")
+            log.debug("causal lane: %s", note)
+        store = self.causal
+        try:
+            open_items = store.open(feature.id)
+        except Exception as exc:                                       # noqa: BLE001
+            log.warning("causal ledger unreadable: %s", type(exc).__name__)
+            return []
+        attrib_notes = list((report.get("attribution") or {}).get("notes") or [])[:3]
+        for note in attrib_notes:
+            out.flags.append(f"attribution: {note}")
+        if not open_items:
+            try:
+                self.livelock.clear_operator_notes(lane="causal", target=feature.id)
+            except Exception:                                          # noqa: BLE001
+                log.debug("could not clear the operator note", exc_info=True)
+            if report.get("unmeasured"):
+                out.flags.append("causal lane: " + ", ".join(str(x) for x in report["unmeasured"][:4])
+                                 + " — the lever could not be moved or the fact was never reported, so "
+                                   "nothing about those explanations was learned")
+            return []
+
+        set_fp = store.set_fingerprint(feature.id)
+        bought = store.repairs_bought(feature.id, set_fp) if set_fp else 0
+        limit = int(getattr(self.cfg.autopilot, "causal_repair_max", 2) or 0)
+        try:
+            self.livelock.note_verdict("causal", "falsified-claim", feature.id,
+                                       inputs=self._feature_inputs(feature),
+                                       detail=open_items[0].brief())
+            self.lessons.note(kind="falsified-claim", tool="godot_cli_perturb", role="engineer",
+                              summary=open_items[0].brief(), feature=feature.title)
+        except Exception:                                              # noqa: BLE001 - bookkeeping
+            log.debug("falsified-claim bookkeeping failed", exc_info=True)
+        self._staff_causal_fix(open_items)
+
+        lines = [c.brief() for c in open_items[:3]]
+        if len(open_items) > 3:
+            lines.append(f"+{len(open_items) - 3} more falsified explanation(s) in "
+                         f".gamebuilder/causal_claims.jsonl")
+        if limit > 0 and bought >= limit:
+            lines.append(f"this same set has already bought {bought} repair pass(es) and has not "
+                         f"moved — the loop will not pay for it again; a person decides "
+                         f"(.gamebuilder/NEEDS_OPERATOR.md)")
+            try:
+                self.livelock.note_operator(
+                    lane="causal", target=feature.id,
+                    reason=(f"{len(open_items)} causal claim(s) the design depends on are still "
+                            f"falsified after {bought} repair pass(es) against the identical set "
+                            f"(set {set_fp}). Worst claim: {open_items[0].brief()[:240]}"))
+                self.livelock.write_escalation()
+            except Exception:                                          # noqa: BLE001
+                log.debug("escalation write failed", exc_info=True)
+        return [f"{len(open_items)} explanation(s) the design relies on were falsified by a "
+                f"controlled perturbation: " + "; ".join(diag.clip(x, 300) for x in lines)]
+
+    def _staff_causal_fix(self, open_items: list) -> None:
+        """A falsified explanation is staffed with the two arms in the brief, not re-investigated."""
+        rm = getattr(self, "roadmap", None)
+        if rm is None or not hasattr(rm, "add"):
+            return
+        try:
+            existing = " ".join(str(getattr(f, "title", "")) + " " + str(getattr(f, "id", ""))
+                                for f in (getattr(rm, "features", None) or []))
+            for c in open_items[:3]:
+                marker = f"causal-{c.claim}-{c.fp}"
+                if marker in existing:
+                    continue                                     # already staffed; do not spam
+                rm.add(title=f"make the claim real: {c.claim}",
+                       detail=(f"{c.claim} [{c.kind}] was falsified by a two-arm experiment: "
+                               f"{diag.clip(c.evidence, 260)}\n"
+                               f"The intervention was {c.intervention}; the observable that should "
+                               f"have moved is `{c.observable}`.\n"
+                               f"Either the lever is wired to the outcome, or the explanation is wrong "
+                               f"and the design must say what actually causes it.\n"
+                               f"Then re-run `godot_cli_perturb` with seed {c.seed} and the same "
+                               f"claims — the same capture must stop reporting it.\n"
+                               f"Hint from the instrument: {diag.clip(c.hint, 180)}"),
+                       priority=0, origin="causal-lane")
+        except Exception:                                              # noqa: BLE001 - staffing
+            log.debug("could not staff the causal fix", exc_info=True)
 
     def _spec_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
         """Rules the design promised, that an instrument broke. Refuses the commit and staffs the fix.
@@ -1289,8 +1517,8 @@ class GameFactory:
                         self._skips["reviewer"] = wasted
                         self.progress.role_skipped("reviewer", f"not convened — {wasted}")
                         continue
-                extra = (self._rework_brief(review_ask, qa_runs) if round_no and name == "engineer"
-                         else "")
+                extra = (self._rework_brief(feature, review_ask, qa_runs)
+                         if round_no and name == "engineer" else "")
                 if round_no and name == "engineer":
                     # Book the repair pass *against the set it was handed*. This is the number
                     # `_spec_lane` reads to refuse a third purchase of the same unchanged answer, so it
@@ -1298,6 +1526,8 @@ class GameFactory:
                     try:
                         store = self.counterexamples
                         store.note_repair(feature.id, store.set_fingerprint(feature.id))
+                        cstore = self.causal
+                        cstore.note_repair(feature.id, cstore.set_fingerprint(feature.id))
                     except Exception:                             # noqa: BLE001 - a ledger, not a gate
                         log.debug("could not book the repair pass", exc_info=True)
                 run = self._run_role(ap, feature, seed, role, out, extra=extra)
@@ -1405,7 +1635,11 @@ class GameFactory:
             # Written before the veto, and never part of it: a fact about the loop's instruments,
             # which no scorecard reads and no scope widens because of.
             self._note_instrument_disagreement(feature, out)
-            hard = self._structural_blockers() + self._spec_lane(feature, out)
+            hard = (self._structural_blockers() + self._spec_lane(feature, out)
+                    # The counterfactual veto sits here for the same reason the rules one does: the
+                    # loop changed a variable on purpose and watched an explanation fail to move
+                    # anything. That is a measurement, and an author's summary does not outvote it.
+                    + self._causal_lane(feature, out))
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)
@@ -1556,7 +1790,7 @@ class GameFactory:
                                   summary=(f"a repair pass made no change to fix: {diag.clip(problems[0], 600)}"),
                                   feature=feature.title)
 
-    def _rework_brief(self, review_note: str, qa_runs: list[RoleRun]) -> str:
+    def _rework_brief(self, feature: Feature, review_note: str, qa_runs: list[RoleRun]) -> str:
         """What the rework engineer is told, so it fixes the named thing instead of re-measuring it.
 
         The rework round used to hand the fixer the *same* brief it got on the first pass. Measured on
@@ -1619,12 +1853,39 @@ class GameFactory:
         try:
             repros = self.counterexamples.brief(feature.id)
         except Exception as exc:                                  # noqa: BLE001 - a lane, not a gate
+            log.debug("could not read the counterexample ledger for the rework brief", exc_info=True)
             repros = [f"the counterexample ledger could not be read ({type(exc).__name__}) — run "
                       f"godot_cli_spec to find out what is broken"]
         if repros:
             lines.append("Rules the instrument already falsified, with the seeded input that breaks "
                          "each one (re-run godot_cli_spec on the same seed to confirm the fix):\n"
                          + "\n".join(f"  - {r}" for r in repros))
+        # The counterfactual handoff, and it is the cheaper half of the diagnosis: the fixer is told
+        # which lever the box *moved* and what the observable did in answer, so a wrong explanation is
+        # repaired as a wiring problem rather than rediscovered as a mystery. Attribution says which
+        # variable the observable actually answers to — §3.3's "which parameters and state variables
+        # were most responsible", handed over instead of re-investigated at the box's expense.
+        try:
+            report = harvest_causal(self.workspace, feature=feature.id)
+            refuted = [c.brief() for c in self.causal.open(feature.id)]
+            notes = list((report.get("attribution") or {}).get("notes") or [])[:3]
+            minimal = list((report.get("attribution") or {}).get("minimal") or [])[:6]
+        except Exception as exc:                                  # noqa: BLE001 - a lane, not a gate
+            log.debug("could not read the causal ledger for the rework brief", exc_info=True)
+            refuted, notes, minimal = [], [], []
+            lines.append(f"The causal ledger could not be read ({type(exc).__name__}) — run "
+                         f"godot_cli_perturb before explaining anything.")
+        if refuted:
+            lines.append("Explanations a controlled perturbation already falsified (both arms and the "
+                         "engine's read-back are in .gamebuilder/causal_claims.jsonl; re-run "
+                         "godot_cli_perturb on the same seed to confirm the fix):\n"
+                         + "\n".join(f"  - {r}" for r in refuted))
+        if minimal or notes:
+            lines.append("What the two-arm experiments established about what is actually responsible"
+                         " (do not re-derive this):\n"
+                         + "\n".join(f"  - {n}" for n in notes)
+                         + (f"\n  - the minimal set that explains the measured observables: "
+                            f"{', '.join(minimal)}" if minimal else ""))
         return scrub_names("\n".join(lines), allow)
 
     def _repair_brief(self, problems: list[str], *, strict: bool = False) -> str:
@@ -2343,6 +2604,7 @@ class GameFactory:
                         **self._lighting_state(t_start),
                         **self._playtest_state(t_start),
                         **self._spec_state(t_start),
+                        **self._causal_state(t_start),
                         **self._asset_state(),
                         **self._library_state(t_start),
                         **self._acceptance_state(feature))
@@ -2363,6 +2625,95 @@ class GameFactory:
             return {"library_vendored": 0, "library_ok": False,
                     "library_unverified": [f"the receipt check could not run: "
                                            f"{type(exc).__name__}: {exc}"]}
+
+    def _expected_claims(self) -> int:
+        """How many causal claims the design states — so the bar can tell an untested promise from a
+        design that never promised anything (only the first is a breach; the second is a gap in the
+        design, and refusing for it would be a wall nobody inside the loop can climb)."""
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+            return len(list(getattr(plan, "causal_claims", None) or [])) if plan else 0
+        except Exception:                                          # noqa: BLE001 - a count, not a gate
+            log.debug("could not count the plan's causal claims", exc_info=True)
+            return 0
+
+    def _causal_state(self, t_start: float) -> dict[str, Any]:
+        """What the last *intervention experiment* said about this build — from its artefact, never
+        from a session's summary of it.
+
+        Same currency rule as the frame review, the lighting read-back and the spec capture: an
+        experiment from before this feature is not a statement about this one, and an unagreed capture
+        is no capture at all. `inconclusive` is carried separately from `refuted` because the two name
+        different failures — one is the gauge, the other is the game — and a loop that conflates them
+        makes the author pay for an instrument nobody calibrated.
+        """
+        roots = [Path(self.workspace)]
+        proj = getattr(getattr(self.cfg, "godot", None), "project_path", "") or ""
+        if proj:
+            pp = Path(proj).expanduser()
+            roots.append(pp if pp.is_absolute() else Path(self.workspace) / pp)
+        best = None
+        for root in roots:
+            for f in sorted((root / ".gamebuilder" / "perturb").glob("*.json")):
+                if f.name == CLAIMS_FILE:
+                    continue
+                try:
+                    m = f.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or m > best[0]:
+                    best = (m, f)
+        if best is None:
+            return {"causal_ran": False, "causal_claims": 0, "causal_refuted": [],
+                    "causal_unmeasured": [], "causal_inconclusive": [],
+                    "causal_claims_expected": self._expected_claims(),
+                    "causal_summary": "no intervention experiment exists for any scene"}
+        mtime, path = best
+        if mtime < t_start:
+            return {"causal_ran": False, "causal_claims": 0, "causal_path": str(path),
+                    "causal_refuted": [], "causal_unmeasured": [], "causal_inconclusive": [],
+                    "causal_claims_expected": self._expected_claims(),
+                    "causal_summary": (f"the newest experiment ({path.name}) predates this feature — "
+                                       f"it says nothing about this build")}
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:                                       # noqa: BLE001 - gate stays closed
+            return {"causal_ran": False, "causal_claims": 0, "causal_path": str(path),
+                    "causal_summary": f"experiment artefact unreadable: {type(exc).__name__}: {exc}"}
+        if doc.get("protocol_registered") and not bool(doc.get("agreed", True)):
+            return {"causal_ran": False, "causal_claims": 0, "causal_path": str(path),
+                    "causal_refuted": [], "causal_unmeasured": [], "causal_inconclusive": [],
+                    "causal_protocol": str(doc.get("protocol") or ""),
+                    "causal_protocol_registered": str(doc.get("protocol_registered") or ""),
+                    "causal_agreed": False,
+                    "causal_summary": (f"the capture ({path.name}) is not the pre-registered experiment "
+                                       f"(protocol {str(doc.get('protocol') or '?')[:12]} ≠ "
+                                       f"{str(doc.get('protocol_registered') or '?')[:12]}) — its arms "
+                                       f"belong to an experiment nobody agreed to")}
+        summary = doc.get("summary") or {}
+        def _ids(state: str) -> list[str]:
+            return [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
+                    if str(v.get("state")) == state]
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+            expected = len(list(getattr(plan, "causal_claims", None) or [])) if plan else 0
+        except Exception:                                          # noqa: BLE001 - a count, not a gate
+            expected = 0
+        return {"causal_ran": True, "causal_path": str(path),
+                "causal_claims_expected": expected,
+                "causal_claims": int(summary.get("total") or len(doc.get("verdicts") or [])),
+                "causal_refuted": _ids("refuted"),
+                "causal_unmeasured": _ids("unevidenced"),
+                "causal_inconclusive": _ids("inconclusive"),
+                "causal_seed": int(doc.get("seed") or 0),
+                "causal_protocol": str(doc.get("protocol") or ""),
+                "causal_summary": (f"{summary.get('held', 0)}/{summary.get('total', 0)} explanation(s) "
+                                   f"held their prediction under a one-variable change; "
+                                   f"{summary.get('refuted', 0)} falsified, "
+                                   f"{summary.get('unevidenced', 0)} unreported, "
+                                   f"{summary.get('inconclusive', 0)} untestable")}
 
     def _spec_state(self, t_start: float) -> dict[str, Any]:
         """The invariant lane's verdict, if one was captured for *this* feature.

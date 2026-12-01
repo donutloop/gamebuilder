@@ -93,6 +93,27 @@ class Evidence:
     spec_protocol_registered: str = ""
     spec_agreed: bool = False
     spec_seed: int = 0
+    # ---- the counterfactual lane (`godot_cli_perturb`, `core/counterfactual.py`): what the design
+    # claimed *causes* what, tested by running the same seeded play twice and changing one thing
+    # between the arms. A refuted claim breaches at every bar (we measured the explanation broken);
+    # an untested one breaches only at `aaa`, where an absent measurement has always been a breach.
+    # `inconclusive` is kept separate from both: it says the gauge could not move, and the loop must
+    # not read a broken instrument as either a broken game or a verified one.
+    causal_ran: bool = False
+    causal_path: str = ""
+    causal_claims: int = 0
+    #: how many claims the *design* states, from the plan — so the absence gate can tell "nothing was
+    #: measured" (a breach at `aaa`) from "nobody claimed anything" (a gap in the design, said by the
+    #: plan and the objective rather than refused here).
+    causal_claims_expected: int = 0
+    causal_refuted: list[str] = field(default_factory=list)
+    causal_unmeasured: list[str] = field(default_factory=list)
+    causal_inconclusive: list[str] = field(default_factory=list)
+    causal_summary: str = ""
+    causal_protocol: str = ""
+    causal_protocol_registered: str = ""
+    causal_agreed: bool = False
+    causal_seed: int = 0
     env_report_ran: bool = False
     env_report_path: str = ""
     env_ok: bool = False
@@ -214,7 +235,7 @@ class QualityBar:
                  min_frame_bytes: int = 4096, blocking: str = "slice",
                  min_polish: int = 3, require_asset_budget: bool = True,
                  require_lighting: bool = True, require_playtest: bool = True,
-                 require_rules: bool = True):
+                 require_rules: bool = True, require_causal: bool = True):
         self.bar = (bar or "slice").lower()
         self.min_fps = min_fps
         self.max_frame_ms = max_frame_ms
@@ -230,6 +251,10 @@ class QualityBar:
         #: reason `require_playtest` does — a gate that does not apply to the thing must not be able to
         #: fail it, and it is a constructor argument, never a string a model can pass.
         self.require_rules = require_rules
+        #: same reason for the counterfactual lane: the gate only applies when the design actually
+        #: stated a causal claim (`causal_claims_expected`), so an un-hypothesised game is not failed
+        #: for missing a measurement nobody asked for — it is *told* it has no explanation.
+        self.require_causal = require_causal
 
     # ---------------------------------------------------------------- assess
     def assess(self, ev: Evidence, feature_visual: bool = False) -> Scorecard:
@@ -367,6 +392,37 @@ class QualityBar:
                         "godot_cli_spec: an unpoliced game is not a correct one")),
               aaa=aaa_only,          # advisory below the AAA bar; at `aaa`, absence is a breach
               applies=bool(self.bar == "aaa" and self.require_rules))
+        # ---- the causal gates: an explanation an intervention broke is not a shippable story ----
+        # The paper's §3.3 in two lines: a model that only ever fits observations never learns which
+        # variables are responsible; the instrument that does it is the controlled perturbation. So a
+        # claim the box *measured broken* blocks at every bar, and the chip/feed/ledger all read this
+        # one verdict rather than re-deciding it ("two voices, one fact").
+        check("causal-claims-falsified", not ev.causal_refuted,
+              lambda: ("an explanation the design relies on was falsified by a controlled "
+                       + "perturbation: " + ", ".join(ev.causal_refuted[:4])
+                       + (f"  (seed {ev.causal_seed}, both arms and the read-back in "
+                          f"{ev.causal_path or '.gamebuilder/perturb/'})"
+                          if ev.causal_seed else "")),
+              # No `aaa=` on purpose: an explanation measured broken is an honesty fact, not polish.
+              applies=bool(ev.causal_ran and ev.causal_claims))
+        check("causal-claims-tested",
+              bool(ev.causal_ran and ev.causal_claims) and not ev.causal_unmeasured,
+              lambda: (("claims nobody could test: " + ", ".join(ev.causal_unmeasured[:4])
+                        + "  — either the game never reported the observable or the lever could not "
+                          "be moved, so nothing was learned about them")
+                       if (ev.causal_ran and ev.causal_unmeasured) else
+                       ("the loop has never intervened on this game to see what moves — run "
+                        "godot_cli_perturb: a game nobody has asked a question about is unexplained, "
+                        "not understood")),
+              aaa=aaa_only,
+              # Published and *said* at both bars (a note below AAA, a breach at it): an author who was
+              # told the design promises three explanations should also be told when two of them could
+              # not be measured, even on a `slice` feature whose commit is not stopped by it.
+              applies=bool(self.require_causal
+                           # Only a promise can be unkept: with no causal claim in the design there is
+                           # no measurement to have skipped, and refusing here would be a wall nobody
+                           # can climb (rule 19). The absence is *said* by the plan and the objective.
+                           and bool(ev.causal_claims_expected or ev.causal_claims)))
         check("asset-hygiene",
               ev.pbr_materials >= ev.materials or not ev.materials,
               (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "
@@ -436,6 +492,13 @@ class QualityBar:
                          frame_reviewed=True, asset_audit_ran=True, materials=1,
                          assets_added=int(assets_added or 0),
                          library_vendored=int(library_vendored or 0),
+                         # The causal gates are gated on the lane having run, so a probe that never
+                         # intervened would publish a contract with the gates missing — and the author
+                         # would write code against a list the real bar does not score. Same reasoning
+                         # as `asset_audit_ran=True` above: this is the contract of a *complete* pass.
+                         causal_ran=bool(self.require_causal),
+                         causal_claims=1 if self.require_causal else 0,
+                         causal_claims_expected=1 if self.require_causal else 0,
                          target_expected=str(target_expected or ""))
         return list(self.assess(probe, feature_visual=feature_visual).gates)
 
@@ -468,4 +531,7 @@ class QualityBar:
                                if g else 20.0),
             max_draw_calls=float((getattr(g, "perf_budget_max", {}) or {}).get(
                 "DrawCallsPrimitives", 400_000.0) if g else 400_000.0),
-            blocking=getattr(q, "blocking", "slice") if q else "slice")
+            blocking=getattr(q, "blocking", "slice") if q else "slice",
+            # Switching the counterfactual lane off must switch its gates off too: a gate whose
+            # instrument cannot run is a wall with no door (rule 19), and the absence stays said.
+            require_causal=bool(getattr(getattr(cfg, "autopilot", None), "causal_lane", True)))

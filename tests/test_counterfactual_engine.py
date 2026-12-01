@@ -1,0 +1,253 @@
+"""The counterfactual lane's GDScript half, against the real Godot binary.
+
+`tests/test_counterfactual_lane.py` proves the *judgement* — the vocabulary, the four states, the
+ledger. It cannot prove the two things the judgement stands on, because both happen inside
+`templates/godot/gb_perturb.gd`:
+
+* the harness really **moves the lever** and really **reads it back**, so `inconclusive` (the gauge
+  could not move) is told apart from `refuted` (the game did not answer) by an engine fact rather
+  than by the harness's own hope;
+* both arms of a claim run the **same schedule under the same frozen seed**, with the claim's own
+  action excluded from it — the one property that makes two runs comparable at all.
+
+The fixture game has a real causal structure in it on purpose: one lever that genuinely drives an
+observable, one lever the game reads and then ignores (a falsified explanation), a setting the game
+honours, a button press that scores, and one fact it never reports. A lane that cannot tell those five
+apart is not measuring anything, and a lane that calls the unreported fact a `held` is the failure this
+file exists to keep out (AGENTS.md rule 5: absence is never a pass).
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests.test_playtest_lane import build_project                                    # noqa: E402
+from tests.test_godot_lane import make_cli, need_godot                                # noqa: E402
+
+# The game under test. Every claim below is about a node or setting this game really has, and the
+# observables are facts it reports to GBSpec from its own loop.
+#
+#   Player.pitch_scale  → _speed           a lever the game IS wired to   ⇒ the claim must HOLD
+#   Camera3D.cull_mask  → read, then dropped  a lever the game is NOT      ⇒ the claim must be REFUTED
+#   boost (action)      → +12 score         an input the baseline never presses ⇒ HOLD
+#   physics/2d/default_gravity → _fall      a setting read at _ready       ⇒ HOLD
+#   hi_score            → never reported    silence, not agreement         ⇒ UNEVIDENCED
+MAIN_CAUSAL = """extends Node3D
+var _speed := 1.0
+var _distance := 0.0
+var _fall := 0.0
+var _velocity := 0.0
+var _score := 0
+var _gravity := 980.0
+var _spec: Node
+
+func _ready() -> void:
+\t_spec = get_node_or_null("/root/GBSpec")
+\t# the setting is read as the tree comes into being, exactly like a real physics tuning
+\t_gravity = float(ProjectSettings.get_setting("physics/2d/default_gravity", 980.0))
+\t_report()
+
+func _report() -> void:
+\tif _spec == null:
+\t\treturn
+\t_spec.call("report", "distance", _distance)
+\t_spec.call("report", "fall", _fall)
+\t_spec.call("report", "score", _score)
+\t# `hi_score` is deliberately never reported: the claim about it must come back unevidenced.
+
+func _process(delta: float) -> void:
+\t# the real lever: the game reads pitch_scale every frame and moves the world's distance by it
+\t_speed = float(get_node("Player").get("pitch_scale"))
+\t_distance += _speed * 10.0 * delta
+\t_velocity += _gravity * delta
+\t_fall += abs(_velocity) * delta
+\tif Input.is_action_just_pressed("jump"):
+\t\t_score += 1
+\tif Input.is_action_just_pressed("boost"):
+\t\t_score += 12
+\t# the fake lever: read, then dropped on the floor — the game does not answer to it at all
+\tvar _unused: int = int(get_node("Camera3D").get("cull_mask"))
+\t_report()
+"""
+
+FRAMES = 42
+
+CLAIM_PITCH = {"id": "pitch-drives-distance", "kind": "property_effect",
+               "text": "raising the player's pitch_scale drives distance",
+               "node": "Player", "property": "pitch_scale", "value": 6,
+               "observable": "distance", "predict": "increase", "tolerance": "1.0"}
+CLAIM_CULL = {"id": "cull-drives-score", "kind": "property_effect",
+              "text": "the camera's cull_mask is what raises the score",
+              "node": "Camera3D", "property": "cull_mask", "value": 4,
+              "observable": "score", "predict": "increase", "tolerance": "0.5"}
+CLAIM_BOOST = {"id": "boost-raises-score", "kind": "input_effect",
+               "text": "pressing boost raises the score",
+               "action": "boost", "observable": "score", "predict": "increase",
+               "tolerance": "0.5", "hold_frames": "6"}
+CLAIM_GRAVITY = {"id": "gravity-drives-fall", "kind": "setting_effect",
+                 "text": "the project's default gravity is what makes the body fall",
+                 "setting": "physics/2d/default_gravity", "value": 9000,
+                 "observable": "fall", "predict": "increase", "tolerance": "1.0"}
+CLAIM_AURA = {"id": "polyphony-drives-hi", "kind": "property_effect",
+              "text": "max_polyphony drives the hi-score",
+              "node": "Player", "property": "max_polyphony", "value": 4,
+              "observable": "hi_score", "predict": "increase", "tolerance": "0.5"}
+CLAIM_BROKEN_GAUGE = {"id": "nope-lever", "kind": "property_effect",
+                      "text": "a property the node does not have",
+                      "node": "Player", "property": "no_such_property", "value": 3,
+                      "observable": "score", "predict": "increase", "tolerance": "0.5"}
+
+
+@need_godot
+class CounterfactualEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-perturb-engine-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.proj = build_project(self.tmp, MAIN_CAUSAL)
+        self.cli = make_cli(self.tmp, self.proj)
+        # The lane's own settings writer adds the second action: the harness presses what the project
+        # actually maps, so a fixture that hand-edited project.godot would be testing my formatting.
+        # Bind the second action with the lane's own settings writer (`godot_project.bind_input_text`,
+        # the same helper `godot_cli project_setting(op="input_bind")` calls). The engine parses the
+        # file back for real when the harness builds its schedule, so nothing here is hand-rolled INI.
+        from gamebuilder.tools import godot_project as gp
+        pf = self.proj / "project.godot"
+        code = gp.key_constant("b")
+        self.assertIsNotNone(code, "the fixture binds a key the settings lane can name")
+        text, _msg = gp.bind_input_text(pf.read_text(encoding="utf-8"), "boost",
+                                       [gp.input_event_key_text(code)], 0.5)
+        pf.write_text(text, encoding="utf-8")
+
+    def _perturb(self, claims, **over):
+        over.setdefault("seed", 9)
+        over.setdefault("frames", FRAMES)
+        return self.cli.perturb_check(scene="res://scenes/main.tscn", claims=claims, **over)
+
+    def _doc(self, res) -> dict:
+        """The capture, read back from disk — the bytes the ledger and the bar will believe."""
+        art = self.proj / res.data["artefact"]
+        self.assertTrue(art.is_file(), f"{res.data['artefact']} was never written")
+        return json.loads(art.read_text(encoding="utf-8"))
+
+    def _arms(self, res, cid) -> dict:
+        return {c["id"]: c for c in self._doc(res)["arms"]}[cid]
+
+    def _states(self, res):
+        return {v["id"]: v["state"] for v in res.data["verdicts"]}
+
+    def test_a_lever_the_game_is_wired_to_holds_and_the_engine_saw_it_move(self):
+        r = self._perturb([CLAIM_PITCH])
+        self.assertEqual(self._states(r)["pitch-drives-distance"], "held", r.content)
+        rec = self._arms(r, "pitch-drives-distance")
+        self.assertTrue(rec["applied"], rec["error"])
+        self.assertEqual(float(rec["requested"]), 6.0)
+        self.assertAlmostEqual(float(rec["immediate"]), 6.0, places=3,
+                               msg="the engine must answer with the value it was given")
+        self.assertAlmostEqual(float(rec["effective"]), 6.0, places=3,
+                               msg="the read-back at the end of the arm is the only proof the lever "
+                                   "stayed where the loop put it")
+
+    def test_a_lever_the_game_ignores_is_refuted_with_the_read_back_that_proves_the_gauge_moved(self):
+        # The whole point of the lane: "nothing changed" is an accusation against the game ONLY when
+        # the instrument demonstrably moved. Without the read-back these two cases are one verdict.
+        r = self._perturb([CLAIM_CULL])
+        self.assertEqual(self._states(r)["cull-drives-score"], "refuted", r.content)
+        rec = self._arms(r, "cull-drives-score")
+        self.assertTrue(rec["applied"])
+        self.assertAlmostEqual(float(rec["effective"]), 4.0, places=3,
+                               msg="refuted is only honest when the reader can see the lever moved")
+        self.assertIn("landed=True", " ".join(v["evidence"] for v in r.data["verdicts"]))
+
+    def test_the_button_the_baseline_never_presses_is_what_moved_the_score(self):
+        r = self._perturb([CLAIM_BOOST])
+        self.assertEqual(self._states(r)["boost-raises-score"], "held", r.content)
+        rec = self._arms(r, "boost-raises-score")
+        base = rec["arms"]["baseline"]["values"]["score"]
+        pert = rec["arms"]["perturbed"]["values"]["score"]
+        self.assertGreater(max(float(x) for x in pert), max(float(x) for x in base),
+                           "the perturbed arm pressed boost; the control arm must not have")
+        self.assertEqual(rec["arms"]["baseline"]["schedule"], rec["arms"]["perturbed"]["schedule"],
+                         "one schedule, shared: a different input sequence would make the whole "
+                         "comparison a story about noise")
+        actions = {s["action"] for s in rec["arms"]["baseline"]["schedule"]}
+        self.assertNotIn("boost", actions,
+                         "the claim's own action leaked into the shared schedule — the control group "
+                         "would press the intervention and a true claim would be refuted")
+
+    def test_a_project_setting_changed_before_the_scene_was_built_is_believed(self):
+        r = self._perturb([CLAIM_GRAVITY])
+        self.assertEqual(self._states(r)["gravity-drives-fall"], "held", r.content)
+        rec = self._arms(r, "gravity-drives-fall")
+        self.assertTrue(rec["applied"], rec["error"])
+        # and the setting is put back: an experiment must not leave the project it measured edited
+        from gamebuilder.tools import godot_project as gp
+        settings = gp.settings_from_file(self.proj / "project.godot")
+        self.assertNotEqual(float(settings.get("physics/2d/default_gravity", 0.0)), 9000.0,
+                            f"the arm left the project changed: {settings}")
+
+    def test_a_fact_the_game_never_reported_is_unevidenced_and_never_drawn_as_a_tick(self):
+        r = self._perturb([CLAIM_AURA])
+        self.assertEqual(self._states(r)["polyphony-drives-hi"], "unevidenced", r.content)
+        self.assertEqual(r.data["summary"]["held"], 0)
+        self.assertNotIn("✓", r.content)
+        self.assertIn("GBSpec", r.content, "the remedy must name the call the game is missing")
+
+    def test_a_gauge_that_could_not_move_accuses_the_gauge_and_never_the_game(self):
+        r = self._perturb([CLAIM_BROKEN_GAUGE])
+        self.assertEqual(self._states(r)["nope-lever"], "inconclusive", r.content)
+        self.assertEqual(r.data["summary"]["refuted"], 0,
+                         "a property the node does not have is not the game failing a claim")
+        rec = self._arms(r, "nope-lever")
+        self.assertFalse(rec["applied"])
+        self.assertTrue(rec["error"], "the refusal must say why the lever would not move")
+
+    def test_the_verdicts_reproduce_on_the_same_seed(self):
+        first = self._perturb([CLAIM_PITCH, CLAIM_CULL, CLAIM_BOOST, CLAIM_GRAVITY, CLAIM_AURA])
+        again = self._perturb([CLAIM_PITCH, CLAIM_CULL, CLAIM_BOOST, CLAIM_GRAVITY, CLAIM_AURA])
+        self.assertEqual(self._states(first), self._states(again),
+                         "same seed, same schedules, same arms — a verdict that does not reproduce is "
+                         "noise about the box, not knowledge about the game")
+        self.assertEqual(first.data["summary"]["refuted"], 1)
+        self.assertEqual(first.data["summary"]["held"], 3)
+        self.assertEqual(first.data["summary"]["unevidenced"], 1)
+
+    def test_the_attribution_names_the_variable_the_game_is_actually_wired_to(self):
+        # §3.3's reduction, delivered as data: which lever the observable answers to, and which was
+        # decorative. The bar reads the verdicts; this is for the brief and for a person.
+        r = self._perturb([CLAIM_PITCH, CLAIM_CULL])
+        attrib = r.data["attribution"]
+        obs = attrib["observables"]
+        self.assertIn("pitch-drives-distance", obs["distance"]["responsive"])
+        self.assertIn("cull-drives-score", obs["score"]["inert"],
+                      "a lever that moved nothing is reported, not quietly omitted")
+        self.assertIn("pitch-drives-distance", attrib["minimal"])
+
+    def test_the_capture_lands_where_the_ledger_and_the_bar_read_it(self):
+        r = self._perturb([CLAIM_CULL])
+        art = self.proj / r.data["artefact"]
+        self.assertTrue(art.is_file(), "the lane that ran the pass writes the record")
+        self.assertIn(".gamebuilder/perturb", str(art))
+        doc = json.loads(art.read_text(encoding="utf-8"))
+        self.assertEqual(doc["kind"], "perturb")
+        self.assertEqual(doc["seed"], 9)
+        self.assertEqual(doc["summary"]["total"], 1)
+        for v in doc["verdicts"]:
+            self.assertIn(v["state"], ("held", "refuted", "unevidenced", "inconclusive"))
+        self.assertTrue(doc["claims"], "the claims file the run was driven by is part of the record")
+
+    def test_an_unmapped_action_is_reported_as_a_gauge_that_could_not_press_anything(self):
+        r = self._perturb([{**CLAIM_BOOST, "id": "fly-lever", "action": "fly"}])
+        self.assertEqual(self._states(r)["fly-lever"], "inconclusive", r.content)
+        self.assertEqual(r.data["summary"]["refuted"], 0,
+                         "the run pressed nothing; that is a fact about the run, not a lost claim")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

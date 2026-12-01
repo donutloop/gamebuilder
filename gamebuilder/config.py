@@ -311,6 +311,19 @@ class AutopilotConfig:
     # `godot_cli_spec` itself. A gate that depends on the model remembering to run it is a gate the
     # model can forget, and an unpoliced game must not read as green by omission.
     spec_probe_per_run: int = 4
+    # ---- the counterfactual lane (core/counterfactual.py + godot_cli_perturb). The paper's fourth
+    # instrument (§3.1) and the cure for the loop that only observes (§3.2: without "controlled
+    # perturbation, measurement and recalibration" it "operates within a self-referential data loop,
+    # potentially leading to epistemic drift"). Each experiment is two arms of one seeded play — same
+    # schedule, same frozen RNG — differing only in the variable the loop moved on purpose.
+    causal_lane: bool = True             # falsified explanations veto the commit and staff their fix
+    causal_frames: int = 180             # process frames pumped per arm
+    #: Boots the supervisor may spend testing explanations no role tested (0 = never boot; the lane
+    #: still reports the claims as untested, which the AAA bar reads as a breach, not a pass).
+    causal_probe_per_run: int = 2
+    #: How many times the same open refutation set may buy a repair pass. 0 disables the guard, -1 is
+    #: unbounded; either way the repeat is still said out loud, like the counterexample ledger's.
+    causal_repair_max: int = 2
     repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
     #: A named repair pass has one file to change. Giving it the feature's whole wall clock is
     #: what let a live run spend seven minutes on 13 reads and 0 writes; these bound the pass.

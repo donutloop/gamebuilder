@@ -153,6 +153,43 @@ class SettingsWriteTests(unittest.TestCase):
         self.assertIn("already had those bindings", msg3)
         self.assertEqual(third.count('"physical_keycode"'), 2, "no duplicate events")
 
+    def test_a_new_action_survives_the_engine_and_the_scanner(self):
+        # `bind_input_text` has three write paths: create a whole `[input]` section, append a new action
+        # to one that exists, and update an action already there (the last one has its own test above).
+        # Only the middle one was broken: it wrote a bare `{…}` block with no key in front of it, so
+        # Godot parsed no action at all while the tool reported "created input action 'boost'" — and a
+        # bug that fires on one of three paths is exactly what a happy-path test misses.
+        #
+        # The assertions run through the scanner (`[input]` → `input_actions`) and a fresh
+        # `settings_from_file`, because that pair is the oracle the whole harness trusts: `input_mapped`
+        # in the invariant lane, the perturb harness's schedule, `gamebuilder status`. One fixture is
+        # written the way Godot itself writes it (unquoted `jump=`) so the writer is tested against the
+        # bytes a real project presents, not against its own formatting.
+        branches = (
+            ("appended to an existing [input]", PROJECT_GODOT + '\n[input]\n\njump={\n'
+             '"deadzone": 0.5,\n"events": []\n}\n', ["boost", "jump", "roll"]),
+            ("into a file with no [input] section", PROJECT_GODOT, ["boost", "roll"]),
+        )
+        for label, base, expected in branches:
+            with self.subTest(branch=label):
+                out, msg = gp.bind_input_text(base, "boost",
+                                              [gp.input_event_key_text(gp.key_constant("b"))])
+                self.assertIn("created", msg, f"{label}: {msg}")
+                proj = base_project()
+                (proj / "project.godot").write_text(out, encoding="utf-8")
+                names = {str(k).split("/")[-1].strip('"') for k in gp.settings_from_file(
+                    proj / "project.godot") if str(k).startswith("input/")}
+                self.assertIn("boost", names,
+                              f"{label}: the written file parses without the action: {sorted(names)}")
+                self.assertIn("boost", gp.scan_project(proj).input_actions,
+                              f"{label}: the scanner that gates `input_mapped` cannot see a binding "
+                              f"the tool just made")
+                out2, _ = gp.bind_input_text(out, "roll",
+                                             [gp.input_event_key_text(gp.key_constant("r"))])
+                (proj / "project.godot").write_text(out2, encoding="utf-8")
+                self.assertEqual(sorted(gp.scan_project(proj).input_actions), expected,
+                                 f"{label}: a second new action was lost, or an old one overwritten")
+
     def test_key_names_map_to_godot_constants(self):
         self.assertEqual(gp.key_constant("space"), 32)
         self.assertEqual(gp.key_constant("A"), 65)

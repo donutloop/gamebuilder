@@ -327,7 +327,12 @@ def bind_input_text(text: str, action: str, event_texts: list[str],
         while insert > start + 1 and not lines[insert - 1].strip():
             insert -= 1
         block, _added = input_action_text(None, event_texts, deadzone)
-        lines[insert:insert] = [block, ""]
+        # The `boost=` prefix, not just the block. Writing a bare `{…}` here (the first draft) produced
+        # a file Godot parses as nothing at all: the tool said "created input action 'boost'", the
+        # scanner still listed no such action, and every `is_action_just_pressed("boost")` in the game
+        # was dead while the log claimed the binding was made. The other two branches already prefixed;
+        # this is the branch an agent hits for a *new* action, which is the common case.
+        lines[insert:insert] = [f"{quoted}{block}", ""]
         return "\n".join(lines) + "\n", f"created input action {action!r} with {len(event_texts)} event(s)"
     tail = ["", "[input]", "",
             f"{quoted}{input_action_text(None, event_texts, deadzone)[0]}", ""]

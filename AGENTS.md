@@ -31,12 +31,16 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1560 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1643 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **327s serial** and **237s wall / 333 worker-seconds** at that shape,
-   box peak concurrency 1 (re-taken for the closed-loop epistemics lane — `tests/test_closed_loop_lane.py`
-   takes the GPU seat in the protocol-refusal tests, so it is a `box` module by measurement, and the
-   calibration was re-run rather than the table being edited. The invariant-lane shape was 1509 at
+   Measured on this box: **374s serial** and **288s wall / 386 worker-seconds** at that shape,
+   box peak concurrency 1 (re-taken for the counterfactual lane — `tests/test_counterfactual_engine.py`
+   boots the real binary 24 times and takes the seat 21, so it is a `box` module by measurement and the
+   calibration was re-run rather than the table being edited; `tests/test_counterfactual_lane.py` is
+   `light` because its tool refusals are asserted before any engine is asked for, which is the property
+   the lane itself promises. The closed-loop epistemics shape was 1560 at **327s serial / 237s wall /
+   333 worker-seconds** (`tests/test_closed_loop_lane.py` takes the GPU seat in the protocol-refusal
+   tests, so it is a `box` module by measurement); the invariant-lane shape was 1509 at
    **342s serial / 247s wall / 343 worker-seconds**; before that 1443 tests at
    **288s serial / 211s wall / 304 worker-seconds**, before that 1391 at 290s serial / 213s wall /
    305 worker-seconds, then 1358 at 280s serial / 200s wall / 291 worker-seconds, and originally 584s
@@ -1044,6 +1048,83 @@ to distrust a working instrument; the guard is mutation-checked, so the test die
 dropped. The record changes no scorecard, no veto and no `Agent.allow_only`, and it reads the artefact
 bytes behind the evidence record under the same currency rule as every other capture (another feature's
 red log is not today's disagreement; a vanished artefact proves nothing).
+
+### 23. The counterfactual lane: the loop changes one thing on purpose, and a gauge that could not move never accuses the game
+
+Rule 21 made the *game* falsifiable. This lane answers the question the invariant lane cannot: two
+variables that always move together are indistinguishable from the screen, so a loop that only ever
+observes "operates within a self-referential data loop, potentially leading to epistemic drift" and its
+cure is "controlled perturbation, measurement, and recalibration" (README *Reference*: §3.1's fourth
+instrument, §3.2's diagnosis, §3.3's "which parameters and state variables were most responsible").
+`godot_cli_perturb` plays the scene **twice per claim** — same seeded schedule, same frozen RNG, one
+variable forced — and `core/counterfactual.py` decides. These hold, and each is asserted:
+
+* **A claim is data from a closed vocabulary, or it is refused.** `core/counterfactual.py`'s `VOCAB` is
+  the whole language (`property_effect`, `setting_effect`, `input_effect`); an invented kind, a missing
+  observable, a magnitude prediction with no number to be wrong against, an action only the editor has
+  (`ui_accept` could quit the run being measured) all come back `counterfactual-invalid` naming the
+  field. Two refusals exist specifically because a claim that cannot fail is a green tick with a
+  sentence attached: watching the property you just set (`observable` == the lever) and setting the
+  lever to the value it already holds are `counterfactual-self-proving`.
+* **One judge, four states.** `evaluate()` is the only place a claim's fate is decided — `held`,
+  `refuted`, `unevidenced`, `inconclusive` — and the chip, the bar, the ledger and the rework brief all
+  read that one verdict. `compare()` holds the single definition of each prediction
+  (`increase/decrease/change/unchanged/above/below/equals`) so four callers cannot grow four opinions.
+* **A broken gauge never accuses the game.** If the intervention did not land, or the read-back never
+  moved off the value it already had, or the action is not in `[input]`, or an arm pumped no frames, the
+  verdict is `inconclusive` — **never** `refuted`. `refuted` is an accusation and is only issued when the
+  engine's own `before`/`immediate`/`effective` show the lever moved. (Mutation-checked: delete the
+  `applied` branch and the game is accused of failing a test nobody could run.)
+* **`setting_effect` before the scene is built, `property_effect` after the first processed frame** —
+  the physics world is read as the tree comes into being, and a node made in `_ready()` does not exist
+  before it. The claim's own action is **excluded from the shared schedule**: a control arm that presses
+  the intervention refutes true claims.
+* **A claim settles only on a capture.** `.gamebuilder/causal_claims.jsonl` opens on a `refuted` and
+  closes only when a later captured experiment stops reporting it. `inconclusive`/`unevidenced` neither
+  open nor settle — a rerun that could not measure must not close a live refutation, which is the
+  fail-open a "treat unknown as fine" refactor would introduce (asserted both directions). The set
+  fingerprint is the *identity* of the open set, never the repeat counts: counting `count` made the
+  repair budget unreachable, so every re-observation bought another pass and still reported none.
+* **`claims.json` is an input, never a capture.** `harvest()` skips it by name. Reading "I wrote the
+  question down" as "I have the answer" is this lane's whole failure mode in one filename. The
+  experiment is believed through `.gamebuilder/perturb/*.json` bytes, with the same currency rule as
+  frame reviews, lighting read-backs and playtest artefacts — and a capture that is not the
+  pre-registered experiment (`protocol` ≠ `protocol_registered`) is *no capture at all*, exactly as in
+  rule 22. The pre-registration check must pass `lane="causal"` to `ProtocolStore.drift()`: the gate
+  read only `"spec"` registrations, so a causal rerun could drop every awkward claim and still print
+  "pre-registered" — a gate that cannot fire is worse than no gate.
+* **Absence is attributed, not asserted.** `attribution()` answers §3.3 as data: per observable, which
+  levers are `responsive`, which are `inert`, which were never `measured`, plus the `minimal` set that
+  explains the measured ones and a note whenever that set covers less than was claimed. It reaches the
+  rework brief ("do not re-derive this") and the feed, and it decides nothing.
+* **It may refuse, staff, brief, spend and escalate; it may never pass a feature.** `_causal_lane()`
+  vetoes the commit beside the pre-QA gate, queues one priority-0 fix per counterexample-set (deduped,
+  naming both arms, the seed and `godot_cli_perturb` as the verify command), buys a repair pass per set
+  fingerprint, and at `causal_repair_max` writes `.gamebuilder/NEEDS_OPERATOR.md` instead of paying
+  again. Nothing in `counterfactual.py` can make a feature succeed (asserted by source scan).
+* **Absence gates only what was promised.** `causal-claims-falsified` refuses at *both* bars — an
+  explanation the box measured broken is an honesty fact. `causal-claims-tested` breaches at `aaa` and
+  is a note below it, and only when the design actually stated claims (`causal_claims_expected`): a plan
+  that promised nothing has no unmet promise, and refusing there is rule 19's unclimbable wall. The
+  gates are published by `QualityBar.demands()` from the same `assess` that scores, and both switch off
+  with `autopilot.causal_lane` — a gate whose instrument cannot run is a wall with no door.
+* **Nobody may derive a hypothesis.** `from_plan()` returns what the design *stated*; inferring
+  "gravity must drive the score" from a plan that mentions both is rule 18's invented work in a lab coat
+  — boots get paid for and nobody owns the explanation being tested. `--dry-run` designs with no client;
+  the probe boots only when the plan states claims, once per feature, bounded by `causal_probe_per_run`,
+  and never when a heavy pass would need a human's approval.
+* **Tests**: `tests/test_counterfactual_lane.py` (vocabulary refusals, the four-state truth table with
+  the gauge branch mutation-checked, attribution, the ledger's settle/reopen rules, harvest, the two bar
+  gates, staffed fixes, repair budget, scope scrubbing, probe bounds, seat-sampled billing) and
+  `tests/test_counterfactual_engine.py` (the real 4.7.2 arm64 binary: the lever really moves and is read
+  back, the control arm never presses the tested action, a lever the game ignores is refuted *with the
+  read-back that proves the gauge moved*, an unreported fact comes back unevidenced, a nonexistent
+  property comes back inconclusive, verdicts reproduce on one seed). That second file has already paid
+  for itself twice: a `String.get_string_from_file()` that made the harness fail to parse at all, and
+  `godot_project.bind_input_text`'s append branch writing a new action without its `name=` prefix — the
+  tool reported "created input action 'boost'", Godot parsed no such action, and every
+  `is_action_just_pressed("boost")` in the game was dead while the log claimed the binding was made
+  (`tests/test_godot_project.py` now pins all three write branches through the scanner).
 
 ## Godot gotchas already paid for (do not re-learn them)
 

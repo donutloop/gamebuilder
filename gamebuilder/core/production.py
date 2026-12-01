@@ -49,10 +49,20 @@ from typing import Any, Callable
 
 from .invariants import VOCAB as _INV_VOCAB, from_plan as rules_from_plan
 from .invariants import validate_all as validate_rules
+from .counterfactual import VOCAB as _CF_VOCAB
+from .counterfactual import validate_all as validate_claims
 
 #: the falsifiable rule kinds the design phase may ask for. Exported so a prompt, a refusal message
 #: and the playtest lane all name the same closed vocabulary rather than three near-copies of it.
 INVARIANT_KINDS = tuple(sorted(_INV_VOCAB))
+
+#: the causal kinds `godot_cli_perturb` can intervene on (§3.1's counterfactual instrument). Same
+#: discipline as `INVARIANT_KINDS`: one list, quoted by the prompt, the refusal and the lane.
+CAUSAL_KINDS = tuple(sorted(_CF_VOCAB))
+#: every field any causal kind reads, plus the two the judge also reads — the flat shape a strict
+#: json_schema needs and the shape `core/counterfactual.validate` accepts.
+CAUSAL_FIELDS: tuple[str, ...] = ("node", "property", "value", "setting", "action", "observable",
+                                  "predict", "expect", "tolerance", "hold_frames", "baseline")
 
 PATH = ".gamebuilder/production.json"
 DOC = "docs/PRODUCTION.md"
@@ -90,7 +100,7 @@ SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "required": ["title", "logline", "look", "palette", "post", "perf", "feel",
-                 "assets", "tech", "milestones", "invariants"],
+                 "assets", "tech", "milestones", "invariants", "causal_claims"],
     "properties": {
         "title": {"type": "string"},
         "logline": {"type": "string"},
@@ -142,6 +152,24 @@ SCHEMA: dict[str, Any] = {
                 "to_state": {"type": "string"}, "guard": {"type": "string"},
                 "event": {"type": "string"}, "within_frames": {"type": "string"},
                 "min": {"type": "string"}}}},
+        # The counterfactual half (§3.1: "counterfactual exploration, the construction of alternative
+        # worlds that could reveal latent causal mechanisms"). A hypothesis is only worth designing if
+        # an intervention can fail it, so the shape is closed here too and `core/counterfactual.py`
+        # refuses the ones that cannot move: no observable, a magnitude prediction about a fact the
+        # game reports as text, a lever set to the value it already holds. Flat strings for the same
+        # reason `invariants` is flat: a strict json_schema needs a closed shape.
+        "causal_claims": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["kind", "text", "node", "property", "value", "setting", "action",
+                         "observable", "predict", "expect", "tolerance", "hold_frames",
+                         "baseline"],
+            "properties": {"kind": {"type": "string"}, "text": {"type": "string"},
+                           "node": {"type": "string"}, "property": {"type": "string"},
+                           "value": {"type": "string"}, "setting": {"type": "string"},
+                           "action": {"type": "string"}, "observable": {"type": "string"},
+                           "predict": {"type": "string"}, "expect": {"type": "string"},
+                           "tolerance": {"type": "string"}, "hold_frames": {"type": "string"},
+                           "baseline": {"type": "string"}}}},
     },
 }
 
@@ -213,6 +241,12 @@ class Plan:
     #: legal (a non-interactive demo has none) but not flattering: the quality bar reads absence as
     #: an unpoliced game, never as a game with nothing to break.
     invariants: list[dict[str, Any]] = field(default_factory=list)
+    #: what the design claims *causes* what, validated against `core/counterfactual.VOCAB`. These are
+    #: the hypotheses `godot_cli_perturb` intervenes on. Empty is legal — but a game nobody has a
+    #: causal hypothesis about is a game the loop only ever observes, which is the self-referential
+    #: loop the paper says drifts. Nothing is generated to fill it: an invented hypothesis is the
+    #: same failure as an invented todo (`core/generate.py`), so absence is named, never dressed up.
+    causal_claims: list[dict[str, Any]] = field(default_factory=list)
     description: str = ""
     source: str = "model"                 # model | default | file
     problems: list[str] = field(default_factory=list)
@@ -235,8 +269,13 @@ class Plan:
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
     def headline(self) -> list[str]:
-        """The plan in the four lines an operator should see before a GPU starts burning."""
+        """The plan in the lines an operator should see before a GPU starts burning."""
         a = self.assets
+        causal_kinds = sorted({str(c.get("kind", "?")) for c in self.causal_claims})
+        causal_line = ("causal  " + (f"{len(self.causal_claims)} hypothesis(es): "
+                                     f"{', '.join(causal_kinds)}" if causal_kinds else
+                                     "none — nothing in this game has an explanation anyone intends "
+                                     "to test"))
         return [
             f"title   {self.title} — {self.logline}"[:150],
             f"look    {self.look}"[:150],
@@ -252,6 +291,7 @@ class Plan:
             f"rules   {len(self.invariants)} falsifiable "
             f"({', '.join(sorted({r.get('kind', '?') for r in self.invariants})) or 'none'}) "
             f"· {len(self.problems)} refused",
+            f"causal  {causal_line[7:]}",
         ]
 
 
@@ -434,12 +474,31 @@ def validate(raw: dict[str, Any], *, description: str = "",
                   "each rule must use a kind with an instrument ("
                   + ", ".join(sorted(INVARIANT_KINDS)) + ") and name the thing it measures")
 
+    # ---------------------------------------------------------- what the game claims causes what
+    # The paper's fourth instrument (§3.1) and its cure for the loop that only observes (§3.2).
+    # A hypothesis with no intervention that could fail it is refused here, naming the field, exactly
+    # like an unmeasurable look target — and a plan that states *none* is allowed through with the
+    # absence on the record, because inventing a causal story for a game nobody has built is the wish
+    # machine in another costume.
+    cf_raw = raw.get("causal_claims") or []
+    if not isinstance(cf_raw, list):
+        raise bad("causal_claims", "must be an array of hypotheses, each naming a kind, the "
+                                   "intervention and the observable the game must report")
+    claims, cf_problems = validate_claims(cf_raw, source=source)
+    if cf_raw and not claims:
+        raise bad("causal_claims", "every hypothesis was refused — " + " | ".join(cf_problems[:3]),
+                  "each claim must use a kind the harness can intervene on ("
+                  + ", ".join(sorted(CAUSAL_KINDS)) + "), name the observable GBSpec reports, and "
+                  "predict a direction it must move")
+
     plan = Plan(title=title, logline=logline, look=look, palette=palette, post=post, perf=perf,
                 feel=feel, assets=Assets(generate=generate, borrow=borrow, blockout=blockout,
                                          licences=licences),
                 tech=Tech(scenes=scenes, systems=systems, data=data, input_actions=actions),
                 milestones=milestones, description=" ".join(description.split())[:300],
                 source=source)
+    for c in claims:
+        plan.causal_claims.append(c.as_rule())
     derived, derived_problems = rules_from_plan(plan, description)
     # `seen` starts empty on purpose. Pre-seeding it with the authored rules' own keys made every
     # authored rule look like a duplicate of itself and silently dropped all of them — a plan could
@@ -454,6 +513,12 @@ def validate(raw: dict[str, Any], *, description: str = "",
         plan.invariants.append(rule)
     plan.problems.extend(inv_problems)
     plan.problems.extend(derived_problems)
+    plan.problems.extend(cf_problems)
+    if not plan.causal_claims:
+        plan.problems.append(
+            "no causal claim was designed: the loop has no hypothesis about what causes what, so "
+            "godot_cli_perturb has nothing to intervene on — an unexplained game is unmeasured, not "
+            "understood")
     return plan
 
 
@@ -496,6 +561,11 @@ def defaults(description: str) -> dict[str, Any]:
                             "the frame meets the perf numbers in this plan"],
              "verify": "godot_cli_screenshot then vision_inspect"},
         ],
+        # Deliberately empty, and the reason is the same one `core/counterfactual.from_plan` gives for
+        # deriving nothing: a causal story invented for a game nobody has built is the wish machine in
+        # a lab coat, and the loop would pay boots testing a hypothesis nobody holds. `validate()` puts
+        # the absence on the record in `problems`, and `docs/PRODUCTION.md` says it out loud.
+        "causal_claims": [],
         # Nothing invented to look thorough: each rule below is the falsifiable form of a claim this
         # default plan already makes (a score that is visible, a lose state that is reachable, the
         # actions it named). A generator of rules for an unknown game is the wish machine.
@@ -578,7 +648,16 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
         "no_project_errors — and fill the fields that kind reads (`subject`, `lhs`/`rhs`, "
         "`forbidden`, `actions`, `nodes`, `from_state`/`to_state`/`guard`, `event`, "
         "`within_frames`); leave the rest \"\". Two rules about the same thing is worse than one: "
-        "a rule that cannot fail is refused."
+        "a rule that cannot fail is refused.\n"
+        "- `causal_claims` are your **explanations**, not your observations: for each one the loop "
+        "will run the same seeded play twice and change exactly one thing between the arms "
+        "(`godot_cli_perturb`). Use only these kinds: property_effect (set `node`.`property` to "
+        "`value`), setting_effect (set the project setting named by `setting`), input_effect (press "
+        "`action` in the perturbed arm only). Every claim must name an `observable` the game reports "
+        "through GBSpec and a `predict` of increase, decrease, change, unchanged, above, below or "
+        "equals (with a numeric `expect` for the last three). Say what would count as the claim being "
+        "WRONG — 'faster should feel better' is a mood, not a hypothesis, and watching a lever move "
+        "because you moved it is refused. 1-3 claims, the ones the game's design actually rests on."
     )
     t0 = time.time()
     try:
@@ -700,6 +779,19 @@ class PlanStore:
                       f"{r.get('instrument') or _INV_VOCAB.get(str(r.get('kind')), ('', '', '', '?'))[3]})"
                       f" — {r.get('text')}"
                       + (f" `({args})`" if args else "")]
+        lines += ["", "## What the design claims causes what", "",
+                  ("_No causal claim was designed. Nothing in this game has an explanation anyone "
+                   "intends to test: the loop can observe it, but it cannot ask it a question._"
+                   if not plan.causal_claims else
+                   "Each claim below is tested by `godot_cli_perturb`: the same seeded play, run "
+                   "twice, with one thing changed between the arms. A claim whose lever the engine "
+                   "could not move comes back `inconclusive` — never held, never refuted."),
+                  ""]
+        for c in plan.causal_claims:
+            args = ", ".join(f"{k}={v}" for k, v in sorted((c.get("args") or {}).items())
+                             if v not in (None, "", [], {}, 0.0))
+            lines += [f"- **{c.get('id') or c.get('kind')}** ({c.get('kind')}) — {c.get('text')} "
+                      f"`({args})`"]
         lines += ["", "## Milestones", ""]
         for i, m in enumerate(plan.milestones, 1):
             lines += [f"{i}. **{m.name}** — {m.playable_claim}",
