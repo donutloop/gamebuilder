@@ -195,9 +195,27 @@ class MakeTheBoxDebuggableTests(unittest.TestCase):
         """`--log-level` used to be a floor for the run-log file only, so the flag that says
         "explain yourself" explained nothing on stderr."""
         src = (ROOT / "gamebuilder" / "cli.py").read_text(encoding="utf-8")
-        self.assertIn("diag.configure_logging(", src)
-        self.assertIn("log_level", src[src.index("diag.configure_logging"):src.index(
-            "diag.configure_logging") + 400])
+        calls = [i for i in range(len(src)) if src.startswith("diag.configure_logging(", i)]
+        self.assertTrue(calls, "the one command stopped configuring logging at all")
+        self.assertTrue(any("log_level" in src[i:i + 400] for i in calls),
+                        "no call honours --log-level, so the flag that says "
+                        "\"explain yourself\" explains nothing")
+        self.assertTrue(any("configure_logging()" in src[i:i + 24] for i in calls),
+                        "GB_DEBUG=1 must work on the paths that never reach an argument")
+
+    def test_a_quieter_first_call_does_not_lock_the_louder_one_out(self):
+        """The idempotency guard used to apply only the *first* level, so `GB_DEBUG=1` read at
+        import time silently swallowed a later `--log-level debug` — the flag reported success and
+        printed nothing. Both calls must retune the handler they already installed."""
+        diag.configure_logging()                                  # default: warning
+        diag.configure_logging(force_level="debug")                # the flag, applied afterwards
+        probe = self.logging.getLogger("gamebuilder.after-the-flag")
+        with self.assertLogs("gamebuilder.after-the-flag", level="DEBUG") as caught:
+            probe.debug("the flag took")
+        self.assertIn("the flag took", "".join(caught.output))
+        stderr_handler = [h for h in self.root.handlers if getattr(h, "_gb_handler", False)]
+        self.assertTrue(stderr_handler and stderr_handler[0].level == self.logging.DEBUG,
+                        "the terminal handler kept the first call's level")
 
     def test_configuring_twice_does_not_print_every_line_twice(self):
         diag.configure_logging()

@@ -126,10 +126,27 @@ class SteerPrompt:
         self._active = False
 
     # ------------------------------------------------------------------- redraw
-    def redraw(self) -> str:
-        """What the feed must repaint after it commits a line, so typing survives a log line."""
+    def typing(self) -> bool:
+        """True only while the operator actually has characters on the line.
+
+        Separate from :meth:`redraw` on purpose: the feed's volatile heartbeat yields the line to a
+        *half-typed sentence* (repainting over it loses their input) but must keep beating next to a
+        prompt nobody has typed into yet. Fold the two into one question and the proof-of-life line
+        stops painting the moment a session opens — which is how it would read as hung.
+        """
         with self._lock:
-            if not self._active or not self._buf:
+            return bool(self._active and self._buf)
+
+    def redraw(self) -> str:
+        """What the feed must repaint after it commits a line, so typing survives a log line.
+
+        The prompt is part of the answer even with an empty buffer: while the lane is open the last
+        line *is* the prompt's. Returning "" for "nothing typed yet" is what let the first lines of
+        a run print themselves over the prompt — `steer› [10:40:42] backlog: 10 open features` — and
+        left the operator typing guidance into a log line.
+        """
+        with self._lock:
+            if not self._active:
                 return ""
             return self._prompt_text() + self._buf
 

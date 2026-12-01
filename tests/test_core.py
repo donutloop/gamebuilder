@@ -1043,6 +1043,84 @@ class BadArgumentsTests(unittest.TestCase):
                       "for a broken box")
 
 
+class ClientCallSignatureDriftTests(unittest.TestCase):
+    """A call to the inference client in the shipped source must match the client.
+
+    Two bugs of this shape reached a human, and both were invisible to every other check:
+    `Agent.run(on_event=…)` (a kwarg that never existed, in the operator's own shell) and
+    `complete(model=…)` in the design phase — which failed the *only* model call the design phase
+    makes, in every real run, with the TypeError caught and printed as a tidy "refused" line while
+    the loop silently built to the default plan. The tests did not catch it because their stub took
+    `**kw`. The interpreter cannot catch it before the line runs, so this binds every call site
+    against the real signature, statically, over the whole package.
+    """
+
+    PKG = Path(__file__).resolve().parents[1] / "gamebuilder"
+
+    #: method -> (the real callable, what the receiver's source must contain to be that object)
+    TARGETS = {"complete": ("gamebuilder.llm.client", "LLMClient", ("client",)),
+               "chat": ("gamebuilder.llm.client", "LLMClient", ("client",)),
+               "run": ("gamebuilder.core.agent", "Agent", ("agent",))}
+
+    def _accepted(self, module_name: str, class_name: str, method: str):
+        import importlib
+        import inspect
+        cls = getattr(importlib.import_module(module_name), class_name)
+        fn = getattr(cls, method)
+        params = inspect.signature(fn).parameters
+        if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+            return None                                   # it forwards **kwargs: nothing to check
+        return set(params) - {"self"}
+
+    def test_no_call_site_asks_for_a_parameter_the_client_does_not_have(self):
+        import ast as _ast
+        problems = []
+        for path in sorted(self.PKG.rglob("*.py")):
+            src = path.read_text(encoding="utf-8")
+            try:
+                tree = _ast.parse(src)
+            except SyntaxError:
+                continue
+            for node in _ast.walk(tree):
+                if not isinstance(node, _ast.Call) or not isinstance(node.func, _ast.Attribute):
+                    continue
+                spec = self.TARGETS.get(node.func.attr)
+                if spec is None or not node.keywords:
+                    continue
+                receiver = _ast.get_source_segment(src, node.func.value) or ""
+                if not any(hint in receiver.lower() for hint in spec[2]):
+                    continue                              # somebody else's `.run(` / `.chat(`
+                accepted = self._accepted(spec[0], spec[1], node.func.attr)
+                if accepted is None:
+                    continue
+                for kw in node.keywords:
+                    if kw.arg is None:
+                        continue                          # `**forwarded` — not resolvable here
+                    if kw.arg not in accepted:
+                        problems.append(
+                            f"{path.relative_to(self.PKG)}:{node.lineno}: "
+                            f"{receiver}.{node.func.attr}() has no parameter {kw.arg!r}; it accepts "
+                            f"{', '.join(sorted(accepted - {'user_text', 'prompt', 'messages'}))}")
+        self.assertFalse(problems, "the loop calls a lane with an argument it never had:\n  "
+                                   + "\n  ".join(problems))
+
+    def test_the_net_works_by_being_baited_once(self):
+        """A guard that cannot fail is a comment. Bait it with the bug it exists to catch."""
+        accepted = self._accepted("gamebuilder.llm.client", "LLMClient", "complete")
+        self.assertIsNotNone(accepted)
+        self.assertIn("extra", accepted)                  # the real ones are accepted…
+        self.assertNotIn("model", accepted)               # …and this is the one that shipped
+
+        src = ("from gamebuilder.core import production as pr\n"
+               "def _patched(client, prompt):\n"
+               "    return client.complete(prompt, system='x', model='qwen', extra={})\n")
+        call = next(n for n in ast.walk(ast.parse(src))
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute))
+        self.assertEqual(ast.get_source_segment(src, call.func.value), "client")
+        bad = [k.arg for k in call.keywords if k.arg not in accepted]
+        self.assertEqual(bad, ["model"], "the scan would have let the real bug through")
+
+
 class ImportIntegrityTests(unittest.TestCase):
     """Every name a package module imports from a sibling must exist there.
 

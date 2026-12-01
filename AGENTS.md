@@ -31,9 +31,9 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1430 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1443 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **289s serial** and **219s wall / 311 worker-seconds** at that shape,
+   Measured on this box: **288s serial** and **211s wall / 304 worker-seconds** at that shape,
    box peak concurrency 1 (re-taken when the diagnostics lane landed; the shape before it was 1391
    tests at **290s serial / 213s wall / 305 worker-seconds**, before that 1358 at 280s serial /
    200s wall / 291 worker-seconds, and originally 584s serial until the duplicated engine work was
@@ -839,9 +839,18 @@ screens that were deleted to the two lanes that replaced them (`core/runs.py`, `
    (`tests/test_input_lane.py` asserts that on the source: the lane imports no toolkit and names no
    scope). Two consequences of owning the keyboard in the run's own process:
    * **the log must keep printing while you type.** Raw mode plus `feed.attach_input()`: the feed asks
-     the lane for `redraw()` after every committed line, and `_paint_locked()` yields the volatile line
-     to a half-typed sentence. Losing the operator's text to a repaint is why "just type into it" is
-     normally a bad idea; here it is a tested property.
+     the lane for `redraw()` after every committed line, and `_paint_locked()` yields the
+     volatile line to a half-typed sentence. Losing the operator's text to a repaint is why "just type
+     into it" is normally a bad idea; here it is a tested property — with two halves that one real
+     transcript paid for (`steer› [10:40:42] backlog: 10 open features`):
+     **the clear is owned, not scheduled** (`_commit` writes `\r\x1b[2K` when the feed is live *or* the
+     lane is open — gating it on `_live` skipped the clear for exactly the design/backlog/checkpoint
+     lines, which all land before the first role starts), and **an open prompt is not somebody typing**
+     (`redraw()` returns the bare `steer› ` so the prompt survives every line, while the separate
+     `typing()` is what the heartbeat yields to — collapse the two and the proof-of-life row stops
+     painting at the start of every session, which reads exactly like a hung run). Held by
+     `PromptOwnershipTests`, including the shipped lane and the shipped feed on one buffer with no
+     fakes, and mutation-checked in both directions.
    * **Ctrl-C must still mean what it always meant.** `0x03` never becomes `SIGINT` in raw mode, so the
      lane translates it to the loop's own soft stop. `0x04` closes the *input* and the build continues.
      No TTY, or `--json-lines`, means no reader thread and no prompt at all — the machine plane owns
@@ -887,7 +896,12 @@ applied one level earlier and to more than the look.
    criterion or no verifier: all `[plan-invalid]` naming the field, never coerced into something
    plausible. A plan the loop believes is a plan a machine can fail against.
 2. **Prose is no answer, and the fallback admits what it is.** No client, a transport fault, or JSON
-   that will not validate ⇒ `ask()` returns `(None, problems)`; the session runs on
+   that will not validate ⇒ `ask()` returns `(None, problems)`; the design phase shipped for its whole
+   life calling `complete(model=…)` — an argument `LLMClient` never had — so every real run fell to the
+   default plan behind a tidy "refused" line while the tests' `**kw` stub swallowed the TypeError and
+   stayed green. That is why `AskTests` binds the call against `inspect.signature(LLMClient.complete)`
+   and why `ClientCallSignatureDriftTests` (tests/test_core.py) scans every shipped call into the client
+   and `Agent.run` for parameters the callee does not have; the session runs on
    `production.defaults()` — itself validated, opinionated, and stamped `source: "default"` with the
    refusals kept in `problems` and printed. There is no path where a half-validated model answer
    becomes the truth the gates enforce.

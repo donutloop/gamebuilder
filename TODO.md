@@ -1102,6 +1102,24 @@ Still open, kept honest:
       live endpoint (`tests/test_livelock_lane.py` uses the fake team — the supervisor's discipline is what is
       under test, and the real proof is a shipped sha).
 
+### Two bugs from the operator's own run (2026-12-01, 10:40)
+
+- [x] **the design phase had never once asked the model.** `core/production.py` called
+      `complete(model=…)`; `LLMClient.complete` has no such parameter, so every real run died with a
+      TypeError caught by the broad `except` and printed as a calm `refused:` line, then built to the
+      enforceable default. The suite stayed green because the test stub took `**kw`. Fixed, and the
+      fake is now a contract (binds against `inspect.signature`); `ClientCallSignatureDriftTests` casts
+      the same net over every shipped call into the client and `Agent.run` — the `Agent.run(on_event=…)`
+      bug in this file's own history is the same class.
+- [x] **the log printed over the steer prompt.** `steer› [10:40:42] backlog: 10 open features` — the
+      clear-before-commit was gated on `_live`, which only turns on when a role starts, and the prompt
+      never came back because an empty buffer was read as "the lane wants nothing". See rule 4 of the
+      one-command section; `PromptOwnershipTests` holds it, including the shipped pair on one stdout.
+- [ ] **the run still needs its first shipped sha on the real endpoint.** Everything above is unit- and
+      transcript-tested; `tests/test_livelock_lane.py` runs the fake team. The proof that matters for
+      `~/Workspace/snake` is a commit sha plus QA's captured verdict from a live run — with the
+      `blockout food present` assertion red until somebody staffs it (now: the `failing-test` rung).
+
 ### Debugging the box (the same run, second bug class)
 
 The failure was not only that the loop repeated itself; it was that **nothing in the run could tell
