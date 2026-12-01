@@ -177,6 +177,49 @@ class CounterfactualEngineTests(unittest.TestCase):
         return {v["id"]: v["state"] for v in res.data["verdicts"]}
 
     @need_godot
+    def test_re_asking_a_question_under_new_seeds_does_not_grow_the_project_forever(self):
+        """The bound is measured against the real binary, not against files I wrote by hand.
+
+        Captures are keyed by seed, so six seeds of one question set is six files — and every one of
+        them is re-read per feature by `harvest`, `repeatability` and `observations`. That is a
+        day-long run paying rent on its own history (measured before the fix: one question set, six
+        seeds, 501 KiB). Two things have to survive the pruner and both are checked here against real
+        boots: the capture this pass just wrote (the bar's evidence) and the lane's own `claims.json`
+        (its input). A bound that deletes either is worse than no bound.
+        """
+        ws = self.tmp / "bound"
+        proj = build_project(ws, MAIN_CAUSAL)
+        cli = make_cli(ws, proj)
+        cli._ensure_imported = lambda: None
+        cli.cfg.godot.capture_keep = 3
+        last = None
+        dropped = 0
+        for i in range(6):
+            r = cli.perturb_check(scene="res://scenes/main.tscn", claims=[CLAIM_GRAVITY],
+                                  seed=200 + i, frames=FRAMES)
+            self.assertTrue(r.ok, r.error)
+            dropped += int((r.data.get("pruned") or {}).get("deleted") or 0)
+            self.assertLessEqual(
+                len([p for p in (proj / ".gamebuilder" / "perturb").glob("*.json")
+                     if p.name != cf.CLAIMS_FILE]), 3,
+                f"the directory grew past the bound after seed {200 + i}")
+            last = r
+        d = proj / ".gamebuilder" / "perturb"
+        names = sorted(p.name for p in d.glob("*.json"))
+        captures = [n for n in names if n != cf.CLAIMS_FILE]
+        self.assertLessEqual(len(captures), 3, f"the bound did not bite: {names}")
+        self.assertIn(cf.CLAIMS_FILE, names, "the lane's own question file was pruned")
+        self.assertIn(last.data["artefact"].split("/")[-1], captures,
+                      "the capture this pass wrote is gone — the bar would refuse on a vanished log")
+        self.assertGreaterEqual(dropped, 3,          # pruned incrementally, one per over-cap write
+                                f"six seeds wrote six files and nothing was ever dropped: {dropped}")
+        # The reader sees the bound too: three samples, not six, and repeatability still answers.
+        rep = cf.repeatability(proj)
+        self.assertLessEqual(rep["questions"]["gravity-drives-fall"]["runs"], 3)
+        folded = cf.harvest(proj)                        # folds bytes on disk, never a summary
+        self.assertNotIn("missing", str(folded.get("notes") or ""))
+
+    @need_godot
     def test_the_loop_asks_the_same_question_twice_and_reports_whether_it_answered_twice(self):
         """Repeatability measured on the real engine — including the answer "nobody asked twice".
 

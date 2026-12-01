@@ -31,11 +31,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1734 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1749 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **379s serial** and **283s wall / 382 worker-seconds** at that shape
-   (1734 tests; the spec and causal engine modules gained three more engine cases with the same
-   calibration — `tests/lanes.json` was re-measured, not edited),
+   Measured on this box: **378s serial** and **292s wall / 391 worker-seconds** at that shape
+   (1749 tests; the causal engine module gained the seed-bound case, so it now bills `engine=41, seat=38`
+   and stays in the box lane by measurement, and the new pure-offline `tests.test_artefact_bounds` was
+   measured `light` rather than flagged — `tests/lanes.json` was re-measured, not edited),
    box peak concurrency 1 (re-taken for the instrument half — `tests/test_counterfactual_engine.py` now
    boots the real binary 33 times with the sampler's own bound and the two lying/silent-game cases in it,
    so it stays a `box` module by measurement and the calibration was re-run rather than the table being
@@ -1332,6 +1333,51 @@ Four consequences, each asserted where it lives:
 Proven against the real 4.7.2 binary in `test_the_loop_asks_the_same_question_twice_and_reports_whether_it_-
 answered_twice`: one run answers `unknown`, an identical rerun stays at one sample, a second seed produces
 two samples that agree, and the card refuses to believe the claim when the table says otherwise.
+
+### 27. A lane's capture directory is bounded, and a believed receipt is never deletion material
+
+Every ledger in this repo is bounded — `lessons` prunes stale singletons, `counterexamples` caps its
+records, the activity journal drops torn lines, `runs` prunes archived sessions — because on a box with
+no usable OOM-killer, an unbounded store is a slow way to fill it. The engine **captures** were the
+exception, and rule 26 made it worse on purpose: causal captures are keyed by scene **and seed**, so a
+re-ask under a new seed is a new file rather than an overwrite. Measured before the fix, one question
+set at six seeds: **7 files, 501 KiB** — every byte of which `harvest`, `repeatability` and
+`observations` re-read on every following feature, forever.
+
+`core/artefacts.py` is the one door, called by the lane that writes (`godot_cli.perturb_check`,
+`spec_check`, the playtest pass and the lighting read-back), not by a sweeper: the writer knows which
+directory it filled, and a prune beside the write cannot drift from the naming rule that grew the pile.
+
+* **A file some record still cites may never be deleted.** The evidence gate, the causal ledger, the
+  counterexample ledger and the model card all re-read the bytes behind a claim (rule 5), so a pruner
+  that ate one would produce a vanished-log refusal indistinguishable from the box having lost the
+  evidence — the worst possible outcome of an optimisation. `protected()` therefore scans **every**
+  `.json` mention in every `.gamebuilder/*.jsonl` ledger and in `model.json`, instead of knowing each
+  ledger's schema. Over-broad on purpose: keeping a file that could have gone costs a kilobyte,
+  deleting a believed one costs a feature.
+* **The lane's own input is not capture material.** `.gamebuilder/perturb/claims.json` sits in the same
+  directory as the captures judged against it; the caller names it (`keep_names`) and the pruner never
+  decides for itself what counts as material. Eating it would quietly un-ask every question the design
+  promised.
+* **Every bound is a bound, and every drop names itself** (rule 20): `godot.capture_keep` (default 24,
+  negative keeps everything for an operator auditing a stuck run), a sanity ceiling past which bulk
+  deletion is refused outright, and a receipt line naming the count and the knob. A silent deletion is a
+  lie by omission.
+* **Two roots, because the files live in two places** (rule 7): captures under the project, ledgers at
+  the workspace. `prune(proj, "spec", ledger_root=workspace)` is the real call; a pruner that assumed one
+  root would protect nothing.
+* It touches nothing outside `<root>/.gamebuilder/<subdir>`, never follows a symlink out of the
+  directory, and never raises — a lane that cannot tidy up still runs, with the reason in `data["pruned"]`.
+
+Held by `tests/test_artefact_bounds.py` (the bound bites; an unbelieved old capture goes **and** a
+cited one stays, both directions; the ceiling refuses; `..` and a symlink are refused; a missing
+directory is a named absence, not `0 files`) and, against the real 4.7.2 binary,
+`test_re_asking_a_question_under_new_seeds_does_not_grow_the_project_forever` — six seeds, the directory
+never exceeds the cap, and both the capture this pass just wrote and `claims.json` are still there.
+
+Why the real-engine test and not just the unit tests: `tests/lanes.json` bills that module `engine=41,
+seat=38`, so the bound was proven where the captures are real bytes from a real boot. An artefact bound
+verified only against hand-written fixtures proves the pruner and not the lane.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

@@ -1438,3 +1438,18 @@ What is still not bought, kept here rather than in a commit message:
       rule violation from reported values; an instrument-read contradiction is not recorded as an
       instrument fault (`note_inconsistency`) even though it is exactly the case rule 22 describes — the
       game and the node are two instruments, and one of them is wrong about the game.
+
+- [x] **The engine lanes' capture directories were unbounded** — closed 2026-12-01 (`AGENTS.md` rule 27).
+      Captures are keyed by scene *and seed*, so re-asking a question under a new seed wrote a new file:
+      measured at 7 files / 501 KiB for one question set at six seeds, re-read per feature by `harvest`,
+      `repeatability` and `observations`. `core/artefacts.py` now bounds `perturb`, `spec`, `playtest` and
+      `env` from the writer, under `godot.capture_keep` (24; negative keeps everything), and never deletes
+      a file any ledger cites — protection scans every `.json` mention in every ledger rather than a field
+      list, because a vanished receipt is indistinguishable from the box losing evidence. `claims.json`
+      (the lane's input) is not capture material; the sanity ceiling refuses bulk deletion outright; every
+      drop names itself and its knob. Held by `tests/test_artefact_bounds.py` plus a real-engine case that
+      never lets the directory exceed the cap across six seeds.
+      **What it still does not do:** pruning happens when a lane *writes*, so a directory whose lane stops
+      being called keeps its last pile (bounded, but not tidied until the next pass), and the protection
+      scan is text — it cannot protect a file that a ledger referenced and then forgot while still
+      believing the claim. Both are named here rather than papered over.
