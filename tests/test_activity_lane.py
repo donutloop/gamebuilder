@@ -165,8 +165,9 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(brief, {"path": "script/player.gd", "scene": "main.tscn"},
                          "a payload field reached the journal, or an identifying field was dropped")
         long = brief_args({"path": "y" * 500})
-        self.assertLessEqual(len(long["path"]), ARG_MAX_CHARS + 1)
-        self.assertTrue(long["path"].endswith("…"), "an unbounded value was stored verbatim")
+        self.assertLessEqual(len(long["path"]), ARG_MAX_CHARS + 64)
+        # the point was never the ellipsis, it was "not stored verbatim, and you can tell"
+        self.assertIn("dropped", long["path"], "an unbounded value was stored unaccounted")
         many = brief_args({k: "v" for k in ("path", "target", "scene", "script", "name", "title",
                                            "query", "feature", "id", "kind")})
         self.assertLessEqual(len(many), ARG_MAX_KEYS, "the summary grew without a ceiling")

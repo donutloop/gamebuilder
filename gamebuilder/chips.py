@@ -9,8 +9,11 @@ Two rules, because a chip is a claim:
 
 * **A number is printed only if it was read.** No tally in the output ⇒ `tests ?/0`, never a
   plausible 0/0 — an absent measurement is the thing an operator must see, not a pass.
-* **The chip is derived from the tool's own result**, never from the model's summary of it, and
-  `--verbose`/`--explain` prints the artefact path and exit code that backs it.
+* **The chip is derived from the tool's own result**, never from the model's summary of it. A chip
+  is a summary and a summary is an excerpt, so the whole thing is one switch away:
+  `--log-level debug` (or `GB_DEBUG=1`, which also un-clips every diagnostic in the run —
+  `gamebuilder/util/diag.py`) puts the artefact path, the exit code and the log behind the claim
+  into the run log, and `GB_DEBUG=1` prints them to the terminal as well.
 """
 
 from __future__ import annotations

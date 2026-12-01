@@ -1101,3 +1101,29 @@ Still open, kept honest:
       ceiling; `Roadmap.revive` buys attempts back, and none of this has been re-run end-to-end against the
       live endpoint (`tests/test_livelock_lane.py` uses the fake team — the supervisor's discipline is what is
       under test, and the real proof is a shipped sha).
+
+### Debugging the box (the same run, second bug class)
+
+The failure was not only that the loop repeated itself; it was that **nothing in the run could tell
+a person what it had seen**. The one line that explained 26 hours — `FAIL
+tests/test_boot.gd::test_scene_has_content: expected true: blockout food present` — was cut out of
+the terminal, the machine plane *and* the journal by a single `text[:110]`, and every
+`log.debug("why we dropped it", exc_info=True)` in the package had no handler installed anywhere, so
+it went to the bit bucket. Fixed in `gamebuilder/util/diag.py` (+ rule 20 in AGENTS.md, held by
+`tests/test_diag_lane.py`): head+tail clipping with named drops, a line-scoring summariser for the
+screen, the whole report in the journal and the JSON plane, `GB_DEBUG=1`/`GB_DIAG=1` to lift every
+budget at once, `--log-level` finally wired to a real logging handler, and a bridge that puts the
+swallowed exceptions and their tracebacks into the run log.
+
+- [ ] **no post-mortem reader.** The run log is now worth reading and there is still no way to ask it
+      "every red tool call in this run, with the reason" without `jq` over `.gamebuilder/runlog/*.jsonl`.
+      It must not become a second subcommand (the one-command rule), so the honest options are the
+      terminal the run already owns or `runlog`'s own formatter — decide, then build one.
+- [ ] **the run log is bounded and rotates**, so a week-long build keeps the newest window: a
+      swallowed exception from hour two can age out before anyone asks about hour 168. Retention is
+      `keep_rotations`; anything older than the window needs the post-mortem reader above to have run
+      *during* the run, or it is gone.
+- [ ] **`GB_DEBUG` is not honoured by every lane yet.** The engine lanes cap their own diagnostics
+      (`brief(max_errors=…)`, `warnings[:5]`, `failures[:12]`) and now count what they drop, but a
+      debug switch that raised those caps would be more honest than a switch that only un-clips
+      strings after the lane has already chosen 12 of 20 failures.

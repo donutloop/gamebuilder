@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..safety.guard import Tier
+from ..util import diag
 from ..safety.sandbox import SafetyViolation
 
 log = logging.getLogger("gamebuilder.tools")
@@ -460,5 +461,7 @@ def _shrink(args: Any, n: int = 160) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in args.items():
         s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-        out[k] = (s[: n - 1] + "…") if len(s) > n else s
+        # an excerpt of an argument the model sent has to say it is one, or the model reads its
+        # own call back as complete and "fixes" a line that was never in front of anyone
+        out[k] = diag.clip(s, n)
     return out

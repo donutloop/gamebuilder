@@ -28,6 +28,7 @@ from ..caps import Caps
 from ..safety.guard import Guard, Tier
 from ..safety.sandbox import SafetyViolation, WorkspaceJail
 from ..util.procs import ExecSpec, execute, run_simple
+from ..util import diag
 from .base import ToolResult, ToolSpec
 
 log = logging.getLogger("gamebuilder.git")
@@ -379,7 +380,9 @@ class GitManager:
         if not message:
             return ToolResult(False, error="empty commit message", kind="bad-arguments")
         if len(message) > 600:
-            message = message[:597] + "..."
+            # what gets cut here is the reviewer's trail, and it sits at the *bottom* of the
+            # body — a head slice would drop exactly the part that justifies the commit
+            message = diag.clip(message, 597, note="the cut is the commit body, not the change")
         ok, note = self.ensure_repo()
         targets = self._safe_paths(paths or ["-A"])
         if isinstance(targets, ToolResult):

@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .util import diag
+
 __all__ = ["RunLog", "LEVELS", "REFUSAL_KINDS", "level_for", "normalise_level", "MAX_LINE_CHARS"]
 
 #: Levels we accept, in the order a reader expects to filter on.
@@ -302,9 +304,11 @@ def _clean(text: Any) -> str:
 
 
 def _clip(text: str) -> str:
-    if len(text) <= MAX_LINE_CHARS:
-        return text
-    return text[:MAX_LINE_CHARS] + f" …(+{len(text) - MAX_LINE_CHARS} chars)"
+    # One cut of a diagnostic for the whole file plane. It used to be a head slice with an
+    # ellipsis, which is the shape that hides the verdict: a report's last line is the tally, and
+    # a log line ending in `…` tells a reader nothing about what is missing. Head *and* tail, with
+    # the count in words.
+    return diag.clip(text, MAX_LINE_CHARS)
 
 
 def _fmt_extra(value: Any) -> str:

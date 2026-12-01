@@ -42,6 +42,7 @@ from .evidence import Artefact, EvidenceLedger
 from .lessons import LESSONS_FILE, LessonStore
 from .livelock import LivelockLedger, content_fingerprint
 from .livelock import fingerprint as inputs_fingerprint                    # noqa: E402
+from ..util import diag                                                     # noqa: E402
 from .metrics import METRICS_FILE, RunMetrics, add_tokens, billed
 from .prompts import named_in, scrub_names
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
@@ -582,7 +583,7 @@ class GameFactory:
         if v is None:
             return ""
         self._review_withheld = (f"{v.lane} refused `{v.kind}` about {v.target} {v.since_inputs}× on "
-                                 f"byte-identical inputs (verdict `{v.inputs}`): {v.detail[:160]}")
+                                 f"byte-identical inputs (verdict `{v.inputs}`): {diag.clip(v.detail, 500)}")
         self._escalate(v, feature)
         return (f"the reviewer refused these exact bytes {v.since_inputs}× (verdict `{v.inputs}`) — the "
                 f"next session reprints the same sentence, so the block became named work instead of "
@@ -616,7 +617,7 @@ class GameFactory:
                         detail=(f"`{v.lane}` has refused `{v.kind}` about this feature {v.since_inputs}× "
                                 f"against byte-identical inputs (digest `{v.inputs}`). Do not re-attempt "
                                 f"the feature; change the thing it is refusing. Its own words: "
-                                f"{v.detail[:300]}"))
+                                f"{diag.clip(v.detail, 700)}"))
                     self.progress.line(f"  ▸ blocking work queued as `{fid}` (p0)")
                 return
             if not cycle and v.since_inputs >= self.livelock.stall_threshold:
@@ -843,7 +844,7 @@ class GameFactory:
                 return ""
             res = git.checkpoint(label)
             if not getattr(res, "ok", False):
-                self.progress.line(f"  checkpoint refused: {getattr(res, 'error', '')[:140]}")
+                self.progress.line(f"  checkpoint refused: {diag.clip(str(getattr(res, 'error', '')), 400)}")
                 return ""
             line = (getattr(res, "content", "") or "").splitlines()
             self.progress.line("  " + (line[0] if line else "checkpoint taken"))
@@ -884,11 +885,11 @@ class GameFactory:
                 out.status = "reverted"
                 out.error = (f"reverted to {out.checkpoint}: verify exited {out.verify_exit}; "
                              f"the state before the revert is {data.get('undo') or '?'}")
-                out.flags.append(out.error[:200])
+                out.flags.append(diag.clip(out.error, 240))
                 self.progress.line(f"  ⚠ reverted to {out.checkpoint} "
                                    f"(verify exited {out.verify_exit}; undo {data.get('undo')})")
             else:
-                out.flags.append(f"rollback refused: {getattr(res, 'error', '')[:160]}")
+                out.flags.append(f"rollback refused: {diag.clip(str(getattr(res, 'error', '')), 400)}")
         except Exception as exc:                                # noqa: BLE001
             log.debug("rollback failed", exc_info=True)
             out.flags.append(f"rollback failed: {type(exc).__name__}")
@@ -1109,7 +1110,7 @@ class GameFactory:
             return out
         if review is not None and review.review == "changes":
             out.status = "unverified"
-            out.error = f"review blocked the commit: {review.note[:200]}"
+            out.error = f"review blocked the commit: {diag.clip(review.note, 900)}"
             self.progress.refused(out.status, out.error)
             return out
         if review is None and getattr(self, "_review_withheld", ""):
@@ -1118,7 +1119,7 @@ class GameFactory:
             # known. Reading that skip as "nobody objected" is precisely how a cheaper loop ships what
             # an expensive one refused — so the standing refusal is applied, by name, from the ledger.
             out.status = "unverified"
-            out.error = f"review withheld: {self._review_withheld[:220]}"
+            out.error = f"review withheld: {diag.clip(self._review_withheld, 900)}"
             out.flags.append("the reviewer's standing refusal was applied without buying another "
                              "session — the refusal is still a refusal")
             self.progress.refused(out.status, out.error)
@@ -1138,8 +1139,12 @@ class GameFactory:
             hard = self._structural_blockers()
             if hard:
                 out.status = "unverified"
-                out.error = "structural gate: " + "; ".join(h[:160] for h in hard[:2])
-                out.flags.append(out.error[:200])
+                out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)
+                             # every blocker, each one clipped with its own accounting, plus the
+                             # total: the old code showed two of them and never said there were more,
+                             # which is how a run keeps chasing the first error after fixing it
+                             + ("" if len(hard) == 1 else f"  ({len(hard)} blockers in all)"))
+                out.flags.append(diag.clip(out.error, 240))
                 self.lessons.note(kind="precheck", tool="godot_cli_audit", role="engineer",
                                   summary=hard[0], feature=feature.title)
                 self.progress.refused(out.status, out.error)
@@ -1151,7 +1156,9 @@ class GameFactory:
             self.progress.quality(sc)
             if not sc.ok:
                 out.status = "unverified"
-                out.error = "quality bar: " + "; ".join(sc.breaches[:3])
+                out.error = ("quality bar: " + "; ".join(sc.breaches[:3])
+                             + (f"  [+{len(sc.breaches) - 3} more breach(es) on the scorecard]"
+                                if len(sc.breaches) > 3 else ""))
                 self.progress.refused(out.status, out.error)
                 return out
             if sc.notes:
@@ -1164,7 +1171,7 @@ class GameFactory:
             if problems:
                 out.status = "unverified"
                 out.error = "evidence ledger: " + "; ".join(problems[:3])
-                out.flags.append(out.error[:200])
+                out.flags.append(diag.clip(out.error, 240))
                 self.progress.refused(out.status, out.error)
                 return out
             sha, pushed = self._commit_release(git, feature, out, qa.verdict, evidence_id=rec.id)
@@ -1277,7 +1284,7 @@ class GameFactory:
                 self.progress.line("  pre-QA gate: the repair pass read the project and changed no "
                                    "file; the next attempt names the tool and forbids the tour")
                 self.lessons.note(kind="precheck", tool="repair-pass", role="engineer",
-                                  summary=(f"a repair pass made no change to fix: {problems[0][:140]}"),
+                                  summary=(f"a repair pass made no change to fix: {diag.clip(problems[0], 600)}"),
                                   feature=feature.title)
 
     def _rework_brief(self, review_note: str, qa_runs: list[RoleRun]) -> str:
@@ -1307,7 +1314,7 @@ class GameFactory:
                  "what is wrong; start there instead of re-interviewing files you read minutes ago."]
         if review_note.strip():
             lines.append("The staff engineer reviewing a diff you did not write asked for exactly one "
-                         f"fix: {review_note.strip()[:900]}")
+                         f"fix: {diag.clip(review_note.strip(), 1800)}")
         else:
             lines.append("The reviewer named no fix and QA captured nothing: whatever you change, say "
                          "precisely what you expect the next measurement to show, because nothing in "
@@ -1326,7 +1333,7 @@ class GameFactory:
                 else " (no test tally in this capture)"
             verdict = str(getattr(cap, "verdict", "") or "").strip()
             if len(verdict) > 700:
-                verdict = verdict[:700] + " […named log below holds the rest]"
+                verdict = diag.clip(verdict, 1400, full=str(v.log_path or ""))
             lines.append(f"QA's machine capture for this feature: "
                          f"{getattr(cap, 'tool', 'verify')} exited "
                          f"{getattr(cap, 'exit_code', '?')}{tally}.\n{verdict}")
@@ -1627,7 +1634,7 @@ class GameFactory:
         except Exception as exc:                                # noqa: BLE001 - one role dies, team continues
             log.exception("role %s crashed on %s", role.name, feature.id)
             run.note = f"{type(exc).__name__}: {exc}"
-            out.flags.append(f"{role.name} crashed: {run.note[:80]}")
+            out.flags.append(f"{role.name} crashed: {diag.clip(run.note, 400)}")
             self.progress.role_end(role.name, ok=False, note=run.note)
             return run
         finally:
@@ -1788,8 +1795,8 @@ class GameFactory:
             verdict = str(data.get("verdict") or "").lower()
             if verdict not in ("approve", "changes"):
                 out.flags.append("review verdict unparseable → refused")
-                return "changes", f"reviewer gave no parseable verdict: {blob[:160]!r}"
-            return verdict, str(data.get("reason") or "")[:400]
+                return "changes", f"reviewer gave no parseable verdict: {diag.clip(blob, 700)!r}"
+            return verdict, diag.clip(str(data.get("reason") or ""), 900)
         except Exception as exc:                                # noqa: BLE001
             out.flags.append(f"reviewer unavailable → refused ({type(exc).__name__})")
             return "changes", f"reviewer could not answer: {type(exc).__name__}: {exc}"

@@ -31,6 +31,11 @@ from typing import Any, Callable
 from .util.term import Theme, display_width, human_dur, is_tty, make_theme, pad, term_width, truncate_to
 from . import chips
 from .core.circuit import REFUSAL_KINDS as CONTROL_REFUSALS
+from .util import diag
+
+#: One tool report on the machine plane. Long enough for a whole engine verdict and its
+#: diagnostics, bounded so a five-day run cannot grow the log without limit; a clip says so.
+_TOOL_TEXT_BUDGET = 4000
 
 log = logging.getLogger("gamebuilder.feed")
 
@@ -444,7 +449,16 @@ class FactoryFeed:
         elif kind == "tool_end":
             dur = float(getattr(ev, "dur", 0.0) or 0.0)
             ok = bool(getattr(ev, "ok", True))
-            head = " ".join((getattr(ev, "text", "") or "").split())[:110]
+            # Three audiences, one truth. The screen gets a short line (it is 80 columns wide and
+            # a wall of text pushes the feature row off it); the JSON plane and the journal get
+            # what the tool actually said. They used to share one 110-character head cut, and a
+            # Godot verdict prints its tally first and the failing assertion further down — so the
+            # one line that named the red test reached nobody, for 26 hours, on all three.
+            # Summarise the tool's own lines *then* flatten: an engine verdict is multi-line, and
+            # collapsing first would hand the line picker one long paragraph to cut anywhere.
+            raw = getattr(ev, "text", "") or ""
+            head = diag.summarize(raw, 110)
+            said = " ".join(raw.split())
             # `godot_cli_test: 12 passed` under a line that already says `⚙ godot_cli_test` is the
             # same word twice on one line; keep the part that is not already on screen
             if head.lower().startswith(ev.tool_name.lower().replace("_cli_", ":").split(":")[0][:6]):
@@ -455,11 +469,11 @@ class FactoryFeed:
                                    head=head, data=getattr(ev, "data", None) or {})
             self._emit_json({"ev": "tool", "role": self._role, "tool": ev.tool_name, "ok": ok,
                             "kind": getattr(ev, "reason", "") or "", "dur_s": round(dur, 3),
-                            "head": head,
+                            "head": head, "text": diag.clip(said, _TOOL_TEXT_BUDGET),
                             "chip": chip_text})
             self._jr("tool_finished", tool=ev.tool_name, ok=ok, dur_s=dur,
                      kind=str(getattr(ev, "reason", "") or ""), head=head, chip=chip_text,
-                     args=self._tool_args_captured())
+                     text=said, args=self._tool_args_captured())
             with self._lock:
                 row = self._tools.setdefault(ev.tool_name, [0, 0, 0.0])
                 row[0] += 1
@@ -482,9 +496,12 @@ class FactoryFeed:
                 why = "" if ok else f" {t.red}[{getattr(ev, 'reason', '') or 'failed'}]{t.reset}"
                 # the duration is right-aligned in a fixed column: six tool lines then read as a
                 # bill, and the eye goes straight to the expensive one
+                # 110, not 70: this is the line that explains a failed pass, and the 40 characters
+                # it used to get were the tally plus the first letters of the thing that mattered.
+                # Debugging outranks the column layout; the volatile row is unaffected.
                 self._commit(f"{CHILD}{mark} {t.muted}{self.MARK_TOOL} "
                              f"{ev.tool_name:<28}{dur:>6.1f}s{t.reset}{why} "
-                             f"{t.muted}{truncate_to(head, 70)}{t.reset}")
+                             f"{t.muted}{truncate_to(head, 110)}{t.reset}")
             self._paint()
         elif kind in ("delta", "reasoning"):
             with self._lock:

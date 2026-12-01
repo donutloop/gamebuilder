@@ -31,13 +31,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1391 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1429 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **301s serial** and **213s wall / 305 worker-seconds** at that shape,
-   box peak concurrency 1 (re-taken when the livelock lane landed; the shape before it was 1358
-   tests at **280s serial / 200s wall / 291 worker-seconds**, and before that 584s serial until the
-   duplicated engine work was removed, then 1283 tests at 277s serial / 198s wall / 286
-   worker-seconds).
+   Measured on this box: **299s serial** and **223s wall / 318 worker-seconds** at that shape,
+   box peak concurrency 1 (re-taken when the diagnostics lane landed; the shape before it was 1391
+   tests at **290s serial / 213s wall / 305 worker-seconds**, before that 1358 at 280s serial /
+   200s wall / 291 worker-seconds, and originally 584s serial until the duplicated engine work was
+   removed).
    The floor
    left is the serialised lane's ~180s, not the scheduler.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
@@ -686,6 +686,41 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     `no-unfinished-markers` gate could not see brand-new code (it reads `+` lines), and `changed_code` was
     permanently 0 on a new project (it parses `+++ b/`). Held by `UnbornDiffEvidenceTests` in
     `tests/test_snapshots.py`, including 200 verdict files that must not bury the one file the author wrote.
+
+20. **A diagnostic may be shortened, never silenced** (`util/diag.py`, `GB_DEBUG`/`GB_DIAG`).
+    The 26-hour run was diagnosable from its first hour and nobody — model, terminal or journal —
+    ever saw the line: the feed flattened each tool's verdict and cut it with one `text[:110]`, and
+    a Godot report prints its *tally* first (`tests: total=3 passed=2 failed=1 RED`) and the failing
+    assertion further down, so the cut landed exactly where the answer was. Three rules, all asserted
+    in `tests/test_diag_lane.py` against that run's own text:
+    * **Three audiences, one truth.** The screen gets `diag.summarize` (the *lines* that name a
+      failure, chosen by `score()` so a scoreboard never outscores a diagnosis, and the tool line got
+      110 columns instead of 70 for this reason); the machine plane and the journal get
+      `diag.clip` of what the tool actually said. They used to share one 110-character head cut.
+    * **Every drop names itself and its remedy.** No bare `…` anywhere in a record: an excerpt says
+      `[+212 chars, 4 lines dropped — full bytes: <log>]`, and where a role is being handed an
+      excerpt of a file it could read (`blackboard`'s shared brief) it says `read STATE.md yourself`.
+      A truncated admission is a lie, so below ~24 characters the *accounting* survives and the text
+      does not. `clip` keeps head **and** tail (head-weighted: the subject of a diagnostic comes
+      first, `tests/test_boot.gd::test_scene_has_content:`), `tail()` keeps the end where the end is
+      the information, and `runlog._clip` now goes through the same door instead of inventing its
+      own `…(+N chars)`.
+    * **Debugging outranks typography, and it is one switch.** `GB_DEBUG=1`/`GB_DIAG=1` lifts every
+      budget in the module at once, and `cli.main` feeds `--log-level` into
+      `diag.configure_logging()` — which had a real job to do: the package has had
+      `log.debug("why we dropped it", exc_info=True)` calls since the beginning with **no handler
+      installed anywhere**, so Python's last-resort printer showed WARNING and threw away every
+      explanation of a ledger that stayed empty. `diag.install_log_bridge(runlog)` (called by
+      `autodiscovery`) now puts the records *below* the feed's line — the swallowed reason and its
+      traceback — into the run log, and deliberately stops at INFO: WARNING already has an owner
+      (the feed's red line, the client's single retry sentence), and a second voice for one fact is
+      the bug this file documents twice over. The bridge filters per handler, because a logger level
+      that drops records before the handlers run made a bridge that collected nothing while
+      reporting success (`install_log_bridge` returned 2 and wrote no rows — the silent-logging bug
+      again, caught by `MakeTheBoxDebuggableTests` reading the file back).
+    `diag` renders and is never consulted: no gate, ledger, scope or bar may score an *excerpt*
+    (a gate that reads a shortened diagnostic can be fooled by the shortening), which the same test
+    enforces by import scan over `quality/acceptance/circuit/livelock/evidence/insights/lessons`.
 
 ## The scheduler lane (`gaps` / `objective` / `broker`) — invariants not to break
 
