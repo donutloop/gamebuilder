@@ -41,7 +41,7 @@ class _Case(unittest.TestCase):
 
     def capture(self, *, cid="speed-moves-score", state="held", seed=7, frames=180,
                 scene="res://scenes/main.tscn", protocol="p1", subject_fp="fp1",
-                observable="score", name=None) -> Path:
+                observable="score", name=None, detail_args=None) -> Path:
         """A capture in the shape the engine lane really writes — the agenda reads bytes, never a stub API."""
         d = self.tmp / ".gamebuilder" / "perturb"
         d.mkdir(parents=True, exist_ok=True)
@@ -50,8 +50,10 @@ class _Case(unittest.TestCase):
                "claims": [{"id": cid, "kind": "property_effect", "node": "Arena/Snake",
                            "property": "speed", "value": 4, "observable": observable,
                            "predict": "increase"}],
-               "verdicts": [{"id": cid, "state": state, "kind": "property_effect",
-                             "observable": observable}],
+               "verdicts": [dict({"id": cid, "state": state, "kind": "property_effect",
+                                  "text": "raising speed raises the score",
+                                  "observable": observable},
+                                 **({"detail": {"args": dict(detail_args)}} if detail_args else {}))],
                "summary": {"total": 1}}
         f = d / (name or f"main-{protocol}-s{seed}.json")
         f.write_text(json.dumps(doc), encoding="utf-8")
@@ -709,3 +711,149 @@ class FactoryAgendaLaneTests(_LaneCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RevisitTests(_Case):
+    """§3.5's larger loop: a rejected hypothesis acquiring relevance again, *on measurement*.
+
+    The paper's own wording is "identify contexts in which rejected or marginal hypotheses acquire new
+    explanatory relevance". The cheap reading of that is a loop that re-runs its favourites; the honest
+    reading needs two facts from disk — the observable still has **no** explanation, and the bytes the
+    rejection was earned against are gone. Both are asserted here, plus the bound: one revisit per
+    hypothesis per set of bytes, and its target carries those bytes so an unrelated earlier revisit can
+    never satisfy the cap.
+    """
+
+    ARGS = {"node": "Arena/Snake", "property": "speed", "value": 4, "predict": "increase"}
+
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "project.godot").write_text("[application]\n", encoding="utf-8")
+
+    def proposed(self, **over):
+        return {i.kind: i for i in Agenda(self.tmp, clock=_clock).propose(**over)}
+
+    def test_a_rejection_whose_bytes_are_gone_buys_one_question(self):
+        self.capture(state="refuted", subject_fp="oldbytes-1234567890", detail_args=self.ARGS)
+        item = self.proposed().get("revisit-refuted")
+        self.assertIsNotNone(item, "a rejected hypothesis about an unexplained fact was left buried")
+        self.assertEqual("engine", item.tier, "it is a boot, and boots are budgeted")
+        self.assertEqual("agenda_revisit_per_feature", item.budget)
+        self.assertIn("no explanation anyone has measured", item.why)
+        self.assertIn("bytes that no longer exist", item.why)
+        # the question re-asked is the *registered* one, byte for byte — not a new experiment invented
+        # by the allocator to look busy
+        claim = item.args["claims"][0]
+        self.assertEqual("Arena/Snake", claim["node"])
+        self.assertEqual(4, claim["value"])
+        self.assertEqual("increase", claim["predict"])
+
+    def test_the_same_bytes_make_it_a_recalibration_and_it_is_not_bought(self):
+        from gamebuilder.core.counterfactual import subject_fingerprint
+        cur = subject_fingerprint(self.tmp)
+        self.capture(state="refuted", subject_fp=cur, detail_args=self.ARGS)
+        ag = Agenda(self.tmp, clock=_clock)
+        items = ag.propose()
+        self.assertNotIn("revisit-refuted", {i.kind for i in items})
+        self.assertTrue(any("these very bytes" in n for n in ag.notes),
+                        f"the refusal must be said, not silently swallowed: {ag.notes}")
+
+    def test_a_fact_that_already_has_a_cause_is_not_reopened(self):
+        # The held claim may be about the same observable from a *different* experiment; that is the
+        # point of reading all captures rather than the newest one.
+        self.capture(name="old.json", state="refuted", subject_fp="olddb", detail_args=self.ARGS)
+        self.capture(name="new.json", state="held", subject_fp="newbytes")
+        self.assertNotIn("revisit-refuted", self.proposed(),
+                         "an explained fact does not need a second hypothesis dug up for it")
+
+    def test_a_rejection_at_bytes_we_cannot_read_about_is_unknown_not_revival(self):
+        self.capture(state="refuted", subject_fp="", detail_args=self.ARGS)
+        ag = Agenda(self.tmp, clock=_clock)
+        ag.propose()
+        self.assertNotIn("revisit-refuted", {i.kind for i in ag.propose()})
+        self.assertTrue(any("unknown" in n for n in ag.notes), ag.notes)
+
+    def test_a_question_the_capture_cannot_reproduce_is_refused_rather_than_invented(self):
+        self.capture(state="refuted", subject_fp="olddb")        # no detail.args on the verdict
+        ag = Agenda(self.tmp, clock=_clock)
+        ag.propose()
+        self.assertNotIn("revisit-refuted", {i.kind for i in ag.propose()})
+        self.assertTrue(any("cannot reproduce" in n for n in ag.notes), ag.notes)
+
+    def test_one_revisit_per_hypothesis_per_bytes_and_the_bound_is_said(self):
+        self.capture(state="refuted", subject_fp="olddb", detail_args=self.ARGS)
+        ag = Agenda(self.tmp, clock=_clock)
+        item = next(i for i in ag.propose() if i.kind == "revisit-refuted")
+        ag.note_spend(item, feature="f1")
+        again = Agenda(self.tmp, clock=_clock)
+        self.assertNotIn("revisit-refuted", {i.kind for i in again.propose()})
+        self.assertTrue(any("already re-asked once" in n for n in again.notes), again.notes)
+
+    def test_a_quarantined_gauge_buys_no_revival(self):
+        self.capture(state="refuted", subject_fp="olddb", detail_args=self.ARGS)
+        ag = Agenda(self.tmp, clock=_clock)
+        ag.note_gauge_fault(reason="answered two ways at one seed")
+        self.assertNotIn("revisit-refuted", {i.kind for i in ag.propose()},
+                         "the instrument cannot be trusted and the boot was spent anyway")
+
+    def test_the_boot_is_judged_by_whether_the_rejection_survived(self):
+        self.capture(name="a.json", state="refuted", subject_fp="olddb", detail_args=self.ARGS)
+        ag = Agenda(self.tmp, clock=_clock)
+        item = next(i for i in ag.propose() if i.kind == "revisit-refuted")
+        ag.note_spend(item, feature="f1")
+        self.capture(name="b.json", state="held", subject_fp="newbytes")   # the new bytes agree
+        made = ag.reconcile()
+        self.assertEqual("re-explained", made[0]["yield"], made)
+        self.assertEqual(1, ag.yield_stats()["revisit-refuted"]["wins"])
+
+    def test_a_rejection_that_survives_is_recorded_as_no_win(self):
+        self.capture(name="a.json", state="refuted", subject_fp="olddb", detail_args=self.ARGS)
+        ag = Agenda(self.tmp, clock=_clock)
+        item = next(i for i in ag.propose() if i.kind == "revisit-refuted")
+        ag.note_spend(item, feature="f1")
+        self.capture(name="b.json", state="refuted", subject_fp="newbytes")
+        made = ag.reconcile()
+        self.assertEqual("still-refuted", made[0]["yield"], made)
+        self.assertEqual(0, ag.yield_stats()["revisit-refuted"]["wins"],
+                         "a rejection that survived the new bytes bought nothing; the allocator must "
+                         "learn that, not be told it won")
+
+
+class RevisitCannotAdjudicateTests(_Case):
+    """The allocator's powers did not grow with the new kind: it may pay to ask, and nothing else.
+
+    A lane that can re-ask a rejected hypothesis is one boot away from a lane that can *un-reject* it by
+    fiat — which is exactly how a closed loop launders its own earlier verdicts. So the assertions are
+    about what stays untouched while the lane runs.
+    """
+
+    ARGS = {"node": "Arena/Snake", "property": "speed", "value": 4, "predict": "increase"}
+
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "project.godot").write_text("[application]\\n", encoding="utf-8")
+
+    def test_proposing_and_spending_changes_no_belief_and_opens_no_work(self):
+        from gamebuilder.core import counterfactual as cf
+        from gamebuilder.core.model import ModelStore
+        self.capture(state="refuted", subject_fp="olddb", detail_args=self.ARGS)
+        before = ModelStore(self.tmp / "GodotProject").build(subject_fp="newbytes")
+        open_before = [c.id for c in cf.CausalLedger(self.tmp).open("f1")]
+        ag = Agenda(self.tmp, clock=_clock)
+        items = [i for i in ag.propose() if i.kind == "revisit-refuted"]
+        self.assertEqual(1, len(items))
+        ag.note_spend(items[0], feature="f1")
+        after = ModelStore(self.tmp / "GodotProject").build(subject_fp="newbytes")
+        self.assertEqual([b.observable for b in before.beliefs], [b.observable for b in after.beliefs])
+        self.assertEqual([b.held for b in before.beliefs], [b.held for b in after.beliefs],
+                         "the card started believing a claim nobody measured")
+        self.assertEqual(open_before, [c.id for c in cf.CausalLedger(self.tmp).open("f1")])
+
+    def test_the_kind_is_named_where_a_maintainer_will_look_for_it(self):
+        # `KINDS` is the single list the CLI, the feed and the tests read; a kind that is not in it is a
+        # capability that exists in one file and nowhere else.
+        from gamebuilder.core.agenda import BASE_GAIN, KINDS
+        self.assertIn("revisit-refuted", KINDS)
+        self.assertIn("revisit-refuted", BASE_GAIN)
+        self.assertEqual(sorted(KINDS), sorted(BASE_GAIN),
+                         "a kind without a prior is a kind nobody ranked")

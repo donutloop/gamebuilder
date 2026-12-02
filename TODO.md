@@ -1543,8 +1543,14 @@ What is still not bought, kept here rather than in a commit message:
       flat, so it stays `refuted`; the honest fix is more frames, not a looser trend test; (b) nothing
       re-tunes `frames` automatically — the verdict names the number `ask_frames` and the agenda is what
       would have to buy it, which is the `reask-cause` lane's shape but for frame count, **not built yet**;
-      (c) the paper's §3.5 capability "identify contexts in which rejected or marginal hypotheses acquire
-      new explanatory relevance" is still unimplemented for *hypotheses*: features get `Roadmap.revive`,
-      a refuted claim never does. The next increment is that one, bounded and billed like every other
-      engine spend, keyed on the design fingerprint moving (a different ontology is the condition the
-      paper names).
+      (c) ~~§3.5's "rejected or marginal hypotheses acquire new explanatory relevance" is unimplemented
+      for hypotheses~~ — closed the same day (`AGENTS.md` rule 33): `agenda` kind `revisit-refuted` buys
+      one re-ask per hypothesis per set of bytes, only while the fact has no explanation at all, re-runs
+      the registered question byte for byte, and books a surviving rejection as a boot that bought nothing.
+      **What it still cannot do:** it is triggered by the *subject's* bytes only. A re-plan that changes the
+      ontology (look target, feel numbers, milestones) without touching code deliberately does **not**
+      re-qualify a question — the same experiment would be asked again for the pleasure of it, which is the
+      recalibration this repo refuses twice already (`Protocol.fingerprint` excludes project bytes,
+      `Plan.fingerprint` excludes cost). If a real run shows design-only changes genuinely overturning
+      physical rejections, the honest move is a claim kind whose oracle covers the design change, not a
+      second trigger here.

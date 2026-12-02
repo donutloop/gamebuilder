@@ -357,6 +357,10 @@ class AutopilotConfig:
     agenda_reask_per_feature: int = 1        # re-asks of a believed-but-unrepeated causal claim
     agenda_rerun_per_feature: int = 1        # reruns that could settle an open falsified rule
     agenda_probe_per_feature: int = 1        # probes of a queued abductive question
+    #: §3.5's larger loop: a *refuted* hypothesis gets re-asked **once** per set of bytes, and only when
+    #: the fact it was about is still unexplained and the game has since been made of different bytes.
+    #: 0 switches the lane off; it is a boot budget, never a verdict (§3.5 revives work, not beliefs).
+    agenda_revisit_per_feature: int = 1
     #: How long a self-contradicting perturb gauge stays untrusted for *spending*. Bounded like every
     #: other gate on this box: the fault stays readable forever, the refusal expires.
     causal_gauge_quarantine_s: float = 1800.0

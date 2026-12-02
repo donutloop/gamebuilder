@@ -990,6 +990,15 @@ a bounded extension. Everything else stays refuted and is called inert — *"sti
 would need ten thousand frames is no effect* — and the counter that rises 0.01 per frame is `inconclusive`
 at 42 frames, `held` at 60, on the same bytes and the same seed.
 
+And §3.5's *larger* loop — the one the feature pipeline structurally lacks — now has a door. A causal
+hypothesis that was refuted once used to stay buried for the life of the project, because nothing ever
+asked it again. The allocator may now buy **one** re-ask per hypothesis per set of bytes, and only when
+two things are true on disk: the fact it was about still has no explanation at all, and the code it was
+refuted against no longer exists. Same bytes, and the answer is a refusal — *"that would be a
+recalibration of an answer we already have"*. The re-asked question is the registered one, byte for byte,
+and if the rejection survives the new bytes the boot is booked as buying nothing, so the ranking learns
+rather than keeps trying.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

@@ -863,7 +863,9 @@ class GameFactory:
                         "agenda_rerun_per_feature": int(
                             getattr(ap, "agenda_rerun_per_feature", 0) or 0),
                         "agenda_probe_per_feature": int(
-                            getattr(ap, "agenda_probe_per_feature", 0) or 0)})
+                            getattr(ap, "agenda_probe_per_feature", 0) or 0),
+                        "agenda_revisit_per_feature": int(
+                            getattr(ap, "agenda_revisit_per_feature", 0) or 0)})
         except Exception as exc:                                 # noqa: BLE001 - scenery, not a gate
             log.debug("the agenda lane could not run", exc_info=True)
             out.flags.append(f"agenda: unavailable ({type(exc).__name__}); every lane kept its own budget")
@@ -913,7 +915,7 @@ class GameFactory:
         """Pay for one measurement. The receipt is written **before** the boot, not after."""
         from .agenda import QUARANTINE_MAX_S
         ap = getattr(self.cfg, "autopilot", None)
-        if item.kind in ("reask-cause", "probe-hypothesis"):
+        if item.kind in ("reask-cause", "probe-hypothesis", "revisit-refuted"):
             # A gauge that answered two different things about identical bytes under one seed is not
             # worth a second boot tonight — it is worth a person. The refusal is bounded and expiring;
             # the fault itself stays in the repeatability table whether or not anyone looks.
@@ -946,7 +948,10 @@ class GameFactory:
         seed = 4242 + 7919 * self._agenda_spent
         ok = True
         try:
-            if item.kind == "reask-cause":
+            if item.kind in ("reask-cause", "revisit-refuted"):
+                # Both re-run a question that already exists, byte for byte, under a fresh seed: a
+                # re-ask to see whether the box answers twice, a revisit to see whether a rejection
+                # survives new bytes. Neither is allowed to invent an experiment.
                 args: dict[str, Any] = {"claims": list(item.args.get("claims") or []), "seed": seed,
                                         "feature": str(feature.id or ""), "role": "supervisor:agenda"}
                 if item.args.get("scene"):
@@ -955,7 +960,8 @@ class GameFactory:
                     args["frames"] = int(item.args["frames"])
                 res = self._tool_call("godot_cli_perturb", args)
                 ok = bool(getattr(res, "ok", True))
-                line = f"agenda re-ask: {item.target} under seed {seed} — {self._agenda_words(res)}"
+                verb = "re-ask" if item.kind == "reask-cause" else "revisit"
+                line = f"agenda {verb}: {item.target} under seed {seed} — {self._agenda_words(res)}"
             elif item.kind == "close-counterexample":
                 res = self._tool_call("godot_cli_spec", {"seed": seed, "feature": str(feature.id or ""),
                                                          "role": "supervisor:agenda"})

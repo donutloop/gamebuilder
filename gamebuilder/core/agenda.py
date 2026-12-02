@@ -56,7 +56,7 @@ QUARANTINE_MAX_S = 1800.0
 
 log = logging.getLogger(__name__)
 
-KINDS = ("close-counterexample", "reask-cause", "probe-hypothesis")
+KINDS = ("close-counterexample", "reask-cause", "probe-hypothesis", "revisit-refuted")
 
 #: The prior each kind starts life with, and the reason for each number. These are **priors**, not
 #: findings: `reconcile()` below replaces them with a measured rate once enough outcomes exist, because
@@ -66,12 +66,17 @@ KINDS = ("close-counterexample", "reask-cause", "probe-hypothesis")
 #:   * a believed-but-unrepeated cause is second: the bar's causal gates and `docs/MODEL.md` lean on it,
 #:     and rule 26 refuses to believe it unmeasured;
 #:   * a fresh question is worth least, and is capped so curiosity can never outrank a belief.
-BASE_GAIN = {"close-counterexample": 3.0, "reask-cause": 2.0, "probe-hypothesis": 1.2}
+#: Ordinal, documented, and *overridable by measurement* (`_weighted`): a kind that keeps buying silence
+#: falls below a kind that keeps moving a belief. `revisit-refuted` sits between a re-ask and a probe —
+#: recovering a currently-unexplained fact is real epistemic gain, and it is also the coin flip of the
+#: lot, which is why it does not outrank making a believed cause repeatable.
+BASE_GAIN = {"close-counterexample": 3.0, "reask-cause": 2.0, "probe-hypothesis": 1.2,
+             "revisit-refuted": 1.6}
 
 #: Outcomes that moved a belief. `contradicted` is a win on purpose: buying the answer "this cause is
 #: flaky, do not believe it" is exactly as valuable as buying the answer "it repeats" — both change what
 #: the loop may hold, which is the only thing a measurement is for.
-WINS = ("settled", "repeated", "contradicted", "answered")
+WINS = ("settled", "repeated", "contradicted", "answered", "re-explained")
 
 #: How many times one spend may be re-checked before its non-result is accepted. Bounded so an
 #: unanswered probe cannot be reconciled forever, while still allowing the capture to land late.
@@ -159,6 +164,7 @@ class Agenda:
         rep: dict[str, Any] | None = None
         answered: dict[str, str] | None = None
         sightings = None
+        caps = None
         for sp in spends:
             key = str(sp.get("sid") or _spend_key(sp))   # sids from v2; the fallback reads older files
             prior = last.get(key)
@@ -195,6 +201,24 @@ class Agenda:
                     else:
                         outcome, detail = "no-verdict", ("asked twice, still nothing measured: the game "
                                                          "never reported what the rule needed")
+                elif kind == "revisit-refuted":
+                    if caps is None:
+                        from .counterfactual import captures as _captures
+                        caps = _captures(self.root)
+                    qid = target.split("@", 1)[0]
+                    after = [str(v.get("state") or "") for cap in caps
+                             if float(cap.get("ts") or 0.0) >= when
+                             for v in (cap.get("verdicts") or [])
+                             if str(v.get("id") or "") == qid]
+                    if not after:
+                        outcome, detail = "no-sample", ("the box never answered after we paid — the boot "
+                                                        "was billed and bought nothing")
+                    elif any(s_ != "refuted" for s_ in after):
+                        outcome, detail = "re-explained", ("the rejection did not survive the new bytes: "
+                                                           f"it now answers {sorted(set(after))[0]}")
+                    else:
+                        outcome, detail = "still-refuted", ("asked again under the new bytes and rejected "
+                                                            "again — the hypothesis stays marginal")
                 elif kind == "close-counterexample":
                     if sightings is None:
                         sightings = self._sightings()
@@ -376,6 +400,75 @@ class Agenda:
 
         items.extend(self._open_counterexamples(proj))
         items.extend(self._queued_hypotheses())
+        # ---- §3.5: a rejected hypothesis, under a model that no longer exists ------------------
+        # "Identify contexts in which rejected or marginal hypotheses acquire new explanatory relevance"
+        # is the paper's *larger* loop, and the failure mode it names is a loop that only ever staffs new
+        # questions while its own rejected ideas sit unexamined. Two things must be measured for that to
+        # be a measurement rather than another chance to browse: the fact the claim was about is **still
+        # unexplained** (no held claim answers to that observable anywhere on disk), and the bytes it was
+        # refuted against are **not the bytes the game is now made of**. Same bytes ⇒ a rerun is a
+        # recalibration of an answer we have, and the lane says so instead of buying it.
+        cur_fp = cf.subject_fingerprint(proj)
+        caps = cf.captures(self.root)
+        explained: set[str] = set()
+        for cap in caps:
+            for v in cap.get("verdicts") or []:
+                if str(v.get("state") or "") == "held" and v.get("observable"):
+                    explained.add(str(v["observable"]))
+        noted_same_bytes: set[str] = set()
+        for cap in caps:
+            tested_fp = str(cap.get("subject_fp") or "")
+            for v in cap.get("verdicts") or []:
+                if str(v.get("state") or "") != "refuted":
+                    continue
+                obs = str(v.get("observable") or "")
+                qid = str(v.get("id") or "?")
+                if not obs or obs in explained:
+                    continue                       # the fact already has a cause: nothing to recover
+                if not tested_fp or not cur_fp:
+                    self.notes.append(
+                        f"{qid}: refuted, but the bytes it was tested against (or the current ones) are "
+                        f"unknown — absence is not a changed ontology, so nothing is re-asked")
+                    continue
+                if tested_fp == cur_fp:
+                    if qid not in noted_same_bytes:
+                        noted_same_bytes.add(qid)
+                        self.notes.append(
+                            f"{qid}: refuted against these very bytes — re-asking it now would be a "
+                            f"recalibration of an answer we already have, not a new experiment")
+                    continue
+                if quarantined:
+                    self.notes.append(f"revisit of {qid} refused: {quarantined}")
+                    continue
+                det = v.get("detail") or {}
+                args = dict(det.get("args") or {})
+                if not args:
+                    self.notes.append(f"{qid}: refusing to re-ask a question whose bytes the capture "
+                                      f"cannot reproduce — inventing the intervention would invent the "
+                                      f"experiment")
+                    continue
+                # The target *carries the bytes it was refuted against*: that is the identity of the
+                # question-and-context pair, so "have we already paid to ask this one again" cannot be
+                # answered by an unrelated earlier revisit.
+                target = f"{qid}@{tested_fp[:12]}"
+                if self._spent("revisit-refuted", target) >= 1:
+                    self.notes.append(
+                        f"{qid} was already re-asked once against these bytes and answered the same way "
+                        f"(or the answer is not on disk) — a third opinion from a frozen question is an "
+                        f"invoice, not information")
+                    continue
+                gain, weight_why = self._weighted("revisit-refuted", BASE_GAIN["revisit-refuted"])
+                items.append(Item(
+                    kind="revisit-refuted", target=target, gain=gain, tier="engine",
+                    why=(f"`{obs}` has no explanation anyone has measured, and the only claim about it "
+                         f"is `refuted` against bytes that no longer exist ({tested_fp[:12]}… → "
+                         f"{cur_fp[:12]}…): the game changed, the rejection may have too [{weight_why}]"),
+                    budget="agenda_revisit_per_feature",
+                    args={"claims": [{"id": qid, "kind": v.get("kind", ""), "text": v.get("text", ""),
+                                      "observable": obs, **args}],
+                          "scene": str(cap.get("scene") or ""),
+                          "frames": int(cap.get("frames") or 0) or None}))
+
         return self._sort(items)
 
     def _bar_weights_causal(self) -> bool:

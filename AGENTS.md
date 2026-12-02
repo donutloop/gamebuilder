@@ -31,10 +31,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1873 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1884 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **403s serial** and **316s wall / 420 worker-seconds** at that shape
-   (1873 tests; the four-arm design took the causal engine module to `engine=52, seat=49`, and the
+   Measured on this box: **409s serial** and **319s wall / 424 worker-seconds** at that shape
+   (1884 tests; the revival lane added no boots to the table — proposing is an offline read, and the only
+   engine pass it can buy is the one the factory's agenda tests already pay for; the four-arm design took the causal engine module to `engine=52, seat=49`, and the
    frame-budget/censoring case — 42 frames cannot say, 60 says held, so it is two boots of the same claim
    — to `engine=55, seat=52`; no verdict may be issued from a frozen gauge or a run that stopped mid-rise
    without it; the diversity lane
@@ -1744,6 +1745,56 @@ The engine test is the one to reread when this feels over-engineered
 short attention. **Known limit, deliberately not papered over:** censoring reads a *monotone* tail, so a
 mechanism that steps every tenth frame is not rescued by this lane (the tail is flat and the verdict
 stays `refuted`); the honest answer there is a longer run, not a looser trend test.
+### 33. The larger loop: a rejected hypothesis is re-asked when its bytes are gone, never when it is merely unpopular
+
+§3.5 names the capability the feature pipeline structurally lacks — "identify contexts in which rejected
+or marginal hypotheses acquire new explanatory relevance" — and the failure it is aimed at is a loop that
+staffs fresh questions while its own rejected ideas sit unexamined forever. `Roadmap.revive` had always
+covered *features*; a refuted *causal claim* had no such door, so one bad afternoon's experiment could
+bury a mechanism for the life of the project.
+
+`agenda` gained the kind `revisit-refuted` (engine tier, budget `autopilot.agenda_revisit_per_feature`,
+default 1 per feature). The word "revisit" is doing work: it re-runs **the registered question, byte for
+byte** — same claims from `verdict.detail.args`, same `scene`, same `frames` — under a fresh deterministic
+seed. It is not allowed to design an experiment, and if the capture cannot reproduce the intervention it
+refuses rather than inventing one (`refusing to re-ask a question whose bytes the capture cannot
+reproduce`).
+
+Two conditions must be **measured**, both from files, or nothing is proposed:
+
+* the observable still has **no explanation** — no `held` verdict for that name anywhere on disk
+  (`explained` is built from every capture, not the newest one, because an explanation from an older
+  experiment is still an explanation); and
+* the bytes the rejection was earned against are **gone** — the capture's `subject_fp` differs from
+  `counterfactual.subject_fingerprint(project)` right now.
+
+Everything else is a refusal that is *said*, not swallowed: same bytes ⇒ *"re-asking it now would be a
+recalibration of an answer we already have"*; missing `subject_fp` on either side ⇒ *absence is unknown,
+not a changed ontology*; the gauge quarantined (rule 22) ⇒ no revival on an untrustworthy instrument; and
+one revisit per hypothesis **per set of bytes** — which is why the item's `target` is
+`{claim_id}@{subject_fp[:12]}`: an unrelated earlier revisit cannot satisfy the cap, and the cap cannot be
+reset by re-spelling the same question.
+
+Three things keep it inside the honesty discipline:
+
+* **the boot is judged by whether the rejection survived.** `reconcile()` yields `re-explained` (a win),
+  `still-refuted` (**not** a win) or `no-sample`. The prior is ordinal — 1.6, below `reask-cause` and
+  above `probe-hypothesis`, on the argument that recovering an unexplained fact is real gain and that this
+  is also the coin flip of the lot — and measured yields override it, so a kind that keeps re-refuting
+  stops outranking a kind that keeps moving a belief.
+* **the plan is data, never a trigger.** Only the *subject*'s bytes re-qualify a question. A re-plan with
+  unchanged code is the same experiment, and paying for it again would be a recalibration dressed as
+  open-mindedness (the same reason `Protocol.fingerprint()` excludes project bytes and
+  `Plan.fingerprint()` excludes cost).
+* **it may pay, queue, bill and speak — nothing else.** `RevisitCannotAdjudicateTests` asserts that
+  proposing and spending leaves the model card's `held` lists and `CausalLedger.open()` untouched, and
+  `NeverGatesTests` still forbids any gate, bar, ledger or chip from importing `agenda`. A rejection is
+  lifted by a new capture that stops reporting it, exactly as rule 26 has always had it; the allocator's
+  only lever is whether to buy the boot.
+
+`gamebuilder factory` prints `agenda revisit: <claim>@<bytes> under seed <n> — …`, the spend is billed to
+the team's cost block like any other engine pass, and the reconciliation row lands in `.gamebuilder/agenda.jsonl`
+where the yield statistics — and a person asking "what is it spending boots on?" — can read it back.
 
 ## Godot gotchas already paid for (do not re-learn them)
 
