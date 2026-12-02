@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import load_config
+from .util import diag
 from .util.term import human_dur, make_theme, truncate_to
 
 __all__ = ["theme_for", "machine_plane", "autopilot_setup", "make_feed", "feed_hint",
@@ -227,6 +228,22 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
         # it paid for one. `asked` is the honest denominator — a question nobody asked is not knowledge.
         out.append(f"    {t.muted}questions     {len(queued)} queued, {asked} asked — the loop's own, "
                    f"from measured absences (docs/MODEL.md){t.reset}")
+    try:
+        from .core.agenda import summary as agenda_summary
+        ag = agenda_summary(gf.workspace)
+    except Exception:                                          # noqa: BLE001 - a display line, not a gate
+        ag = {"spends": {}, "total": 0, "quarantine": ""}
+    if ag.get("total"):
+        # Only when the supervisor actually bought something. The number matters to an operator on this
+        # box because each of these is a GPU boot that no role session billed, and it is the figure that
+        # answers "who paid for the re-ask?" without reading the JSONL by hand.
+        bought = " · ".join(f"{k}×{n}" for k, n in sorted(ag["spends"].items()))
+        out.append(f"    {t.muted}agenda        {ag['total']} measurement(s) bought by the supervisor "
+                   f"({bought}) — billed in run_metrics{t.reset}")
+    if ag.get("quarantine"):
+        # The gauge contradicting itself is news every time it is still true: an operator who sees the
+        # causal gates go quiet deserves to know the instrument is parked, not that nobody asked.
+        out.append(f"    {t.yellow}gauge parked{t.reset}{t.muted}  {diag.clip(ag['quarantine'], 150)}{t.reset}")
     moves = s.get("moves") or {}
     if moves:
         # Only when there is something to say: an operator who never gets stuck should not be shown

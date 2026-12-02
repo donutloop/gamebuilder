@@ -31,10 +31,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1749 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1775 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **378s serial** and **292s wall / 391 worker-seconds** at that shape
-   (1749 tests; the causal engine module gained the seed-bound case, so it now bills `engine=41, seat=38`
+   Measured on this box: **371s serial** and **297s wall / 399 worker-seconds** at that shape
+   (1775 tests; the allocator added its own offline module — measured `light`, not flagged — and one more
+   engine case, so the causal engine module now bills `engine=43, seat=40`; the causal engine module gained the seed-bound case, so it now bills `engine=41, seat=38`
    and stays in the box lane by measurement, and the new pure-offline `tests.test_artefact_bounds` was
    measured `light` rather than flagged — `tests/lanes.json` was re-measured, not edited),
    box peak concurrency 1 (re-taken for the instrument half — `tests/test_counterfactual_engine.py` now
@@ -1378,6 +1379,57 @@ never exceeds the cap, and both the capture this pass just wrote and `claims.jso
 Why the real-engine test and not just the unit tests: `tests/lanes.json` bills that module `engine=41,
 seat=38`, so the bound was proven where the captures are real bytes from a real boot. An artefact bound
 verified only against hand-written fixtures proves the pruner and not the lane.
+
+### 28. Somebody has to pay to ask twice: the experiment allocator, and the gauge it refuses to pay
+
+Rule 26 made an unrepeatable cause unbelieved. It did not make anybody **re-ask** — `deep=true` runs two
+arms under one seed, and no policy ever bought a second seed, so `causal-claims-repeatable` could only fire
+when two seeds happened to collide. Meanwhile three lanes held separate boot budgets
+(`causal_probe_per_run`, `abduction_probe_per_run`, QA's own pass) with **no comparison between them**: a
+run could spend its one permitted probe on a fresh curiosity while the falsified rule that breaches the
+commit bar at *both* levels sat unmeasured. That is §3.3's allocation problem, and it is now a data
+structure: `core/agenda.py`.
+
+Each candidate is `(gain, cost tier, the one instrument that can settle it)`, read off the artefacts on
+disk. Four rules, all asserted in `tests/test_agenda_lane.py`:
+
+* **Only the artefacts propose.** An item exists because a capture says a measurement is missing: a claim
+  believed on one sample, an open refutation nobody has re-run since the bytes changed, a queued question
+  nobody has asked. No artefact, no item, and the answer is a sentence — not a measurement to buy. A
+  generator that invents work because work looks idle is the failure rule 18 already names.
+* **The tier is the constraint; gain only breaks ties.** Free work is never preempted by heavy work, and
+  the box itself (`SparkPlan`, sampled at the moment of decision) says whether an `engine` pass may start.
+  A refusal names the probe that produced it (`MemAvailable 8.2 GiB …`), because a bare no sends the loop
+  to retry the same call. A host probe that could not be read **refuses the heavy kind** — blind is
+  allowed, fatal is not.
+* **Bounded repetition, and the up-to-date check.** Two spends on one target is the CrashLoop shape: the
+  third is refused with a persisted reason naming `NEEDS_OPERATOR.md`. A rerun against **unchanged bytes**
+  is refused outright — the same experiment is not a second opinion — while *unknown* bytes never refuse
+  anything (absence is unknown, never drift). The receipt is written **before** the boot, so a spend whose
+  engine pass raises is still a spend the bound can see.
+* **A gauge that contradicts itself is not worth another boot.** Same protocol + same bytes + same seed +
+  two answers is rule 26's instrument fault, and the agenda refuses causal spend while it stands — for a
+  bounded `causal_gauge_quarantine_s` (default 1800 s), because an unbounded gate is the failure this box
+  refuses everywhere (`safety/gpu.py`, `stuck_*_caps`, rule 22's quarantine). Expiry lifts the refusal and
+  erases nothing: the fault stays in `.gamebuilder/causal_gauge.json` and in the repeatability table for a
+  person to read.
+
+What it can never do is *adjudicate*. `tests/test_agenda_lane.py::NeverGatesTests` scans every gate,
+ledger and chip for an import of `agenda` (and the reverse, for a reach into `quality`/`evidence`/`registry`),
+and the lane runs **outside** the commit veto list beside the abductive lane: a bug in a ranking function
+must not be a new way to stop shipping. `_agenda_owns_probe()` is why one allocator matters — with two, the
+ordering is a lie; with the switch off, the abductive lane keeps the probe budget it always had, so
+`agenda_lane=False` is a real off and not a new dependency. Gains are **ordinal**, documented per item
+(an open refutation is worth most because it blocks the bar at both bars; a new question is capped at 1.2
+so it can never outrank a believed cause), and the boot is billed `supervisor:agenda` with the seat sampled
+around the call — unknown when the gate could not answer, never a confident 0 (rule 15).
+
+Proven against the real 4.7.2 binary in
+`test_the_measurement_the_allocator_chooses_is_one_the_engine_will_actually_run`: the item taken from the
+offline table is handed to the engine with its own scene/frame/claim bytes, it is not a `protocol-drift`
+refusal, and the payoff is checked where belief actually lives — the repeatability table flips to
+`reliable` and `docs/MODEL.md`'s card puts the claim in its held column. An allocator whose chosen
+measurement the instrument refuses is worse than none: the boot is billed and the loop learns nothing.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

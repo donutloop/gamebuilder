@@ -349,6 +349,17 @@ class AutopilotConfig:
     #: Regenerate `docs/MODEL.md` + `.gamebuilder/model.json` at each feature boundary. A render of files
     #: already on disk: no engine, no GPU seat, no completion.
     model_card: bool = True
+    # ---- the experiment allocator (§3.3): which measurement to pay for next, by gain per cost tier.
+    # These are *spending* knobs only: no gate, bar, ledger or role scope reads the agenda to decide
+    # anything, and every one of them refuses with a sentence naming the number that ran out.
+    agenda_lane: bool = True                 # one place compares the spends; never adjudicates
+    agenda_spends_per_feature: int = 2       # ceiling on supervisor-bought boots for one feature
+    agenda_reask_per_feature: int = 1        # re-asks of a believed-but-unrepeated causal claim
+    agenda_rerun_per_feature: int = 1        # reruns that could settle an open falsified rule
+    agenda_probe_per_feature: int = 1        # probes of a queued abductive question
+    #: How long a self-contradicting perturb gauge stays untrusted for *spending*. Bounded like every
+    #: other gate on this box: the fault stays readable forever, the refusal expires.
+    causal_gauge_quarantine_s: float = 1800.0
     repair_passes_per_feature: int = 1     # named-error repair passes bought before QA re-runs
     #: A named repair pass has one file to change. Giving it the feature's whole wall clock is
     #: what let a live run spend seven minutes on 13 reads and 0 writes; these bound the pass.
