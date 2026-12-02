@@ -3337,6 +3337,11 @@ class GameFactory:
         # shipping because of a bug in its own experimental design.
         frozen = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
                   if isinstance(v.get("detail"), dict) and v["detail"].get("no_positive_control")]
+        # A refutation from a run that stopped measuring while the fact was still moving is the same
+        # category of mistake, owned by the loop rather than the game: charged as untested work, never as
+        # a falsification (which would veto the commit at both bars over the length of `frames`).
+        censored = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
+                    if isinstance(v.get("detail"), dict) and v["detail"].get("censored")]
         held_now = _ids("held")
         flaky_held = [c for c in held_now if c in unreliable]
         return {"causal_ran": True, "causal_path": str(path),
@@ -3348,7 +3353,8 @@ class GameFactory:
                 "causal_claims_expected": expected,
                 "causal_claims": int(summary.get("total") or len(doc.get("verdicts") or [])),
                 "causal_refuted": _ids("refuted"),
-                "causal_unmeasured": sorted(set(_ids("unevidenced")) | set(frozen)),
+                "causal_unmeasured": sorted(set(_ids("unevidenced")) | set(frozen) | set(censored)),
+                "causal_censored": censored,
                 "causal_inconclusive": _ids("inconclusive"),
                 "causal_seed": int(doc.get("seed") or 0),
                 "causal_protocol": str(doc.get("protocol") or ""),
@@ -3356,7 +3362,11 @@ class GameFactory:
                                    f"held their prediction under a one-variable change; "
                                    f"{summary.get('refuted', 0)} falsified, "
                                    f"{summary.get('unevidenced', 0)} unreported, "
-                                   f"{summary.get('inconclusive', 0)} untestable")}
+                 f"{summary.get('inconclusive', 0)} untestable"
+                 # named separately because the fix is different: more frames, not a different design
+                 # (frozen gauge) and not a different scene (stuck lever).
+                 + (f"; {summary.get('censored', 0)} cut short by the frame budget"
+                    if summary.get("censored") else ""))}
 
     def _spec_state(self, t_start: float) -> dict[str, Any]:
         """The invariant lane's verdict, if one was captured for *this* feature.

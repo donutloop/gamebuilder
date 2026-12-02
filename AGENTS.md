@@ -31,12 +31,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1862 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1873 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **400s serial** and **311s wall / 415 worker-seconds** at that shape
-   (1862 tests; the four-arm design added seven boots to the causal engine module — re-measured
-   `engine=52, seat=49`, four arms per factorial claim plus the single-lever contrast — and no verdict may
-   be issued from a frozen gauge without it; the diversity lane
+   Measured on this box: **403s serial** and **316s wall / 420 worker-seconds** at that shape
+   (1873 tests; the four-arm design took the causal engine module to `engine=52, seat=49`, and the
+   frame-budget/censoring case — 42 frames cannot say, 60 says held, so it is two boots of the same claim
+   — to `engine=55, seat=52`; no verdict may be issued from a frozen gauge or a run that stopped mid-rise
+   without it; the diversity lane
    is a directory read — `tests.test_diversity_lane` measured `light`
    with `seat=0, engine=0, live=0` and 0.1s, so the table grew without the schedule changing; the
    co-movement probe cost no boots and holds no seat — `tests.test_abduction_lane` was
@@ -1692,6 +1693,57 @@ The vocabulary is still the parity test's: a new kind must be *executed* by `gb_
 `node`/`property`/`value`/`setting`/`action`. `production.CAUSAL_FIELDS` carries the `2` variants, and the
 design prompt tells the model when to ask for a pair (a mechanism that plausibly needs two levers) rather
 than letting it discover the interaction by accident.
+### 32. A run that stopped measuring mid-rise may not accuse: the frame budget is not an experiment
+
+§3.3 asks *which* parameters and state variables are most responsible — a question about **time scales**
+(Hodgkin–Huxley → FitzHugh–Nagumo is the paper's own example: reduction by separating them). The lane
+had only ever asked *whether*: `_compare` judges extremes (max-vs-max, min-vs-min), so a fact climbing all
+the way to the last sampled frame and a fact that never moved share a number. The consequence was not
+mere imprecision, it was a **false veto**: `("increase", REFUTED)` breaches `causal-claims-falsified`,
+which blocks a commit at *both* bars — so a loop whose `frames` argument was too short could refuse to
+ship a correct game, and did so confidently.
+
+`counterfactual.censorship()` is now the one judge of the case, and it is arithmetic on the arm's own
+samples, never an opinion: the last `CENSOR_TAIL` steps must **each** move in the predicted direction (an
+oscillation is noise, not an end-rate), the run must be numeric and at least `CENSOR_TAIL + 2` samples
+long (a 3-sample arm is *unknown*, which censors nothing), and at the measured end-rate the tolerance (or
+the `expect` threshold) must be reachable within `CENSOR_MAX_EXTRA_FRAMES`. Everything else stays
+`refuted`, said as inert — *"still moving" at 0.01/sample against tolerance 2 is no effect*, and the
+bound is what keeps this from becoming an escape hatch out of every red verdict
+(`test_an_effect_too_slow_to_ever_cross_is_inert_and_says_so`, `test_a_measurement_that_ran_to_the_end_-
+_is_still_a_refutation`, `test_an_oscillating_fact_is_not_flattered_into_a_trend` are the three mutation
+checks).
+
+Four rules that make it safe to have:
+
+* **it only ever withholds an accusation.** Only `state == REFUTED` on a *positive* prediction
+  (`increase`/`decrease`/`change`/`above`/`below`/`equals`) is reconsidered, and only into `inconclusive`.
+  A `("unchanged", REFUTED)` — "a change happened when it should not have" — is a fact the instrument
+  *observed*, and is never censored. `_compare` itself is untouched, so the definition of each
+  prediction still lives in exactly one place; this is a veto on issuing an accusation, not a second
+  verdict scheme (rule: one judge).
+* **the raw series comes from the bag the verdict was judged on.** If the harness's node reading decided
+  the claim, `observed` is what must show the trend; the game's confession cannot manufacture a trend that
+  the instrument did not see (rule 25's separate bags, applied one level down).
+* **the projection rounds up, never down.** `3.0 / 0.2` through the float rate actually measured is
+  15.000000000000002 → **16** samples. One frame too many costs a frame; one too few puts the loop back
+  in the position of accusing on an unfinished run.
+* **it is charged to untested work, never to falsification.** `_causal_state()` puts censored claims in
+  `causal_unmeasured` and keeps them named in `causal_censored` as well, so
+  `causal-claims-tested` says *"cut short by the frame budget: X, Y were still moving at the last sampled
+  frame, so the run is too short to accuse anything (ask for more frames)"* — a note below the AAA bar, a
+  breach at it, and `sc.ok` at the default bar. `test_the_bar_charges_a_short_run_to_untested_and_never_to_the_veto` holds both halves. The three untestable causes now have three named fixes: a lever that will not
+  move is fixed in the **scene**, a frozen observable is fixed in the **design**, a censored rise is fixed
+  by asking for **frames** — which is why `summarise()` counts `censored` apart from `inconclusive` and
+  `frozen_gauge`.
+
+The engine test is the one to reread when this feels over-engineered
+(`tests/test_counterfactual_engine.py::CensoringEngineTests`): a counter that rises 0.01/frame is
+`inconclusive` + `censored` at 42 frames and `held` at 60, on the same bytes and the same seed — with
+`CausalLedger.open()` empty in between, because the loop may not staff work against a game for its own
+short attention. **Known limit, deliberately not papered over:** censoring reads a *monotone* tail, so a
+mechanism that steps every tenth frame is not rescued by this lane (the tail is flat and the verdict
+stays `refuted`); the honest answer there is a longer run, not a looser trend test.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

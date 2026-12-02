@@ -1656,3 +1656,112 @@ class FactorialTests(unittest.TestCase):
         text = card.render()
         self.assertIn("**pair**", text)
         self.assertEqual(1, card.to_dict()["counts"]["paired_effects"])
+
+
+class CensoringTests(unittest.TestCase):
+    """§3.3's other axis: *when* a fact moves, not just whether it moved by the end.
+
+    `_compare` judges extremes (max-vs-max, min-vs-min), so a fact still climbing at the last sampled
+    frame is indistinguishable from a dead one — and the lane would file it as `refuted`, which breaches
+    `causal-claims-falsified` at **both** bars and blocks a commit because of the length of the loop's own
+    `frames` argument. These fixtures are all ≥6 samples because a trend needs a tail to read; a
+    3-sample arm cannot say, and the answer there is *unknown*, which censors nothing.
+    """
+
+    def _v(self, *, predict="increase", tol=0.5, expect=None, base=(0.0,) * 6, pert=None,
+           observable="score"):
+        claim = cf.validate(raw(observable=observable, predict=predict, tolerance=tol,
+                               **({"expect": expect} if expect is not None else {})))
+        rec = record_for(claim, base=base, pert=pert if pert is not None else (0.0,) * 6,
+                         observable=observable)
+        return cf.evaluate([claim], capture(rec))[0]
+
+    def test_a_fact_still_climbing_when_the_run_ends_may_not_accuse_the_game(self):
+        v = self._v(pert=(0.0, 0.08, 0.16, 0.24, 0.32, 0.40))
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertTrue((v.detail or {}).get("censored"), v.detail)
+        c = (v.detail or {}).get("censor") or {}
+        self.assertGreater(c["rate_per_sample"], 0)
+        self.assertEqual(2, c["samples_to_threshold"], c)
+        self.assertEqual(182, c["ask_frames"], "the hint must name the frame budget that would decide it")
+        self.assertIn("still climbing", v.evidence, v.evidence)
+        self.assertIn("frames=182", v.hint, v.hint)
+
+    def test_a_measurement_that_ran_to_the_end_is_still_a_refutation(self):
+        """Mutation check: the rule must not become an escape hatch from every red verdict."""
+        v = self._v(pert=(0.0, 0.4, 0.4, 0.4, 0.4, 0.4))
+        self.assertEqual(cf.REFUTED, v.state, v.evidence)
+        self.assertFalse((v.detail or {}).get("censored"), v.detail)
+
+    def test_an_oscillating_fact_is_not_flattered_into_a_trend(self):
+        v = self._v(pert=(0.0, 0.3, 0.0, 0.3, 0.0, 0.3))
+        self.assertEqual(cf.REFUTED, v.state, v.evidence)
+        self.assertNotIn("censor", v.detail or {}, "alternating samples are noise, not an end-rate")
+
+    def test_a_decrease_still_falling_is_censored_too(self):
+        v = self._v(predict="decrease", base=(1.0,) * 6,
+                    pert=(1.0, 0.92, 0.84, 0.76, 0.68, 0.60))
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertTrue((v.detail or {}).get("censored"), v.detail)
+        self.assertLess((v.detail or {})["censor"]["rate_per_sample"], 0)
+        self.assertIn("falling", v.evidence)
+
+    def test_a_threshold_still_being_approached_is_censored_and_the_flat_one_is_not(self):
+        rising = self._v(predict="above", expect=10, tol=0.0,
+                         pert=(6.0, 6.2, 6.4, 6.6, 6.8, 7.0))
+        self.assertEqual(cf.INCONCLUSIVE, rising.state, rising.evidence)
+        # 3.0 / 0.2 is 15, and the projection rounds **up** through the float rate it actually measured
+        # (15.000000000000002 → 16): asking for one sample too many costs a frame, asking for one too
+        # few would put the loop back in the position of accusing on an unfinished run.
+        self.assertIn((rising.detail or {})["censor"]["samples_to_threshold"], (15, 16), rising.detail)
+        stalled = self._v(predict="above", expect=10, tol=0.0, pert=(7.0,) * 6)
+        self.assertEqual(cf.REFUTED, stalled.state, stalled.evidence)
+
+    def test_an_effect_too_slow_to_ever_cross_is_inert_and_says_so(self):
+        """The bound is the honest half: 'still moving' at 0.01/sample against tolerance 2 is no effect."""
+        v = self._v(tol=2.0, pert=(0.0, 0.01, 0.02, 0.03, 0.04, 0.05))
+        self.assertEqual(cf.REFUTED, v.state, v.evidence)
+        self.assertNotIn("censor", v.detail or {})
+
+    def test_a_short_series_is_unknown_not_censored(self):
+        claim = cf.validate(raw(predict="increase", tolerance=0.5))
+        rec = record_for(claim, base=(0.0, 0.0, 0.0), pert=(0.0, 0.1, 0.2))
+        v = cf.evaluate([claim], capture(rec))[0]
+        self.assertEqual(cf.REFUTED, v.state, v.evidence)
+        self.assertNotIn("censor", v.detail or {},
+                         "three samples cannot show a trend; absence is unknown, not an excuse")
+
+    def test_the_summary_counts_it_apart_because_the_fix_is_different(self):
+        claim = cf.validate(raw(predict="increase", tolerance=0.5))
+        rec = record_for(claim, base=(0.0,) * 6, pert=(0.0, 0.08, 0.16, 0.24, 0.32, 0.40))
+        summary = cf.summarise(cf.evaluate([claim], capture(rec)))
+        self.assertEqual(1, summary["censored"], summary)
+        self.assertEqual(1, summary["inconclusive"], summary)
+        self.assertEqual(0, summary["refuted"], summary)
+        self.assertEqual(0, summary["frozen_gauge"], summary)
+
+    def test_the_reduction_refuses_to_drop_a_lever_a_short_run_could_not_finish(self):
+        claim = cf.validate(raw(id="slow-lever", predict="increase", tolerance=0.5))
+        rec = record_for(claim, base=(0.0,) * 6, pert=(0.0, 0.08, 0.16, 0.24, 0.32, 0.40))
+        cap = capture(rec)
+        cap["verdicts"] = [x.as_dict() for x in cf.evaluate([claim], cap)]
+        attr = cf.attribution([claim], cap)
+        self.assertTrue(any("unmeasured**, not inert" in n for n in attr["notes"]), attr["notes"])
+
+    def test_the_bar_charges_a_short_run_to_untested_and_never_to_the_veto(self):
+        # The whole reason this lane exists: a frame budget must not veto a commit. `slice` says it as a
+        # note, `aaa` as a breach, and neither fires `causal-claims-falsified`, which blocks at both.
+        from gamebuilder.core.quality import Evidence, QualityBar
+        base = dict(verify_tool="godot_cli_test", verdict="1 passed, 0 failed", tests_passed=1,
+                    changed_code=1, causal_ran=True, causal_claims=1, causal_claims_expected=1,
+                    causal_unmeasured=["score-follows-speed-slowly"],
+                    causal_censored=["score-follows-speed-slowly"])
+        falsified = "falsified by a controlled perturbation"
+        sc = QualityBar("slice").assess(Evidence(**base))
+        self.assertFalse(any(falsified in b for b in sc.breaches),
+                         f"a frame budget vetoed the commit: {sc.breaches}")
+        self.assertTrue(sc.ok, f"a short run must not block shipping: {sc.breaches}")
+        aaa = QualityBar("aaa").assess(Evidence(**base))
+        self.assertTrue(any("cut short by the frame budget" in b for b in aaa.breaches), aaa.breaches)
+        self.assertFalse(any(falsified in b for b in aaa.breaches),
+                         "a run that stopped early is not a falsified explanation")
