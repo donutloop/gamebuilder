@@ -999,6 +999,16 @@ recalibration of an answer we already have"*. The re-asked question is the regis
 and if the rejection survives the new bytes the boot is booked as buying nothing, so the ranking learns
 rather than keeps trying.
 
+§2.4 also asks the loop to keep its own timesheet — `T = T_obs + T_hyp + T_exp + T_eval + T_int`, plus a
+coordination term `C_int` for the human in the loop — because the paper's open question is empirical:
+*when does automation stop accelerating?* The loop billed roles and features but could not say which
+phase its minutes went to. It can now: the closing cost block prints `observe / hypothesise / construct /
+experiment / evaluate / integrate` (the paper's five plus construction, declared rather than smuggled in),
+names the dominant one, and says how long the operator's steering notes took to be heard. A boot is
+charged to the tool that took the GPU seat rather than to the session that called it; an unmapped tool
+calls the table stale instead of inflating a phase; and the paper's own question — is the human worth
+having in the loop? — is refused until five features have run, because an n of two is a story.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a
