@@ -28,6 +28,7 @@ the single GPU seat live inside the registry calls `GameFactory` makes, not in t
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
@@ -40,6 +41,15 @@ from .util import diag
 from .util.term import make_theme
 
 __all__ = ["run", "plan_session", "SessionDecision"]
+
+#: The module logger, and only the logger. `run()` used to keep a local named `log` holding the
+#: *run log* (`runlog.RunLog`, a writer with `.event/.close/.status` and no `.debug`), and the
+#: logger idiom was pasted into both scopes: `_design_phase` called `log.debug` with no `log` in
+#: scope at all (NameError, raised *inside* the handler that was meant to swallow a billing
+#: failure — so a design that spent a completion took the command line down with a traceback), and
+#: the diversity-note handler below called `.debug` on the RunLog. Both are why the local is now
+#: `runlog` and this name is reserved for `logging`.
+log = logging.getLogger("gamebuilder.autodiscovery")
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_ENDPOINT = 0, 1, 2, 3
 
@@ -182,21 +192,21 @@ def run(args) -> int:                                            # noqa: ANN001 
     archived = ""
     if decision.action == "archive-and-start":
         archived = store.archive()
-    log = RunLog(ws, session=_slug(decision.description) or time.strftime("%Y%m%d-%H%M%S"),
-                 min_level=str(getattr(args, "log_level", "") or "info"))
+    runlog = RunLog(ws, session=_slug(decision.description) or time.strftime("%Y%m%d-%H%M%S"),
+                    min_level=str(getattr(args, "log_level", "") or "info"))
     if decision.action == "start" or decision.action == "archive-and-start":
-        rec = store.begin(decision.description, model=cfg.llm.model, log_path=str(log.paths.human))
+        rec = store.begin(decision.description, model=cfg.llm.model, log_path=str(runlog.paths.human))
     else:
         rec = store.resume() or store.begin(decision.description, model=cfg.llm.model,
-                                            log_path=str(log.paths.human))
+                                            log_path=str(runlog.paths.human))
     session_id = getattr(rec, "id", "") or "run"
 
     # Every swallowed reason in the package (`log.debug("run log dropped an event")`, the bare
     # excepts in the ledgers) is a sentence with no reader. It goes into the run log now, so the
     # question "why did the ledger stay empty at 04:00" has an answer the next morning.
-    diag.install_log_bridge(log)
+    diag.install_log_bridge(runlog)
 
-    feed = make_feed(args, theme=t, workspace=ws, runlog=log)
+    feed = make_feed(args, theme=t, workspace=ws, runlog=runlog)
     inbox = SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),
                        max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)))
     gf = None                                                          # bound before the handler can fire
@@ -234,8 +244,8 @@ def run(args) -> int:                                            # noqa: ANN001 
         print(f"  {t.muted}building:{t.reset} {decision.description[:96]}")
         if archived:
             print(f"  {t.muted}previous session archived:{t.reset} {archived}")
-        if log.enabled:
-            print(f"  {t.muted}log:{t.reset} {log.paths.human}")
+        if runlog.enabled:
+            print(f"  {t.muted}log:{t.reset} {runlog.paths.human}")
         for line in feed_hint(feed, t, quiet=bool(getattr(args, "quiet", False))):
             print(line)
         if lane.active:
@@ -253,7 +263,11 @@ def run(args) -> int:                                            # noqa: ANN001 
     # The design happens once per session, before any role is convened: five amnesiac roles each
     # inventing their own look is what this lane replaces. A dry run may not spend a completion to
     # describe itself, so it reads/derives the plan without the model.
-    plan = _design_phase(cfg, ws, parts, decision, args)
+    # The factory owns the cost ledger, so the design line is billed into *it* — one ledger, one
+    # answer to "what did this run cost". A stand-in factory (the feed lane's `FakeGameFactory`) has
+    # no ledger to hand over, and a display input that does not exist is a missing row, not a stack
+    # trace: `_design_phase` then writes the line itself at `<project>/.gamebuilder/`.
+    plan = _design_phase(cfg, ws, parts, decision, args, metrics=getattr(gf, "metrics", None))
 
     if getattr(args, "dry_run", False):
         return _dry_run(gf, ledger, decision, t, plan=plan)
@@ -295,8 +309,8 @@ def run(args) -> int:                                            # noqa: ANN001 
         store.close(_run_status(rep, code), reason=reason,
                     done=int(getattr(rep, "done", 0) or 0),
                     failed=int(getattr(rep, "failed", 0) or 0))
-        log.close(reason=reason, done=int(getattr(rep, "done", 0) or 0),
-                  failed=int(getattr(rep, "failed", 0) or 0))
+        runlog.close(reason=reason, done=int(getattr(rep, "done", 0) or 0),
+                     failed=int(getattr(rep, "failed", 0) or 0))
         _live_run_closed(feed, rep, journal=journal)
 
     if getattr(feed, "machine", False):
@@ -305,7 +319,7 @@ def run(args) -> int:                                            # noqa: ANN001 
                          "stop_reason": getattr(rep, "stop_reason", ""),
                          "done": int(getattr(rep, "done", 0) or 0),
                          "failed": int(getattr(rep, "failed", 0) or 0),
-                         "log": str(log.paths.human) if log.enabled else ""})
+                         "log": str(runlog.paths.human) if runlog.enabled else ""})
     else:
         print()
         for line in summary_lines(rep, ledger, theme=t, resumed=resumed, session=session_id):
@@ -326,8 +340,8 @@ def run(args) -> int:                                            # noqa: ANN001 
             log.debug("the diversity record could not be written", exc_info=True)
         for line in cost_lines(gf, theme=t, attention=att):
             print(line)
-        if log.enabled:
-            st = log.status()
+        if runlog.enabled:
+            st = runlog.status()
             print(f"  {t.muted}log{t.reset} {st['path']} ({st.get('bytes', 0)} bytes)"
                   + (f" {t.yellow}· {st['dropped']} event(s) could not be logged: "
                      f"{st.get('drop_reason', '')}{t.reset}" if st.get("dropped") else ""))
@@ -351,15 +365,24 @@ def _run_status(rep: Any, code: int) -> str:
     return "finished"
 
 
-def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args) -> Any:
+def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
+                  *, metrics: Any = None) -> Any:      # noqa: ANN001 - the factory's RunMetrics
     """Design the game, or reuse the design this session is already building to.
 
     Returns the plan (never None — the fallback is itself an enforceable design, with `problems`
-    saying what was refused and why the model's answer was not used). Bills the completion it spent:
-    an unreported design call is the cost block's confident zero again.
+    saying what was refused and why the model's answer was not used). Bills the completion it spent
+    into **the team's own ledger** (`GameFactory.metrics`, which also honours `record_costs`): a
+    second `RunMetrics` built from a second path is a second answer to "what did this run cost", and
+    the cost block would then print `0c` for a phase that spent a completion — the confident zero
+    this project refuses twice already.
+
+    This billing path runs *only* when the design came from the model (`cost.calls == 1`), which is
+    precisely why nobody ever saw it: every field run until the design lane stopped refusing good
+    answers fell back to the default plan, where `calls` is 0. It crashed with a `TypeError` on
+    `RunMetrics(cfg)` — `RunMetrics` takes a path — and the handler meant to make instrumentation
+    harmless raised `NameError: log` on the way out, taking the command line down with it.
     """
     from .core.production import design
-    from .core.metrics import RunMetrics
 
     dry = bool(getattr(args, "dry_run", False))
     client = None if (dry or not parts.get("endpoint_ok")) else parts.get("client")
@@ -369,13 +392,22 @@ def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args) -
     cost = plan.cost or {}
     if cost.get("calls"):
         try:
-            RunMetrics(cfg).role(role="design", ok=True, turns=1, tool_calls=0,
-                                 wall_s=float(cost.get("wall_s") or 0.0),
-                                 tokens=int(cost.get("tokens_in") or 0)
-                                 + int(cost.get("tokens_out") or 0),
-                                 reads=0, note=f"designed {plan.title!r}")
-        except Exception:                                        # noqa: BLE001 - ledger never bites
-            log.debug("design billing failed", exc_info=True)
+            if metrics is None:
+                from .core.metrics import METRICS_FILE, RunMetrics
+                metrics = RunMetrics(Path(ws) / ".gamebuilder" / METRICS_FILE)
+            # The same rule `metrics.billed` owns for the two lanes that bill themselves: a server
+            # that sent no usage block did not make this session free, it left the figure unmeasured.
+            tokens = int(cost.get("tokens_in") or 0) + int(cost.get("tokens_out") or 0)
+            metrics.role(role="design", ok=True, turns=1, tool_calls=0,
+                         wall_s=float(cost.get("wall_s") or 0.0),
+                         tokens=tokens if tokens else None,
+                         reads=0, note=f"designed {plan.title!r} ({plan.source})")
+        except Exception as exc:                                 # noqa: BLE001 - ledger never bites
+            # Instrumentation may not cost a run — but a reason nobody can read is what kept this
+            # path broken for its whole life, so the reason is *warned* (one voice, the logger's) and
+            # bridged into the run log, not swallowed. `log.debug` alone was invisible by default.
+            log.warning("the design completion was not billed to the cost ledger: %s", exc,
+                        exc_info=True)
     return plan
 
 

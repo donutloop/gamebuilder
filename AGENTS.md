@@ -31,12 +31,15 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1913 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1926 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **249s serial** and **216s wall / 268 worker-seconds** at that shape (62
+   Measured on this box: **248s serial** and **213s wall / 265 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1913 now — six offline tests from the design lane's asset-kind fix and five
-   from the test lane's own scheduler/stub guards; the revival lane added no boots to the table — proposing is an offline read, and the only
+   (1902 tests then, 1926 now — six offline tests from the design lane's asset-kind fix, five from
+   the test lane's own scheduler/stub guards, and thirteen from the design-billing crash the operator
+   found (design-phase rule 6): six in the cost-ledger module, two pinning the usage double to the
+   real `Usage`, two for the unbound-name scan, two for the writer/logger split, and one more spawned
+   CLI. None of the thirteen boots anything; the revival lane added no boots to the table — proposing is an offline read, and the only
    engine pass it can buy is the one the factory's agenda tests already pay for; the four-arm design took the causal engine module to `engine=52, seat=49`, and the
    frame-budget/censoring case — 42 frames cannot say, 60 says held, so it is two boots of the same claim
    — to `engine=55, seat=52`; no verdict may be issued from a frozen gauge or a run that stopped mid-rise
@@ -631,7 +634,12 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       empty-backlog path that would otherwise have surfaced forty minutes into an unattended run, and
       `ImportIntegrityTests` in `tests/test_core.py` now scans every sibling import in the package for
       exactly that class of bug (a module imports fine and the `NameError` waits for the one path nobody
-      exercised).
+      exercised). The same class one level down is scanned in the same place: `symtable` — the
+      interpreter's own scope analysis — over every shipped module, refusing any name a scope *reads*
+      that nothing in the module binds. That net was written for `autodiscovery._design_phase`'s
+      `log.debug`, in a module whose only `log` was a local holding the run log: the handler meant to
+      make instrumentation harmless raised `NameError` out of its own `except`, and the one command
+      the product ships printed a traceback instead of building a game (design-phase rule 6).
     * **A repair pass is a task with a deliverable, not a second chance to browse** (`run_made_change`).
       Measured on the live `snake` run (2026-11-30): the pre-QA gate named `missing-main-scene`, bought one
       repair pass, and that pass spent its entire wall clock on **15 calls — 13 reads, 0 writes** — leaving
@@ -917,7 +925,13 @@ screens that were deleted to the two lanes that replaced them (`core/runs.py`, `
    site, so the file and the screen cannot disagree. The run log lives in `.gamebuilder/runlog/`, not
    `.gamebuilder/logs/`, which is the process lane's `cmd-*.log` dump; every line carries `ts`, `level`,
    `event` and the `session`/`feature`/`role` correlation, and `level_for()` derives the level **in the
-   log** so no caller can record a red pass as `info`. The volatile heartbeat is a repaint and is never
+   log** so no caller can record a red pass as `info`. `log` is the logger and `runlog` is the writer —
+   in `autodiscovery.py` as much as anywhere, where the local called `log` used to hold a **`RunLog`**:
+   a logger idiom pasted into a module function then found no binding at all (`NameError`, out of the
+   `except` that was supposed to make instrumentation harmless) and the one pasted inside `run()` was
+   calling `.debug` on a journal. A scan forbids any function there from rebinding `log`, and
+   `tests/test_runlog.py` forbids `RunLog` from growing logging verbs, so the two roles cannot be
+   interchanged (design-phase rule 6). The volatile heartbeat is a repaint and is never
    recorded; a drop is counted and reported (`status()["dropped"]`) rather than swallowed — this project
    has twice been bitten by a `TypeError` landing in a bare `except` and leaving a ledger that never
    moved (`budget.spend`, `metrics.role`, and the feed's `role` collision).
@@ -994,10 +1008,37 @@ applied one level earlier and to more than the look.
    palette or a budget moves `Plan.fingerprint()` and goes stale anything stamped with it, exactly
    as an art-bible change invalidates frame reviews. `cost` is excluded — re-asking a question costs
    different tokens, and reviews have nothing to do with that.
-6. **It bills itself.** The design completion is written to `run_metrics.jsonl` as `role=design`
-   with its real tokens and wall time. A cost block that prints `0c` for a phase that spent a
-   completion is the confident zero this project refuses twice already (`budget.spend`,
-   `metrics.role`).
+6. **It bills itself** — and the record of that one line is a crashed command. The design completion
+   is written to `run_metrics.jsonl` as `role=design` with its real tokens and wall time, into **the
+   team's own ledger** (`GameFactory.metrics`, so `record_costs` is honoured and there is one total
+   rather than two — a stand-in factory with no ledger gets the line written at
+   `<project>/.gamebuilder/`, which is still read back off disk). A cost block that prints `0c` for a
+   phase that spent a completion is the confident zero this project refuses twice already
+   (`budget.spend`, `metrics.role`). Two bugs lived inside that sentence and only one of them was
+   ever seen: `RunMetrics(cfg)` — the dataclass takes a *path* — raised `TypeError`, and the handler
+   that exists to keep instrumentation harmless called `log.debug`, where `log` was a **local in
+   `run()` holding the run log** (`runlog.RunLog`, which has no `.debug`) and no module global at all.
+   The `NameError` escaped the `except` and `gamebuilder autodiscovery` died in front of the operator.
+   The reason no suite ever saw it: the branch is gated on `cost.calls == 1`, i.e. on the design
+   coming **from the model**, and until the asset-kind fix above every run — and every canned stub
+   answer, which the design validator refuses — fell to the default plan where `calls` is 0. Four
+   things make that class of bug expensive now, each seen failing:
+
+   * `tests/test_cli_lane.py` spawns the shipped command against an endpoint whose answer actually
+     validates, so the billing branch runs through `cli.main` and the ledger row is read back; the
+     engine-buying probes are switched off inside that test precisely so it stays a CLI test;
+   * `tests/test_process_lane.py::DesignBillingTests` asserts the row's shape (real wall time,
+     tokens **unknown** — never 0 — when the endpoint sent no usage block, no row at all for a
+     fallback design, and the reason *warned* rather than swallowed when the ledger cannot be
+     written);
+   * `tests/test_production_lane.py`'s stub hands back `Usage.from_raw(...)`, what the real client
+     answers with. A double returning the server's raw dict made `res.usage.prompt_tokens` read 0 and
+     every billing assertion a fiction — the confident zero again, this time smuggled in through a
+     fake, so an unknown field name is an `AssertionError`;
+   * the names are reserved: `log` is the logger (`logging.getLogger("gamebuilder.autodiscovery")`),
+     `runlog` is the writer, asserted by a scan that no function scope in that module binds `log`, and
+     `tests/test_runlog.py` refuses to let `RunLog` grow logging verbs — had the two roles been
+     interchangeable, both mixups would have been silent instead of one being a crash.
 7. **A dry run may not spend what it is describing.** `--dry-run` designs with `client=None` — it
    shows the plan on disk or the enforceable default, never a completion.
 
