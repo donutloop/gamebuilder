@@ -204,6 +204,10 @@ class CounterfactualEngineTests(unittest.TestCase):
         self.assertEqual("res://scenes/main.tscn", item.args["scene"])
         self.assertEqual(FRAMES, int(item.args["frames"]))
 
+        ag = Agenda(proj)
+        # The factory writes the receipt **before** the boot; so does this, or the test is checking a
+        # different sequence than the one the loop runs.
+        ag.note_spend(item, feature="manual")
         res = cli.perturb_check(scene=item.args["scene"], claims=item.args["claims"],
                                 seed=4242 + 7919, frames=int(item.args["frames"]))
         self.assertTrue(res.ok, f"{res.error} — the allocator picked a question the engine refuses")
@@ -215,6 +219,13 @@ class CounterfactualEngineTests(unittest.TestCase):
         self.assertIn("gravity-drives-fall", card.beliefs[0].held,
                       "the loop paid for the second seed and the card still would not believe it")
         self.assertEqual([], card.flaky)
+
+        # And the boot is credited from the bytes it produced, not from the tool's own `ok`. Without this
+        # the allocator's whole feedback edge would only ever have been exercised against files I wrote.
+        made = [r for r in ag.reconcile() if r["kind"] == "reask-cause"]
+        self.assertEqual(1, len(made), made)
+        self.assertEqual("repeated", made[0]["yield"], made[0])
+        self.assertEqual(1.0, ag.yield_stats()["reask-cause"]["rate"])
 
     @need_godot
     def test_re_asking_a_question_under_new_seeds_does_not_grow_the_project_forever(self):

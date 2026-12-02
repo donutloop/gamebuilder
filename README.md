@@ -619,6 +619,15 @@ propose them:
 | a cause believed on **one** sample | the same experiment under a different seed | 2.0 when the bar leans on causal evidence |
 | a queued question nobody has asked | probe it, widened onto the registered experiment | ≤ 1.2, capped so curiosity never outranks a belief |
 
+Those gains are not folklore. `Agenda.reconcile()` reads the artefacts after the fact and books every spend
+against what the bytes actually said — a re-ask is credited only if a capture *newer than the boot* made the
+claim repeat (and being told it is flaky counts too, since that stops a false belief), a rerun only if the
+refutation closed *after* we paid, a probe only if the engine *answered* rather than merely heard the
+question. Under three outcomes observed, the prior stands and says so; above it, `gain = base × (0.5 + rate)`,
+and the sentence carrying the number (`0/4 of the boots bought for close-counterexample moved a belief`) goes
+to the terminal, the journal and the closing cost block, where `3 bought silence` is impossible to hide. The
+tool's own `ok` never enters the tally — a pass that reported success and settled nothing is a wasted boot.
+
 The ordering rules are the point, not the numbers: **tier first, gain only breaks ties** (free work is never
 preempted by heavy work, and `SparkPlan` at the moment of decision says whether an engine pass may start —
 a refusal names `MemAvailable`, because a bare "no" just gets retried). **Bounded repetition**: two spends on

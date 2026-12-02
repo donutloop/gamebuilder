@@ -31,10 +31,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1775 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1789 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **371s serial** and **297s wall / 399 worker-seconds** at that shape
-   (1775 tests; the allocator added its own offline module — measured `light`, not flagged — and one more
+   Measured on this box: **377s serial** and **296s wall / 398 worker-seconds** at that shape
+   (1789 tests; the allocator added its own offline module — measured `light`, not flagged — and one more
    engine case, so the causal engine module now bills `engine=43, seat=40`; the causal engine module gained the seed-bound case, so it now bills `engine=41, seat=38`
    and stays in the box lane by measurement, and the new pure-offline `tests.test_artefact_bounds` was
    measured `light` rather than flagged — `tests/lanes.json` was re-measured, not edited),
@@ -1423,6 +1423,34 @@ ordering is a lie; with the switch off, the abductive lane keeps the probe budge
 (an open refutation is worth most because it blocks the bar at both bars; a new question is capped at 1.2
 so it can never outrank a believed cause), and the boot is billed `supervisor:agenda` with the seat sampled
 around the call — unknown when the gate could not answer, never a confident 0 (rule 15).
+
+**The priors are priors, and the ledger is allowed to overturn them** (`YIELD_MIN`, `YIELD_TRIES`). The
+first version ranked by hand-set numbers — a taste with a float on it, and the paper's own §3.3 asks for
+allocation by *expected* gain. So `Agenda.reconcile()` now reads the artefacts after the fact and books
+each spend against what the bytes say: a re-ask is credited only if a capture **newer than the boot** made
+the claim `reliable` (either way — `contradicted` is a win, because buying "do not believe this cause" is a
+result); a rerun is credited only if the refutation was settled **after** we paid (`settled-before` is a
+wasted boot, and `reproduced` is not a win, because crediting it would teach the allocator to keep measuring
+a defect nobody has fixed); a probe is credited only if a capture *answered* it (`answered_questions`), not
+merely asked. Three details that are each a bug prevented:
+
+* the tool's own `ok` never enters the tally — a pass that reported success and settled nothing is
+  `no-sample`, and the boot is said to have bought silence;
+* a non-win may be **re-checked** up to `YIELD_TRIES`, because reconciling a minute after the boot, before
+  the capture landed, would otherwise stamp "silence" on a measurement that answered an hour later; a win
+  is final;
+* yields are keyed on a per-spend `sid`, not a timestamp — two boots for one question in the same tick are
+  two boots, and keying on the clock reported one result for both, flattering the allocator exactly where a
+  bound should squeeze it.
+
+The weighting is deliberately blunt (`gain = base × (0.5 + rate)`, unknown below `YIELD_MIN = 3` outcomes,
+where the prior stands and *says so in the item's own `why`*), because it is an ordering and not a
+probability — and the auditable part is the sentence: `0/4 of the boots bought for close-counterexample
+moved a belief (rate 0.00 → ×0.50)` reaches the feed, the journal (`agenda gains: …`, rendered once for both
+listeners) and the closing cost block (`agenda gains … moved a belief, 3 bought silence`). Held by
+`test_the_allocator_learns_which_measurements_actually_pay_off`, which is the mutation pair: four wasted
+reruns and four paid-off re-asks must put the re-ask first (the prior says the opposite), and the reverse
+history must restore the prior's order.
 
 Proven against the real 4.7.2 binary in
 `test_the_measurement_the_allocator_chooses_is_one_the_engine_will_actually_run`: the item taken from the

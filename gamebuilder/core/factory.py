@@ -867,6 +867,24 @@ class GameFactory:
                 if line:
                     lines.append(line)
                     out.flags.append(diag.clip(line, 240))
+        # The allocator reports what its own boots achieved, in the same voice it reports what it bought.
+        # Without this line the weighting is invisible and unarguable — a person reading the run could see
+        # *what* ran but never that four of those boots bought silence.
+        stats = {}
+        try:
+            # Re-read *after* the boots: the tally taken before them cannot know what they achieved, and a
+            # gains line computed from the pre-spend cache would report yesterday's results as today's.
+            ag.reconcile()
+            stats = {k: v for k, v in ag.yield_stats().items() if v.get("observed")}
+        except Exception:                                        # noqa: BLE001 - a display line, not a gate
+            log.debug("the agenda's own yields could not be tallied", exc_info=True)
+        if stats:
+            scored = " · ".join(f"{k} {v['wins']}/{v['observed']}" for k, v in sorted(stats.items()))
+            # One sentence, rendered once, into both listeners — the terminal and the journal must not
+            # answer "did that spending work?" in two different wordings (rule 16's one voice per fact).
+            said = f"agenda gains: {scored} — measured from the captures, not assumed"
+            self.progress.line("  " + said)
+            out.flags.append(diag.clip(said, 240))
         summary = summarise(decisions)
         if summary["run"] or summary["refused"]:
             bought = " · ".join(summary["kinds"]) or "nothing"

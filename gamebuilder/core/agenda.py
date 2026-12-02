@@ -35,6 +35,7 @@ with a specific value rather than with a float they cannot interpret.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,7 +54,32 @@ TIERS = ("light", "engine")
 #: and an unbounded gate reads as a hung factory to whoever is watching the run.
 QUARANTINE_MAX_S = 1800.0
 
+log = logging.getLogger(__name__)
+
 KINDS = ("close-counterexample", "reask-cause", "probe-hypothesis")
+
+#: The prior each kind starts life with, and the reason for each number. These are **priors**, not
+#: findings: `reconcile()` below replaces them with a measured rate once enough outcomes exist, because
+#: an allocator whose ranking nobody can falsify is a taste, not an instrument.
+#:   * an open refutation is worth most — it breaches the commit bar at both levels, so settling it is
+#:     the only measurement that can unblock a feature;
+#:   * a believed-but-unrepeated cause is second: the bar's causal gates and `docs/MODEL.md` lean on it,
+#:     and rule 26 refuses to believe it unmeasured;
+#:   * a fresh question is worth least, and is capped so curiosity can never outrank a belief.
+BASE_GAIN = {"close-counterexample": 3.0, "reask-cause": 2.0, "probe-hypothesis": 1.2}
+
+#: Outcomes that moved a belief. `contradicted` is a win on purpose: buying the answer "this cause is
+#: flaky, do not believe it" is exactly as valuable as buying the answer "it repeats" — both change what
+#: the loop may hold, which is the only thing a measurement is for.
+WINS = ("settled", "repeated", "contradicted", "answered")
+
+#: How many times one spend may be re-checked before its non-result is accepted. Bounded so an
+#: unanswered probe cannot be reconciled forever, while still allowing the capture to land late.
+YIELD_TRIES = 3
+
+#: Below this many observed outcomes the measured rate is treated as **unknown**: one lucky boot is not
+#: evidence, and a rate computed over it would let a single accident rewire the whole ranking.
+YIELD_MIN = 3
 
 
 @dataclass
@@ -99,6 +125,192 @@ class Agenda:
         self._clock = clock or time.time
         self.notes: list[str] = []
 
+    # ------------------------------------------------------------------ yields (§3.3's feedback edge)
+    def reconcile(self) -> list[dict[str, Any]]:
+        """Say what each bought measurement actually achieved — read from the artefacts, never from the tool.
+
+        This is the edge that turns the ranking from a taste into an instrument: a spend is booked against
+        what the bytes now say, so a kind that keeps buying silence stops outranking a kind that keeps
+        moving a belief. Three deliberate refusals to flatter the loop:
+
+        * an engine pass that returned `ok` but settled nothing is **not** a win — the tool's own verdict
+          is a self-report, and this repo does not credit self-reports (rule 5);
+        * a refutation that was already closed *before* the boot is `settled-before`, not a win: somebody
+          else closed it and our boot bought nothing;
+        * a rerun that reproduced the same failure is `reproduced`, not a win. The bar still breaches and
+          the feature still cannot ship, so crediting it is how an allocator learns to keep measuring a bug
+          nobody has fixed.
+
+        Idempotent and offline: no engine, no seat, no completion. Called from `propose()`, so the yields
+        converge even when a lane forgot (or crashed) between the boot and the bookkeeping.
+        """
+        records = self._records()
+        last = self._latest_yields(records)
+        spends = [r for r in records if r.get("ev") == "spend"]
+        if not spends:
+            return []
+        made: list[dict[str, Any]] = []
+        rep: dict[str, Any] | None = None
+        answered: dict[str, str] | None = None
+        sightings = None
+        for sp in spends:
+            key = str(sp.get("sid") or _spend_key(sp))   # sids from v2; the fallback reads older files
+            prior = last.get(key)
+            # A win is final. A non-win is **re-askable**, up to a small bound: reconciling a minute after
+            # the boot, before the capture had landed, would otherwise stamp "silence" on a measurement
+            # that answered an hour later — and absence recorded too early is a wrong answer, not an
+            # honest one.
+            if prior is not None and (str(prior.get("yield")) in WINS
+                                      or int(prior.get("tries") or 1) >= YIELD_TRIES):
+                continue
+            kind = str(sp.get("kind") or "")
+            target = str(sp.get("target") or "")
+            when = float(sp.get("ts") or 0.0)
+            outcome, detail = "unreadable", "no artefact to check the spend against"
+            try:
+                if kind == "reask-cause":
+                    if rep is None:
+                        from .counterfactual import repeatability
+                        rep = repeatability(self.root)
+                    row = (rep.get("questions") or {}).get(target) or {}
+                    if not self._row_bought_by_this_boot(row, when):
+                        # The claim may repeat perfectly well on samples that were already on disk when we
+                        # paid. Crediting those would be the tool's self-report by another route: the boot
+                        # is only credited with the sample it actually produced.
+                        outcome, detail = "no-sample", ("the box never answered again after we paid — the "
+                                                        "boot was billed and bought nothing")
+                    elif row.get("reliable") is True:
+                        outcome, detail = "repeated", "the box answered the same way twice"
+                    elif row.get("reliable") is False:
+                        outcome, detail = "contradicted", (str(row.get("why") or ""))[:160]
+                    elif int(row.get("runs") or 0) <= 1:
+                        outcome, detail = "no-sample", ("the second seed never reached disk — the boot "
+                                                        "was billed and bought nothing")
+                    else:
+                        outcome, detail = "no-verdict", ("asked twice, still nothing measured: the game "
+                                                         "never reported what the rule needed")
+                elif kind == "close-counterexample":
+                    if sightings is None:
+                        sightings = self._sightings()
+                    seen = sightings.get(target) or {}
+                    status = str(seen.get("status") or "")
+                    if not seen:
+                        outcome, detail = "unreadable", "the rule is not in the counterexample ledger"
+                    elif status == "settled" and float(seen.get("last_ts") or 0.0) >= when:
+                        outcome, detail = "settled", str(seen.get("settled_by") or "a later capture")
+                    elif status == "settled":
+                        outcome, detail = "settled-before", ("it was already closed when we paid; the boot "
+                                                             "bought nothing")
+                    else:
+                        outcome, detail = "reproduced", ("still open — the rerun confirmed it, which the "
+                                                         "author needed and the bar did not")
+                else:
+                    if answered is None:
+                        from .counterfactual import answered_questions
+                        answered = answered_questions(self.root)
+                    state = (answered or {}).get(target)
+                    if state:
+                        outcome, detail = "answered", f"the engine said {state}"
+                    elif self._hypothesis_refused(target):
+                        outcome, detail = "refused", ("the closed vocabulary would not accept it; it was "
+                                                      "never an experiment")
+                    else:
+                        outcome, detail = "silence", ("asked and nothing measurable came back — absence, "
+                                                      "not an answer")
+            except Exception as exc:                                 # noqa: BLE001 - yields never wedge a run
+                log.debug("could not reconcile an agenda spend", exc_info=True)
+                outcome, detail = "unreadable", f"{type(exc).__name__}"
+            rec = {"ev": "yield", "of": key, "kind": kind, "target": target, "yield": outcome,
+                   "detail": detail[:200], "ts": round(self._clock(), 2),
+                   "tries": int((prior or {}).get("tries") or 0) + 1}
+            self._append(rec)
+            last[key] = rec
+            made.append(rec)
+        self._yields = None                                          # the next read must see the new lines
+        for rec in made:
+            if rec["yield"] not in WINS:
+                self.notes.append(f"the boot bought for {rec['kind']} `{rec['target']}` achieved "
+                                  f"{rec['yield']} — {rec['detail']}")
+        return made
+
+    def yield_stats(self) -> dict[str, dict[str, Any]]:
+        """Per kind: what we paid for, and how often it moved a belief — or `unknown`, which is not 0."""
+        if getattr(self, "_yields", None) is None:
+            # Reconcile on read. A tally that only reflects the last time somebody *remembered* to
+            # update it is the two-voices-one-fact bug waiting to happen: the artefacts are the truth, and
+            # a getter that reads a stale counter is worse than one that computes.
+            self.reconcile()
+            recs = self._records()
+            out: dict[str, dict[str, Any]] = {}
+            latest = self._latest_yields(recs)
+            for kind in KINDS:
+                spends = [r for r in recs if r.get("ev") == "spend" and str(r.get("kind")) == kind]
+                yields = [r for r in latest.values() if str(r.get("kind")) == kind]
+                wins = sum(1 for r in yields if str(r.get("yield")) in WINS)
+                out[kind] = {"spends": len(spends), "observed": len(yields), "wins": wins,
+                             "pending": max(0, len(spends) - len(yields)),
+                             "rate": (round(wins / len(yields), 3) if yields else None)}
+            self._yields = out
+        return self._yields
+
+    def _weighted(self, kind: str, base: float) -> tuple[float, str]:
+        """Prior gain × the measured rate. Under `YIELD_MIN` outcomes the prior stands — and says so.
+
+        The weight is deliberately blunt (`0.5 + rate`, so a kind that has never paid off keeps half its
+        claim and a kind that always does takes half again). It is an ordering, not a probability, and the
+        sentence it writes into `why` is the auditable part: a person can read `3/4 of the boots bought
+        for reask-cause moved a belief` and disagree with it.
+        """
+        stats = self.yield_stats().get(kind) or {}
+        seen = int(stats.get("observed") or 0)
+        if seen < YIELD_MIN:
+            return base, (f"prior {base:.1f}; {seen} outcome(s) observed, below the {YIELD_MIN} needed to "
+                          f"reweight")
+        rate = float(stats.get("rate") or 0.0)
+        weight = 0.5 + rate
+        return round(base * weight, 3), (f"{stats.get('wins', 0)}/{seen} of the boots bought for {kind} "
+                                         f"moved a belief (rate {rate:.2f} → ×{weight:.2f})")
+
+    def _row_bought_by_this_boot(self, row: dict[str, Any], when: float) -> bool:
+        """Did any capture behind this answer land *after* we paid for it?
+
+        Mtime, not content, is the right instrument here: the question is "when did the box write this",
+        and the content question is what `repeatability` itself answers.
+        """
+        for rel in row.get("artefacts") or []:
+            try:
+                if (self.root / str(rel)).stat().st_mtime >= when - 1.0:
+                    return True
+            except OSError:
+                continue
+        return False
+
+    @staticmethod
+    def _latest_yields(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """One verdict per spend — the last one written, so a revision replaces instead of double-counting."""
+        out: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            if rec.get("ev") == "yield":
+                out[str(rec.get("of"))] = rec
+        return out
+
+    def _sightings(self) -> dict[str, dict[str, Any]]:
+        try:
+            from .counterexamples import CounterexampleStore
+            return CounterexampleStore(self.root, clock=self._clock).sightings()
+        except Exception:                                            # noqa: BLE001 - absence is unreadable
+            return {}
+
+    def _hypothesis_refused(self, fp: str) -> bool:
+        try:
+            from .abduction import HypothesisLedger
+            for rec in HypothesisLedger(self.root)._records():
+                if str(rec.get("fp") or "") == fp and str(rec.get("status") or "") == "refused":
+                    return True
+        except Exception:                                            # noqa: BLE001 - best effort
+            log.debug("could not read the hypothesis queue for a probe outcome", exc_info=True)
+        return False
+
     # ------------------------------------------------------------------ proposals (offline only)
     def propose(self, *, project: Path | str | None = None) -> list[Item]:
         """Every measurement that is missing *according to a file on disk*, ranked by gain per tier.
@@ -109,6 +321,8 @@ class Agenda:
         from . import counterfactual as cf
         items: list[Item] = []
         self.notes = []
+        self._yields = None                                   # gains must be weighted by what just landed
+        self.reconcile()                                      # the feedback edge, before any ranking
         proj = Path(project).expanduser() if project is not None else self.root
         rep = cf.repeatability(self.root)
         for note in rep.get("notes") or []:
@@ -134,7 +348,10 @@ class Agenda:
             answers = int(row.get("runs") or 0)
             # gain: converting "nobody has asked it twice" into a measured fact is worth one unit; the
             # claim being load-bearing for the bar's causal gates is worth another. Ordinal, documented.
-            gain = 1.0 + (1.0 if believed and self._bar_weights_causal() else 0.0)
+            base = BASE_GAIN["reask-cause"]
+            if believed and not self._bar_weights_causal():
+                base = 1.0                    # nothing in the bar leans on this cause: half the value
+            gain, weight_why = self._weighted("reask-cause", base)
             asked = self._question_capture(row)
             if not asked.get("claims"):
                 self.notes.append(f"{qid}: believed but its capture is unreadable — refusing to "
@@ -142,7 +359,8 @@ class Agenda:
                 continue
             items.append(Item(kind="reask-cause", target=qid, gain=gain, tier="engine",
                               why=(f"{qid} is held on {answers} sample(s) — believed by the model card "
-                                   f"and by the bar's causal gates without a second seed to check it"),
+                                   f"and by the bar's causal gates without a second seed to check it"
+                                   f" [{weight_why}]"),
                               # The *registered* experiment, byte-for-byte: same scene, same frame
                               # budget, same claim dicts. `core/protocol.py` rightly refuses a rerun
                               # that shrinks the experiment, so a re-ask must not be a new one.
@@ -202,9 +420,11 @@ class Agenda:
                 self.notes.append(f"{ce.rule}: refused — the project bytes are unchanged since the last "
                                   f"run, and the same experiment is not a second opinion")
                 continue
-            items.append(Item(kind="close-counterexample", target=ce.rule, gain=3.0, tier="engine",
+            gain, weight_why = self._weighted("close-counterexample", BASE_GAIN["close-counterexample"])
+            items.append(Item(kind="close-counterexample", target=ce.rule, gain=gain, tier="engine",
                               why=(f"{ce.rule} is falsified and still open; it breaches the commit bar at "
-                                   f"both levels, so settling it is the highest-value measurement available"),
+                                   f"both levels, so settling it is the highest-value measurement "
+                                   f"available [{weight_why}]"),
                               args={"rule": ce.rule, "scene": ce.scene, "seed": ce.seed},
                               budget="agenda_rerun_per_feature"))
         return items
@@ -228,9 +448,12 @@ class Agenda:
             score = float(getattr(c, "score", 0.0) or 0.0)
             # An ordinary new question is worth less than making a believed cause reproducible, and far
             # less than closing a blocking refutation. The cap is what keeps that true by construction.
-            items.append(Item(kind="probe-hypothesis", target=fp, gain=min(0.4 + score, 1.2),
+            gain, weight_why = self._weighted("probe-hypothesis", min(0.4 + score,
+                                                                     BASE_GAIN["probe-hypothesis"]))
+            items.append(Item(kind="probe-hypothesis", target=fp, gain=gain,
                               tier="engine",
-                              why=str(getattr(c, "text", "") or getattr(c, "why", "") or "")[:400],
+                              why=(str(getattr(c, "text", "") or getattr(c, "why", "") or "")[:330]
+                                   + f" [{weight_why}]"),
                               args={"candidate": fp}, budget="agenda_probe_per_feature"))
         return items
 
@@ -295,10 +518,18 @@ class Agenda:
 
     # ------------------------------------------------------------------ spend bookkeeping
     def note_spend(self, item: Item, *, ok: bool = True, seats: int | None = None,
-                  seed: int | None = None, feature: str = "") -> None:
-        """Write the receipt *before* the boot: a spend that was not billed is a spend nobody can bound."""
-        rec = {"ev": "spend", "kind": item.kind, "target": item.target, "gain": round(item.gain, 3),
-               "tier": item.tier, "ts": round(self._clock(), 2), "ok": bool(ok), "feature": feature}
+                  seed: int | None = None, feature: str = "") -> str:
+        """Write the receipt *before* the boot: a spend that was not billed is a spend nobody can bound.
+
+        Each receipt gets its own `sid`, because two boots bought for one question in the same tick are
+        two boots: keying a yield on the timestamp alone reported one result for both, which flatters the
+        allocator exactly where a bound should be squeezing it.
+        """
+        prior = [r for r in self._records() if r.get("ev") == "spend"]
+        sid = f"{round(self._clock(), 2)}-{len(prior)}"
+        rec = {"ev": "spend", "sid": sid, "kind": item.kind, "target": item.target,
+               "gain": round(item.gain, 3), "tier": item.tier, "ts": round(self._clock(), 2),
+               "ok": bool(ok), "feature": feature}
         if seed is not None:
             rec["seed"] = int(seed)
         if seats is not None:
@@ -307,6 +538,7 @@ class Agenda:
         if fp:
             rec["fp"] = fp
         self._append(rec)
+        return sid
 
     def spent(self, kind: str = "", target: str = "") -> int:
         return self._spent(kind, target)
@@ -441,6 +673,7 @@ def summary(workspace: Path | str) -> dict[str, Any]:
     currently untrusted*.
     """
     ag = Agenda(workspace)
+    ag.reconcile()                                            # the block must not report a stale tally
     kinds: dict[str, int] = {}
     last = 0.0
     for rec in ag._records():
@@ -448,8 +681,19 @@ def summary(workspace: Path | str) -> dict[str, Any]:
             continue
         kinds[str(rec.get("kind") or "?")] = kinds.get(str(rec.get("kind") or "?"), 0) + 1
         last = max(last, float(rec.get("ts") or 0.0))
+    stats = ag.yield_stats()
     return {"spends": kinds, "total": sum(kinds.values()), "last_ts": last,
-            "quarantine": ag.gauge_quarantined()}
+            "quarantine": ag.gauge_quarantined(),
+            "calibration": {k: f"{v['wins']}/{v['observed']}" for k, v in stats.items()
+                            if v["observed"]},
+            "unobserved": {k: v["pending"] for k, v in stats.items() if v["pending"]},
+            "wasted": sum(1 for r in Agenda._latest_yields(ag._records()).values()
+                          if str(r.get("yield")) not in WINS)}
+
+
+def _spend_key(rec: dict[str, Any]) -> str:
+    """A spend's identity, for matching a yield to the boot it describes."""
+    return f"{rec.get('ts')}|{rec.get('kind')}|{rec.get('target')}"
 
 
 def summarise(decisions: Iterable[Decision]) -> dict[str, Any]:

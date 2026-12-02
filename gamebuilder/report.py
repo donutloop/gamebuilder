@@ -240,6 +240,13 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
         bought = " · ".join(f"{k}×{n}" for k, n in sorted(ag["spends"].items()))
         out.append(f"    {t.muted}agenda        {ag['total']} measurement(s) bought by the supervisor "
                    f"({bought}) — billed in run_metrics{t.reset}")
+        if ag.get("calibration"):
+            # The allocator's ranking is only defensible if its yields are visible. A run that bought five
+            # boots and moved one belief should not be able to present that as five measurements.
+            scored = " · ".join(f"{k} {v}" for k, v in sorted(ag["calibration"].items()))
+            out.append(f"    {t.muted}agenda gains{t.reset}{t.muted}  {scored} moved a belief"
+                       + (f", {ag['wasted']} bought silence" if ag.get("wasted") else "")
+                       + f"{t.reset}")
     if ag.get("quarantine"):
         # The gauge contradicting itself is news every time it is still true: an operator who sees the
         # causal gates go quiet deserves to know the instrument is parked, not that nobody asked.

@@ -1325,10 +1325,21 @@ experiment itself when no role did, billed to the seat.
       **What is still open:** the allocator only ranks what the lanes already knew to record — there is no
       item for "the sampler cannot see this class of fact at all" (function-local state, and the sequence
       rules below), so those stay permanently `unknown` rather than becoming a question anybody is asked to
-      answer. Gains are ordinal and hand-set; nobody has measured whether `close-counterexample` at 3.0
-      actually buys more shipped features than a probe at 1.2, only that it should rank above it. And no
-      live unattended session has been observed paying for a re-ask yet — the proofs are offline plus one
-      real-engine case per item kind, not a day-long run.
+      answer.
+      **Gains are now measured, not set (2026-12-01):** `Agenda.reconcile()` books each spend against the
+      artefacts that followed it — `no-sample` when the second seed never landed, `settled-before` when
+      somebody else closed the refutation, `reproduced` when a rerun only confirmed the bug — and
+      `yield_stats()` reweights the ranking (`base × (0.5 + rate)`, the prior standing and self-declaring
+      below `YIELD_MIN = 3` outcomes). The tool's own `ok` is not an input, and the tally reaches the feed,
+      the journal and the cost block, so `3 bought silence` is something a run has to say out loud. Held by
+      `test_the_allocator_learns_which_measurements_actually_pay_off` in both directions, plus a real-engine
+      case that credits the boot from the bytes it produced.
+      **What that calibration is not:** a rate over this project's few dozen boots is a local calibration,
+      not a transferable estimate, and nothing yet protects it from a stretch in which one kind is simply
+      unavailable — an emptied hypothesis queue drags `probe-hypothesis`'s observed count without ever
+      costing it an opportunity. And nobody has measured whether the reweighting actually ships more
+      features: that needs the day-long run, and no live unattended session has yet been observed paying for
+      a re-ask at all.
 - [ ] **Nobody may propose a claim but the design call.** `from_plan()` derives nothing (rule 23), which
       is right — but it also means abduction (§3.1's *hypothesis generation*) is entirely the model's in
       one completion, and a run that resumes reuses that plan. A cheap, honest source of candidates exists

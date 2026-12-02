@@ -530,6 +530,44 @@ def asked_questions(root: Path | str, *, limit: int = 60) -> set[str]:
     return out
 
 
+def answered_questions(root: Path | str, *, limit: int = 60) -> dict[str, str]:
+    """Which questions a captured experiment actually **answered**, and what it said.
+
+    `asked_questions` answers "was it put to the engine"; that is the right question for dedupe, and the
+    wrong one for value. An experiment that came back `unevidenced` asked something and learned nothing,
+    and an allocator that books it as a win will keep buying the same silence. Only `held`/`refuted` count:
+    the two states where the game's behaviour moved a belief. Same flattening as `asked_questions`, so a
+    claim stored as a `Claim` and the same claim handed over flat hash to one identity.
+    """
+    out: dict[str, str] = {}
+    for cap in captures(root, limit=limit):
+        art = cap.get("artefact") or ""
+        blob: dict[str, Any] = {}
+        try:
+            blob = json.loads((Path(root).expanduser() / str(art)).read_text(encoding="utf-8"))
+        except Exception:                                                  # noqa: BLE001 - torn ≠ absent
+            continue
+        states: dict[str, str] = {}
+        for v in (blob.get("verdicts") if isinstance(blob.get("verdicts"), list) else []):
+            if isinstance(v, dict) and str(v.get("state") or "") in (HELD, REFUTED):
+                states[str(v.get("id") or "")] = str(v.get("state"))
+        for raw in (blob.get("claims") if isinstance(blob.get("claims"), list) else []):
+            if not isinstance(raw, dict) or not raw.get("kind"):
+                continue
+            flat = {k: v for k, v in raw.items() if k != "args"}
+            if isinstance(raw.get("args"), dict):
+                flat.update(raw["args"])
+            state = states.get(str(raw.get("id") or ""))
+            if not state:
+                continue                                                   # asked, and answered nothing
+            qfp = question_fp(str(raw["kind"]), flat)
+            # A refutation outranks a confirmation when the same question was asked twice: it is the
+            # answer that changes what the loop may believe, and the one worth billing a rerun for.
+            if out.get(qfp) != REFUTED:
+                out[qfp] = state
+    return out
+
+
 def subject_fingerprint(root: Path | str) -> str:
     """The bytes an experiment was run against — one function, so producer and checker can never disagree.
 
