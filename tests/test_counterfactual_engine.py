@@ -216,6 +216,25 @@ class CounterfactualEngineTests(unittest.TestCase):
                         rep["questions"]["gravity-drives-fall"])
         card = ModelStore(proj).build(subject_fp=cf.subject_fingerprint(proj),
                                       captures=cf.captures(proj), repeatability=rep)
+        # §3.3's structure learning, on the same bytes: the harness sampled several facts per frame from
+        # a live tree, so the loop can ask which of them move together — and must not go silent about the
+        # pairs it could not read. Nothing here boots anything; it reads the captures the two seeds wrote.
+        from gamebuilder.core import abduction as ab
+        obs = ab.observations(proj)
+        self.assertTrue(obs.covary,
+                        "per-frame series were captured and not one pair was even evaluated")
+        states = sorted({str(r.get("state")) for r in obs.covary})
+        self.assertIn("coupled", states,
+                      f"distance, fall and score each change every frame in this fixture; a real "
+                      f"co-movement came back as {states} — the sampler or the classifier is wrong")
+        self.assertTrue(any(r.get("covary", True) and int(r.get("best_n") or r.get("n") or 0) >= 6
+                            for r in obs.covary), states)
+        card_pairs = ModelStore(proj).build(
+            subject_fp=cf.subject_fingerprint(proj), captures=cf.captures(proj),
+            observations=obs).coupled
+        self.assertTrue(card_pairs, "the engine saw facts moving together and the card says nothing")
+        self.assertTrue(any("engine+game-sampled" in c or "game-sampled" in c for c in card_pairs),
+                        card_pairs)
         self.assertIn("gravity-drives-fall", card.beliefs[0].held,
                       "the loop paid for the second seed and the card still would not believe it")
         self.assertEqual([], card.flaky)

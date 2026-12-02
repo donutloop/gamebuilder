@@ -31,12 +31,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1789 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1808 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **377s serial** and **296s wall / 398 worker-seconds** at that shape
-   (1789 tests; the allocator added its own offline module — measured `light`, not flagged — and one more
-   engine case, so the causal engine module now bills `engine=43, seat=40`; the causal engine module gained the seed-bound case, so it now bills `engine=41, seat=38`
-   and stays in the box lane by measurement, and the new pure-offline `tests.test_artefact_bounds` was
+   Measured on this box: **387s serial** and **299s wall / 403 worker-seconds** at that shape
+   (1808 tests; the co-movement probe cost no boots and holds no seat — `tests.test_abduction_lane` was
+   re-measured `light`, and the causal engine module absorbed its pair assertion into a run it already made
+   rather than buying another boot, so it still bills `engine=43, seat=40` as it did for the allocator's and
+   the seed-bound cases before it; the new pure-offline `tests.test_artefact_bounds` was
    measured `light` rather than flagged — `tests/lanes.json` was re-measured, not edited),
    box peak concurrency 1 (re-taken for the instrument half — `tests/test_counterfactual_engine.py` now
    boots the real binary 33 times with the sampler's own bound and the two lying/silent-game cases in it,
@@ -1243,6 +1244,36 @@ Verified against real captures in `test_the_measurement_the_allocator_chooses_is
 actually_run`: with one lever ever measured responsible for `fall`, the card reports `uncompared` and prints
 "not reduced" — the real binary, the honest admission. Still a render: no gate, bar, ledger or role scope
 reads the card (`tests/test_abduction_lane.py`'s import scan).
+
+**Two facts that rise together are one explanation (§3.3, again).** `attribution()` asks one question —
+*does this lever move this fact* — so a **shared hidden variable** was invisible: `distance`, `fall` and
+`score` can each change on every frame of the same mechanism and the lane still treats them as three
+unrelated beliefs, which is also why `TODO.md` could claim interaction effects were unreachable. The
+instrument now exists, in `counterfactual`: `covariance_counts()` tallies frame-aligned changes within ±1
+frame, `classify_covariance()` is the **only** place a pair gets a state, and `covary()`/`covariation()` are
+what the abductor and the card read. The states and their refusals:
+
+* `coupled` needs **two** distinct paired changes and no unpaired one — a single coincidence is
+  `single-event` ("one coincidence is what noise looks like"), because `together` counts *distinct* paired
+  changes and not one per series (counting a shared frame twice would cross the two-pairing threshold
+  freely);
+* `insufficient` is checked against `best_n`, the longest **single** aligned run: two arms of three frames
+  are two short looks at the same question, not one six-frame sample, and summing them manufactures
+  precisely the sample the floor exists to refuse (found by `test_an_unreadable_pair_produces_no_-
+  generalisation`, which failed before that fix);
+* `one-flat` must never be worded as independence — a lag beyond ±1 frame, a mis-sampled rate or a
+  threshold all look identical, so the row says `**not** independence`;
+* pairs are tallied **per arm** and classified once, because frame indices only mean something inside one
+  run.
+
+The payoff is a new candidate origin, `shared-lever`: when lever L is *measured* responsible for Y, X moved
+with Y, and X has no cause, the same claim shape (same fingerprint, same one boot) is re-ranked to the top
+and its `why` becomes a measurement — "`combo` moved with it 3× and never alone (engine-sampled), and this
+lever is measured to move that one — the same cause behind both is cheaper than two". `insufficient`, `flat`
+and `one-flat` never qualify (rule 25: an absence is not evidence), and the card keeps the pair in the
+reduction section — merging the two bags' rows into **one** line naming both instruments (corroboration is
+one fact, not two rows) while the *values* themselves stay in separate bags. Verified against the real
+binary: the causal engine fixture's live-node samples really do come back `coupled`, and the card says so.
 
 ### 25. The instrument half: what the harness reads off the node outranks what the game reports
 

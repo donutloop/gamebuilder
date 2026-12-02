@@ -127,6 +127,15 @@ class ModelCard:
     uncompared: list[str] = field(default_factory=list)
     #: What the instrument's own attribution said, verbatim — including "N claim(s) were never measured".
     reduction_notes: list[str] = field(default_factory=list)
+    #: Pairs of facts the captures show moving **together** (§3.3's structure learning). They sit with the
+    #: reduction because they are its blind spot: two observables that rise in the same frame are one
+    #: mechanism, and a card that reduces each on its own is quietly accepting two causes where the
+    #: measurement suggests one. A row here is a measured co-movement, never a claim about which way round
+    #: it runs — the direction needs the experiment, which is what the abductor queues.
+    coupled: list[str] = field(default_factory=list)
+    #: Pairs that could not be read (`insufficient`/`flat`/`one-flat`), with the reason. Named rather than
+    #: omitted: "no coupling found" and "not enough frames to look" are different sentences.
+    covary_notes: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)          # named absences in the record itself
 
     # ------------------------------------------------------------------ the report
@@ -152,6 +161,7 @@ class ModelCard:
             "necessary": sum(len(b.necessary) for b in self.beliefs),
             "sufficiency_gaps": len(self.sufficiency),
             "uncompared": len(self.uncompared),
+            "coupled_pairs": len(self.coupled),
         }
         return d
 
@@ -192,7 +202,10 @@ class ModelCard:
                           "worth rereading after the next experiment."]
         lines.append("")
 
-        if self.beliefs:
+        if self.beliefs or self.coupled or self.covary_notes or self.sufficiency:
+            # A measured co-movement is a fact about the captures even when nothing is believed yet — and
+            # a card that stayed silent exactly when it has most to learn is the silence this lane is
+            # written against.
             lines += ["## The smallest set that reproduces what we measured", ""]
             rows_red: list[str] = []
             for b in sorted(self.beliefs, key=lambda x: x.observable):
@@ -213,6 +226,14 @@ class ModelCard:
                                 " retains none that the instrument left standing as responsible. It is"
                                 " listed rather than dropped: a model that silently stopped explaining a"
                                 " fact it used to explain is the drift this card exists to refuse")
+            for pair in self.coupled:
+                rows_red.append(f"- {pair} — the reduction above treats these as **separate** facts. "
+                                "They changed within a frame of each other, which is what a single "
+                                "mechanism with two consequences looks like; neither reading here is a "
+                                "claim about which way round it runs, and the cheaper explanation stays "
+                                "untested until an experiment says so")
+            if self.covary_notes:
+                rows_red += [f"- (could not read a pair: {n})" for n in self.covary_notes[:4]]
             if self.reduction_notes:
                 rows_red.append("")
                 rows_red += [f"> {n}" for n in self.reduction_notes[:6]]
@@ -348,6 +369,39 @@ class ModelStore:
         for b in by_obs.values():
             b.stale = bool(b.subject_fp and subject_fp and b.subject_fp != subject_fp)
         self._reduce(card, by_obs, captures or [])
+        # Duck-typed on purpose: `observations` is the abductor's `Observations`, and importing that
+        # module to read a field would put a renderer behind a lane it must not depend on.
+        rank = {"coupled": 0, "mixed": 1, "single-event": 2}
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in (getattr(observations, "covary", None) or []):
+            if not isinstance(row, dict):
+                continue
+            state = str(row.get("state") or "")
+            via = str(row.get("via") or "unknown")
+            a, b = sorted([str(row.get("a") or "?"), str(row.get("b") or "?")])
+            if state in rank:
+                key = (a, b)
+                entry = merged.setdefault(key, {"a": a, "b": b, "state": state, "vias": [],
+                                                "together": 0, "solo": 0})
+                # Two instruments each seeing the same pair is corroboration, so it is one row naming both
+                # — not the same fact printed twice in two wordings. (Their *values* stay in separate bags;
+                # this is only the report agreeing with itself.)
+                if via not in entry["vias"]:
+                    entry["vias"].append(via)
+                # The instrument that read it off the node leads the sentence (rule 25's ranking), so the
+                # stronger witness is the first thing a reader sees rather than whichever bag came first.
+                entry["vias"].sort(key=lambda v: 0 if v == "engine" else 1)
+                entry["together"] += int(row.get("together") or 0)
+                entry["solo"] += int(row.get("solo_a") or 0) + int(row.get("solo_b") or 0)
+                if rank[state] < rank.get(entry["state"], 9):
+                    entry["state"] = state                     # the strongest reading the evidence supports
+            elif state == "independent":
+                card.covary_notes.append(f"`{a}` / `{b}` ({via}): {row.get('why')}")
+        for (a, b), entry in sorted(merged.items()):
+            card.coupled.append(
+                f"`{a}` + `{b}` ({'+'.join(entry['vias'])}-sampled, {entry['state']}, "
+                f"{entry['together']} paired change(s), {entry['solo']} alone)")
+        card.covary_notes += [str(n) for n in (getattr(observations, "covary_notes", None) or [])]
         card.beliefs = list(by_obs.values())
 
         card.open_refutations = [str(x) for x in (open_refutations or [])]

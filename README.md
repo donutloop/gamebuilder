@@ -927,6 +927,17 @@ compared — a lone measured cause is reported as **not reduced**, because print
 a comparison nobody ran — and when rule 26 strips a fact of every believed cause, the fact appears under a
 *gaps* line instead of quietly disappearing from the document.
 
+One more instrument came out of the same paragraph. `attribution()` only ever asked *"does this lever move
+this fact"*, so a **shared hidden variable** was invisible: three observables driven by one mechanism looked
+like three unrelated beliefs. `counterfactual.covary()` now reads the frame-aligned series the captures
+already hold and says which pairs changed within a frame of each other — `coupled` demands two distinct
+paired changes, one coincidence is only a hint, one side never moving is explicitly **not** called
+independence, and a pair sampled for too few frames refuses to be read at all (short runs are not summed
+into a long one). When a lever is already measured to move one of a coupled pair, the abductor promotes "the
+same lever causes the other" to the top of the queue with that measurement as its reason — the same boot,
+the same claim, a far better motive — and `docs/MODEL.md` keeps the pair in the reduction section so nobody
+reduces two facts into two causes without noticing they were one.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

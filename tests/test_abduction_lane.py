@@ -59,8 +59,13 @@ def _arm(cid: str, *, node: str = "", prop: str = "", action: str = "", value=9,
 
 def _capture(workspace: str, *, moved=("score",), still=("fuel",), responsive=None,
              inert=None, subject_fp="aaaa:10:full", name="main.json", arms=None,
-             read_arms=None) -> None:
-    """Write one artefact in the counterfactual lane's own shape — the bytes the ledger believes."""
+             read_arms=None, series=None, read=None, verdicts=None) -> None:
+    """Write one artefact in the counterfactual lane's own shape — the bytes the ledger believes.
+
+    `series`/`read` let a test name the frame-aligned samples exactly, which co-movement needs: the
+    default three-point series is deliberately shorter than the sampler's minimum, so nothing can
+    accidentally look coupled in the other tests.
+    """
     d = Path(workspace) / ".gamebuilder" / "perturb"
     d.mkdir(parents=True, exist_ok=True)
     values = {}
@@ -68,13 +73,17 @@ def _capture(workspace: str, *, moved=("score",), still=("fuel",), responsive=No
         values[n] = [0, 1, 2]
     for n in still:
         values[n] = [7, 7, 7]
+    values.update({str(k): list(v) for k, v in (series or {}).items()})
+    bags = dict(read_arms or {})
+    if read:
+        bags["observed"] = {str(k): list(v) for k, v in read.items()}
     records = arms or [_arm("asked-before")]
     doc = {"kind": "perturb", "scene": "res://scenes/main.tscn", "seed": 3, "frames": 9,
            "subject_fp": subject_fp,
-           "arms": [dict(r, arms={"baseline": dict({"values": values}, **(read_arms or {})),
-                                  "perturbed": dict({"values": values}, **(read_arms or {}))})
+           "arms": [dict(r, arms={"baseline": dict({"values": values}, **bags),
+                                  "perturbed": dict({"values": values}, **bags)})
                     for r in records],
-           "verdicts": [], "summary": {},
+           "verdicts": list(verdicts or []), "summary": {},
            "attribution": {"observables": {
                n: {"responsive": list((responsive or {}).get(n) or []),
                    "inert": list((inert or {}).get(n) or []), "unmeasured": []}
@@ -787,6 +796,8 @@ class ReductionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-model-reduce-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.ws2 = tempfile.mkdtemp(prefix="gb-model-reduce-caps-")
+        self.addCleanup(shutil.rmtree, self.ws2, ignore_errors=True)
 
     def build(self, *caps, **kw):
         return ml.ModelStore(self.tmp).build(subject_fp="now:1:full", captures=list(caps), **kw)
@@ -868,6 +879,39 @@ class ReductionTests(unittest.TestCase):
         self.assertEqual([], card.sufficiency)
         self.assertEqual(["score"], card.uncompared)
 
+    def test_the_card_lists_pairs_the_captures_saw_moving_together(self):
+        # Built through the real reader (`ab.observations`) rather than a hand-made row, because the chain
+        # artefacts -> tallies -> classifier -> card is the thing that has to hold.
+        _capture(self.ws2, moved=("score", "combo"), still=("fuel",),
+                 responsive={"score": ["speed-moves-score"]},
+                 series={"score": [0, 0, 1, 1, 2, 2, 3, 3], "combo": [0, 0, 5, 5, 9, 9, 12, 12],
+                         "fuel": [7, 7, 7, 7, 7, 7, 7, 7]},
+                 read={"score": [0, 0, 1, 1, 2, 2, 3, 3], "combo": [0, 0, 5, 5, 9, 9, 12, 12]},
+                 arms=[_arm("speed-moves-score", node="Main/Player", prop="speed",
+                            observable="score")],
+                 verdicts=[{"id": "speed-moves-score", "state": "held", "observable": "score",
+                            "detail": {"observable_via": "engine-harnessed"}},
+                           {"id": "mystery-moves-combo", "state": "unevidenced",
+                            "observable": "combo"}])
+        card = ml.ModelStore(self.ws2).build(
+            subject_fp="now:1:full", captures=cf.captures(self.ws2),
+            observations=ab.observations(self.ws2))
+        self.assertTrue(card.coupled, card.covary_notes)
+        self.assertTrue(any("score" in c and "combo" in c for c in card.coupled), card.coupled)
+        self.assertIn("(engine+game-sampled", card.render(),
+                      "two instruments each saw the pair: that is one row naming both, not the same "
+                      "fact printed twice — and saying both is a stronger claim than saying one")
+        self.assertIn("treats these as **separate** facts", card.render())
+        self.assertTrue(any("fuel" in n for n in card.covary_notes),
+                        "the pair that could not be read must still be said: %s" % card.covary_notes)
+        self.assertEqual(1, card.to_dict()["counts"]["coupled_pairs"])
+        said = card.render()
+        self.assertIn("only cause ever measured responsible", said,
+                      "one responsive cause is `uncompared`, not minimal — see the other tests")
+        self.assertIn("`combo` + `score`", said[said.index("The smallest set"):],
+                      "the reduction rows and the coupling rows have to land in one document, so a "
+                      "reader sees that the reduction treats as separate the two the capture ties")
+
     def test_the_counts_say_what_the_reduction_cost(self):
         cap = self._cap(held=("a", "b"), minimal=("a",), responsive=("a", "b"),
                         redundant=[("a", "b")])
@@ -887,6 +931,144 @@ class ReductionTests(unittest.TestCase):
         self.assertIn("## The smallest set that reproduces what we measured",
                       (self.tmp / wrote["doc"]).read_text(encoding="utf-8"))
         self.assertEqual(["a"], card.to_dict()["explained"][:1])
+
+
+class CoMovementTests(unittest.TestCase):
+    """§3.3's cheap structure learning: two facts that move together are one explanation, not two.
+
+    The lane had no way to see a shared hidden variable — `attribution()` asks "does *this* lever move
+    *this* fact", so a cause nobody named stays invisible even when two observables visibly rise together,
+    and `TODO.md` recorded that same missing instrument as blocking interaction effects too. This is the
+    instrument: it reads the frame series the captures already hold, and it is deliberately not a
+    regression, because eight samples of one playtest do not support a coefficient.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+
+    # ---------------------------------------------------------------- the classifier, once and alone
+    def test_a_pair_that_steps_together_is_coupled_and_the_direction_is_reported(self):
+        up = [0, 0, 1, 1, 2, 2, 3, 3]
+        row = cf.covary(up, [0, 0, 5, 5, 9, 9, 12, 12])
+        self.assertEqual("coupled", row["state"], row["why"])
+        # Three pairings, not six: a shared change at frame 5 is one event, and "two pairings" is the
+        # threshold that separates a coupling from a coincidence, so double-counting would cross it freely.
+        self.assertEqual(3, row["together"])
+        self.assertEqual(0, row["solo_a"] + row["solo_b"])
+        self.assertEqual(3, row["same_direction"])
+        against = cf.covary(up, [9, 9, 5, 5, 2, 2, 0, 0])
+        self.assertEqual("coupled", against["state"],
+                         "a pair moving opposite ways is just as much a shared variable")
+        self.assertEqual(3, against["opposite"])
+
+    def test_one_side_never_moving_is_named_and_is_not_called_independence(self):
+        row = cf.covary([0, 0, 1, 1, 2, 2, 3, 3], [7, 7, 7, 7, 7, 7, 7, 7])
+        self.assertEqual("one-flat", row["state"])
+        self.assertIn("not** independence", row["why"],
+                      "a lag, a sampling rate or a threshold all look like this; saying 'independent' "
+                      "would promote an absence into a finding")
+
+    def test_too_few_frames_refuses_to_conclude(self):
+        row = cf.covary([0, 1, 2, 3], [0, 1, 2, 3])
+        self.assertEqual("insufficient", row["state"])
+        self.assertIn("aligned frame", row["why"])
+
+    def test_a_flat_pair_and_an_uncorrelated_pair_are_different_absences(self):
+        self.assertEqual("flat", cf.covary([1] * 8, [2] * 8)["state"])
+        row = cf.covary([0] * 5 + [1] * 3, [5] + [6] * 7)      # changes at frame 5 vs frame 1
+        self.assertEqual("independent", row["state"], row["why"])
+        self.assertNotEqual(cf.covary([1] * 8, [2] * 8)["why"], row["why"],
+                            "both of these are absences, but they are different absences")
+
+    def test_one_coincidence_is_a_hint_not_a_coupling(self):
+        row = cf.covary([0, 0, 0, 0, 0, 1, 1, 1], [4, 4, 4, 4, 4, 9, 9, 9])
+        self.assertEqual("single-event", row["state"], row["why"])
+        self.assertNotEqual("coupled", row["state"],
+                            "one shared change is what noise looks like; it must not outrank a pattern")
+        self.assertIn("hint", row["why"])
+        solo = cf.covary([0, 0, 1, 1, 2, 2, 2, 2], [5, 5, 6, 6, 6, 6, 9, 9])
+        self.assertEqual("mixed", solo["state"], "sometimes together and sometimes not is two mechanisms")
+
+    # ---------------------------------------------------------------- the observation reads it
+    def test_the_observation_reports_pairs_with_their_instrument_and_names_what_it_could_not_read(self):
+        _capture(self.ws, moved=("score", "combo"), still=(),
+                 responsive={"score": ["speed-moves-score"]},
+                 series={"score": [0, 0, 1, 1, 2, 2, 3, 3], "combo": [0, 0, 5, 5, 9, 9, 12, 12],
+                         "fuel": [7, 7, 7, 7, 7, 7, 7, 7]},
+                 arms=[_arm("speed-moves-score", node="Main/Player", prop="speed",
+                            observable="score")])
+        obs = ab.observations(self.ws)
+        pair = [r for r in obs.covary if {r["a"], r["b"]} == {"combo", "score"}]
+        self.assertEqual(1, len(pair), obs.covary)
+        self.assertEqual("coupled", pair[0]["state"])
+        self.assertEqual("game", pair[0]["via"], "the game reported both, so that is the bag it came from")
+        self.assertTrue(any("fuel" in n for n in obs.covary_notes),
+                        "a pair that could not be read must be named, not dropped: %s" % obs.covary_notes)
+
+    def test_the_two_bags_are_never_correlated_across_each_other(self):
+        # A node reading and a confession are different instruments; pairing them would let a reporting
+        # call look coupled to a harness reading and produce a "shared variable" out of two vocabularies.
+        _capture(self.ws, moved=("score",), still=(),
+                 series={"score": [0, 0, 1, 1, 2, 2, 3, 3]},
+                 read={"score": [0, 0, 5, 5, 9, 9, 12, 12]},
+                 arms=[_arm("speed-moves-score", node="Main/Player", prop="speed")])
+        obs = ab.observations(self.ws)
+        self.assertEqual([], [r for r in obs.covary if r["a"] == r["b"]],
+                         "the same name was correlated with itself across bags")
+
+    # ---------------------------------------------------------------- and the abductor uses it
+    def propose(self, obs):
+        scan = _Scan([("Main/Player", {"speed": 1.0, "shield": 4.0})], ("jump",))
+        return ab.propose(scan, obs)
+
+    def test_a_measured_cause_generalises_to_the_fact_moving_with_it(self):
+        _capture(self.ws, moved=("score", "combo"), still=(),
+                 responsive={"score": ["speed-moves-score"]},
+                 series={"score": [0, 0, 1, 1, 2, 2, 3, 3], "combo": [0, 0, 5, 5, 9, 9, 12, 12]},
+                 read={"score": [0, 0, 1, 1, 2, 2, 3, 3], "combo": [0, 0, 5, 5, 9, 9, 12, 12]},
+                 arms=[_arm("speed-moves-score", node="Main/Player", prop="speed",
+                            observable="score")])
+        cands, _refused = self.propose(ab.observations(self.ws))
+        shared = [c for c in cands if c.origin == "shared-lever" and c.observable == "combo"]
+        self.assertTrue(shared, "the loop saw two facts rising together, a lever already measured to move "
+                                "one of them, and still had no better idea than guessing from the scan")
+        self.assertIn("moved with it", shared[0].why)
+        self.assertIn("cheaper than two", shared[0].why)
+        self.assertEqual("Main/Player.speed",
+                         f"{shared[0].args.get('node')}.{shared[0].args.get('property')}")
+        self.assertEqual("combo", shared[0].args.get("observable"),
+                         "the claim must test the *unexplained* fact, not the one already explained")
+        self.assertTrue(shared[0].fp, "a candidate without a fingerprint cannot be deduped")
+        self.assertEqual(shared[0], cands[0], "the generalisation of a measured cause must outrank a guess")
+
+    def test_an_unreadable_pair_produces_no_generalisation(self):
+        # Mutation check for "any pair in the file is good enough": the short series are below the
+        # sampler's minimum, so the same candidate must NOT appear.
+        _capture(self.ws, moved=("score", "combo"), still=(),
+                 responsive={"score": ["speed-moves-score"]},
+                 series={"score": [0, 1, 2], "combo": [0, 5, 9]},
+                 arms=[_arm("speed-moves-score", node="Main/Player", prop="speed",
+                            observable="score")])
+        cands, _ = self.propose(ab.observations(self.ws))
+        self.assertEqual([], [c for c in cands if c.origin == "shared-lever"],
+                         "an `insufficient` pair was read as a coupling")
+
+    def test_the_idea_is_a_question_the_counterfactual_lane_can_actually_ask(self):
+        # Rank is worthless if the resulting claim cannot be run: it must reach the closed vocabulary and
+        # be a two-arm experiment on a real node property.
+        _capture(self.ws, moved=("score", "combo"), still=(),
+                 responsive={"score": ["speed-moves-score"]},
+                 series={"score": [0, 0, 1, 1, 2, 2, 3, 3], "combo": [0, 0, 5, 5, 9, 9, 12, 12]},
+                 arms=[_arm("speed-moves-score", node="Main/Player", prop="speed",
+                            observable="score")])
+        cands, _ = self.propose(ab.observations(self.ws))
+        shared = [c for c in cands if c.origin == "shared-lever"][0]
+        self.assertIn(shared.kind, ab.PROPOSABLE)
+        _claims, problems = cf.validate_all([shared.as_claim_raw()])
+        self.assertEqual([], [p for p in problems if shared.id in str(p)],
+                         "the abductor queued a claim the counterfactual lane would refuse")
 
 
 if __name__ == "__main__":

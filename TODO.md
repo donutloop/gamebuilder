@@ -1484,3 +1484,13 @@ What is still not bought, kept here rather than in a commit message:
       means "covers every observable an instrument actually sampled": a fact the sampler cannot see
       (function-local state, and the sequence rules above) is absent from the sufficiency check entirely, so
       a model can be sufficient for the measurable subset and silent about the rest.
+
+- [x] **No co-movement / dependency probe** — closed 2026-12-01 (`AGENTS.md` rule 24). Which facts of the
+      live tree changed within ±1 frame of each other is now measured (`counterfactual.covary`, classified in
+      exactly one place), it promotes a `shared-lever` candidate in the abductor when a measured cause of one
+      already exists, and the model card carries the pair inside its reduction. Verified against real
+      captures: the causal fixture's live samples come back `coupled`.
+      **Still open, deliberately:** this learns *co-movement*, not a causal graph — direction and
+      confounding still need the experiment, and two levers that are redundant only *together* (a genuine
+      interaction) stay invisible until perturbation goes multi-variable, which is the factorial item below
+      and is a boot-cost decision, not a missing reader.

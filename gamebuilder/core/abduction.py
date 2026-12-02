@@ -59,7 +59,8 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .counterfactual import ARTIFACTS, question_fp
+from .counterfactual import (ARTIFACTS, classify_covariance, covariance_counts,
+                       question_fp)
 
 log = logging.getLogger("gamebuilder.abduction")
 
@@ -108,6 +109,16 @@ class Observations:
     #: a ranking say in `propose`: a lever the instrument has already seen is a lever an experiment can
     #: move, and a candidate built on one is a cheaper question than a guess at a property name.
     read: dict[str, list[float]] = field(default_factory=dict)
+    #: §3.3's structure learning, from the same frame-aligned series as above: which **pairs** of facts
+    #: changed within ±1 frame of each other. Aggregated across every arm the captures hold, and classified
+    #: by `counterfactual.classify_covariance` — the same function `covary()` uses, because a second
+    #: implementation of "did these move together" would be the two-voices-one-fact bug in the lane whose
+    #: entire job is measuring. `via` is `engine` (the harness read both off nodes) or `game` (the game
+    #: reported both); the two bags are never mixed, for the reason rule 25 gives.
+    covary: list[dict[str, Any]] = field(default_factory=list)
+    #: Pairs that could not be read (`insufficient`/`flat`), with the reason. Absence named, not zeroed:
+    #: "no coupling found" and "nothing enough was sampled to look" are different claims.
+    covary_notes: list[str] = field(default_factory=list)
     subject_fp: str = ""
 
     @property
@@ -133,6 +144,30 @@ def _numbers(values: Any) -> list[float] | None:
         else:
             return None                                   # a text/list series is not a number series
     return out or None
+
+
+def _tally_covariance(acc: dict[tuple[str, str, str], dict[str, int]], bag: Any, via: str) -> None:
+    """Add one arm's (or one trial's) aligned series to the per-pair co-movement tallies.
+
+    Tallies are accumulated **per arm** and classified once at the end, because frame indices only mean
+    something inside a single run: concatenating two runs and then looking for simultaneous changes would
+    count a change at frame 4 of run one against a change at frame 4 of run two and call it a coupling.
+    """
+    if not isinstance(bag, dict):
+        return
+    series = {str(k): _numbers(v) for k, v in bag.items()}
+    series = {k: v for k, v in series.items() if v}
+    names = sorted(series)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            key = (a.lower(), b.lower(), via)
+            bucket = acc.setdefault(key, {"a": a, "b": b, "via": via})
+            for field_name, value in covariance_counts(series[a], series[b]).items():
+                if field_name == "best_n":
+                    # The longest single aligned run, not a sum — see `classify_covariance`.
+                    bucket["best_n"] = max(int(bucket.get("best_n") or 0), int(value))
+                else:
+                    bucket[field_name] = int(bucket.get(field_name) or 0) + int(value)
 
 
 def _merge_series(dst: dict[str, list[float]], bag: Any) -> None:
@@ -166,6 +201,7 @@ def observations(workspace: Path | str) -> Observations:
     """
     root = Path(workspace).expanduser()
     obs = Observations()
+    cov_acc: dict[tuple[str, str, str], dict[str, int]] = {}
     for sub, kind in ((ARTIFACTS, "perturb"), (".gamebuilder/spec", "spec")):
         d = root / sub
         if not d.is_dir():
@@ -204,9 +240,13 @@ def observations(workspace: Path | str) -> Observations:
                         # kept in a separate bag for the same reason the judge keeps them separate:
                         # merging them would let a reporting call overwrite an instrument reading.
                         _merge_series(obs.read, arm.get("observed"))
+                        _tally_covariance(cov_acc, arm.get("values"), "game")
+                        _tally_covariance(cov_acc, arm.get("observed"), "engine")
             for trial in (blob.get("trials") or []):
                 if isinstance(trial, dict):
                     _merge_series(obs.series, trial.get("values"))
+                    _tally_covariance(cov_acc, trial.get("values"), "game")
+                    _tally_covariance(cov_acc, trial.get("observed"), "engine")
             attrib = blob.get("attribution") if isinstance(blob.get("attribution"), dict) else {}
             for name, entry in (attrib.get("observables") or {}).items():
                 if not isinstance(entry, dict):
@@ -229,6 +269,22 @@ def observations(workspace: Path | str) -> Observations:
     # "Moved" is a measurement, not a guess: a fact whose series ever held two different values.
     obs.moved = [name for name, s in obs.series.items() if len(set(s)) > 1]
     obs.moved.sort()
+    # One classifier for all of them (`counterfactual.classify_covariance`), re-run on the aggregated
+    # tallies: a pair that co-moved in one arm and not in another is `mixed`, which is what the evidence
+    # says, rather than whichever arm happened to be read last.
+    rank = {"coupled": 0, "single-event": 1, "mixed": 2, "independent": 3, "one-flat": 4,
+            "flat": 5, "insufficient": 6}
+    rows: list[dict[str, Any]] = []
+    for bucket in cov_acc.values():
+        state, why = classify_covariance(bucket)
+        row = {k: v for k, v in bucket.items() if k not in ("a", "b", "via")}
+        row.update({"a": bucket["a"], "b": bucket["b"], "via": bucket["via"],
+                    "state": state, "why": why})
+        rows.append(row)
+        if state in ("insufficient", "flat", "one-flat"):
+            obs.covary_notes.append(f"`{bucket['a']}` / `{bucket['b']}` ({bucket['via']}-sampled): {why}")
+    rows.sort(key=lambda r: (rank.get(str(r.get("state")), 9), r["a"], r["b"]))
+    obs.covary = rows
     obs.explained = sorted(set(obs.explained))
     obs.levers_moving = sorted(set(obs.levers_moving))
     return obs
@@ -512,6 +568,11 @@ def propose(scan: Any, obs: Observations, *, known_fps: Iterable[str] = (),
             if fp in known:
                 continue
             known.add(fp)
+            # §3.3's structure learning paying for itself: if this lever is *already measured* to move a
+            # fact that moved with this one, then "the same lever causes both" is not a guess out of the
+            # lever table, it is the generalisation of a cause the box already caught. Same claim, same
+            # fingerprint, same boot — but it ranks first, and the reason a human can read is a measurement.
+            partner = _partner_evidence(obs, observable, lever.label)
             held = len({c for c in (obs.lever_moves.get(lever.label) or [])}) or \
                 sum(1 for x in obs.levers_moving if lever.label.lower() in x.lower())
             post = _posterior(held, 0) if held else None
@@ -541,13 +602,17 @@ def propose(scan: Any, obs: Observations, *, known_fps: Iterable[str] = (),
                      + (f"; {lever.label} already moves "
                         f"{', '.join(sorted({k for k, v in obs_by_name.items() if lever.label in v})[:2])}"
                         if held else "")
+                     + (f"; `{partner['other']}` moved with it {partner['together']}× and never alone "
+                        f"({partner['via']}-sampled), and this lever is measured to move that one — the "
+                        f"same cause behind both is cheaper than two" if partner else "")
                      + ("; the harness has read this lever off the node itself" if seen else "")),
-                origin="unexplained-fact", gain=gain, complexity=complexity, cost_boots=1,
+                origin="shared-lever" if partner else "unexplained-fact",
+                gain=gain + (1.25 if partner else 0.0), complexity=complexity, cost_boots=1,
                 posterior=post, score=0.0, fp=fp, ts=now))
 
     # A lever that is a candidate for several unexplained facts is one boot answering several questions.
     for cand in candidates:
-        if cand.origin == "unexplained-fact":
+        if cand.origin in ("unexplained-fact", "shared-lever"):
             cand.gain += 0.5 * max(0, per_lever_gain.get(
                 Lever(kind=cand.kind, node=str(cand.args.get("node") or ""),
                       prop=str(cand.args.get("property") or ""),
@@ -561,6 +626,41 @@ def propose(scan: Any, obs: Observations, *, known_fps: Iterable[str] = (),
                        f"bound is `limit={limit}`; a bounded enumeration is the difference between "
                        f"open-ended search and infinite regress (§3.1)")
     return candidates[:max(0, limit)], refused
+
+
+def _partner_evidence(obs: "Observations", observable: str, label: str) -> dict[str, Any] | None:
+    """The measured co-movement that makes this lever a *generalisation*, or None.
+
+    Requirements, all of them measurements: the two facts are recorded moving together (`coupled`, or
+    `mixed` with the paired changes outweighing the solo ones), the partner has this lever in its
+    **responsive** set, and this observable has none. `insufficient`/`flat`/`one-flat` never qualify —
+    they are absences, and rule 25's whole argument is that an absence must not be read as evidence.
+    """
+    name = str(observable).lower()
+    lab = str(label).lower()
+    best: dict[str, Any] | None = None
+    for row in obs.covary:
+        state = str(row.get("state") or "")
+        together = int(row.get("together") or 0)
+        solo = int(row.get("solo_a") or 0) + int(row.get("solo_b") or 0)
+        if state == "single-event" or (state == "mixed" and together <= solo):
+            continue
+        if state != "coupled" and not (state == "mixed" and together > solo):
+            continue
+        a, b = str(row.get("a") or "").lower(), str(row.get("b") or "").lower()
+        other = b if a == name else (a if b == name else "")
+        if not other:
+            continue
+        ids = [str(x) for x in (obs.responsive.get(other) or [])] \
+            + [str(x) for x in (obs.responsive.get(other.title()) or [])]
+        labels = {str(k).lower() for k, v in (obs.lever_moves or {}).items()
+                  if v and (set(map(str, v)) & set(ids))}
+        if lab in labels:
+            if best is None or together > int(best.get("together") or 0):
+                best = dict(row)
+                best["other"] = other
+                best["together"] = together
+    return best
 
 
 def _short(fp: str) -> str:
