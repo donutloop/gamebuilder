@@ -9,6 +9,7 @@ re-forced one property twelve times must be caught, and a run that spread out mu
 """
 from __future__ import annotations
 
+import itertools
 import json
 import shutil
 import sys
@@ -35,12 +36,20 @@ def _scan(nodes, actions=(), scenes=1):
                            input_actions={a: {} for a in actions}, has_project=True)
 
 
+_SEQ = itertools.count()
+
+
 def _capture(workspace, *, lever="Player.pitch_scale", seed=1, scene="res://scenes/main.tscn",
              observables=("score",), name=None, action=None, torn=False) -> Path:
-    """One perturb artefact, in the shape the lane writes and the ledger believes."""
+    """One perturb artefact, in the shape the lane writes and the ledger believes.
+
+    Named by a monotonic counter rather than a hash of the lever: two levers colliding modulo the
+    filename's alphabet silently overwrote one another's capture, and a test that writes eight files and
+    asserts on nine is a test of the fixture's luck.
+    """
     d = Path(workspace) / ".gamebuilder" / "perturb"
     d.mkdir(parents=True, exist_ok=True)
-    stem = (name or f"{name or 'cap'}-{seed}-{abs(hash(lever)) % 9999}").replace(".json", "")
+    stem = (name or f"cap-{seed}-{next(_SEQ)}").replace(".json", "")
     art = d / f"{stem}.json"
     if torn:
         art.write_text("{not json", encoding="utf-8")
@@ -196,11 +205,14 @@ class NeverGatesTests(unittest.TestCase):
         # line. That licence is exactly what needs its own check: the report must reach the feed and the
         # ledger and nowhere near a verdict, a veto or a status.
         src = (REPO / "gamebuilder" / "core" / "factory.py").read_text(encoding="utf-8")
-        body = src[src.index("    def _diversity_lane("):src.index("    def _write_model_card(")]
-        self.assertIn("dv.report(", body)
-        head = src[:src.index("    def _diversity_lane(")]
-        tail = src[src.index("    def _write_model_card("):]
-        for chunk in (head, tail):
+        start = src.index("    def _attention(")
+        end = src.index("    def _write_model_card(")
+        body = src[start:end]
+        # The read lives in one place, shared by the lane that speaks it and the allocator that breaks
+        # ties with it — two reads of "what has the loop looked at" would be two answers to one question.
+        self.assertEqual(1, body.count("dv.report("), "more than one attention read in the host")
+        self.assertIn("att = self._attention()", src[src.index("    def _diversity_lane("):end])
+        for chunk in (src[:start], src[end:]):
             for line in chunk.splitlines():
                 if "diversity" in line and not line.strip().startswith("#") \
                         and "_diversity_lane(feature, out)" not in line \
@@ -301,6 +313,87 @@ class CostBlockTests(_FactoryCase):
         # not carry must degrade to no row, not to a traceback printed over a finished run.
         self.bill_the_run()
         self.assertIsInstance(rp.cost_lines(SimpleNamespace()), list)
+
+
+class AllocatorTieBreakTests(unittest.TestCase):
+    """§3.5's "explicit diversity constraint", where it costs nothing: which of two questions the loop
+    was already going to ask gets asked first. It is a tie-break and nothing else — the moment a
+    diversity term could outvote measured payoff, the allocator would be spending the operator's GPU on
+    novelty, which is precisely what §3.3's cost constraint was imported to stop."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="gb-diverse-agenda-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def items(self):
+        from gamebuilder.core.agenda import Item
+        worn = Item(kind="reask-cause", target="pitch-claim", gain=2.0, tier="engine",
+                    why="believed on one seed", args={"node": "Player", "property": "pitch_scale",
+                                                      "scene": "res://scenes/main.tscn", "frames": 8},
+                    budget="agenda_reask_per_feature")
+        fresh = Item(kind="reask-cause", target="shield-claim", gain=2.0, tier="engine",
+                     why="believed on one seed", args={"node": "Player", "property": "shield",
+                                                       "scene": "res://scenes/main.tscn", "frames": 8},
+                     budget="agenda_reask_per_feature")
+        return worn, fresh
+
+    def attention(self, **overrides):
+        a = dv.Attention(levers={"Player.pitch_scale": 11}, boots=12, forceable=12)
+        for k, v in overrides.items():
+            setattr(a, k, v)
+        return a
+
+    def decide(self, items, attention):
+        from gamebuilder.core.agenda import Agenda, summarise
+        ag = Agenda(self.tmp)
+        limits = {"__total__": 2, "agenda_reask_per_feature": 2}
+        decisions = ag.decide(items, afford=None, limits=limits, attention=attention)
+        return decisions, summarise(decisions)
+
+    def test_the_untouched_lever_wins_the_tie(self):
+        worn, fresh = self.items()
+        decisions, said = self.decide([worn, fresh], self.attention())
+        self.assertEqual(["shield-claim", "pitch-claim"], [d.item.target for d in decisions if d.action == "run"],
+                         "the loop asked the same question about the property it has already forced 11 times")
+        self.assertEqual(1, said["diversified"], said)
+
+    def test_the_tie_break_never_outranks_the_measured_payoff(self):
+        # The mutation check for "diversity became a bonus": the worn lever's item has the bigger
+        # measured payoff, and paying for curiosity with the operator's GPU must stay impossible.
+        worn, fresh = self.items()
+        worn.gain, fresh.gain = 3.0, 2.0
+        decisions, said = self.decide([worn, fresh], self.attention())
+        self.assertEqual("pitch-claim", [d.item.target for d in decisions if d.action == "run"][0])
+        self.assertEqual(0, said["diversified"], "an item was reordered against its own payoff")
+
+    def test_the_tier_is_a_constraint_and_stays_one(self):
+        worn, fresh = self.items()
+        worn.tier, fresh.tier = "light", "engine"
+        decisions, _said = self.decide([worn, fresh], self.attention())
+        self.assertEqual("pitch-claim", [d.item.target for d in decisions if d.action == "run"][0],
+                         "diversity bought an engine pass while free work was waiting")
+
+    def test_unknown_attention_changes_nothing_at_all(self):
+        # Unmeasured must not read as "never touched, therefore send it first": that would let an absent
+        # report outrank evidence, which is the same prohibition the allocator's yields obey.
+        worn, fresh = self.items()
+        plain, said_plain = self.decide([worn, fresh], None)
+        diversified, said_div = self.decide([worn, fresh], self.attention(levers={}))
+        self.assertEqual([d.item.target for d in plain], [d.item.target for d in diversified])
+        self.assertEqual(0, said_plain["diversified"] + said_div["diversified"])
+
+    def test_the_choice_is_said_rather_than_hidden(self):
+        # A silent preference is a decision nobody can audit. The count reaches the feed line, whose text
+        # is asserted here as a string because the live lane is covered by the allocator's own tests.
+        from gamebuilder.core.agenda import summarise
+        worn, fresh = self.items()
+        decisions, _ = self.decide([worn, fresh], self.attention())
+        self.assertEqual(1, summarise(decisions)["diversified"])
+        src = (REPO / "gamebuilder" / "core" / "factory.py").read_text(encoding="utf-8")
+        self.assertIn("sent to fresher ground", src,
+                      "the feed must name the ordering it applied, not just the boots it bought")
+        self.assertIn("attention=self._attention()", src,
+                      "the allocator must be handed the shared read, not build its own")
 
 
 class FactoryLaneTests(_FactoryCase):

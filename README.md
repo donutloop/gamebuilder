@@ -947,6 +947,12 @@ the question, when the denominator is missing, or when the loop genuinely spread
 and never acts on it: no gate, bar, ledger or role scope reads it, and it cannot queue work, because "you have
 not looked at the rest of the game" is an observation, not a task with an instrument.
 
+It also does one quiet piece of pruning: when the allocator has two measurements to choose between at the
+same price and the same measured payoff, it asks about the part of the game it has not been forcing. That is a
+tie-break, never a bonus — payoff still decides, the tier still decides, and if nothing has been measured the
+order is exactly what it always was — because buying an engine boot for novelty is the failure the cost
+constraint exists to prevent. The feed says when it happened (`1 sent to fresher ground`).
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

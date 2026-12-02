@@ -1500,8 +1500,9 @@ What is still not bought, kept here rather than in a commit message:
       wrote, says a named, counted sentence while the run is live when one lever/scene/seed carries the whole
       effort, and records it to `run_metrics.jsonl`. Missing denominators are `unknown`, never a percentage,
       and nothing at all is said below the habit floor or above a run that spread out.
-      **What it deliberately does not do:** act. The allocator has no diversity term — ranking by
-      "unfamiliarity" would buy engine boots for curiosity's sake, which is the failure §3.3's cost
-      constraint exists to stop, so the lane speaks and records only. Whether a diversity bonus in
-      `Agenda._weighted` earns its boots is an empirical question, and the honest answer today is that we have
-      not measured a long enough run to ask it.
+      **What it deliberately does not do:** act, or buy anything. Diversity is a **tie-break** in
+      `Agenda.decide` (equal price, equal measured payoff → ask about the unforsen corner) and is not a gain
+      bonus, because ranking by unfamiliarity would spend engine boots on curiosity — the failure §3.3's cost
+      constraint exists to stop. Whether even the tie-break improves long runs is an empirical question this
+      box has not yet run long enough to answer; the number is recorded (`diversified` in
+      `run_metrics.jsonl`/`agenda.jsonl`) precisely so a person can answer it from the ledger later.

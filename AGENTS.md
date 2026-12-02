@@ -31,10 +31,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1829 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1834 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **387s serial** and **291s wall / 393 worker-seconds** at that shape
-   (1829 tests; the diversity lane is a directory read — `tests.test_diversity_lane` measured `light`
+   Measured on this box: **378s serial** and **292s wall / 397 worker-seconds** at that shape
+   (1834 tests; the diversity lane is a directory read — `tests.test_diversity_lane` measured `light`
    with `seat=0, engine=0, live=0` and 0.1s, so the table grew without the schedule changing; the
    co-movement probe cost no boots and holds no seat — `tests.test_abduction_lane` was
    re-measured `light`, and the causal engine module absorbed its pair assertion into a run it already made
@@ -1567,6 +1567,28 @@ ever justified, and it is not — so `observe()` writes one record and creates n
 `{"ev":"diversity","distinct_levers":1,"forcing_boots":9,"forceable":null}` is checkable afterwards, with
 `forceable` staying `null` rather than 0 (`RunMetrics.note` is the append that no summary reads, which is
 what makes it safe for a lane that measures attention).
+**And §3.5's named antidote is applied where it is free.** The paper's cure for self-narrowing is "explicit
+diversity constraints", and the tempting version — a diversity term in the gain — would spend the operator's
+GPU on novelty, which is exactly what §3.3's cost constraint was imported to stop. So `Agenda.decide(...,
+attention=…)` takes the attention report and uses it **below** gain, as a third sort key
+(`tier → gain → how worn the lever is → kind → target`): among the questions the loop was already going to
+pay the same price for at the same measured payoff, the one about the part of the game it has not been
+forcing goes first. Four assertions hold the line, in `AllocatorTieBreakTests`:
+
+* the untouched lever wins the tie (`Player.shield` over the property forced 11 times);
+* **the tie-break never outranks measured payoff** — give the worn item gain 3.0 against a fresh 2.0 and the
+  worn one still goes first, `diversified == 0` (this is the mutation check for "diversity became a bonus");
+* the tier stays a constraint: a worn `light` item beats a fresh `engine` item, so diversity cannot buy a
+  boot while free work waits;
+* `attention=None` (or an empty report) leaves the order byte-identical and reports 0 — unmeasured must not
+  read as "never touched, therefore prefer it", because that would let an absent report outrank evidence.
+
+The count is *promoted over a worn peer*, not "its slot moved": when two items swap places the honest figure
+is **1** boot sent to fresher ground and one delayed, and `summarise()` prints that number in the feed line
+(`agenda: 2 measurement(s) bought (reask-cause), 1 sent to fresher ground`). The read itself is shared —
+`GameFactory._attention()` reads the project once per feature and hands the same object to the lane that
+speaks it and the allocator that ranks with it, asserted by counting `dv.report(` occurrences in `factory.py`
+(two reads of "what has the loop looked at?" is two answers to one question).
 
 ## Godot gotchas already paid for (do not re-learn them)
 

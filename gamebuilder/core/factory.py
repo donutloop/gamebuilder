@@ -454,6 +454,9 @@ class GameFactory:
         #: One feed line per measured narrowing habit, ever (§3.5). A repeated warning is the feed's
         #: "same red line eight times" bug, and a habit does not change between features.
         self._diversity_said: set[str] = set()
+        #: One attention report per feature, read once and shared by the lane that speaks it and the
+        #: allocator that breaks ties with it (rule 15: the project is read once, not once per consumer).
+        self._attention_cache: Any = None
         self._causal_probes = 0        # boots spent on explanations the team did not test
         self._causal_probed: set[str] = set()
         self._causal_since = time.time()
@@ -848,6 +851,10 @@ class GameFactory:
             total = int(getattr(ap, "agenda_spends_per_feature", 0) or 0)
             decisions = ag.decide(
                 ag.propose(),
+                # §3.5's diversity constraint, where it is free: between two measurements the loop was
+                # already going to pay the same price for at the same measured payoff, ask about the part
+                # of the game it has not been forcing. None (nothing measured) changes nothing.
+                attention=self._attention(),
                 afford=self._agenda_afford,
                 limits={"__total__": total,
                         "agenda_spends_per_feature": total,
@@ -892,7 +899,11 @@ class GameFactory:
         if summary["run"] or summary["refused"]:
             bought = " · ".join(summary["kinds"]) or "nothing"
             self.progress.line(f"  agenda: {summary['run']} measurement(s) bought ({bought})"
-                               + (f", {summary['refused']} refused" if summary["refused"] else ""))
+                               + (f", {summary['refused']} refused" if summary["refused"] else "")
+                               # Which of the loop's own habits produced the ordering it is about to pay
+                               # for — said, because a silent preference is a decision nobody can audit.
+                               + (f", {summary['diversified']} sent to fresher ground"
+                                  if summary.get("diversified") else ""))
             out.flags.append("agenda: " + diag.clip(
                 f"{summary['run']} bought, {summary['refused']} refused"
                 + (f" — {summary['reasons'][0]}" if summary["reasons"] else ""), 240))
@@ -1253,6 +1264,30 @@ class GameFactory:
         except Exception:                                                  # a ledger is never a wedge
             log.debug("could not bill the hypothesis probe", exc_info=True)
 
+    def _attention(self) -> Any:
+        """This feature's measurement-attention report, or None when it could not be read.
+
+        Both consumers treat None as *unknown*: the feed says nothing, and the allocator's tie-break
+        switches off rather than treating every lever as equally fresh. An unmeasured thing must not
+        become a reason to prefer anything.
+        """
+        if self._attention_cache is None:
+            try:
+                from . import diversity as dv
+                # The shared cached scan, so the denominator comes from the same read every other lane
+                # uses. If the board cannot supply it the report names the missing denominator rather
+                # than booting a second read of the tree.
+                scan: Any = False
+                try:
+                    scan = self.board.scan() or False
+                except Exception:                                 # noqa: BLE001 - unknown, not zero
+                    scan = False
+                self._attention_cache = dv.report(self.workspace, scan=scan)
+            except Exception:                                     # noqa: BLE001 - a sentence, not a gate
+                log.debug("the diversity read failed; the feature is unaffected", exc_info=True)
+                self._attention_cache = False
+        return self._attention_cache or None
+
     def _diversity_lane(self, feature: Feature, out: FeatureOutcome) -> None:
         """One feed line per measured narrowing habit. Refuses, staffs and gates nothing.
 
@@ -1262,20 +1297,9 @@ class GameFactory:
         speaking and recording; the record goes to `run_metrics.jsonl` so a person can check the sentence
         against the artefacts afterwards.
         """
-        try:
-            from . import diversity as dv
-            # The shared cached scan, so the denominator comes from the same read every other lane uses
-            # (rule 15: the project is read once, not once per role). If the board cannot supply it the
-            # report says the denominator is unknown rather than scanning the tree a second time here.
-            scan: Any = False
-            try:
-                scan = self.board.scan() or False
-            except Exception:                                     # noqa: BLE001 - unknown, not zero
-                scan = False
-            att = dv.report(self.workspace, scan=scan)
-        except Exception as exc:                                  # noqa: BLE001 - a sentence, not a gate
-            log.debug("the diversity read failed; the feature is unaffected", exc_info=True)
-            return
+        att = self._attention()
+        if att is None:
+            return                                              # unknown: say nothing, record nothing
         for line in att.narrowing():
             if line in self._diversity_said:
                 continue                        # one line per finding per run, not ten (the feed's rule)
@@ -1839,6 +1863,7 @@ class GameFactory:
         # Per-feature working state. `self._skips` is the audit trail of roles that were deliberately
         # not convened; a team that quietly shrinks is a team that stopped checking things.
         self._skips = {}
+        self._attention_cache = None            # the boots this feature is about to spend change the answer
         self._repairs = 0
         self._recent_commits = []
         self._ran = []

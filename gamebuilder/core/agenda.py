@@ -110,10 +110,14 @@ class Decision:
     action: str                                  # "run" | "refuse"
     reason: str
     spent_of: str = ""
+    #: True when the diversity tie-break moved this item ahead of an equally valuable one that had
+    #: already been probed to death. Recorded rather than silently applied, so a person can disagree
+    #: with a specific ordering choice afterwards.
+    diversified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"item": self.item.to_dict() if self.item else None, "action": self.action,
-                "reason": self.reason, "budget": self.spent_of}
+                "reason": self.reason, "budget": self.spent_of, "diversified": self.diversified}
 
 
 class Agenda:
@@ -124,6 +128,8 @@ class Agenda:
         self.path = self.root / PATH
         self._clock = clock or time.time
         self.notes: list[str] = []
+        #: How many items the diversity tie-break moved, for the last `decide()` only.
+        self._ties_broken = 0
 
     # ------------------------------------------------------------------ yields (§3.3's feedback edge)
     def reconcile(self) -> list[dict[str, Any]]:
@@ -460,12 +466,21 @@ class Agenda:
     # ------------------------------------------------------------------ the decision
     def decide(self, items: Iterable[Item] | None = None, *,
                afford: Callable[[str], Any] | None = None,
-               limits: dict[str, int] | None = None) -> list[Decision]:
+               limits: dict[str, int] | None = None,
+               attention: Any = None) -> list[Decision]:
         """Cheapest affordable tier first, then gain. Every refusal names its number or its probe.
 
         `afford(tier)` is the box's answer, not a threshold table kept here — the caller passes something
         backed by `SparkPlan`, so a refusal says `MemAvailable 8.2 GiB < 10.0` rather than "no".
         """
+        # §3.5's antidote to self-narrowing, applied where it is free. The paper names the failure ("may
+        # self-narrow, converging on locally familiar patterns") and the cure ("explicit diversity
+        # constraints"), and this box's honest version is a **tie-break**: among the questions the loop was
+        # already going to ask, at the same cost and the same measured payoff, ask the one about the part of
+        # the game it has not been forcing. It is not a gain bonus — buying a boot for curiosity is exactly
+        # what §3.3's cost constraint exists to stop, and a bonus that could outvote payoff would spend the
+        # operator's GPU on novelty. Unknown attention leaves the order exactly as it was.
+        usage = self._usage_map(attention)
         got = list(items) if items is not None else self.propose()
         if not got:
             return [Decision(None, "refuse", self.notes[0] if self.notes else
@@ -475,7 +490,14 @@ class Agenda:
         limits = dict(limits or {})
         total = int(limits.pop("__total__", 0) or 0)
         spent_total = 0
-        for item in self._sort(got):
+        plain = self._sort(got)
+        diversified_order = self._sort(got, usage) if usage else plain
+        # "Sent to fresher ground" means *promoted over something we would otherwise have asked first*,
+        # not merely "its slot moved": when two items swap, one boot went to untouched property and one
+        # was delayed, and printing 2 would tell the operator two fresh measurements were bought.
+        moved = self._promoted(plain, usage)
+        self._ties_broken = len(moved)
+        for item in diversified_order:
             budget = item.budget or "agenda_spends_per_feature"
             cap = int(limits.get(budget, 0) or 0)
             if cap <= 0:
@@ -501,7 +523,8 @@ class Agenda:
                     continue
             per_budget[budget] = per_budget.get(budget, 0) + 1
             spent_total += 1
-            out.append(Decision(item, "run", item.why or item.kind, spent_of=budget))
+            out.append(Decision(item, "run", item.why or item.kind, spent_of=budget,
+                                diversified=item.key() in moved))
         return out
 
     @staticmethod
@@ -658,10 +681,53 @@ class Agenda:
             self.notes.append(f"agenda ledger unwritable: {exc}")
 
     @staticmethod
-    def _sort(items: Iterable[Item]) -> list[Item]:
-        """Cheapest tier first, then the biggest payoff — the tier is the constraint, gain only breaks ties."""
+    def _usage_map(attention: Any) -> dict[str, int]:
+        """lever -> how many boots already forced it, from the diversity report. `None` = unknown."""
+        levers = getattr(attention, "levers", None)
+        if not isinstance(levers, dict) or not levers:
+            return {}
+        return {str(k).lower(): int(v) for k, v in levers.items()}
+
+    @staticmethod
+    def _lever_key(item: "Item") -> str:
+        """The lever an item would force, in the attention report's own spelling."""
+        args = item.args or {}
+        action = str(args.get("action") or "")
+        if action:
+            return f"action:{action}".lower()
+        node, prop = str(args.get("node") or ""), str(args.get("property") or "")
+        return f"{node}.{prop}".lower() if node and prop else ""
+
+    @classmethod
+    def _promoted(cls, plain: list["Item"], usage: dict[str, int]) -> set[str]:
+        """Keys of items that a *worn* peer was quietly preferred to before the diversity key existed."""
+        out: set[str] = set()
+        for i, item in enumerate(plain):
+            mine = usage.get(cls._lever_key(item), 0)
+            for other in plain[:i]:
+                if (other.tier, other.gain, other.budget) != (item.tier, item.gain, item.budget):
+                    continue
+                if usage.get(cls._lever_key(other), 0) > mine:
+                    out.add(item.key())
+                    break
+        return out
+
+    @classmethod
+    def _sort(cls, items: Iterable["Item"], usage: dict[str, int] | None = None) -> list["Item"]:
+        """Cheapest tier first, then the biggest payoff — the tier is the constraint, gain only breaks ties.
+
+        With a usage map, a third key appears *below* gain: the least-forced lever goes first. An item
+        whose lever is unknown (or when nothing has been measured) gets 0, which is neutral: unmeasured
+        must never read as "never touched, so send it first", because that would let absence outrank
+        evidence — the same prohibition the allocator's yields obey.
+        """
+        usage = usage or {}
+
+        def worn(i: "Item") -> int:
+            return int(usage.get(cls._lever_key(i), 0)) if usage else 0
+
         return sorted(items, key=lambda i: (TIERS.index(i.tier) if i.tier in TIERS else len(TIERS),
-                                             -i.gain, i.kind, i.target))
+                                             -i.gain, worn(i), i.kind, i.target))
 
 
 def summary(workspace: Path | str) -> dict[str, Any]:
@@ -702,4 +768,8 @@ def summarise(decisions: Iterable[Decision]) -> dict[str, Any]:
     refused = [d for d in decisions if d.action != "run"]
     return {"run": len(run), "refused": len(refused),
             "kinds": sorted({str(d.item.kind) for d in run if d.item}),
+            # Said rather than hidden: the allocator sending a boot to the untouched corner instead of
+            # the worn one is a *choice the harness made*, and an operator watching the feed is entitled
+            # to know which of the loop's habits produced the run they are reading.
+            "diversified": sum(1 for d in run if getattr(d, "diversified", False)),
             "reasons": [d.reason for d in refused][:6]}
