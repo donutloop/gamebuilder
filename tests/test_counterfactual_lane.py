@@ -41,6 +41,9 @@ HARNESS_ARGS = {
     "property_effect": ("node", "property", "value"),
     "setting_effect": ("setting", "value"),
     "input_effect": ("action",),
+    # The four-arm design reads its levers out of `factors`, and each factor is applied by the same
+    # `_apply` a plain claim uses — so every field a plain kind needs must be read here too.
+    "factorial_effect": ("factors", "node", "property", "value", "setting", "action"),
 }
 
 
@@ -419,10 +422,18 @@ class JudgeTests(unittest.TestCase):
             ("increase", (0.0, 1.0), (0.0, 1.0), {}, cf.REFUTED),
             ("decrease", (5.0, 5.0), (1.0, 5.0), {}, cf.HELD),
             ("decrease", (5.0, 5.0), (5.0, 6.0), {}, cf.REFUTED),
-            ("change", (1.0, 1.0), (2.0, 2.0), {}, cf.HELD),
-            ("change", (1.0, 1.0), (1.0, 1.0), {}, cf.REFUTED),
-            ("unchanged", (1.0, 1.0), (1.0, 1.0), {}, cf.HELD),
+            ("change", (1.0, 2.0), (3.0, 4.0), {}, cf.HELD),
+            # A verdict that rests on *no difference* needs the gauge to have demonstrated it can show a
+            # difference, so the honest rows here give both arms an intra-arm spread. Without one they
+            # are the frozen-gauge rows at the bottom of the table, not measurements.
+            ("change", (1.0, 4.0), (1.0, 4.0), {}, cf.REFUTED),
+            ("unchanged", (1.0, 4.0), (1.0, 4.0), {}, cf.HELD),
             ("unchanged", (1.0, 1.0), (9.0, 9.0), {}, cf.REFUTED),
+            # …and the rows the positive control exists for: a frozen observable cannot acquit an
+            # invariance or refute a cause, because both answers are the same bytes.
+            ("change", (1.0, 1.0), (1.0, 1.0), {}, cf.INCONCLUSIVE),
+            ("unchanged", (1.0, 1.0), (1.0, 1.0), {}, cf.INCONCLUSIVE),
+            ("increase", (2.0, 2.0), (2.0, 2.0), {}, cf.INCONCLUSIVE),
             ("above", (0.0, 1.0), (0.0, 20.0), {"expect": 10}, cf.HELD),
             ("above", (0.0, 1.0), (0.0, 5.0), {"expect": 10}, cf.REFUTED),
             ("below", (9.0, 9.0), (1.0, 9.0), {"expect": 5}, cf.HELD),
@@ -503,10 +514,18 @@ class JudgeTests(unittest.TestCase):
                   pert_facts={"lists": {"cells": [["0,0"], ["0,0", "1,0", "2,0", "3,0"]]},
                               "reported": True})
         self.assertEqual(v.state, cf.HELD, v.evidence)
+        # Same spread of segment counts in both arms: the gauge demonstrably registers a growing snake
+        # (so "the lever did not raise it" is a fact about the lever), and the refutation is earned.
         still = judge(claim,
-                      base_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True},
-                      pert_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True})
+                      base_facts={"lists": {"cells": [["0,0"], ["0,0", "1,0"]]}, "reported": True},
+                      pert_facts={"lists": {"cells": [["0,0"], ["0,0", "1,0"]]}, "reported": True})
         self.assertEqual(still.state, cf.REFUTED, still.evidence)
+        frozen = judge(claim,
+                       base_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True},
+                       pert_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True})
+        self.assertEqual(frozen.state, cf.INCONCLUSIVE, frozen.evidence)
+        self.assertTrue((frozen.detail or {}).get("no_positive_control"),
+                        "the summary would count it as an ordinary untestable run instead")
 
     def test_the_summary_keeps_the_four_states_apart(self):
         vs = [judge(self.claim),
@@ -708,6 +727,122 @@ class HarvestTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------- the quality bar
+class PositiveControlTests(unittest.TestCase):
+    """§3.2's other half. The lane has always refused to *accuse* the game on a gauge that could not
+    move; this is the symmetric rule it was missing — a gauge that never left one value must not
+    **acquit** either, because "the lever does not touch `score`" and "nothing in this game ever moves
+    `score`" are the same bytes.
+
+    The rule bites in one direction only: it refuses verdicts that rest on *no difference*. A verdict
+    that saw a difference is its own proof that the instrument can register one, and the last two tests
+    here are the mutation checks that keep it that way.
+    """
+
+    def _inv(self, **over):
+        return cf.validate(raw(observable="score", predict="unchanged",
+                               text="score does not depend on speed", **over))
+
+    def test_an_invariance_is_not_credited_from_an_observable_that_never_left_one_value(self):
+        v = judge(self._inv(), base=(3.0, 3.0), pert=(3.0, 3.0))
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertIn("never left one value", v.evidence, v.evidence)
+        self.assertIn("seen to change", v.hint, "the refusal has to name the control that is missing")
+        self.assertTrue((v.detail or {}).get("no_positive_control"),
+                        "the tool's summary would count it as an ordinary untestable run")
+        self.assertNotIn(v.state, (cf.HELD, cf.REFUTED),
+                         "a frozen gauge settled a claim about the game")
+
+    def test_the_same_invariance_is_credited_when_another_claim_showed_it_moving(self):
+        # The positive control, in the classic form: one experiment, two claims — the one that must
+        # move proves the gauge has resolution, and only then does the invariance mean anything.
+        control = cf.validate(raw(id="control", observable="score", predict="increase",
+                                 text="raising speed raises the score"))
+        inv = self._inv(id="invariance")
+        vs = cf.evaluate([inv, control],
+                         capture(record_for(inv, base=(3.0, 3.0), pert=(3.0, 3.0)),
+                                 record_for(control, base=(0.0, 1.0), pert=(0.0, 9.0))))
+        by = {v.id: v for v in vs}
+        self.assertEqual(cf.HELD, by["control"].state, by["control"].evidence)
+        self.assertEqual(cf.HELD, by["invariance"].state,
+                         f"the experiment did show `score` moving: {by['invariance'].evidence}")
+
+    def test_the_game_moving_it_during_play_is_itself_a_control(self):
+        v = judge(self._inv(), base=(0.0, 7.0), pert=(0.0, 7.0))
+        self.assertEqual(cf.HELD, v.state, v.evidence)
+        self.assertFalse((v.detail or {}).get("no_positive_control"))
+
+    def test_a_frozen_gauge_never_hands_out_a_pass_in_either_direction(self):
+        # MUTATION CHECK for "inconclusive on the frozen path, held on the happy path": the same
+        # frozen observable asked as a positive prediction must not come back held either.
+        up = cf.validate(raw(observable="score", predict="increase"))
+        v = judge(up, base=(2.0, 2.0), pert=(2.0, 2.0))
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertNotEqual(cf.HELD, v.state)
+
+    def test_a_refutation_the_instrument_earned_still_stands(self):
+        # MUTATION CHECK the other way: the control must not swallow well-founded accusations.
+        v = judge(self._inv(), base=(0.0, 4.0), pert=(9.0, 12.0))
+        self.assertEqual(cf.REFUTED, v.state, v.evidence)
+        self.assertFalse((v.detail or {}).get("no_positive_control"))
+
+    def test_a_confession_does_not_lend_its_resolution_to_the_instrument(self):
+        # Bags stay separate (rule 25). The node the game holds sat at 5 through both arms, so the
+        # reading nobody authored has no resolution — and another claim in the same capture moving the
+        # *game's reported* `score` must not buy an acquittal for it. Two instruments that flatly
+        # disagree are caught earlier as a contradiction; this is the quiet case where they agree and
+        # only one of them has ever moved.
+        claim = self._inv(id="invariance")
+        control = cf.validate(raw(id="control", observable="score", predict="increase",
+                                 text="raising speed raises the score"))
+        vs = cf.evaluate([claim, control], capture(
+            record_for(claim,
+                       base_facts={"values": {"score": [5.0, 5.0]}, "observed": {"score": [5.0, 5.0]}},
+                       pert_facts={"values": {"score": [5.0, 5.0]}, "observed": {"score": [5.0, 5.0]}}),
+            record_for(control, base=(0.0, 1.0), pert=(0.0, 9.0))))
+        by = {v.id: v for v in vs}
+        self.assertEqual(cf.HELD, by["control"].state, by["control"].evidence)
+        v = by["invariance"]
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertTrue(str((v.detail or {}).get("observable_via", "")).startswith("engine"),
+                        "it was judged on the instrument's reading, as the lane promises")
+        self.assertEqual(["5.0"], (v.detail or {}).get("values_emitted"), v.detail)
+
+    def test_the_tool_counts_them_apart_from_an_ordinary_inconclusive(self):
+        frozen = judge(self._inv(), base=(3.0, 3.0), pert=(3.0, 3.0))
+        broken = judge(self._inv(), applied=False, error="no such property")
+        summ = cf.summarise([frozen, broken])
+        self.assertEqual(2, summ["inconclusive"], summ)
+        self.assertEqual(1, summ["frozen_gauge"], summ)
+
+    def test_the_reduction_names_the_observable_nothing_can_distinguish(self):
+        claim = self._inv()
+        att = cf.attribution([claim], capture(record_for(claim, base=(4.0, 4.0), pert=(4.0, 4.0))))
+        self.assertTrue(any("no verdict about it is credited" in n for n in att["notes"]),
+                        att["notes"])
+
+    def test_the_bar_charges_it_to_untested_and_never_to_the_veto(self):
+        # Feature completion, held down: the game did nothing wrong when the experiment was designed
+        # without a control, so this must not fire `causal-claims-falsified` (which vetoes the commit at
+        # both bars). It is an untested explanation — a note below AAA, a breach at it.
+        from gamebuilder.core.quality import Evidence, QualityBar
+        base = dict(verify_tool="godot_cli_test", verdict="1 passed, 0 failed", tests_passed=1,
+                    changed_code=1, causal_ran=True, causal_claims=1, causal_claims_expected=1,
+                    causal_unmeasured=["score-does-not-depend-on-speed"])
+        # `breaches`/`notes` carry the sentences (the names are in `gates`), so the assertions are on
+        # the wording a human or a model would actually read.
+        falsified = "falsified by a controlled perturbation"
+        sc = QualityBar("slice").assess(Evidence(**base))
+        self.assertFalse(any(falsified in b for b in sc.breaches),
+                         f"a missing control vetoed the commit: {sc.breaches}")
+        self.assertTrue(any("no positive control" in n for n in sc.notes),
+                        "said below the AAA bar as a note, not hidden: " + str(sc.notes))
+        self.assertTrue(sc.ok, f"a missing control must not block a commit: {sc.breaches}")
+        aaa = QualityBar("aaa").assess(Evidence(**base))
+        self.assertTrue(any("no positive control" in b for b in aaa.breaches), aaa.breaches)
+        self.assertFalse(any(falsified in b for b in aaa.breaches),
+                         "a missing control is not a falsified explanation")
+
+
 class QualityBarTests(unittest.TestCase):
     def _ev(self, **over):
         from gamebuilder.core.quality import Evidence
@@ -1346,3 +1481,178 @@ class UnrepeatableBeliefTests(unittest.TestCase):
                 self.assertIn("causal-claims-repeatable", sc.gates)
                 self.assertTrue(any("did not answer the same way" in b for b in sc.breaches),
                                 f"{bar}: a cause nobody can repeat is not polish")
+
+
+# ------------------------------------------------------------------ the four-arm design (§3.3)
+def factored(claim_raw, *, base=(0.0, 0.0, 0.0), a=(0.0, 0.0, 0.0), b=(0.0, 0.0, 0.0),
+             ab=(0.0, 4.0, 12.0), applied=True, a_applied=True, b_applied=True,
+             observable="score", drop=(), frames=180) -> dict:
+    """A factorial record: four arms under one seed, each reporting its own series.
+
+    Written arm-by-arm rather than derived from `record_for`, because the whole point of the design is
+    that the *pair* is a fourth measurement — a helper that built two arms and called it a day is how an
+    interaction test would end up asserting nothing.
+    """
+    def one(vals, did_apply, tag):
+        return {"loaded": True, "frames": frames, "reported": True,
+                "values": {observable: [float(x) for x in vals]},
+                "applied": did_apply, "error": "" if did_apply else f"{tag}: the engine refused it",
+                "before": 1.0, "immediate": 4.0, "effective": 4.0, "requested": 4.0}
+    arms = {"baseline": one(base, True, "baseline"), "a": one(a, a_applied, "a"),
+            "b": one(b, b_applied, "b"), "ab": one(ab, applied, "ab")}
+    for name in drop:
+        arms.pop(name, None)
+    return {"id": claim_raw.get("id", "pair"), "kind": "factorial_effect",
+            "applied": bool(applied and a_applied and b_applied),
+            "error": "" if (applied and a_applied and b_applied) else "a lever would not move",
+            "before": 1.0, "immediate": 4.0, "effective": 4.0, "requested": 4.0,
+            "arms": arms}
+
+
+def fraw(**over) -> dict:
+    base = {"kind": "factorial_effect", "id": "pair",
+            "text": "the combo only lands when the charge and the dash are both on",
+            "node": "Player", "property": "charge", "value": 1,
+            "node2": "Player", "property2": "dash", "value2": 1,
+            "observable": "score", "predict": "increase", "tolerance": 0.5}
+    base.update(over)
+    return base
+
+
+class FactorialTests(unittest.TestCase):
+    """§3.3's controlled perturbation taken seriously: two variables, four arms, one boot.
+
+    The single-lever lane is not merely weaker here, it is *wrong* in a specific way: an effect that
+    exists only when two levers move together reads as "this lever does nothing" from each half, and the
+    reduction then drops both and calls that parsimony. These tests are the case the instrument exists for.
+    """
+
+    def test_an_effect_only_the_pair_produces_is_held_and_named_for_what_it_is(self):
+        claim = cf.validate(fraw())
+        v = cf.evaluate([claim], capture(factored(fraw())))[0]
+        self.assertEqual(cf.HELD, v.state, v.evidence)
+        inter = (v.detail or {}).get("interaction") or {}
+        self.assertEqual("synergy", inter.get("kind"), v.detail)
+        self.assertIn("only in the combination", v.evidence, v.evidence)
+        self.assertIn("pair:", v.evidence, v.evidence)
+        self.assertFalse(inter["moved"]["a"], "a moved while the fixture says it was inert")
+        self.assertTrue(inter["moved"]["ab"])
+
+    def test_two_levers_that_work_alone_but_cancel_together_are_refuted_not_blamed(self):
+        claim = cf.validate(fraw(predict="change"))
+        rec = factored(fraw(predict="change"), base=(0.0, 0.0, 0.0), a=(0.0, 0.0, 5.0),
+                       b=(0.0, 0.0, 5.0), ab=(0.0, 0.0, 0.0))
+        v = cf.evaluate([claim], capture(rec))[0]
+        self.assertEqual(cf.REFUTED, v.state, v.evidence)
+        self.assertEqual("cancel", ((v.detail or {}).get("interaction") or {}).get("kind"), v.detail)
+        self.assertIn("they interfere", v.evidence)
+
+    def test_a_pair_that_is_only_additive_invents_no_interaction(self):
+        claim = cf.validate(fraw())
+        rec = factored(fraw(), base=(0.0, 0.0, 0.0), a=(0.0, 0.0, 5.0), b=(0.0, 0.0, 5.0),
+                       ab=(0.0, 4.0, 12.0))
+        v = cf.evaluate([claim], capture(rec))[0]
+        self.assertEqual(cf.HELD, v.state, v.evidence)
+        self.assertEqual("additive", ((v.detail or {}).get("interaction") or {}).get("kind"), v.detail)
+        self.assertNotIn("pair:", v.evidence, "the feed must not claim an interaction that was not there")
+
+    def test_the_carrier_is_named_and_the_passenger_is_not_called_a_cause(self):
+        claim = cf.validate(fraw())
+        rec = factored(fraw(), base=(0.0, 0.0, 0.0), a=(0.0, 0.0, 7.0), b=(0.0, 0.0, 0.0),
+                       ab=(0.0, 4.0, 12.0))
+        inter = ((cf.evaluate([claim], capture(rec))[0].detail or {}).get("interaction") or {})
+        self.assertEqual("carried", inter.get("kind"), inter)
+        self.assertIn("not a cause", inter["why"])
+
+    def test_an_incomplete_design_is_refused_rather_than_read_as_a_two_arm_test(self):
+        claim = cf.validate(fraw())
+        v = cf.evaluate([claim], capture(factored(fraw(), drop=("b",))))[0]
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertIn("no b arm", v.evidence, v.evidence)
+        self.assertIn("unfinished experiment", v.hint)
+
+    def test_a_lever_the_engine_would_not_move_stops_the_pair_being_judged(self):
+        """Not a refutation: an arm that never ran its intervention says nothing about the game."""
+        claim = cf.validate(fraw())
+        v = cf.evaluate([claim], capture(factored(fraw(), b_applied=False)))[0]
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertIn("`b` arm never landed", v.evidence, v.evidence)
+        self.assertIn("fix that one lever", v.hint)
+
+    def test_one_factor_is_refused_naming_the_shape_that_would_have_worked(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate(fraw(node2="", property2="", value2=""))
+        self.assertIn("exactly two", str(cm.exception))
+        self.assertIn("property_effect", str(cm.exception), "the refusal must name the one-lever kind")
+
+    def test_three_factors_are_refused_because_nobody_agreed_to_pay_for_eight_arms(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate(fraw(node2="", property2="", value2="",
+                             factors=[{"kind": "property_effect", "node": "A", "property": "x",
+                                       "value": 1},
+                                      {"kind": "property_effect", "node": "B", "property": "y",
+                                       "value": 1},
+                                      {"kind": "input_effect", "action": "dash"}]))
+        self.assertIn("eight arms", str(cm.exception))
+
+    def test_repeating_one_lever_is_refused_as_a_lever_interacting_with_itself(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate(fraw(node2="Player", property2="charge", value2=1))
+        self.assertIn("same intervention", str(cm.exception))
+
+    def test_a_factor_that_moves_the_ruler_it_is_measured_with_is_refused(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate(fraw(node2="Player", property2="score", value2=9))
+        # The refusal is the inner kind's own sentence, quoted with the factor that provoked it: the
+        # designer reads this, so it has to name the field and say why, not just say no.
+        self.assertIn("factor", str(cm.exception))
+        self.assertIn("proves nothing", str(cm.exception))
+
+    def test_a_factorial_of_a_factorial_is_refused(self):
+        with self.assertRaises(cf.CounterfactualError) as cm:
+            cf.validate(fraw(node2="", property2="", value2="",
+                             factors=[{"kind": "factorial_effect", "node": "A", "property": "x",
+                                       "value": 1},
+                                      {"kind": "setting_effect", "setting": "game/assist",
+                                       "value": True}]))
+        self.assertIn("factorial of factorials", str(cm.exception))
+
+    def test_the_flat_pair_and_the_nested_list_are_one_claim_not_two(self):
+        """A claim must not fingerprint twice because it was spelled two ways."""
+        flat = cf.validate(fraw())
+        nested = cf.validate(fraw(node2="", property2="", value2="",
+                                  factors=[{"kind": "property_effect", "node": "Player",
+                                            "property": "charge", "value": 1},
+                                           {"kind": "property_effect", "node": "Player",
+                                            "property": "dash", "value": 1}]))
+        self.assertEqual(flat.fingerprint(), nested.fingerprint(),
+                         "the ledger would count one experiment as two hypotheses")
+
+    def test_a_frozen_pair_gets_no_acquittal_either(self):
+        """The positive control reaches the four arms: nothing moved anywhere is not an invariance."""
+        claim = cf.validate(fraw(predict="unchanged", tolerance=0.5))
+        flat = (0.0, 0.0, 0.0)
+        v = cf.evaluate([claim], capture(factored(fraw(predict="unchanged"), base=flat, a=flat,
+                                                 b=flat, ab=flat)))[0]
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertTrue((v.detail or {}).get("no_positive_control"), v.detail)
+
+    def test_the_reduction_is_told_not_to_drop_either_half(self):
+        claim = cf.validate(fraw())
+        cap = capture(factored(fraw()))
+        cap["verdicts"] = [x.as_dict() for x in cf.evaluate([claim], cap)]
+        attr = cf.attribution([claim], cap)
+        self.assertTrue(any("may not drop either half" in n for n in attr["notes"]), attr["notes"])
+
+    def test_the_card_carries_the_pairing_the_list_of_single_lever_results_cannot(self):
+        from gamebuilder.core import model as ml
+        claim = cf.validate(fraw())
+        cap = capture(factored(fraw()))
+        cap["path"] = ".gamebuilder/perturb/pair-1.json"
+        cap["verdicts"] = [x.as_dict() for x in cf.evaluate([claim], cap)]
+        card = ml.ModelStore(".").build(subject_fp="fp1", captures=[cap])
+        self.assertTrue(any(b.interactions for b in card.beliefs),
+                        "a synergy that never reaches the card is a fact the loop forgets")
+        text = card.render()
+        self.assertIn("**pair**", text)
+        self.assertEqual(1, card.to_dict()["counts"]["paired_effects"])

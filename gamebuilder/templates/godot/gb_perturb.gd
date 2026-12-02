@@ -16,6 +16,9 @@ extends SceneTree
 #   * the intervention is **read back**. `before`/`immediate`/`effective` come out of the engine, so
 #     "nothing changed" can be told apart from "nothing could be changed" — and only the first of
 #     those is allowed to be a refutation (`inconclusive` is the other one's verdict);
+#   * a `factorial_effect` claim runs **four** arms — untouched, factor A, factor B, both — under one
+#     seed, because an effect that exists only when two levers move together is invisible to a lane that
+#     moves one at a time, and would be concluded away as "neither of these is a cause";
 #   * the judge is not here. This file prints facts under one `GB_RESULT` line; `evaluate()` in
 #     Python decides, so the chip, the quality bar and the ledger all read one opinion (AGENTS.md's
 #     "two voices, one fact" rule, which this project has been bitten by three times).
@@ -161,11 +164,27 @@ func _experiment(claim: Dictionary) -> Dictionary:
 	# the baseline too would make the two arms differ by nothing while the loop still called the second
 	# arm "perturbed" — and a true claim ("pressing boost raises the score") would come back REFUTED
 	# because the control group had pressed it as well. The intervention must be the only difference.
+	# §3.3's factorial design: two interventions, four arms, one engine boot. The single-lever lane
+	# structurally cannot see an interaction — "the score only climbs when *both* the pitch and the
+	# assist are on" comes back inert from each lever alone, and the loop would conclude that neither is
+	# a cause. The arms are baseline / a / b / ab, all under one seed and one schedule, so the only
+	# difference between them is what the loop changed on purpose.
+	var factors: Array = claim.get("factors", []) as Array
+	if kind == "factorial_effect":
+		# Not silently downgraded: a factorial claim that arrived with one factor would otherwise run as
+		# a two-arm claim and report a verdict the design never asked for. Say it is broken instead.
+		if typeof(factors) != TYPE_ARRAY or factors.size() != 2:
+			out["error"] = "a factorial_effect claim needs exactly two entries in `factors`, got %d" % (
+				0 if typeof(factors) != TYPE_ARRAY else factors.size())
+			out["arms"]["baseline"] = await _arm(claim, _schedule(trial, ""), trial, [], "baseline")
+			return out
+		return await _factorial(claim, factors, trial, out)
+
 	var schedule := _schedule(trial, String(claim.get("action", "")) if kind == "input_effect" else "")
 
-	var baseline := await _arm(claim, schedule, trial, false)
+	var baseline := await _arm(claim, schedule, trial, [], "off")
 	out["arms"]["baseline"] = baseline
-	var perturbed := await _arm(claim, schedule, trial, true)
+	var perturbed := await _arm(claim, schedule, trial, [claim], "on")
 	out["arms"]["perturbed"] = perturbed
 	out["attempts"] = perturbed.get("attempt", {})
 	perturbed.erase("attempt")
@@ -182,19 +201,81 @@ func _experiment(claim: Dictionary) -> Dictionary:
 	return out
 
 
-func _arm(claim: Dictionary, schedule: Array, trial: int, perturb_it: bool) -> Dictionary:
-	var kind := String(claim.get("kind", ""))
+func _factorial(claim: Dictionary, factors: Array, trial: int, out: Dictionary) -> Dictionary:
+	out["factors"] = factors
+	var excluded := ""
+	for f in factors:
+		var fd := f as Dictionary
+		if String(fd.get("kind", "")) == "input_effect":
+			excluded = String(fd.get("action", ""))
+	# Every action a factor presses is excluded from the shared schedule: pressing it in the baseline
+	# too would make the arms differ by nothing while the loop still called one of them "perturbed".
+	var schedule := _schedule(trial, excluded)
+	var names := ["baseline", "a", "b", "ab"]
+	var combos := [[], [0], [1], [0, 1]]
+	var applied_all := true
+	var errors: Array = []
+	for i in names.size():
+		var active: Array = []
+		for j in (combos[i] as Array):
+			active.append(factors[int(j)])
+		var arm := await _arm(claim, schedule, trial, active, names[i])
+		out["arms"][names[i]] = arm
+		if i > 0:
+			# The baseline has nothing to apply, so "did the intervention land" is asked of the arms
+			# that were supposed to change something — and it is asked of **every** factor in them.
+			# A factorial whose `ab` arm only got one factor applied is not an interaction test, it is
+			# a single-lever test wearing four arms.
+			if not bool(arm.get("applied", false)):
+				applied_all = false
+				if String(arm.get("error", "")) != "":
+					errors.append(String(arm.get("error", "")))
+		out["attempts"][names[i]] = arm.get("attempt", {})
+		arm.erase("attempt")
+	var ab: Dictionary = out["arms"].get("ab", {}) as Dictionary
+	out["applied"] = applied_all
+	out["error"] = "; ".join(errors)
+	out["requested"] = (ab.get("requested", null))
+	out["before"] = (ab.get("before", null))
+	out["immediate"] = (ab.get("immediate", null))
+	out["effective"] = (ab.get("effective", null))
+	out["target"] = String(ab.get("target", ""))
+	if not bool(out["applied"]) and String(out["error"]) == "":
+		out["error"] = "an arm ran but one of the two interventions did not register"
+	return out
+
+
+func _arm(claim: Dictionary, schedule: Array, trial: int, active: Array, tag: String) -> Dictionary:
 	# A project setting has to be changed **before** the scene is built: the physics world, the audio
 	# bus layout and the time scale are all read as the tree comes into being, so a setting changed
 	# afterwards is a setting the arm never actually ran under — and "nothing changed" from that would
 	# be a false accusation against the game. Node properties are the opposite case: they are applied
 	# after one processed frame, because a node built inside `_ready()` does not exist before it.
-	var early := perturb_it and kind == "setting_effect"
-	var attempt := {"applied": false, "error": "", "requested": null, "before": null,
-	                "immediate": null, "effective": null, "target": "", "restore": null}
+	# `active` is the list of interventions this arm runs — empty for a baseline, one for an ordinary
+	# claim, two for a factorial arm — so every one of those rules is applied per factor, not per claim.
+	# Two timings, decided **per factor** rather than per claim: a project setting must change before the
+	# scene is built (the physics world and the time scale are read as the tree comes into being), while a
+	# node property can only be set after it exists — a node built inside `_ready()` is not there yet. A
+	# factorial arm mixes both kinds, so each factor keeps its own slot in `parts` and is applied at its
+	# own moment; applying a property to a `null` game "because the arm is early" is a crash wearing an
+	# optimisation, which is what one `early` flag for the whole arm would have done.
+	var early_idx: Array = []
+	var late_idx: Array = []
+	for ai in active.size():
+		if String((active[ai] as Dictionary).get("kind", "")) == "setting_effect":
+			early_idx.append(ai)
+		else:
+			late_idx.append(ai)
+	var parts: Array = []
+	for ai in active.size():
+		parts.append(null)
+	var attempt := {"applied": active.size() == 0, "error": "", "requested": null, "before": null,
+	                "immediate": null, "effective": null, "target": "", "restore": null,
+	                "parts": parts}
 	var packed: PackedScene
-	if early:
-		attempt = _apply(claim, null)
+	if not early_idx.is_empty():
+		parts = _apply_subset(active, early_idx, null, parts)
+		attempt["parts"] = parts
 		packed = ResourceLoader.load(_scene if _scene.begins_with("res://")
 		                             else ("res://" + _scene.trim_prefix("/")), "",
 		                             ResourceLoader.CACHE_MODE_REPLACE) as PackedScene
@@ -218,13 +299,14 @@ func _arm(claim: Dictionary, schedule: Array, trial: int, perturb_it: bool) -> D
 		recorder.reset_for_trial()
 
 	var game: Node = packed.instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
-	game.name = "GBPerturb_%s_%s" % [String(claim.get("id", "c")).replace("/", "-"),
-	                                 "on" if perturb_it else "off"]
+	game.name = "GBPerturb_%s_%s" % [String(claim.get("id", "c")).replace("/", "-"), tag]
 	get_root().add_child(game)
 	await process_frame                                    # let _ready/_enter_tree run
 
-	if perturb_it and not early:
-		attempt = _apply(claim, game)
+	if not late_idx.is_empty():
+		parts = _apply_subset(active, late_idx, game, parts)
+		attempt["parts"] = parts
+		attempt = _roll_up(active, parts, attempt)
 
 	var held := int(claim.get("hold_frames", 6))
 	var pressed: Array = []
@@ -238,15 +320,21 @@ func _arm(claim: Dictionary, schedule: Array, trial: int, perturb_it: bool) -> D
 					_press(action, f, pressed)
 				else:
 					_release(action)
-		if perturb_it and kind == "input_effect" and f == press_frame:
-			# The claim's own intervention: this action is pressed in the perturbed arm and never in
-			# the baseline. `applied` above is the InputMap's answer, not this function's hope.
-			if attempt["applied"] == true:
-				_press(String(claim.get("action", "")), f, pressed)
-				attempt["pressed"] = true
-		if perturb_it and kind == "input_effect" and held > 0 and f == press_frame + held:
-			if attempt["applied"] == true:
-				_release(String(claim.get("action", "")))
+		if f == press_frame:
+			# Each factor's own action is pressed in the arms that carry it and never in a baseline
+			# that does not. `applied` above is the InputMap's answer, not this function's hope.
+			for pi in range(active.size()):
+				var pf := active[pi] as Dictionary
+				if String(pf.get("kind", "")) != "input_effect":
+					continue
+				var parts_a: Array = attempt.get("parts", []) as Array
+				if pi < parts_a.size() and bool((parts_a[pi] as Dictionary).get("applied", false)):
+					_press(String(pf.get("action", "")), f, pressed)
+					attempt["pressed"] = true
+		if held > 0 and f == press_frame + held:
+			for pf2 in active:
+				if String((pf2 as Dictionary).get("kind", "")) == "input_effect":
+					_release(String((pf2 as Dictionary).get("action", "")))
 		await process_frame
 		if recorder.has_method("snapshot") and f % _sample_every == 0:
 			recorder.snapshot(f)
@@ -257,16 +345,45 @@ func _arm(claim: Dictionary, schedule: Array, trial: int, perturb_it: bool) -> D
 			if recorder.has_method("sample_tree"):
 				recorder.sample_tree(game)
 
-	if perturb_it:
-		if kind == "property_effect":
-			attempt["effective"] = _read_back(claim, game)
-		elif kind == "setting_effect":
-			attempt["effective"] = ProjectSettings.get_setting(String(claim.get("setting", "")), null)
-			if attempt.get("restore") != null:
-				ProjectSettings.set_setting(String(claim.get("setting", "")), attempt["restore"])
-				attempt["restored"] = true
-		elif kind == "input_effect" and bool(attempt["applied"]):
-			attempt["effective"] = true
+	if active.size() > 0:
+		# Read every factor back from the running game — not from what `_apply` hoped. The per-factor
+		# `parts` are what let the judge name *which* lever would not move when one of two failed to
+		# land, instead of blaming the game for an experiment the harness never completed.
+		var parts2: Array = attempt.get("parts", []) as Array
+		var all_applied := true
+		for fi in range(active.size()):
+			var fac := active[fi] as Dictionary
+			var fk := String(fac.get("kind", ""))
+			if fi >= parts2.size() or parts2[fi] == null:
+				all_applied = false
+				attempt["error"] = String(attempt["error"]) + ("; " if String(attempt["error"]) != "" else "") \
+				                  + "%s: never applied" % String(fac.get("kind", "?"))
+				continue
+			var part: Dictionary = parts2[fi] as Dictionary
+			if fk == "property_effect":
+				part["effective"] = _read_back(fac, game)
+			elif fk == "setting_effect":
+				part["effective"] = ProjectSettings.get_setting(String(fac.get("setting", "")), null)
+				if part.get("restore") != null:
+					ProjectSettings.set_setting(String(fac.get("setting", "")), part["restore"])
+					part["restored"] = true
+			elif fk == "input_effect" and bool(part.get("applied")):
+				part["effective"] = true
+			if not bool(part.get("applied", false)):
+				all_applied = false
+				if String(part.get("error", "")) != "":
+					attempt["error"] = String(attempt["error"]) + ("; " if String(attempt["error"]) != "" else "") \
+					                  + "%s: %s" % [String(fac.get("target", fac.get("action", fac.get("setting", "?")))),
+					                                 String(part.get("error", ""))]
+		attempt["applied"] = all_applied and parts2.size() == active.size()
+		if parts2.size() == 1 and parts2[0] != null:
+			# One factor: the roll-up fields are the single factor's own, exactly as a plain claim
+			# reported them before the factorial existed.
+			attempt["requested"] = (parts2[0] as Dictionary).get("requested", null)
+			attempt["before"] = (parts2[0] as Dictionary).get("before", null)
+			attempt["immediate"] = (parts2[0] as Dictionary).get("immediate", null)
+			attempt["effective"] = (parts2[0] as Dictionary).get("effective", null)
+			attempt["target"] = String((parts2[0] as Dictionary).get("target", ""))
 
 	var data: Dictionary = {}
 	if recorder.has_method("dump"):
@@ -307,6 +424,46 @@ func _arm(claim: Dictionary, schedule: Array, trial: int, perturb_it: bool) -> D
 
 
 # ------------------------------------------------------------------- interventions
+func _apply_subset(active: Array, idx: Array, game: Node, parts: Array) -> Array:
+	# Apply the factors named by `idx` into the slots they own in `parts`, so the read-back loop can still
+	# address a factor by index after two different moments in one arm's life.
+	for k in idx:
+		var i := int(k)
+		var fac := active[i] as Dictionary
+		var part := _apply(fac, game)
+		if game == null and part.get("restore") == null and String(fac.get("kind", "")) == "setting_effect":
+			part["restore"] = ProjectSettings.get_setting(String(fac.get("setting", "")), null)
+		parts[i] = part
+	return parts
+
+
+func _roll_up(active: Array, parts: Array, attempt: Dictionary) -> Dictionary:
+	# `applied` is an AND over the factors this arm carries: a factorial arm where only one of the two
+	# interventions landed is not an interaction test, it is a single-lever test in four arms.
+	var errs: Array = []
+	var applied_all := active.size() > 0
+	for i in range(active.size()):
+		var part: Dictionary = parts[i] if i < parts.size() and parts[i] != null else {}
+		if part.is_empty() or not bool(part.get("applied", false)):
+			applied_all = false
+			var msg := String(part.get("error", ""))
+			errs.append("%s: %s" % [String(part.get("target", (active[i] as Dictionary).get("kind", "?"))),
+			                        msg if msg != "" else "never applied"])
+	attempt["applied"] = applied_all
+	attempt["error"] = "; ".join(errs)
+	if parts.size() == 1 and parts[0] != null:
+		# One factor: the roll-up fields are that factor's own, byte for byte what a plain claim reported
+		# before the four-arm design existed.
+		var only := parts[0] as Dictionary
+		attempt["requested"] = only.get("requested", null)
+		attempt["before"] = only.get("before", null)
+		attempt["immediate"] = only.get("immediate", null)
+		attempt["effective"] = only.get("effective", null)
+		attempt["target"] = String(only.get("target", ""))
+		attempt["restore"] = only.get("restore", null)
+	return attempt
+
+
 func _apply(claim: Dictionary, game: Node) -> Dictionary:
 	var kind := String(claim.get("kind", ""))
 	var attempt := {"applied": false, "error": "", "requested": null, "before": null,

@@ -460,8 +460,9 @@ class QualityBar:
         check("causal-claims-tested",
               bool(ev.causal_ran and ev.causal_claims) and not ev.causal_unmeasured,
               lambda: (("claims nobody could test: " + ", ".join(ev.causal_unmeasured[:4])
-                        + "  — either the game never reported the observable or the lever could not "
-                          "be moved, so nothing was learned about them")
+                        + "  — either the game never reported the observable, or the lever could not "
+                          "be moved, or the observable never left one value anywhere in the experiment "
+                          "(no positive control), so nothing was learned about them")
                        if (ev.causal_ran and ev.causal_unmeasured) else
                        ("the loop has never intervened on this game to see what moves — run "
                         "godot_cli_perturb: a game nobody has asked a question about is unexplained, "

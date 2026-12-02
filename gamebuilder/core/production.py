@@ -61,8 +61,13 @@ INVARIANT_KINDS = tuple(sorted(_INV_VOCAB))
 CAUSAL_KINDS = tuple(sorted(_CF_VOCAB))
 #: every field any causal kind reads, plus the two the judge also reads — the flat shape a strict
 #: json_schema needs and the shape `core/counterfactual.validate` accepts.
+#: The `2` fields belong to `factorial_effect`: the second lever of a four-arm design. They are flat and
+#: stringly-typed for the same reason as the rest — a strict json_schema needs a closed shape — and
+#: `counterfactual._factors` is the one place that assembles them into factors (and refuses one factor,
+#: three factors, a repeated factor, and a factor that sets the very name the claim is about).
 CAUSAL_FIELDS: tuple[str, ...] = ("node", "property", "value", "setting", "action", "observable",
-                                  "predict", "expect", "tolerance", "hold_frames", "baseline")
+                                  "predict", "expect", "tolerance", "hold_frames", "baseline",
+                                  "node2", "property2", "value2", "setting2", "action2")
 
 PATH = ".gamebuilder/production.json"
 DOC = "docs/PRODUCTION.md"
@@ -657,7 +662,17 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
         "through GBSpec and a `predict` of increase, decrease, change, unchanged, above, below or "
         "equals (with a numeric `expect` for the last three). Say what would count as the claim being "
         "WRONG — 'faster should feel better' is a mood, not a hypothesis, and watching a lever move "
-        "because you moved it is refused. 1-3 claims, the ones the game's design actually rests on."
+        "because you moved it is refused. A claim predicting `unchanged` (or naming a cause you expect "
+        "to be inert) is only believed if the experiment has *seen* that observable move somewhere: "
+        "pair it with a claim that must move the same observable, or make the game change it during "
+        "play, or it comes back `inconclusive` and is charged as untested — a gauge that never left one "
+        "value cannot acquit anything. For a mechanism that could plausibly need **two** levers at once "
+        "(a combo that only fires with the charge *and* the dash, an upgrade that only matters while the "
+        "shield is up) use `factorial_effect` and name the second lever with `node2`/`property2`/`value2` "
+        "(or `setting2`, `action2`): the loop then plays the scene four times in one boot — untouched, A, "
+        "B, both — and reports what the pair did that neither half did. One lever is not a factorial and "
+        "three is eight arms nobody agreed to pay for. 1-3 claims, the ones the game's design actually "
+        "rests on."
     )
     t0 = time.time()
     try:

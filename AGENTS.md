@@ -31,10 +31,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1834 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1862 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **378s serial** and **292s wall / 397 worker-seconds** at that shape
-   (1834 tests; the diversity lane is a directory read — `tests.test_diversity_lane` measured `light`
+   Measured on this box: **400s serial** and **311s wall / 415 worker-seconds** at that shape
+   (1862 tests; the four-arm design added seven boots to the causal engine module — re-measured
+   `engine=52, seat=49`, four arms per factorial claim plus the single-lever contrast — and no verdict may
+   be issued from a frozen gauge without it; the diversity lane
+   is a directory read — `tests.test_diversity_lane` measured `light`
    with `seat=0, engine=0, live=0` and 0.1s, so the table grew without the schedule changing; the
    co-movement probe cost no boots and holds no seat — `tests.test_abduction_lane` was
    re-measured `light`, and the causal engine module absorbed its pair assertion into a run it already made
@@ -1589,6 +1592,106 @@ is **1** boot sent to fresher ground and one delayed, and `summarise()` prints t
 `GameFactory._attention()` reads the project once per feature and hands the same object to the lane that
 speaks it and the allocator that ranks with it, asserted by counting `dv.report(` occurrences in `factory.py`
 (two reads of "what has the loop looked at?" is two answers to one question).
+### 30. A gauge that never moved may not accuse **or** acquit: every experiment needs a positive control
+
+§3.2's measurement-validity rule, in the direction the lane had not applied it. The counterfactual judge
+has always checked the *lever's* gauge before an accusation — `applied`, and the read-back leaving the
+value it already had — so "nothing changed" from a lever that could not move never refuted the game. What
+it did **not** check was the *observable's* gauge. A claim "changing gravity leaves `hud_version`
+unchanged", where `hud_version` is reported every frame and never once differs, came back `held`; so did
+`("change", frozen)` come back `refuted`. Both arms, both instruments, the whole capture: one value. That
+is not a measurement of an invariance, it is a constant, and the loop was committing explanations and
+opening counterexamples on the strength of it.
+
+`counterfactual.NO_DIFFERENCE` is the whole rule: the verdicts that rest on *"there was no difference"* —
+`("unchanged", HELD)`, `("change"/"increase"/"decrease", REFUTED)`. Those, and only those, require
+`capture_resolution()` to show that the instrument emitted **more than one distinct value** for that
+observable anywhere in the capture. A verdict that *saw* a difference is its own proof of sensitivity, so
+the rule never touches it — `test_a_refutation_the_instrument_earned_still_stands` is the mutation check
+that keeps it that way, and `test_a_frozen_gauge_never_hands_out_a_pass_in_either_direction` the one that
+keeps the positive direction honest.
+
+Four details that are each a bug that happened:
+
+* **resolution is per bag** (rule 25). The game confessing that `score` swung 0→9 does not lend
+  resolution to the sampler's reading of the same name; if the verdict is judged on the node, the node's
+  values are what must have moved (`test_a_confession_does_not_lend_its_resolution_to_the_instrument`).
+  Two instruments flatly *disagreeing* is caught earlier, as a contradiction — this is the quiet case.
+* **the control may come from anywhere in the capture**: one claim that must move `score` lets another
+  claim be credited with "`score` did not move under this lever" — the classic paired design, and the
+  reason the wording of the hint tells the designer to pair them
+  (`production.causal_claims` now says so: an invariance with no control comes back `inconclusive` and is
+  charged as untested). The game moving the fact during ordinary play is itself a control.
+* **the name comes from the claim, not the harness's echo.** The first draft read the record's
+  `observable` field; an echo that omitted it made every gauge look frozen and refused a whole run's
+  verdicts on that silence. Same lesson as rule 22's `scan=None`: an artefact's absence is not evidence.
+* **it is `inconclusive`, never a veto.** The game did nothing wrong when the *experiment* was designed
+  without a control, so `GameFactory._causal_state()` charges frozen-gauge claims to
+  `causal_unmeasured` — one gate, three named causes (`causal-claims-tested`, `aaa=aaa_only`: a note at
+  `slice`, a breach at `aaa`) — and never to `causal_refuted`, which vetoes commits at both bars.
+  `test_the_bar_charges_it_to_untested_and_never_to_the_veto` asserts both halves, including `sc.ok` at
+  the default bar: honesty machinery that blocks shipping over a bug in the loop's own experimental
+  design is just a new way to stop completing features. The engine test asserts the same thing from the
+  other side: `CausalLedger.open()` stays empty and the model card puts nothing in `held` for the frozen
+  observable.
+
+`summarise()` counts them as `frozen_gauge`, separately from `inconclusive`, because the fix is different
+— an inconclusive from a stuck lever is fixed in the scene, one from a frozen observable is fixed in the
+design. `attribution()` says it too ("every sample this instrument produced was `4.0` — nothing about it
+can be distinguished, so no verdict about it is credited"), because a minimal sufficient representation
+assembled while half the gauges are frozen is a reduction over half the measurement.
+### 31. Two levers at once: the four-arm design, because a one-variable lane is not merely weaker, it is wrong
+
+§3.3's controlled perturbation taken literally. `property_effect`/`setting_effect`/`input_effect` move
+**one** variable, and for one class of mechanism that is not a weaker instrument but a *misleading* one:
+if the combo only counts while the pitch **and** the assist are both on, then each lever tested alone
+reports a flat zero, the claim is refused, the lever is dropped from the model as "not a cause", and the
+reduction that follows is a tidy list of two mistakes that look like parsimony. `factorial_effect` is the
+kind that cannot be written out of existence: four arms — untouched, A, B, both — under **one** seed, one
+schedule and one engine boot (the boot is what costs, not the arm, which is the only reason a four-arm
+design is affordable here at all).
+
+`_interaction()` is the one judge, and everything reads it (`counterfactual` verdicts, `attribution`
+notes, `model.Belief.interactions`, the card's `**pair**` row). It classifies by what was *seen*, never by
+a fitted effect size — the honest buckets are `synergy` (neither half moved it, the pair did), `cancel`
+(each half moved it, the pair did not), `additive`, `carried` (one lever is the cause and the pair added
+nothing) and `none`, each with its own sentence. `moved()` is `_compare("change", …) == HELD`: a second,
+looser notion of "moved" would be a second judge, and this project has been bitten by those three times.
+
+Five rules, each a bug that happened or a trap that was tested:
+
+* **exactly two factors, and two *different* ones.** One is the plain kind (`_one_factor` says which),
+  three is eight arms nobody agreed to pay for, a repeated factor is "an interaction between a lever and
+  itself", a factor that sets the very name the claim is about is moving the ruler it measures with, and a
+  factor may not itself be a `factorial_effect`. The nested `factors` list and the flat `node2`/`property2`
+  /`value2` spelling (the design's strict json_schema is all-strings) **fingerprint identically** — the
+  flat lever fields are dropped from `args` once the factors are built, or one experiment would be counted
+  as two hypotheses in the ledger.
+* **an incomplete design is refused, not downgraded.** A capture missing the `b` arm produces
+  `inconclusive` naming the missing arm — three arms cannot say whether the pair interacted, and reading
+  it as a two-arm test is how an unfinished experiment becomes a verdict about the game. Same for an arm
+  whose lever would not move: the judge names *which* lever (`the \`b\` arm never landed`) and tells the
+  engineer to fix that one lever, because "the engine refused the intervention" is a fact about the gauge.
+* **`applied` is an AND over the factors**, and it is computed per arm from each factor's own read-back
+  (`parts[i]`), not per claim. The harness applies project settings **before** the scene is built and node
+  properties **after** it exists, so a mixed pair (a property and a setting) has two timings in one arm:
+  the first draft had one `early` flag for the whole arm, which would have called `_apply` on a `null`
+  game for the property half — a crash wearing an optimisation. Factors therefore keep their slots in
+  `parts` and are filled at their own moment (`_apply_subset` / `_roll_up`).
+* **rule 30 still applies to the pair.** A factorial about an observable that never emitted more than one
+  value is `inconclusive` with `no_positive_control`; `test_the_same_lever_alone_cannot_even_accuse_which_-
+  _is_the_point` is the whole argument in one fixture — one lever alone does not even get to *refute*, and
+  widening the same experiment to the pair is what makes the fact knowable.
+* **it is instrumentation, not a gate.** Nothing in `_interaction` can make a feature pass; the verdict
+  for the claim comes from `_compare` on `ab` vs baseline exactly as a plain claim's does, so a pair
+  cannot launder a commit. `paired_effects` is a count on the card, and the reduction section says out
+  loud that dropping either half loses the effect.
+
+The vocabulary is still the parity test's: a new kind must be *executed* by `gb_perturb.gd`, so
+`HARNESS_ARGS["factorial_effect"]` pins that the harness really reads `factors` plus each factor's
+`node`/`property`/`value`/`setting`/`action`. `production.CAUSAL_FIELDS` carries the `2` variants, and the
+design prompt tells the model when to ask for a pair (a mechanism that plausibly needs two levers) rather
+than letting it discover the interaction by accident.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

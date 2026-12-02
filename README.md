@@ -953,6 +953,33 @@ tie-break, never a bonus — payoff still decides, the tier still decides, and i
 order is exactly what it always was — because buying an engine boot for novelty is the failure the cost
 constraint exists to prevent. The feed says when it happened (`1 sent to fresher ground`).
 
+One asymmetry was still open, and it is the classic experimental-design rule: every experiment needs a
+**positive control**. The judge has always refused to blame the game for "nothing changed" when the lever
+could not move — but it was crediting the mirror image. A fact the game reports every frame and never once
+changes ("the hud build number does not depend on gravity") came back *held*, because nothing differed
+between the arms; so did the opposite claim come back *refuted*. Both answers were free, from a gauge that
+had never produced more than one value. Now a verdict that rests on *no difference* requires the instrument
+to have emitted at least two somewhere in the capture — per instrument, never borrowed across the game's
+confession and the node's reading — and the answer is `inconclusive`, naming the control that was missing.
+A verdict that *did* see a difference is its own proof of sensitivity and is untouched. And because the
+missing control is a flaw in the loop's experiment rather than in the game, it is charged as an untested
+explanation (a note below the AAA bar, a breach at it) and never as a falsification, which would have
+vetoed the commit.
+
+One instrument was still missing from §3.3's controlled perturbation, and it is the one that changes a
+conclusion rather than sharpening one: the loop could only ever move **one** variable. For most
+mechanisms that is merely weaker; for one class it is flatly wrong. If a combo only counts while the
+charge **and** the dash are both on, then each lever tested alone reports a flat zero, the claim is
+refused, both levers are dropped from the model as "not a cause", and the reduction that follows looks
+like parsimony. So a `factorial_effect` claim names two levers and the harness plays the scene **four
+times in one boot** — untouched, A, B, both — under one seed and one input schedule, then reports what
+the pair did that neither half did: *synergy* (only the pair moved it), *cancel* (each half did, together
+they did not), *carried* (one lever is the cause, the pair added nothing), *additive*. The claim is judged
+on the paired arm exactly as any other claim is, so a pair cannot launder a verdict; the model card gains
+a `**pair**` row saying these two may not be reduced apart, and the reduction's own notes carry the same
+sentence. Writing it as one lever does not even get to accuse — the observable never leaves one value, so
+rule 30 returns `inconclusive` and names the missing control.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

@@ -3330,6 +3330,13 @@ class GameFactory:
         # count is: the bar needs the ids to name them in a breach, and a count cannot be quoted.
         conflicted = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
                       if "two instruments" in str(v.get("evidence") or "")]
+        # §3.2's positive control, read from the verdicts the judge wrote. A claim about an observable
+        # that never left its first value is *untested*, and it is charged there (a note below the AAA
+        # bar, a breach at it) rather than to `refuted`: the game did nothing wrong — the experiment was
+        # designed without a control — and a loop that vetoes commits over its own missing control stops
+        # shipping because of a bug in its own experimental design.
+        frozen = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
+                  if isinstance(v.get("detail"), dict) and v["detail"].get("no_positive_control")]
         held_now = _ids("held")
         flaky_held = [c for c in held_now if c in unreliable]
         return {"causal_ran": True, "causal_path": str(path),
@@ -3341,7 +3348,7 @@ class GameFactory:
                 "causal_claims_expected": expected,
                 "causal_claims": int(summary.get("total") or len(doc.get("verdicts") or [])),
                 "causal_refuted": _ids("refuted"),
-                "causal_unmeasured": _ids("unevidenced"),
+                "causal_unmeasured": sorted(set(_ids("unevidenced")) | set(frozen)),
                 "causal_inconclusive": _ids("inconclusive"),
                 "causal_seed": int(doc.get("seed") or 0),
                 "causal_protocol": str(doc.get("protocol") or ""),
