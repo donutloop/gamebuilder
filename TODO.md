@@ -1470,3 +1470,17 @@ What is still not bought, kept here rather than in a commit message:
       being called keeps its last pile (bounded, but not tidied until the next pass), and the protection
       scan is text — it cannot protect a file that a ledger referenced and then forgot while still
       believing the claim. Both are named here rather than papered over.
+
+- [x] **The surviving model was a list, not a reduction** — closed 2026-12-01 (`AGENTS.md` rule 24).
+      §3.3 asks for "minimal sufficient representations that retain explanatory power"; `attribution()`
+      already answered which levers were responsible and `core/model.py` never read it. `Belief.necessary` /
+      `Belief.redundant` and `ModelCard.sufficiency` / `uncompared` now carry the reduction, generated into
+      `docs/MODEL.md` from the dataclass, with the two refusals that make it honest: nothing is called
+      minimal unless a second lever was actually measured against it, and a fact the reduced model no
+      longer reproduces is a named gap rather than a shorter list. Verified against real captures.
+      **What it still cannot do:** redundancy is only ever *single-lever* — the lane intervenes on one
+      variable at a time, so a pair that is redundant only together (an interaction) is invisible, which is
+      the same missing instrument as the factorial item below rather than a new one. And "sufficient" here
+      means "covers every observable an instrument actually sampled": a fact the sampler cannot see
+      (function-local state, and the sequence rules above) is absent from the sufficiency check entirely, so
+      a model can be sufficient for the measurable subset and silent about the rest.

@@ -19,6 +19,7 @@ What is being guarded, in one line each:
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -762,6 +763,130 @@ class ConfigSurfaceTests(unittest.TestCase):
         import inspect
         body = inspect.getsource(GameFactory._abduction_lane)
         self.assertIn("abduction_lane", body)
+
+
+class ReductionTests(unittest.TestCase):
+    """§3.3's model selection: the card must *reduce*, and admit where it cannot.
+
+    `counterfactual.attribution()` already answers "which levers are actually responsible" — it returns
+    `minimal`, `redundant` and the per-observable responsive sets. Until now `core/model.py` never read it
+    (verified by grep), so the surviving model was a list of everything believed rather than the smallest
+    thing that reproduces what was measured. These tests are what makes the reduction falsifiable: a card
+    that cannot be caught over-reducing cannot be trusted to reduce at all.
+    """
+
+    def _cap(self, *, minimal, responsive, redundant=None, notes=(), held, obs="fall"):
+        return {"artefact": ".gamebuilder/perturb/a.json", "subject_fp": "now:1:full",
+                "verdicts": [{"id": cid, "state": "held", "observable": obs} for cid in held],
+                "attribution": {"observables": {obs: {"responsive": list(responsive), "inert": [],
+                                                      "unmeasured": []}},
+                                "minimal": list(minimal),
+                                "redundant": [list(g) for g in (redundant or [])],
+                                "notes": list(notes)}}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-model-reduce-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def build(self, *caps, **kw):
+        return ml.ModelStore(self.tmp).build(subject_fp="now:1:full", captures=list(caps), **kw)
+
+    def test_two_causes_that_both_moved_it_are_reduced_to_the_one_the_game_is_wired_to(self):
+        cap = self._cap(held=("gravity-drives-fall", "wind-drives-fall"),
+                        minimal=("gravity-drives-fall",),
+                        responsive=("gravity-drives-fall", "wind-drives-fall"),
+                        redundant=[("gravity-drives-fall", "wind-drives-fall")],
+                        notes=("`fall`: wind-drives-fall moves it the way gravity-drives-fall does — "
+                              "gravity-drives-fall is the one the game is actually wired to",))
+        card = self.build(cap)
+        b = [b for b in card.beliefs if b.observable == "fall"][0]
+        self.assertEqual(["gravity-drives-fall"], b.necessary)
+        self.assertEqual(["wind-drives-fall"], b.redundant)
+        # Nothing is deleted: the redundant cause stays a belief, visibly un-needed. Dropping it would
+        # throw away a measurement just because a cheaper one says the same thing.
+        self.assertIn("wind-drives-fall", b.held)
+        said = card.render()
+        self.assertIn("needs `gravity-drives-fall`", said)
+        self.assertIn("kept but **not needed**", said)
+        self.assertIn("gravity-drives-fall is the one the game is actually wired to", said)
+
+    def test_a_lone_cause_is_never_printed_as_minimal(self):
+        # The mutation check for the tempting shortcut: `held == [x]` does not make x minimal. Nothing was
+        # tested against it, so the honest statement is that the model is not reduced.
+        cap = self._cap(held=("gravity-drives-fall",), minimal=("gravity-drives-fall",),
+                        responsive=("gravity-drives-fall",))
+        card = self.build(cap)
+        b = [b for b in card.beliefs if b.observable == "fall"][0]
+        self.assertEqual([], b.necessary, "a cause nobody compared against was labelled minimal")
+        self.assertEqual(["fall"], card.uncompared)
+        self.assertIn("not reduced", card.render())
+        self.assertEqual(1, card.to_dict()["counts"]["uncompared"])
+
+    def test_a_group_of_one_in_redundant_is_a_pick_not_a_comparison(self):
+        cap = self._cap(held=("a-cause",), minimal=("a-cause",), responsive=("a-cause",),
+                        redundant=[("a-cause",)])
+        card = self.build(cap)
+        b = [b for b in card.beliefs if b.observable == "fall"][0]
+        self.assertEqual([], b.redundant)
+        self.assertEqual(["fall"], card.uncompared)
+
+    def test_when_rule_26_unmasks_the_whole_believed_set_the_fact_becomes_a_named_gap(self):
+        # The interaction that matters: flaky-ness removes causes from `held`, and the reduced model can
+        # therefore lose the only thing that reproduced a fact. Silence there is epistemic drift.
+        cap = self._cap(held=("hot-pie", "cold-pie"), minimal=("hot-pie",),
+                        responsive=("hot-pie", "cold-pie"),
+                        redundant=[("hot-pie", "cold-pie")])
+        card = self.build(cap, repeatability={"questions": {
+            "hot-pie": {"reliable": False, "why": "answered held/refuted across 2 seeded runs"},
+            "cold-pie": {"reliable": False, "why": "answered held/refuted across 2 seeded runs"}}})
+        b = [b for b in card.beliefs if b.observable == "fall"][0]
+        self.assertEqual([], b.held)
+        self.assertEqual(["fall"], card.sufficiency,
+                         "the card stopped explaining a fact it used to explain and said nothing")
+        self.assertIn("gap", card.render())
+        self.assertEqual(1, card.to_dict()["counts"]["sufficiency_gaps"])
+        self.assertEqual({"hot-pie", "cold-pie"}, set(card.flaky))
+
+    def test_a_malformed_notes_field_is_read_as_one_note_not_as_a_string_of_chars(self):
+        # `attribution()` always emits a list; a torn or hand-edited artefact might not. Without the
+        # coercion the document fills with one character per line and still looks "generated".
+        cap = self._cap(held=("a", "b"), minimal=("a",), responsive=("a", "b"),
+                        redundant=[("a", "b")])
+        cap["attribution"]["notes"] = "the instrument said one thing"
+        card = self.build(cap)
+        self.assertEqual(["the instrument said one thing"], card.reduction_notes)
+        self.assertIn("> the instrument said one thing", card.render())
+
+    def test_no_attribution_makes_no_reduction_claims_at_all(self):
+        # A capture from before attribution existed must not be read as "nothing is redundant".
+        card = self.build({"artefact": "a.json", "subject_fp": "now:1:full",
+                           "verdicts": [{"id": "x", "state": "held", "observable": "score"},
+                                        {"id": "y", "state": "held", "observable": "score"}]})
+        b = [b for b in card.beliefs if b.observable == "score"][0]
+        self.assertEqual([], b.necessary)
+        self.assertEqual([], b.redundant)
+        self.assertEqual([], card.sufficiency)
+        self.assertEqual(["score"], card.uncompared)
+
+    def test_the_counts_say_what_the_reduction_cost(self):
+        cap = self._cap(held=("a", "b"), minimal=("a",), responsive=("a", "b"),
+                        redundant=[("a", "b")])
+        counts = self.build(cap).to_dict()["counts"]
+        self.assertEqual(1, counts["necessary"])
+        self.assertEqual(1, counts["redundant"])
+        self.assertEqual(0, counts["sufficiency_gaps"])
+
+    def test_the_document_is_rendered_from_the_dataclass_including_the_new_section(self):
+        cap = self._cap(held=("a", "b"), minimal=("a",), responsive=("a", "b"),
+                        redundant=[("a", "b")])
+        store = ml.ModelStore(self.tmp)
+        card = store.build(subject_fp="now:1:full", captures=[cap])
+        wrote = store.save(card)
+        self.assertEqual(card.render(), (self.tmp / wrote["doc"]).read_text(encoding="utf-8"),
+                         "docs/MODEL.md drifted from the dataclass it is generated from")
+        self.assertIn("## The smallest set that reproduces what we measured",
+                      (self.tmp / wrote["doc"]).read_text(encoding="utf-8"))
+        self.assertEqual(["a"], card.to_dict()["explained"][:1])
 
 
 if __name__ == "__main__":

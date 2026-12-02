@@ -920,6 +920,13 @@ data analysis: the surviving model is written down, cites the captures it was ea
 explicit list of what it still cannot explain — while a refutation from before the last edit comes back
 as a question instead of being either trusted or forgotten.
 
+The card also *reduces*, which is §3.3's model-selection half: `counterfactual.attribution()` reports which
+levers are actually responsible, and `docs/MODEL.md` now keeps the smallest set that reproduces what was
+measured while listing the redundant causes as *kept, not needed*. It never reduces where nothing was
+compared — a lone measured cause is reported as **not reduced**, because printing it as "minimal" would claim
+a comparison nobody ran — and when rule 26 strips a fact of every believed cause, the fact appears under a
+*gaps* line instead of quietly disappearing from the document.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

@@ -1218,6 +1218,32 @@ untested, and — the section that makes it honest — *what it does not explain
 * and no gate, bar, ledger or scope reads it: it is instrumentation of the kind rule 5 protects, and
   `LanePowerTests` fails the run if an import of `quality`/`evidence`/`acceptance`/the toolkit ever appears.
 
+**The surviving model is a reduction, not a list (§3.3).** §3.3 asks for "identifying minimal sufficient
+representations that retain explanatory power", and `counterfactual.attribution()` has always computed
+`minimal`/`redundant`/per-observable `responsive` — which `core/model.py` simply never read (verified by
+grep), so the card was an inventory of everything believed. Now `ModelStore._reduce()` folds the
+instrument's own attribution into the beliefs, and the interesting part is what it refuses to claim:
+
+* a cause is `necessary` only if the **instrument** picked it into the minimal set, and only where two or
+  more levers were actually measured responsible for that observable. A lone measured cause goes to
+  `uncompared` and the document says *"the model is **not** reduced here, because calling a lone cause
+  minimal would claim a comparison nobody ran"* — the tempting one-liner (`necessary = held[:1]`) is
+  mutation-checked dead by `test_a_lone_cause_is_never_printed_as_minimal`;
+* a `redundant` cause stays a **belief**, visibly un-needed, never deleted: dropping it would throw away a
+  measurement because a cheaper one says the same thing;
+* `sufficiency` names every fact the reduced model no longer reproduces. The check is written against what
+  the card **used to** explain (`held` ∪ `flaky`), not what it currently lists — when rule 26 removes a whole
+  believed set as unrepeatable, `held` is empty and a naive check reports a healthy card. That silent
+  shrinking *is* the epistemic drift this lane exists to refuse, so the gap is a row in the document;
+* a group of one in `redundant` is a pick, not a comparison, and a `notes` field that arrived as a bare
+  string is read as one note rather than as twelve lines of single characters (`attribution()` always
+  emits a list; the rest is torn artefacts).
+
+Verified against real captures in `test_the_measurement_the_allocator_chooses_is_one_the_engine_will_-
+actually_run`: with one lever ever measured responsible for `fall`, the card reports `uncompared` and prints
+"not reduced" — the real binary, the honest admission. Still a render: no gate, bar, ledger or role scope
+reads the card (`tests/test_abduction_lane.py`'s import scan).
+
 ### 25. The instrument half: what the harness reads off the node outranks what the game reports
 
 Rules 21–24 gave the loop an instrument for logic, an instrument for cause and a document for belief, and

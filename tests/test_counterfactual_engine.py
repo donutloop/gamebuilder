@@ -219,6 +219,14 @@ class CounterfactualEngineTests(unittest.TestCase):
         self.assertIn("gravity-drives-fall", card.beliefs[0].held,
                       "the loop paid for the second seed and the card still would not believe it")
         self.assertEqual([], card.flaky)
+        # §3.3's reduction, against bytes Godot itself wrote: one lever has ever been measured responsible
+        # for `fall`, so the card may **not** present it as the minimal set. It was never compared against
+        # anything — the honest line is that the model is unreduced here.
+        fall = [b for b in card.beliefs if b.observable == "fall"][0]
+        self.assertEqual([], fall.necessary, "a lone cause was labelled minimal")
+        self.assertEqual([], fall.redundant)
+        self.assertIn("fall", card.uncompared)
+        self.assertIn("not reduced", card.render())
 
         # And the boot is credited from the bytes it produced, not from the tool's own `ok`. Without this
         # the allocator's whole feedback edge would only ever have been exercised against files I wrote.
