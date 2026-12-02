@@ -1532,3 +1532,25 @@ What is still not bought, kept here rather than in a commit message:
       would need per-arm schedules, which the harness deliberately shares today so the arms differ by
       nothing but the intervention. If a real game shows a timing-dependent mechanism, the honest move is
       a new claim kind with its own arms, not a looser `moved()`.
+
+- [x] **The lane could not ask *when* a fact moves, only *whether* (§3.3 time scales)** — closed
+      2026-12-01 (`AGENTS.md` rule 32). `counterfactual.censorship()` reads the arm's per-frame samples: a
+      refutation of a positive prediction is withheld when the tail is still monotone in the predicted
+      direction and the threshold is reachable within a bounded extension. Charged to untested claims, so a
+      short run no longer vetoes a commit; proven both ways against the real 4.7.2 binary (42 frames cannot
+      say, 60 says held, `CausalLedger` stays empty).
+      **What it still cannot do:** (a) a mechanism that steps every few frames is not rescued — the tail is
+      flat, so it stays `refuted`; the honest fix is more frames, not a looser trend test; (b) nothing
+      re-tunes `frames` automatically — the verdict names the number `ask_frames` and the agenda is what
+      would have to buy it, which is the `reask-cause` lane's shape but for frame count, **not built yet**;
+      (c) ~~§3.5's "rejected or marginal hypotheses acquire new explanatory relevance" is unimplemented
+      for hypotheses~~ — closed the same day (`AGENTS.md` rule 33): `agenda` kind `revisit-refuted` buys
+      one re-ask per hypothesis per set of bytes, only while the fact has no explanation at all, re-runs
+      the registered question byte for byte, and books a surviving rejection as a boot that bought nothing.
+      **What it still cannot do:** it is triggered by the *subject's* bytes only. A re-plan that changes the
+      ontology (look target, feel numbers, milestones) without touching code deliberately does **not**
+      re-qualify a question — the same experiment would be asked again for the pleasure of it, which is the
+      recalibration this repo refuses twice already (`Protocol.fingerprint` excludes project bytes,
+      `Plan.fingerprint` excludes cost). If a real run shows design-only changes genuinely overturning
+      physical rejections, the honest move is a claim kind whose oracle covers the design change, not a
+      second trigger here.

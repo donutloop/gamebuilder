@@ -863,7 +863,9 @@ class GameFactory:
                         "agenda_rerun_per_feature": int(
                             getattr(ap, "agenda_rerun_per_feature", 0) or 0),
                         "agenda_probe_per_feature": int(
-                            getattr(ap, "agenda_probe_per_feature", 0) or 0)})
+                            getattr(ap, "agenda_probe_per_feature", 0) or 0),
+                        "agenda_revisit_per_feature": int(
+                            getattr(ap, "agenda_revisit_per_feature", 0) or 0)})
         except Exception as exc:                                 # noqa: BLE001 - scenery, not a gate
             log.debug("the agenda lane could not run", exc_info=True)
             out.flags.append(f"agenda: unavailable ({type(exc).__name__}); every lane kept its own budget")
@@ -913,7 +915,7 @@ class GameFactory:
         """Pay for one measurement. The receipt is written **before** the boot, not after."""
         from .agenda import QUARANTINE_MAX_S
         ap = getattr(self.cfg, "autopilot", None)
-        if item.kind in ("reask-cause", "probe-hypothesis"):
+        if item.kind in ("reask-cause", "probe-hypothesis", "revisit-refuted"):
             # A gauge that answered two different things about identical bytes under one seed is not
             # worth a second boot tonight — it is worth a person. The refusal is bounded and expiring;
             # the fault itself stays in the repeatability table whether or not anyone looks.
@@ -946,7 +948,10 @@ class GameFactory:
         seed = 4242 + 7919 * self._agenda_spent
         ok = True
         try:
-            if item.kind == "reask-cause":
+            if item.kind in ("reask-cause", "revisit-refuted"):
+                # Both re-run a question that already exists, byte for byte, under a fresh seed: a
+                # re-ask to see whether the box answers twice, a revisit to see whether a rejection
+                # survives new bytes. Neither is allowed to invent an experiment.
                 args: dict[str, Any] = {"claims": list(item.args.get("claims") or []), "seed": seed,
                                         "feature": str(feature.id or ""), "role": "supervisor:agenda"}
                 if item.args.get("scene"):
@@ -955,7 +960,8 @@ class GameFactory:
                     args["frames"] = int(item.args["frames"])
                 res = self._tool_call("godot_cli_perturb", args)
                 ok = bool(getattr(res, "ok", True))
-                line = f"agenda re-ask: {item.target} under seed {seed} — {self._agenda_words(res)}"
+                verb = "re-ask" if item.kind == "reask-cause" else "revisit"
+                line = f"agenda {verb}: {item.target} under seed {seed} — {self._agenda_words(res)}"
             elif item.kind == "close-counterexample":
                 res = self._tool_call("godot_cli_spec", {"seed": seed, "feature": str(feature.id or ""),
                                                          "role": "supervisor:agenda"})
@@ -3337,6 +3343,11 @@ class GameFactory:
         # shipping because of a bug in its own experimental design.
         frozen = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
                   if isinstance(v.get("detail"), dict) and v["detail"].get("no_positive_control")]
+        # A refutation from a run that stopped measuring while the fact was still moving is the same
+        # category of mistake, owned by the loop rather than the game: charged as untested work, never as
+        # a falsification (which would veto the commit at both bars over the length of `frames`).
+        censored = [str(v.get("id") or "?") for v in (doc.get("verdicts") or [])
+                    if isinstance(v.get("detail"), dict) and v["detail"].get("censored")]
         held_now = _ids("held")
         flaky_held = [c for c in held_now if c in unreliable]
         return {"causal_ran": True, "causal_path": str(path),
@@ -3348,7 +3359,8 @@ class GameFactory:
                 "causal_claims_expected": expected,
                 "causal_claims": int(summary.get("total") or len(doc.get("verdicts") or [])),
                 "causal_refuted": _ids("refuted"),
-                "causal_unmeasured": sorted(set(_ids("unevidenced")) | set(frozen)),
+                "causal_unmeasured": sorted(set(_ids("unevidenced")) | set(frozen) | set(censored)),
+                "causal_censored": censored,
                 "causal_inconclusive": _ids("inconclusive"),
                 "causal_seed": int(doc.get("seed") or 0),
                 "causal_protocol": str(doc.get("protocol") or ""),
@@ -3356,7 +3368,11 @@ class GameFactory:
                                    f"held their prediction under a one-variable change; "
                                    f"{summary.get('refuted', 0)} falsified, "
                                    f"{summary.get('unevidenced', 0)} unreported, "
-                                   f"{summary.get('inconclusive', 0)} untestable")}
+                 f"{summary.get('inconclusive', 0)} untestable"
+                 # named separately because the fix is different: more frames, not a different design
+                 # (frozen gauge) and not a different scene (stuck lever).
+                 + (f"; {summary.get('censored', 0)} cut short by the frame budget"
+                    if summary.get("censored") else ""))}
 
     def _spec_state(self, t_start: float) -> dict[str, Any]:
         """The invariant lane's verdict, if one was captured for *this* feature.

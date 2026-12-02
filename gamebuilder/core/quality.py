@@ -117,6 +117,10 @@ class Evidence:
     causal_refuted: list[str] = field(default_factory=list)
     causal_unmeasured: list[str] = field(default_factory=list)
     causal_inconclusive: list[str] = field(default_factory=list)
+    #: Claims whose refutation was withheld because the run stopped measuring while the observable was
+    #: still moving (rule 32). They are *untested* work, listed apart so the sentence can name the fix —
+    #: more frames — instead of blaming the game or the design.
+    causal_censored: list[str] = field(default_factory=list)
     causal_summary: str = ""
     #: held claims whose observable the harness read off the live node tree (`observable_via: engine*`).
     #: A cause measured by the accused is weaker than a cause measured by the instrument, and at the
@@ -460,7 +464,12 @@ class QualityBar:
         check("causal-claims-tested",
               bool(ev.causal_ran and ev.causal_claims) and not ev.causal_unmeasured,
               lambda: (("claims nobody could test: " + ", ".join(ev.causal_unmeasured[:4])
-                        + "  — either the game never reported the observable, or the lever could not "
+                        + ((" — cut short by the frame budget: "
+                            + ", ".join(ev.causal_censored[:3])
+                            + " were still moving at the last sampled frame, so the run is too short to "
+                              "accuse anything (ask for more frames); ")
+                           if ev.causal_censored else "")
+                        + " — either the game never reported the observable, or the lever could not "
                           "be moved, or the observable never left one value anywhere in the experiment "
                           "(no positive control), so nothing was learned about them")
                        if (ev.causal_ran and ev.causal_unmeasured) else

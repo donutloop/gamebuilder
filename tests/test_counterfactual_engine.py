@@ -106,6 +106,28 @@ func _process(delta: float) -> void:
 \t_report()
 """
 
+MAIN_SLOW = """extends Node3D
+var _slow := 0.0
+var _spec: Node
+
+func _ready() -> void:
+\t_spec = get_node_or_null("/root/GBSpec")
+\t_report()
+
+func _report() -> void:
+\tif _spec == null:
+\t\treturn
+\t# a rise the endpoint comparison cannot see: at 42 samples it is still inside tolerance, at 60 it is
+\t# plainly there, and the only thing that changed is how long the loop bothered to look
+\t_spec.call("report", "slow", _slow)
+
+func _process(delta: float) -> void:
+\tvar pitch := float(get_node("Player").get("pitch_scale"))
+\tif pitch >= 1.9:
+\t\t_slow += 0.01
+\t_report()
+"""
+
 FRAMES = 42
 
 CLAIM_PITCH = {"id": "pitch-drives-distance", "kind": "property_effect",
@@ -817,3 +839,51 @@ class FactorialEngineTests(unittest.TestCase):
                         "the pair was measured and the card forgot it")
         self.assertIn("**pair**", card.render())
         self.assertEqual(1, card.to_dict()["counts"]["paired_effects"])
+
+
+class CensoringEngineTests(unittest.TestCase):
+    """§3.3's time-scale question on the real binary — the case where the lane used to be *wrong*.
+
+    `slow` climbs 0.01 per frame while the lever is on. Against `tolerance=0.5` a 42-frame run sees a
+    max 0.41: not a difference, so the one-variable lane filed it as `refuted`, which breaches
+    `causal-claims-falsified` at both bars and blocked the commit. The game was answering all along; the
+    run stopped listening mid-sentence.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-censor-engine-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.proj = build_project(self.tmp, MAIN_SLOW)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def _claim(self):
+        return [{"id": "pitch-drives-slow", "kind": "property_effect",
+                 "text": "raising pitch_scale slowly drives the `slow` counter",
+                 "node": "Player", "property": "pitch_scale", "value": 6,
+                 "observable": "slow", "predict": "increase", "tolerance": "0.5"}]
+
+    @need_godot
+    def test_a_run_that_stopped_mid_rise_cannot_veto_the_commit(self):
+        short = self.cli.perturb_check(scene="res://scenes/main.tscn", claims=self._claim(),
+                                       seed=11, frames=42, feature="censor-short")
+        self.assertTrue(short.ok, short.content)
+        v = [x for x in short.data["verdicts"] if x["id"] == "pitch-drives-slow"][0]
+        self.assertEqual("inconclusive", v["state"], short.data["verdicts"])
+        self.assertTrue((v.get("detail") or {}).get("censored"), v)
+        censor = (v.get("detail") or {}).get("censor") or {}
+        self.assertIn("still climbing", v["evidence"], v["evidence"])
+        self.assertGreater(censor["rate_per_sample"], 0.0, censor)
+        # the ledger is the part that decides work and commits: nothing is opened against a game whose
+        # only crime was that the loop looked away too early.
+        cf.harvest(self.tmp, feature="censor-short")
+        self.assertEqual([], [c.id for c in cf.CausalLedger(self.tmp).open("censor-short")],
+                          "a censored refutation opened work against the game")
+        # …and the same claim, on the same bytes, is simply *true* with the frames it asked for. This is
+        # the false block, measured in both directions: 42 frames could not say, 60 can.
+        asked = max(60, int(censor.get("ask_frames") or 0) + 6)
+        long = self.cli.perturb_check(scene="res://scenes/main.tscn", claims=self._claim(),
+                                      seed=11, frames=asked, feature="censor-long")
+        self.assertTrue(long.ok, long.content)
+        v2 = [x for x in long.data["verdicts"] if x["id"] == "pitch-drives-slow"][0]
+        self.assertEqual("held", v2["state"], long.data["verdicts"])
+        self.assertNotIn("censor", v2.get("detail") or {}, v2)

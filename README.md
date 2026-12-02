@@ -980,6 +980,25 @@ a `**pair**` row saying these two may not be reduced apart, and the reduction's 
 sentence. Writing it as one lever does not even get to accuse — the observable never leaves one value, so
 rule 30 returns `inconclusive` and names the missing control.
 
+That same section also asks *which* variables are responsible **across time scales**, and the lane had
+only ever asked *whether*: comparing extremes means a fact still climbing at the last sampled frame looks
+identical to a dead one. So a correct game could be refused a commit — "this lever is not a cause" is a
+falsification, and falsifications block at both quality bars — because of the length of the loop's own
+`frames` argument. Now an accusation is withheld when the arm's own samples say the measurement was cut
+short: the last four steps each moving the right way, and at that end-rate the threshold reachable within
+a bounded extension. Everything else stays refuted and is called inert — *"still moving" at a rate that
+would need ten thousand frames is no effect* — and the counter that rises 0.01 per frame is `inconclusive`
+at 42 frames, `held` at 60, on the same bytes and the same seed.
+
+And §3.5's *larger* loop — the one the feature pipeline structurally lacks — now has a door. A causal
+hypothesis that was refuted once used to stay buried for the life of the project, because nothing ever
+asked it again. The allocator may now buy **one** re-ask per hypothesis per set of bytes, and only when
+two things are true on disk: the fact it was about still has no explanation at all, and the code it was
+refuted against no longer exists. Same bytes, and the answer is a refusal — *"that would be a
+recalibration of an answer we already have"*. The re-asked question is the registered one, byte for byte,
+and if the rejection survives the new bytes the boot is booked as buying nothing, so the ranking learns
+rather than keeps trying.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

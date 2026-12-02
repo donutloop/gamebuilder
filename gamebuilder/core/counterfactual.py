@@ -876,6 +876,114 @@ def _interaction(claim: "Claim", baseline: dict[str, Any], singles: dict[str, di
                         for f in (claim.args.get("factors") or []) if isinstance(f, dict)]}
 
 
+#: How far a run may be extended, as a multiple of its own length, before "still moving" stops being
+#: an excuse for "inert". A rate so small that tolerance would take ten thousand frames to cross is not
+#: a measurement cut short — it is no effect, and the lane says so.
+CENSOR_MAX_EXTRA_FRAMES = 96
+#: Consecutive samples that must agree in direction at the end of the arm before an end-rate is believed.
+CENSOR_TAIL = 4
+
+_POSITIVE = ("increase", "decrease", "change", "above", "below", "equals")
+
+
+def _raw_series(arm: dict[str, Any], observable: str, *, observed_key: str = "") -> list[float] | None:
+    """The per-frame samples behind one arm's observable, as numbers — or None if that is unknown.
+
+    `stats()` already collapses a series to first/last/max/min, which is what a verdict needs and what
+    hides a *trend*: a value climbing all the way to the last sampled frame and a value that never moved
+    can share a max. This reads the samples themselves, from the same bag the verdict was judged on
+    (`observed` when the harness's own reading decided it, the reported bags otherwise), and refuses to
+    guess when a sample is not numeric.
+    """
+    bags: list[Any] = []
+    if observed_key:
+        obs = arm.get("observed")
+        if isinstance(obs, dict):
+            bags.append({observable: obs.get(observed_key)})
+    for key in ("values", "lists", "states"):
+        bag = arm.get(key)
+        if isinstance(bag, dict):
+            bags.append(bag)
+    for bag in bags:
+        if observable in bag:
+            raw = bag.get(observable)
+            if not isinstance(raw, (list, tuple)) or not raw:
+                return None
+            out: list[float] = []
+            for v in raw:
+                n = _num(v) if not isinstance(v, (list, tuple)) else float(len(v))
+                if n is None:
+                    return None
+                out.append(n)
+            return out
+    return None
+
+
+def censorship(predict: str, base: list[float] | None, arm: list[float] | None, *,
+               tol: float, expect: Any = None, frames: int = 0,
+               observed_key: str = "") -> dict[str, Any] | None:
+    """Was this refutation cut short by the frame budget? Returns the measurement, or None.
+
+    §3.3's reduction paragraph — "which parameters and state variables were most responsible" — is a
+    question about *time scales*, and a lane that only compares two endpoints cannot ask it. `_compare`
+    judges max-vs-max (or min-vs-min), so a fact still climbing at the last sampled frame can be filed as
+    "this lever is not a cause": a `refuted` verdict, which breaches `causal-claims-falsified` at **both**
+    bars and blocks the commit — for the length of a loop's own `frames` argument.
+
+    So the accusation is withheld only on a measured, arithmetic case, all of it read from the arm's own
+    samples: the last `CENSOR_TAIL` steps must each move **in the predicted direction** (an oscillation is
+    noise, not a trend), and at that end-rate the tolerance (or the expected value) must be reachable
+    within `CENSOR_MAX_EXTRA_FRAMES`. Anything slower is honestly inert and stays refuted. Absence of a
+    series is *unknown*, which censors nothing.
+    """
+    if predict not in _POSITIVE or not arm or len(arm) < CENSOR_TAIL + 2:
+        return None
+    tail = arm[-(CENSOR_TAIL + 1):]
+    deltas = [tail[i + 1] - tail[i] for i in range(len(tail) - 1)]
+    if not deltas:
+        return None
+
+    # Which way the claim says things should go, and how far there is still to go.
+    last = arm[-1]
+    if predict == "increase":
+        want, gap = 1, float(tol) - (max(arm) - max(base or arm))
+    elif predict == "decrease":
+        want, gap = -1, float(tol) - (min(base or arm) - min(arm))
+    elif predict == "change":
+        signs = {1 if d > 0 else -1 for d in deltas}
+        if len(signs) != 1:
+            return None
+        want = signs.pop()
+        gap = float(tol) - max(abs(max(arm) - max(base or arm)), abs(min(arm) - min(base or arm)))
+    elif predict in ("above", "below", "equals"):
+        target = _num(expect)
+        if target is None:
+            return None                       # no threshold to aim at → no projection, no censoring
+        if predict == "equals":
+            gap = abs(last - target) - float(tol)
+            want = 1 if last < target else -1
+        else:
+            want = 1 if predict == "above" else -1
+            gap = abs(last - target)
+    else:                                    # pragma: no cover - guarded above
+        return None
+    if gap <= 0:
+        return None                           # it already crossed: the verdict is not a censoring case
+
+    rate = sum(deltas) / len(deltas)
+    if rate * want <= 0 or abs(rate) <= 0.0:
+        return None                           # not moving in the predicted direction at the end
+    if not all((d * want) > 0 for d in deltas):
+        return None                           # one flat or reversed step is not a trend
+    extra = int(-(-gap // abs(rate)))          # ceil, in samples
+    if extra <= 0 or extra > CENSOR_MAX_EXTRA_FRAMES:
+        return None                           # too slow to ever get there: that is inert, and honest
+    return {"predict": predict, "rate_per_sample": round(rate, 6), "gap": round(gap, 6),
+            "samples_to_threshold": extra, "ask_frames": int(frames or 0) + extra,
+            "tail": [round(d, 6) for d in deltas], "last": last,
+            "observed_key": observed_key or None}
+
+
 def _values_emitted(s: dict[str, Any] | None) -> set[Any]:
     """The distinct values one instrument actually produced for one observable's stats block."""
     if not s:
@@ -1150,6 +1258,7 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
                                     f"node holds) or drop the claim — the loop will not judge a cause on "
                                     f"a fact two instruments disagree about"))
             continue
+        detail_key = ob_key or ""
         if ob is not None and op is not None:
             b, p, prov = ob, op, ("engine-harnessed" if ob_key else "engine")
         else:
@@ -1200,6 +1309,38 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
                                    detail={"baseline": b, "perturbed": p, "args": dict(claim.args),
                                            "no_positive_control": True,
                                            "values_emitted": sorted(str(v) for v in seen)[:6],
+                                           "observable_via": prov}))
+                continue
+        # 4b. §3.3's other question — *when* does it move, not just whether. `_compare` judges endpoints
+        # and extremes, so a fact still climbing at the last sampled frame is filed as "this lever is not
+        # a cause": a `refuted` verdict, which breaches `causal-claims-falsified` at both bars and blocks
+        # the commit because of the length of the loop's own `frames` argument. An accusation may not be
+        # issued by a run that stopped measuring mid-flight, so the case is checked against the arm's own
+        # samples and only withheld when the end-rate is real, monotone, and within reach.
+        if state == REFUTED and predict in _POSITIVE:
+            okey = str(detail_key) if str(prov).startswith("engine") else ""
+            censor = censorship(predict,
+                                _raw_series(baseline, claim.observable, observed_key=okey),
+                                _raw_series(perturbed, claim.observable, observed_key=okey),
+                                tol=float(claim.args.get("tolerance") or 0.0),
+                                expect=claim.args.get("expect"),
+                                frames=int(perturbed.get("frames") or 0),
+                                observed_key=okey)
+            if censor:
+                dirn = "climbing" if censor["rate_per_sample"] > 0 else "falling"
+                out.append(Verdict(**base, state=INCONCLUSIVE,
+                                   evidence=(f"`{claim.observable}` was still {dirn} when the run ended: "
+                                             f"the last {len(censor['tail'])} samples each moved "
+                                             f"{censor['rate_per_sample']:+g}, and it is {censor['gap']:g} "
+                                             f"short of what this claim asks for — at that rate "
+                                             f"{censor['samples_to_threshold']} more sample(s) would "
+                                             f"cross it, so 'not a cause' is a verdict about the frame "
+                                             f"budget, not about the game"),
+                                   hint=(f"the run is too short to accuse anything: re-ask with "
+                                         f"frames={censor['ask_frames']} (or leave the claim alone — the "
+                                         f"lever is still a candidate, and this is not a refutation)"),
+                                   detail={"baseline": b, "perturbed": p, "args": dict(claim.args),
+                                           "censored": True, "censor": censor,
                                            "observable_via": prov}))
                 continue
         detail = {"baseline": b, "perturbed": p,
@@ -1259,6 +1400,8 @@ def summarise(verdicts: Iterable[Verdict]) -> dict[str, Any]:
             # verdict from a lever that would not move is a broken intervention, and one from an
             # observable that never left its first value is a missing positive control. The first is
             # fixed in the scene, the second in the experiment design.
+            "censored": sum(1 for x in v
+                           if isinstance(x.detail, dict) and x.detail.get("censored")),
             "frozen_gauge": sum(1 for x in v
                                 if isinstance(x.detail, dict) and x.detail.get("no_positive_control"))}
 
@@ -1459,7 +1602,16 @@ def attribution(claims: list[Claim], capture: dict[str, Any]) -> dict[str, Any]:
     # not know that deletes the effect while looking like parsimony. The verdicts carry the classification
     # (`_interaction` ran under the four arms); this names it where the minimal set is assembled.
     for v in (capture.get("verdicts") or []) if isinstance(capture.get("verdicts"), list) else []:
-        inter = ((v or {}).get("detail") or {}).get("interaction") or {}
+        det = (v or {}).get("detail") or {}
+        if det.get("censored"):
+            c = det.get("censor") or {}
+            out["notes"].append(
+                f"`{v.get('observable')}`: {v.get('id')} was still moving when the run ended "
+                f"(end-rate {c.get('rate_per_sample')} per sample, {c.get('samples_to_threshold')} more "
+                f"samples would cross tolerance) — it is **unmeasured**, not inert, and the reduction "
+                f"may not drop the lever for a run that stopped early (ask frames="
+                f"{c.get('ask_frames')})")
+        inter = det.get("interaction") or {}
         if inter.get("kind") in ("synergy", "cancel"):
             pair = " + ".join(str(f) for f in (inter.get("factors") or [])) or "the two levers"
             out["notes"].append(
