@@ -1325,10 +1325,21 @@ experiment itself when no role did, billed to the seat.
       **What is still open:** the allocator only ranks what the lanes already knew to record — there is no
       item for "the sampler cannot see this class of fact at all" (function-local state, and the sequence
       rules below), so those stay permanently `unknown` rather than becoming a question anybody is asked to
-      answer. Gains are ordinal and hand-set; nobody has measured whether `close-counterexample` at 3.0
-      actually buys more shipped features than a probe at 1.2, only that it should rank above it. And no
-      live unattended session has been observed paying for a re-ask yet — the proofs are offline plus one
-      real-engine case per item kind, not a day-long run.
+      answer.
+      **Gains are now measured, not set (2026-12-01):** `Agenda.reconcile()` books each spend against the
+      artefacts that followed it — `no-sample` when the second seed never landed, `settled-before` when
+      somebody else closed the refutation, `reproduced` when a rerun only confirmed the bug — and
+      `yield_stats()` reweights the ranking (`base × (0.5 + rate)`, the prior standing and self-declaring
+      below `YIELD_MIN = 3` outcomes). The tool's own `ok` is not an input, and the tally reaches the feed,
+      the journal and the cost block, so `3 bought silence` is something a run has to say out loud. Held by
+      `test_the_allocator_learns_which_measurements_actually_pay_off` in both directions, plus a real-engine
+      case that credits the boot from the bytes it produced.
+      **What that calibration is not:** a rate over this project's few dozen boots is a local calibration,
+      not a transferable estimate, and nothing yet protects it from a stretch in which one kind is simply
+      unavailable — an emptied hypothesis queue drags `probe-hypothesis`'s observed count without ever
+      costing it an opportunity. And nobody has measured whether the reweighting actually ships more
+      features: that needs the day-long run, and no live unattended session has yet been observed paying for
+      a re-ask at all.
 - [ ] **Nobody may propose a claim but the design call.** `from_plan()` derives nothing (rule 23), which
       is right — but it also means abduction (§3.1's *hypothesis generation*) is entirely the model's in
       one completion, and a run that resumes reuses that plan. A cheap, honest source of candidates exists
@@ -1459,3 +1470,39 @@ What is still not bought, kept here rather than in a commit message:
       being called keeps its last pile (bounded, but not tidied until the next pass), and the protection
       scan is text — it cannot protect a file that a ledger referenced and then forgot while still
       believing the claim. Both are named here rather than papered over.
+
+- [x] **The surviving model was a list, not a reduction** — closed 2026-12-01 (`AGENTS.md` rule 24).
+      §3.3 asks for "minimal sufficient representations that retain explanatory power"; `attribution()`
+      already answered which levers were responsible and `core/model.py` never read it. `Belief.necessary` /
+      `Belief.redundant` and `ModelCard.sufficiency` / `uncompared` now carry the reduction, generated into
+      `docs/MODEL.md` from the dataclass, with the two refusals that make it honest: nothing is called
+      minimal unless a second lever was actually measured against it, and a fact the reduced model no
+      longer reproduces is a named gap rather than a shorter list. Verified against real captures.
+      **What it still cannot do:** redundancy is only ever *single-lever* — the lane intervenes on one
+      variable at a time, so a pair that is redundant only together (an interaction) is invisible, which is
+      the same missing instrument as the factorial item below rather than a new one. And "sufficient" here
+      means "covers every observable an instrument actually sampled": a fact the sampler cannot see
+      (function-local state, and the sequence rules above) is absent from the sufficiency check entirely, so
+      a model can be sufficient for the measurable subset and silent about the rest.
+
+- [x] **No co-movement / dependency probe** — closed 2026-12-01 (`AGENTS.md` rule 24). Which facts of the
+      live tree changed within ±1 frame of each other is now measured (`counterfactual.covary`, classified in
+      exactly one place), it promotes a `shared-lever` candidate in the abductor when a measured cause of one
+      already exists, and the model card carries the pair inside its reduction. Verified against real
+      captures: the causal fixture's live samples come back `coupled`.
+      **Still open, deliberately:** this learns *co-movement*, not a causal graph — direction and
+      confounding still need the experiment, and two levers that are redundant only *together* (a genuine
+      interaction) stay invisible until perturbation goes multi-variable, which is the factorial item below
+      and is a boot-cost decision, not a missing reader.
+
+- [x] **No diversity instrument (§3.5 self-narrowing)** — closed 2026-12-01 (`AGENTS.md` rule 29).
+      `core/diversity.py` measures the run's measurement attention from the artefacts the other lanes already
+      wrote, says a named, counted sentence while the run is live when one lever/scene/seed carries the whole
+      effort, and records it to `run_metrics.jsonl`. Missing denominators are `unknown`, never a percentage,
+      and nothing at all is said below the habit floor or above a run that spread out.
+      **What it deliberately does not do:** act, or buy anything. Diversity is a **tie-break** in
+      `Agenda.decide` (equal price, equal measured payoff → ask about the unforsen corner) and is not a gain
+      bonus, because ranking by unfamiliarity would spend engine boots on curiosity — the failure §3.3's cost
+      constraint exists to stop. Whether even the tie-break improves long runs is an empirical question this
+      box has not yet run long enough to answer; the number is recorded (`diversified` in
+      `run_metrics.jsonl`/`agenda.jsonl`) precisely so a person can answer it from the ledger later.

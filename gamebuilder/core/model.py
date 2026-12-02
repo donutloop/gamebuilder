@@ -65,6 +65,14 @@ class Belief:
     #: the difference between a measurement and a confession, and a reader of the card has to be able
     #: to tell them apart — which is why it is in the line, not only in the json.
     via: str = ""
+    #: The **reduction** (§3.3: "identifying minimal sufficient representations that retain explanatory
+    #: power"). `necessary` is the smallest set of *measured* causes the instrument left standing for this
+    #: fact; `redundant` are the measured causes we keep on the card but do not need in order to reproduce
+    #: what was observed. Both come from `counterfactual.attribution()` reading the same capture — they are
+    #: never inferred from how many rows happen to be in `held`, because a lone cause that was never
+    #: compared against anything is not minimal, it is untested.
+    necessary: list[str] = field(default_factory=list)
+    redundant: list[str] = field(default_factory=list)
 
     def line(self) -> str:
         measured = bool(self.held or self.refuted)
@@ -75,6 +83,10 @@ class Belief:
         parts = [f"`{self.observable}` ({state})"]
         if self.held:
             parts.append("answers to: " + ", ".join(f"`{x}`" for x in self.held[:6]))
+        if self.necessary:
+            parts.append("needed to reproduce it: " + ", ".join(f"`{x}`" for x in self.necessary[:4]))
+        if self.redundant:
+            parts.append("kept, not needed: " + ", ".join(f"`{x}`" for x in self.redundant[:4]))
         if self.refuted:
             parts.append("measured inert against: " + ", ".join(f"`{x}`" for x in self.refuted[:6]))
         if self.unmeasured:
@@ -105,6 +117,25 @@ class ModelCard:
     flaky: list[str] = field(default_factory=list)
     flaky_why: dict[str, str] = field(default_factory=dict)
     unreported: list[str] = field(default_factory=list)      # claimed, and the game never said
+    #: Facts the reduced model does **not** reproduce: they had believed causes, and after attribution
+    #: (and rule 26 taking the unrepeatable ones away) nothing measured-responsible is left standing.
+    #: A surviving model that quietly dropped a fact it used to explain is the epistemic drift this lane
+    #: exists to refuse, so the gap is a row of its own rather than a shorter list.
+    sufficiency: list[str] = field(default_factory=list)
+    #: Observables where only one cause was ever measured responsible: honest to say the model is **not**
+    #: reduced there, rather than to print the lone cause as if it had survived a comparison.
+    uncompared: list[str] = field(default_factory=list)
+    #: What the instrument's own attribution said, verbatim — including "N claim(s) were never measured".
+    reduction_notes: list[str] = field(default_factory=list)
+    #: Pairs of facts the captures show moving **together** (§3.3's structure learning). They sit with the
+    #: reduction because they are its blind spot: two observables that rise in the same frame are one
+    #: mechanism, and a card that reduces each on its own is quietly accepting two causes where the
+    #: measurement suggests one. A row here is a measured co-movement, never a claim about which way round
+    #: it runs — the direction needs the experiment, which is what the abductor queues.
+    coupled: list[str] = field(default_factory=list)
+    #: Pairs that could not be read (`insufficient`/`flat`/`one-flat`), with the reason. Named rather than
+    #: omitted: "no coupling found" and "not enough frames to look" are different sentences.
+    covary_notes: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)          # named absences in the record itself
 
     # ------------------------------------------------------------------ the report
@@ -123,6 +154,14 @@ class ModelCard:
             # in the believed column, and a card whose summary could not say "and two of your causes
             # are flaky" is a card that flatters the loop that wrote it.
             "flaky": len(self.flaky),
+            # The reduction, counted separately from `held`: a model card that reports three causes and
+            # hides that two of them are redundant (and that one fact is now unexplained) is the compact
+            # representation the paper warns about — compression that lost explanatory power.
+            "redundant": sum(len(b.redundant) for b in self.beliefs),
+            "necessary": sum(len(b.necessary) for b in self.beliefs),
+            "sufficiency_gaps": len(self.sufficiency),
+            "uncompared": len(self.uncompared),
+            "coupled_pairs": len(self.coupled),
         }
         return d
 
@@ -162,6 +201,45 @@ class ModelCard:
                           "has a lever that answers to it. That is a measurement, not a mood — and it is "
                           "worth rereading after the next experiment."]
         lines.append("")
+
+        if self.beliefs or self.coupled or self.covary_notes or self.sufficiency:
+            # A measured co-movement is a fact about the captures even when nothing is believed yet — and
+            # a card that stayed silent exactly when it has most to learn is the silence this lane is
+            # written against.
+            lines += ["## The smallest set that reproduces what we measured", ""]
+            rows_red: list[str] = []
+            for b in sorted(self.beliefs, key=lambda x: x.observable):
+                if b.necessary:
+                    row = (f"- `{b.observable}` — needs " + ", ".join(f"`{x}`" for x in b.necessary[:4]))
+                    if b.redundant:
+                        row += ("; kept but **not needed**: "
+                                + ", ".join(f"`{x}`" for x in b.redundant[:4])
+                                + " (both moved it; the instrument kept the one positing least)")
+                    rows_red.append(row)
+                elif b.held and b.observable in self.uncompared:
+                    rows_red.append(f"- `{b.observable}` — " + ", ".join(f"`{x}`" for x in b.held[:3])
+                                    + " is the only cause ever measured responsible, and nothing has been"
+                                    " tested against it: the model is **not reduced** here, because"
+                                    " calling a lone cause minimal would claim a comparison nobody ran")
+            for gap in self.sufficiency:
+                rows_red.append(f"- `{gap}` — **gap**: this fact had believed causes and the reduced model"
+                                " retains none that the instrument left standing as responsible. It is"
+                                " listed rather than dropped: a model that silently stopped explaining a"
+                                " fact it used to explain is the drift this card exists to refuse")
+            for pair in self.coupled:
+                rows_red.append(f"- {pair} — the reduction above treats these as **separate** facts. "
+                                "They changed within a frame of each other, which is what a single "
+                                "mechanism with two consequences looks like; neither reading here is a "
+                                "claim about which way round it runs, and the cheaper explanation stays "
+                                "untested until an experiment says so")
+            if self.covary_notes:
+                rows_red += [f"- (could not read a pair: {n})" for n in self.covary_notes[:4]]
+            if self.reduction_notes:
+                rows_red.append("")
+                rows_red += [f"> {n}" for n in self.reduction_notes[:6]]
+            lines += rows_red or ["- nothing has been measured responsible for anything yet, so there is"
+                                  " no reduction to report — see *What the game answers to* above"]
+            lines.append("")
 
         rows_flaky = []
         for cid in self.flaky:
@@ -290,6 +368,40 @@ class ModelStore:
                         entry.via = "mixed"
         for b in by_obs.values():
             b.stale = bool(b.subject_fp and subject_fp and b.subject_fp != subject_fp)
+        self._reduce(card, by_obs, captures or [])
+        # Duck-typed on purpose: `observations` is the abductor's `Observations`, and importing that
+        # module to read a field would put a renderer behind a lane it must not depend on.
+        rank = {"coupled": 0, "mixed": 1, "single-event": 2}
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in (getattr(observations, "covary", None) or []):
+            if not isinstance(row, dict):
+                continue
+            state = str(row.get("state") or "")
+            via = str(row.get("via") or "unknown")
+            a, b = sorted([str(row.get("a") or "?"), str(row.get("b") or "?")])
+            if state in rank:
+                key = (a, b)
+                entry = merged.setdefault(key, {"a": a, "b": b, "state": state, "vias": [],
+                                                "together": 0, "solo": 0})
+                # Two instruments each seeing the same pair is corroboration, so it is one row naming both
+                # — not the same fact printed twice in two wordings. (Their *values* stay in separate bags;
+                # this is only the report agreeing with itself.)
+                if via not in entry["vias"]:
+                    entry["vias"].append(via)
+                # The instrument that read it off the node leads the sentence (rule 25's ranking), so the
+                # stronger witness is the first thing a reader sees rather than whichever bag came first.
+                entry["vias"].sort(key=lambda v: 0 if v == "engine" else 1)
+                entry["together"] += int(row.get("together") or 0)
+                entry["solo"] += int(row.get("solo_a") or 0) + int(row.get("solo_b") or 0)
+                if rank[state] < rank.get(entry["state"], 9):
+                    entry["state"] = state                     # the strongest reading the evidence supports
+            elif state == "independent":
+                card.covary_notes.append(f"`{a}` / `{b}` ({via}): {row.get('why')}")
+        for (a, b), entry in sorted(merged.items()):
+            card.coupled.append(
+                f"`{a}` + `{b}` ({'+'.join(entry['vias'])}-sampled, {entry['state']}, "
+                f"{entry['together']} paired change(s), {entry['solo']} alone)")
+        card.covary_notes += [str(n) for n in (getattr(observations, "covary_notes", None) or [])]
         card.beliefs = list(by_obs.values())
 
         card.open_refutations = [str(x) for x in (open_refutations or [])]
@@ -299,6 +411,77 @@ class ModelStore:
             card.missing = [str(x) for x in (getattr(observations, "missing", []) or [])]
         card.unreported = sorted(set(card_unreported))
         return card
+
+    def _reduce(self, card: ModelCard, by_obs: dict[str, Belief],
+                captures: list[dict[str, Any]]) -> None:
+        """Fold `counterfactual.attribution()` into the card — §3.3's reduction, with its own admissions.
+
+        Nothing is inferred here. `minimal`, `redundant` and the per-observable responsive sets are the
+        instrument's own words from the capture; this only intersects them with what is **still believed**
+        after rule 26 took the unrepeatable answers out. That intersection is where the honest findings
+        are: a fact whose whole believed set was just unmasked as flaky is a *sufficiency gap*, and a fact
+        whose single measured cause was never compared is **not** reduced — printing either as a tidy
+        minimal set would be compression that lost explanatory power, which is the failure the paper names.
+        """
+        minimal: set[str] = set()
+        responsive: dict[str, set[str]] = {}
+        extras: dict[str, set[str]] = {}
+        notes: list[str] = []
+        for cap in captures:
+            att = cap.get("attribution")
+            if not isinstance(att, dict):
+                continue
+            for cid in (att.get("minimal") or []):
+                if isinstance(cid, str):
+                    minimal.add(cid)
+            for grp in (att.get("redundant") or []):
+                if not isinstance(grp, (list, tuple)) or len(grp) < 2:
+                    continue                                    # one entry is a pick, not a comparison
+                for extra in grp[1:]:
+                    obs = self._observable_of(str(extra), by_obs)
+                    if obs:
+                        extras.setdefault(obs, set()).add(str(extra))
+            for obs, entry in (att.get("observables") or {}).items():
+                if isinstance(entry, dict):
+                    bucket = responsive.setdefault(str(obs), set())
+                    bucket.update(str(x) for x in (entry.get("responsive") or []))
+            raw_notes = att.get("notes") or []
+            if isinstance(raw_notes, str):
+                # A bare string where a list belongs would otherwise be read one character per line —
+                # which is a silently garbled document, not a loud error. `attribution()` always emits a
+                # list; anything else is a torn or hand-edited artefact, and gets read as one note.
+                raw_notes = [raw_notes]
+            for n in raw_notes:
+                text = str(n)
+                if text and text not in notes:
+                    notes.append(text)
+
+        seen = set()
+        for obs, b in by_obs.items():
+            pool = responsive.get(obs, set())
+            needed = [c for c in b.held if c in minimal]
+            if len(pool) < 2:
+                # Nothing has been tested against it. Say so instead of pretending the model is small.
+                if b.held and obs not in card.uncompared:
+                    card.uncompared.append(obs)
+                continue
+            b.necessary = needed
+            b.redundant = [c for c in b.held if c in extras.get(obs, set()) and c not in needed]
+            # The gap is measured against what the model **used to** explain, not what it currently
+            # lists: when rule 26 takes a whole believed set out as unrepeatable, `held` goes empty and a
+            # check written only over `held` would report a healthy card. That is precisely the drift this
+            # section exists to catch.
+            was_explained = bool(b.held) or bool(pool & set(card.flaky))
+            if was_explained and not needed and obs not in card.sufficiency:
+                card.sufficiency.append(obs)
+        card.reduction_notes = [n for n in notes if n not in seen][:12]
+
+    @staticmethod
+    def _observable_of(cid: str, by_obs: dict[str, Belief]) -> str:
+        for obs, b in by_obs.items():
+            if cid in b.held or cid in b.refuted or cid in b.unmeasured:
+                return obs
+        return ""
 
     def save(self, card: ModelCard) -> dict[str, str]:
         """Write both files atomically. The doc is rendered from the dataclass, never hand-written."""

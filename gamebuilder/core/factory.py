@@ -451,6 +451,12 @@ class GameFactory:
         self._hyp_probes = 0            # boots spent on candidates the team did not test
         self._hyp_probed: set[str] = set()      # candidate question-fps already asked this run
         self._hyp_lines: list[str] = []         # last proposal round, for a rework brief to reuse
+        #: One feed line per measured narrowing habit, ever (§3.5). A repeated warning is the feed's
+        #: "same red line eight times" bug, and a habit does not change between features.
+        self._diversity_said: set[str] = set()
+        #: One attention report per feature, read once and shared by the lane that speaks it and the
+        #: allocator that breaks ties with it (rule 15: the project is read once, not once per consumer).
+        self._attention_cache: Any = None
         self._causal_probes = 0        # boots spent on explanations the team did not test
         self._causal_probed: set[str] = set()
         self._causal_since = time.time()
@@ -845,6 +851,10 @@ class GameFactory:
             total = int(getattr(ap, "agenda_spends_per_feature", 0) or 0)
             decisions = ag.decide(
                 ag.propose(),
+                # §3.5's diversity constraint, where it is free: between two measurements the loop was
+                # already going to pay the same price for at the same measured payoff, ask about the part
+                # of the game it has not been forcing. None (nothing measured) changes nothing.
+                attention=self._attention(),
                 afford=self._agenda_afford,
                 limits={"__total__": total,
                         "agenda_spends_per_feature": total,
@@ -867,11 +877,33 @@ class GameFactory:
                 if line:
                     lines.append(line)
                     out.flags.append(diag.clip(line, 240))
+        # The allocator reports what its own boots achieved, in the same voice it reports what it bought.
+        # Without this line the weighting is invisible and unarguable — a person reading the run could see
+        # *what* ran but never that four of those boots bought silence.
+        stats = {}
+        try:
+            # Re-read *after* the boots: the tally taken before them cannot know what they achieved, and a
+            # gains line computed from the pre-spend cache would report yesterday's results as today's.
+            ag.reconcile()
+            stats = {k: v for k, v in ag.yield_stats().items() if v.get("observed")}
+        except Exception:                                        # noqa: BLE001 - a display line, not a gate
+            log.debug("the agenda's own yields could not be tallied", exc_info=True)
+        if stats:
+            scored = " · ".join(f"{k} {v['wins']}/{v['observed']}" for k, v in sorted(stats.items()))
+            # One sentence, rendered once, into both listeners — the terminal and the journal must not
+            # answer "did that spending work?" in two different wordings (rule 16's one voice per fact).
+            said = f"agenda gains: {scored} — measured from the captures, not assumed"
+            self.progress.line("  " + said)
+            out.flags.append(diag.clip(said, 240))
         summary = summarise(decisions)
         if summary["run"] or summary["refused"]:
             bought = " · ".join(summary["kinds"]) or "nothing"
             self.progress.line(f"  agenda: {summary['run']} measurement(s) bought ({bought})"
-                               + (f", {summary['refused']} refused" if summary["refused"] else ""))
+                               + (f", {summary['refused']} refused" if summary["refused"] else "")
+                               # Which of the loop's own habits produced the ordering it is about to pay
+                               # for — said, because a silent preference is a decision nobody can audit.
+                               + (f", {summary['diversified']} sent to fresher ground"
+                                  if summary.get("diversified") else ""))
             out.flags.append("agenda: " + diag.clip(
                 f"{summary['run']} bought, {summary['refused']} refused"
                 + (f" — {summary['reasons'][0]}" if summary["reasons"] else ""), 240))
@@ -1231,6 +1263,56 @@ class GameFactory:
                               note=f"hypothesis probe: {getattr(cand, 'id', '?')}")
         except Exception:                                                  # a ledger is never a wedge
             log.debug("could not bill the hypothesis probe", exc_info=True)
+
+    def _attention(self) -> Any:
+        """This feature's measurement-attention report, or None when it could not be read.
+
+        Both consumers treat None as *unknown*: the feed says nothing, and the allocator's tie-break
+        switches off rather than treating every lever as equally fresh. An unmeasured thing must not
+        become a reason to prefer anything.
+        """
+        if self._attention_cache is None:
+            try:
+                from . import diversity as dv
+                # The shared cached scan, so the denominator comes from the same read every other lane
+                # uses. If the board cannot supply it the report names the missing denominator rather
+                # than booting a second read of the tree.
+                scan: Any = False
+                try:
+                    scan = self.board.scan() or False
+                except Exception:                                 # noqa: BLE001 - unknown, not zero
+                    scan = False
+                self._attention_cache = dv.report(self.workspace, scan=scan)
+            except Exception:                                     # noqa: BLE001 - a sentence, not a gate
+                log.debug("the diversity read failed; the feature is unaffected", exc_info=True)
+                self._attention_cache = False
+        return self._attention_cache or None
+
+    def _diversity_lane(self, feature: Feature, out: FeatureOutcome) -> None:
+        """One feed line per measured narrowing habit. Refuses, staffs and gates nothing.
+
+        Deliberately *not* wired to the stuck ladder, the roadmap or the allocator: "you have not looked
+        at the rest of the game" is not a task with an instrument, and queueing boot-buying work because
+        a counter looked narrow is rule 18's invented work in a productive costume. Its powers are
+        speaking and recording; the record goes to `run_metrics.jsonl` so a person can check the sentence
+        against the artefacts afterwards.
+        """
+        att = self._attention()
+        if att is None:
+            return                                              # unknown: say nothing, record nothing
+        for line in att.narrowing():
+            if line in self._diversity_said:
+                continue                        # one line per finding per run, not ten (the feed's rule)
+            self._diversity_said.add(line)
+            clipped = diag.clip(line, 200)
+            self.progress.line(f"  {getattr(self, 'glyph_attention', '◔')} attention: {clipped}")
+            out.flags.append(f"attention: {clipped}")
+            try:
+                self.metrics.note(ev="diversity", feature=feature.id, text=line,
+                                  distinct_levers=len(att.levers), forcing_boots=att.boots,
+                                  forceable=att.forceable)
+            except Exception:                                     # noqa: BLE001 - a ledger line
+                log.debug("the diversity record could not be written", exc_info=True)
 
     def _write_model_card(self) -> str:
         """Regenerate `docs/MODEL.md` + `.gamebuilder/model.json` from the captures on disk.
@@ -1781,6 +1863,7 @@ class GameFactory:
         # Per-feature working state. `self._skips` is the audit trail of roles that were deliberately
         # not convened; a team that quietly shrinks is a team that stopped checking things.
         self._skips = {}
+        self._attention_cache = None            # the boots this feature is about to spend change the answer
         self._repairs = 0
         self._recent_commits = []
         self._ran = []
@@ -2142,6 +2225,10 @@ class GameFactory:
             # it could halt a build, a bug in a ranking function would be a new way to stop shipping —
             # and it would be the second allocator in the same feature, which is the failure §3.3 names.
             self._agenda_lane(feature, out)
+            # Also outside `hard`, and with good reason: this lane's whole output is a sentence about the
+            # run's own habits. §3.5's self-narrowing is invisible from inside the loop, so the one place
+            # it can be caught is a line the operator reads while the box is still busy.
+            self._diversity_lane(feature, out)
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)

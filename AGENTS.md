@@ -31,12 +31,15 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1775 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1834 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **371s serial** and **297s wall / 399 worker-seconds** at that shape
-   (1775 tests; the allocator added its own offline module — measured `light`, not flagged — and one more
-   engine case, so the causal engine module now bills `engine=43, seat=40`; the causal engine module gained the seed-bound case, so it now bills `engine=41, seat=38`
-   and stays in the box lane by measurement, and the new pure-offline `tests.test_artefact_bounds` was
+   Measured on this box: **378s serial** and **292s wall / 397 worker-seconds** at that shape
+   (1834 tests; the diversity lane is a directory read — `tests.test_diversity_lane` measured `light`
+   with `seat=0, engine=0, live=0` and 0.1s, so the table grew without the schedule changing; the
+   co-movement probe cost no boots and holds no seat — `tests.test_abduction_lane` was
+   re-measured `light`, and the causal engine module absorbed its pair assertion into a run it already made
+   rather than buying another boot, so it still bills `engine=43, seat=40` as it did for the allocator's and
+   the seed-bound cases before it; the new pure-offline `tests.test_artefact_bounds` was
    measured `light` rather than flagged — `tests/lanes.json` was re-measured, not edited),
    box peak concurrency 1 (re-taken for the instrument half — `tests/test_counterfactual_engine.py` now
    boots the real binary 33 times with the sampler's own bound and the two lying/silent-game cases in it,
@@ -1218,6 +1221,62 @@ untested, and — the section that makes it honest — *what it does not explain
 * and no gate, bar, ledger or scope reads it: it is instrumentation of the kind rule 5 protects, and
   `LanePowerTests` fails the run if an import of `quality`/`evidence`/`acceptance`/the toolkit ever appears.
 
+**The surviving model is a reduction, not a list (§3.3).** §3.3 asks for "identifying minimal sufficient
+representations that retain explanatory power", and `counterfactual.attribution()` has always computed
+`minimal`/`redundant`/per-observable `responsive` — which `core/model.py` simply never read (verified by
+grep), so the card was an inventory of everything believed. Now `ModelStore._reduce()` folds the
+instrument's own attribution into the beliefs, and the interesting part is what it refuses to claim:
+
+* a cause is `necessary` only if the **instrument** picked it into the minimal set, and only where two or
+  more levers were actually measured responsible for that observable. A lone measured cause goes to
+  `uncompared` and the document says *"the model is **not** reduced here, because calling a lone cause
+  minimal would claim a comparison nobody ran"* — the tempting one-liner (`necessary = held[:1]`) is
+  mutation-checked dead by `test_a_lone_cause_is_never_printed_as_minimal`;
+* a `redundant` cause stays a **belief**, visibly un-needed, never deleted: dropping it would throw away a
+  measurement because a cheaper one says the same thing;
+* `sufficiency` names every fact the reduced model no longer reproduces. The check is written against what
+  the card **used to** explain (`held` ∪ `flaky`), not what it currently lists — when rule 26 removes a whole
+  believed set as unrepeatable, `held` is empty and a naive check reports a healthy card. That silent
+  shrinking *is* the epistemic drift this lane exists to refuse, so the gap is a row in the document;
+* a group of one in `redundant` is a pick, not a comparison, and a `notes` field that arrived as a bare
+  string is read as one note rather than as twelve lines of single characters (`attribution()` always
+  emits a list; the rest is torn artefacts).
+
+Verified against real captures in `test_the_measurement_the_allocator_chooses_is_one_the_engine_will_-
+actually_run`: with one lever ever measured responsible for `fall`, the card reports `uncompared` and prints
+"not reduced" — the real binary, the honest admission. Still a render: no gate, bar, ledger or role scope
+reads the card (`tests/test_abduction_lane.py`'s import scan).
+
+**Two facts that rise together are one explanation (§3.3, again).** `attribution()` asks one question —
+*does this lever move this fact* — so a **shared hidden variable** was invisible: `distance`, `fall` and
+`score` can each change on every frame of the same mechanism and the lane still treats them as three
+unrelated beliefs, which is also why `TODO.md` could claim interaction effects were unreachable. The
+instrument now exists, in `counterfactual`: `covariance_counts()` tallies frame-aligned changes within ±1
+frame, `classify_covariance()` is the **only** place a pair gets a state, and `covary()`/`covariation()` are
+what the abductor and the card read. The states and their refusals:
+
+* `coupled` needs **two** distinct paired changes and no unpaired one — a single coincidence is
+  `single-event` ("one coincidence is what noise looks like"), because `together` counts *distinct* paired
+  changes and not one per series (counting a shared frame twice would cross the two-pairing threshold
+  freely);
+* `insufficient` is checked against `best_n`, the longest **single** aligned run: two arms of three frames
+  are two short looks at the same question, not one six-frame sample, and summing them manufactures
+  precisely the sample the floor exists to refuse (found by `test_an_unreadable_pair_produces_no_-
+  generalisation`, which failed before that fix);
+* `one-flat` must never be worded as independence — a lag beyond ±1 frame, a mis-sampled rate or a
+  threshold all look identical, so the row says `**not** independence`;
+* pairs are tallied **per arm** and classified once, because frame indices only mean something inside one
+  run.
+
+The payoff is a new candidate origin, `shared-lever`: when lever L is *measured* responsible for Y, X moved
+with Y, and X has no cause, the same claim shape (same fingerprint, same one boot) is re-ranked to the top
+and its `why` becomes a measurement — "`combo` moved with it 3× and never alone (engine-sampled), and this
+lever is measured to move that one — the same cause behind both is cheaper than two". `insufficient`, `flat`
+and `one-flat` never qualify (rule 25: an absence is not evidence), and the card keeps the pair in the
+reduction section — merging the two bags' rows into **one** line naming both instruments (corroboration is
+one fact, not two rows) while the *values* themselves stay in separate bags. Verified against the real
+binary: the causal engine fixture's live-node samples really do come back `coupled`, and the card says so.
+
 ### 25. The instrument half: what the harness reads off the node outranks what the game reports
 
 Rules 21–24 gave the loop an instrument for logic, an instrument for cause and a document for belief, and
@@ -1424,12 +1483,112 @@ ordering is a lie; with the switch off, the abductive lane keeps the probe budge
 so it can never outrank a believed cause), and the boot is billed `supervisor:agenda` with the seat sampled
 around the call — unknown when the gate could not answer, never a confident 0 (rule 15).
 
+**The priors are priors, and the ledger is allowed to overturn them** (`YIELD_MIN`, `YIELD_TRIES`). The
+first version ranked by hand-set numbers — a taste with a float on it, and the paper's own §3.3 asks for
+allocation by *expected* gain. So `Agenda.reconcile()` now reads the artefacts after the fact and books
+each spend against what the bytes say: a re-ask is credited only if a capture **newer than the boot** made
+the claim `reliable` (either way — `contradicted` is a win, because buying "do not believe this cause" is a
+result); a rerun is credited only if the refutation was settled **after** we paid (`settled-before` is a
+wasted boot, and `reproduced` is not a win, because crediting it would teach the allocator to keep measuring
+a defect nobody has fixed); a probe is credited only if a capture *answered* it (`answered_questions`), not
+merely asked. Three details that are each a bug prevented:
+
+* the tool's own `ok` never enters the tally — a pass that reported success and settled nothing is
+  `no-sample`, and the boot is said to have bought silence;
+* a non-win may be **re-checked** up to `YIELD_TRIES`, because reconciling a minute after the boot, before
+  the capture landed, would otherwise stamp "silence" on a measurement that answered an hour later; a win
+  is final;
+* yields are keyed on a per-spend `sid`, not a timestamp — two boots for one question in the same tick are
+  two boots, and keying on the clock reported one result for both, flattering the allocator exactly where a
+  bound should squeeze it.
+
+The weighting is deliberately blunt (`gain = base × (0.5 + rate)`, unknown below `YIELD_MIN = 3` outcomes,
+where the prior stands and *says so in the item's own `why`*), because it is an ordering and not a
+probability — and the auditable part is the sentence: `0/4 of the boots bought for close-counterexample
+moved a belief (rate 0.00 → ×0.50)` reaches the feed, the journal (`agenda gains: …`, rendered once for both
+listeners) and the closing cost block (`agenda gains … moved a belief, 3 bought silence`). Held by
+`test_the_allocator_learns_which_measurements_actually_pay_off`, which is the mutation pair: four wasted
+reruns and four paid-off re-asks must put the re-ask first (the prior says the opposite), and the reverse
+history must restore the prior's order.
+
 Proven against the real 4.7.2 binary in
 `test_the_measurement_the_allocator_chooses_is_one_the_engine_will_actually_run`: the item taken from the
 offline table is handed to the engine with its own scene/frame/claim bytes, it is not a `protocol-drift`
 refusal, and the payoff is checked where belief actually lives — the repeatability table flips to
 `reliable` and `docs/MODEL.md`'s card puts the claim in its held column. An allocator whose chosen
 measurement the instrument refuses is worse than none: the boot is billed and the loop learns nothing.
+
+### 29. The diversity lane: what the loop looked at is a measurement, and self-narrowing is said while the run is live
+
+§3.5's warning about the outer loop is the one failure of an unattended factory that no existing ledger
+could see: "without extrinsic incentives or explicit diversity constraints, closed-loop systems may
+**self-narrow**, converging on locally familiar patterns rather than exploring the wider space" — and from
+inside, every step was locally rational, so nothing looks wrong. `run_metrics.jsonl` said how much a run
+spent and `core/agenda.py` says what the boots achieved; **nothing said what they were pointed at**. A run
+can bill honestly, ship features, and have forced one node property on one scene for twenty hours.
+
+`core/diversity.py` reads the artefacts the other lanes already wrote (`.gamebuilder/perturb/`,
+`.gamebuilder/spec/`, `agenda.jsonl`, `run_metrics.jsonl`) plus the shared offline scan, and reports
+**attention**: levers forced ×count, observables sampled, scenes, seeds, oracles. Powers: one feed line
+while the run is live (`GameFactory._diversity_lane`, outside `hard`), one row in the closing cost block,
+one `run_metrics.jsonl` record. Nothing more, and that is asserted three ways in
+`tests/test_diversity_lane.py`: no gate/bar/ledger/chip/scope imports it; its own imports are scanned
+**line by line** (a scan over the whole file would "pass" because the docstring is full of the words for
+what it promises not to touch); and `factory.py` — the one module licensed to import it, because it is the
+one that speaks it — is checked to keep `dv.report()` inside `_diversity_lane`, with no `hard.append`,
+`out.status`, `out.error` or veto anywhere in that body.
+
+The thresholds are the content, and each fires only on a *habit*:
+
+* `MIN_BOOTS = 6` — three boots on one lever is a focused investigation, not a pattern; below the floor
+  the module says nothing at all (`test_three_boots_on_one_lever_is_a_focus_not_a_habit`);
+* `CONCENTRATION = 0.8` with ≥2 distinct levers absent → "`12 of 12 perturbation boots forced one lever
+  (`Player.pitch_scale`)`", stated as a count so a person can check it in the artefacts;
+* `COVERAGE_FLOOR = 0.15` of the **forceable** table (the abductor's own `levers()` definition, not a second
+  vocabulary) → "1 of 12 forceable levers have ever been forced";
+* one seed across ≥6 forcing boots, and one scene while others exist, each with their own sentence;
+* `test_a_run_that_spread_out_is_not_called_narrow` is the other direction — a threshold that fires on
+  healthy behaviour turns the one line that carries a finding into noise, and the file refuses that.
+
+**Absence is unknown here more strictly than anywhere else.** No capture directory, no scan, an
+unreadable `project.godot` or a torn artefact each produce a `missing` line, and the coverage figure
+becomes `None`, printed as `coverage unknown (no scan denominator)`. With `scan=False` the coverage
+sentence is *forbidden* even when 12 of 12 boots hit one lever (`test_no_scan_means_unknown_never_an_-
+accusation_and_never_a_percent`) — a missing denominator must never become an accusation, and the habit
+the artefacts do prove is still said. A `claims.json` in the capture directory is not a capture either;
+counting the lane's question list as an observation would inflate every coverage number by the size of the
+plan.
+
+It may **never staff work**. "You have not looked at the rest of the game" is not a feature with an
+instrument, and queueing boot-buying jobs because a counter looked narrow is rule 18's invented work in a
+productive costume; the allocator, which does spend, is where a diversity term would belong *if* one were
+ever justified, and it is not — so `observe()` writes one record and creates no file
+(`test_it_staffs_no_work_and_queues_nothing`). The record exists so the sentence survives the terminal:
+`{"ev":"diversity","distinct_levers":1,"forcing_boots":9,"forceable":null}` is checkable afterwards, with
+`forceable` staying `null` rather than 0 (`RunMetrics.note` is the append that no summary reads, which is
+what makes it safe for a lane that measures attention).
+**And §3.5's named antidote is applied where it is free.** The paper's cure for self-narrowing is "explicit
+diversity constraints", and the tempting version — a diversity term in the gain — would spend the operator's
+GPU on novelty, which is exactly what §3.3's cost constraint was imported to stop. So `Agenda.decide(...,
+attention=…)` takes the attention report and uses it **below** gain, as a third sort key
+(`tier → gain → how worn the lever is → kind → target`): among the questions the loop was already going to
+pay the same price for at the same measured payoff, the one about the part of the game it has not been
+forcing goes first. Four assertions hold the line, in `AllocatorTieBreakTests`:
+
+* the untouched lever wins the tie (`Player.shield` over the property forced 11 times);
+* **the tie-break never outranks measured payoff** — give the worn item gain 3.0 against a fresh 2.0 and the
+  worn one still goes first, `diversified == 0` (this is the mutation check for "diversity became a bonus");
+* the tier stays a constraint: a worn `light` item beats a fresh `engine` item, so diversity cannot buy a
+  boot while free work waits;
+* `attention=None` (or an empty report) leaves the order byte-identical and reports 0 — unmeasured must not
+  read as "never touched, therefore prefer it", because that would let an absent report outrank evidence.
+
+The count is *promoted over a worn peer*, not "its slot moved": when two items swap places the honest figure
+is **1** boot sent to fresher ground and one delayed, and `summarise()` prints that number in the feed line
+(`agenda: 2 measurement(s) bought (reask-cause), 1 sent to fresher ground`). The read itself is shared —
+`GameFactory._attention()` reads the project once per feature and hands the same object to the lane that
+speaks it and the allocator that ranks with it, asserted by counting `dv.report(` occurrences in `factory.py`
+(two reads of "what has the loop looked at?" is two answers to one question).
 
 ## Godot gotchas already paid for (do not re-learn them)
 

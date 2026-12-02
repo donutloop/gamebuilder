@@ -194,6 +194,18 @@ class RunMetrics:
         return rec
 
     # ----------------------------------------------------------------- read
+    def note(self, *, ev: str, feature: str = "", **fields: Any) -> None:
+        """One *observation* about the run: recorded, never consulted by a gate.
+
+        `core/diversity.py` is the only writer today. It exists so a claim the loop makes about itself
+        ("you have forced one lever twelve times") is checkable afterwards from a file rather than from
+        the feed's memory — and so that adding it cannot change a verdict: unlike `role`/`feature`, no
+        summary reads these rows, which is what makes it safe for a lane that measures attention.
+        """
+        rec = {"ev": str(ev), "ts": round(self.clock(), 2), "feature": (feature or "")[:120]}
+        rec.update({k: v for k, v in fields.items() if k != "feature"})
+        self._append(rec)
+
     def events(self, limit: int = 0) -> list[dict[str, Any]]:
         if not self.path.is_file():
             return []

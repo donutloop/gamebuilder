@@ -619,6 +619,15 @@ propose them:
 | a cause believed on **one** sample | the same experiment under a different seed | 2.0 when the bar leans on causal evidence |
 | a queued question nobody has asked | probe it, widened onto the registered experiment | ≤ 1.2, capped so curiosity never outranks a belief |
 
+Those gains are not folklore. `Agenda.reconcile()` reads the artefacts after the fact and books every spend
+against what the bytes actually said — a re-ask is credited only if a capture *newer than the boot* made the
+claim repeat (and being told it is flaky counts too, since that stops a false belief), a rerun only if the
+refutation closed *after* we paid, a probe only if the engine *answered* rather than merely heard the
+question. Under three outcomes observed, the prior stands and says so; above it, `gain = base × (0.5 + rate)`,
+and the sentence carrying the number (`0/4 of the boots bought for close-counterexample moved a belief`) goes
+to the terminal, the journal and the closing cost block, where `3 bought silence` is impossible to hide. The
+tool's own `ok` never enters the tally — a pass that reported success and settled nothing is a wasted boot.
+
 The ordering rules are the point, not the numbers: **tier first, gain only breaks ties** (free work is never
 preempted by heavy work, and `SparkPlan` at the moment of decision says whether an engine pass may start —
 a refusal names `MemAvailable`, because a bare "no" just gets retried). **Bounded repetition**: two spends on
@@ -910,6 +919,39 @@ anyone's opinion. `core/model.py` closes §3.5's outer loop, the part that makes
 data analysis: the surviving model is written down, cites the captures it was earned from, and keeps an
 explicit list of what it still cannot explain — while a refutation from before the last edit comes back
 as a question instead of being either trusted or forgotten.
+
+The card also *reduces*, which is §3.3's model-selection half: `counterfactual.attribution()` reports which
+levers are actually responsible, and `docs/MODEL.md` now keeps the smallest set that reproduces what was
+measured while listing the redundant causes as *kept, not needed*. It never reduces where nothing was
+compared — a lone measured cause is reported as **not reduced**, because printing it as "minimal" would claim
+a comparison nobody ran — and when rule 26 strips a fact of every believed cause, the fact appears under a
+*gaps* line instead of quietly disappearing from the document.
+
+One more instrument came out of the same paragraph. `attribution()` only ever asked *"does this lever move
+this fact"*, so a **shared hidden variable** was invisible: three observables driven by one mechanism looked
+like three unrelated beliefs. `counterfactual.covary()` now reads the frame-aligned series the captures
+already hold and says which pairs changed within a frame of each other — `coupled` demands two distinct
+paired changes, one coincidence is only a hint, one side never moving is explicitly **not** called
+independence, and a pair sampled for too few frames refuses to be read at all (short runs are not summed
+into a long one). When a lever is already measured to move one of a coupled pair, the abductor promotes "the
+same lever causes the other" to the top of the queue with that measurement as its reason — the same boot,
+the same claim, a far better motive — and `docs/MODEL.md` keeps the pair in the reduction section so nobody
+reduces two facts into two causes without noticing they were one.
+
+And because a loop that only ever re-probes what already answers looks healthy from the inside, the run now
+reports **what it looked at**: how many of the forceable levers have ever been forced, which observables were
+sampled, how many seeds and scenes were used. Twelve boots on one node property, nine captures on one seed,
+or twenty hours on the scene that already works each get one line while the run is still going, with the count
+in it so you can check it against the artefacts — and nothing at all is said when the project is too young for
+the question, when the denominator is missing, or when the loop genuinely spread out. It records that sentence
+and never acts on it: no gate, bar, ledger or role scope reads it, and it cannot queue work, because "you have
+not looked at the rest of the game" is an observation, not a task with an instrument.
+
+It also does one quiet piece of pruning: when the allocator has two measurements to choose between at the
+same price and the same measured payoff, it asks about the part of the game it has not been forcing. That is a
+tie-break, never a bonus — payoff still decides, the tier still decides, and if nothing has been measured the
+order is exactly what it always was — because buying an engine boot for novelty is the failure the cost
+constraint exists to prevent. The feed says when it happened (`1 sent to fresher ground`).
 
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both

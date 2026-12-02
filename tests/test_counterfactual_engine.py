@@ -204,6 +204,10 @@ class CounterfactualEngineTests(unittest.TestCase):
         self.assertEqual("res://scenes/main.tscn", item.args["scene"])
         self.assertEqual(FRAMES, int(item.args["frames"]))
 
+        ag = Agenda(proj)
+        # The factory writes the receipt **before** the boot; so does this, or the test is checking a
+        # different sequence than the one the loop runs.
+        ag.note_spend(item, feature="manual")
         res = cli.perturb_check(scene=item.args["scene"], claims=item.args["claims"],
                                 seed=4242 + 7919, frames=int(item.args["frames"]))
         self.assertTrue(res.ok, f"{res.error} — the allocator picked a question the engine refuses")
@@ -212,9 +216,43 @@ class CounterfactualEngineTests(unittest.TestCase):
                         rep["questions"]["gravity-drives-fall"])
         card = ModelStore(proj).build(subject_fp=cf.subject_fingerprint(proj),
                                       captures=cf.captures(proj), repeatability=rep)
+        # §3.3's structure learning, on the same bytes: the harness sampled several facts per frame from
+        # a live tree, so the loop can ask which of them move together — and must not go silent about the
+        # pairs it could not read. Nothing here boots anything; it reads the captures the two seeds wrote.
+        from gamebuilder.core import abduction as ab
+        obs = ab.observations(proj)
+        self.assertTrue(obs.covary,
+                        "per-frame series were captured and not one pair was even evaluated")
+        states = sorted({str(r.get("state")) for r in obs.covary})
+        self.assertIn("coupled", states,
+                      f"distance, fall and score each change every frame in this fixture; a real "
+                      f"co-movement came back as {states} — the sampler or the classifier is wrong")
+        self.assertTrue(any(r.get("covary", True) and int(r.get("best_n") or r.get("n") or 0) >= 6
+                            for r in obs.covary), states)
+        card_pairs = ModelStore(proj).build(
+            subject_fp=cf.subject_fingerprint(proj), captures=cf.captures(proj),
+            observations=obs).coupled
+        self.assertTrue(card_pairs, "the engine saw facts moving together and the card says nothing")
+        self.assertTrue(any("engine+game-sampled" in c or "game-sampled" in c for c in card_pairs),
+                        card_pairs)
         self.assertIn("gravity-drives-fall", card.beliefs[0].held,
                       "the loop paid for the second seed and the card still would not believe it")
         self.assertEqual([], card.flaky)
+        # §3.3's reduction, against bytes Godot itself wrote: one lever has ever been measured responsible
+        # for `fall`, so the card may **not** present it as the minimal set. It was never compared against
+        # anything — the honest line is that the model is unreduced here.
+        fall = [b for b in card.beliefs if b.observable == "fall"][0]
+        self.assertEqual([], fall.necessary, "a lone cause was labelled minimal")
+        self.assertEqual([], fall.redundant)
+        self.assertIn("fall", card.uncompared)
+        self.assertIn("not reduced", card.render())
+
+        # And the boot is credited from the bytes it produced, not from the tool's own `ok`. Without this
+        # the allocator's whole feedback edge would only ever have been exercised against files I wrote.
+        made = [r for r in ag.reconcile() if r["kind"] == "reask-cause"]
+        self.assertEqual(1, len(made), made)
+        self.assertEqual("repeated", made[0]["yield"], made[0])
+        self.assertEqual(1.0, ag.yield_stats()["reask-cause"]["rate"])
 
     @need_godot
     def test_re_asking_a_question_under_new_seeds_does_not_grow_the_project_forever(self):

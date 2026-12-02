@@ -22,7 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gamebuilder.core.agenda import Agenda, Item  # noqa: E402
+from gamebuilder.core.agenda import BASE_GAIN, Agenda, Item  # noqa: E402
+from gamebuilder.core.counterexamples import CounterexampleStore  # noqa: E402
 
 TICK = [1_000_000.0]
 
@@ -157,6 +158,238 @@ class ProposeTests(_Case):
         ag._fp = lambda: ""                                    # the probe could not see the tree
         item = next((i for i in ag.propose() if i.kind == "close-counterexample"), None)
         self.assertIsNotNone(item)
+
+
+# ------------------------------------------------------------------ yields: the feedback edge
+
+
+class YieldTests(_Case):
+    """The allocator's own receipts must be able to overturn the allocator.
+
+    §3.3 asks for resources allocated by expected gain; the previous commit shipped hand-set priors, which
+    is a taste with a float on it. These tests make the priors falsifiable: a kind that keeps buying
+    silence must sink below a kind that keeps moving a belief, and neither may flatter itself by crediting
+    something it did not buy.
+    """
+
+    def spend(self, kind, target, *, at=None):
+        ag = Agenda(self.tmp, clock=(lambda: float(at)) if at is not None else _clock)
+        ag.note_spend(Item(kind=kind, target=target, gain=1.0), feature="f1")
+        return ag
+
+    def test_the_second_seed_arrived_and_the_boot_is_credited(self):
+        self.capture(name="a.json", seed=7)                 # the sample the design already had
+        ag = self.spend("reask-cause", "speed-moves-score")
+        self.capture(name="b.json", seed=9)                 # the one the supervisor paid for
+        made = ag.reconcile()
+        self.assertEqual(1, len(made))
+        self.assertEqual("repeated", made[0]["yield"])
+        self.assertEqual({"spends": 1, "observed": 1, "wins": 1, "pending": 0, "rate": 1.0},
+                         ag.yield_stats()["reask-cause"])
+
+    def test_a_flaky_answer_is_credited_because_it_stopped_a_false_belief(self):
+        # `contradicted` is a win on purpose: buying "do not believe this cause" is a result.
+        self.capture(name="a.json", seed=7, state="held")
+        ag = self.spend("reask-cause", "speed-moves-score")
+        self.capture(name="b.json", seed=9, state="refuted")
+        made = ag.reconcile()
+        self.assertEqual("contradicted", made[0]["yield"])
+        self.assertEqual(1, ag.yield_stats()["reask-cause"]["wins"])
+
+    def test_an_ok_engine_pass_that_settled_nothing_is_not_a_win(self):
+        # The tool's own verdict never enters here: this reads the artefacts, so a pass that reported
+        # success while the second sample never reached disk cannot book itself a result.
+        self.capture(name="a.json", seed=7)
+        ag = self.spend("reask-cause", "speed-moves-score")
+        made = ag.reconcile()
+        self.assertEqual("no-sample", made[0]["yield"])
+        self.assertEqual(0, ag.yield_stats()["reask-cause"]["wins"])
+        self.assertTrue(any("bought nothing" in n for n in ag.notes), ag.notes)
+
+    def test_a_sample_that_predated_the_boot_buys_no_credit(self):
+        # Attribution, not vibes: if the box already answered twice before we paid, the win belongs to
+        # whoever asked, and our spend is a wasted boot.
+        self.capture(name="a.json", seed=7)
+        self.capture(name="b.json", seed=9)
+        future = time.time() + 10_000.0                     # the spend "happened" after both files
+        made = self.spend("reask-cause", "speed-moves-score", at=future).reconcile()
+        self.assertEqual("no-sample", made[0]["yield"])
+
+    def test_a_rerun_that_arrived_after_the_rule_closed_buys_nothing(self):
+        store = self.counterexample()
+        ag = self.spend("close-counterexample", "score-never-falls")
+        store.record([{"id": "score-never-falls", "kind": "monotonic", "state": "pass"}],
+                     artefact=".gamebuilder/spec/later.json")
+        made = ag.reconcile()
+        self.assertEqual("settled", made[0]["yield"])
+        # …and the same spend, checked against a rule that was closed **before** we paid, is wasted.
+        tmp2 = Path(tempfile.mkdtemp(prefix="gb-agenda-before-"))
+        self.addCleanup(shutil.rmtree, tmp2, ignore_errors=True)
+        (tmp2 / ".gamebuilder").mkdir(parents=True)
+        s2 = CounterexampleStore(tmp2, clock=_clock)
+        s2.record([{"id": "r", "kind": "monotonic", "state": "fail", "evidence": "10 → 9"}],
+                  artefact=".gamebuilder/spec/a.json")
+        s2.record([{"id": "r", "kind": "monotonic", "state": "pass"}],
+                  artefact=".gamebuilder/spec/b.json")          # closed at _clock's frozen ts
+        late = Agenda(tmp2, clock=lambda: time.time() + 10_000.0)
+        late.note_spend(Item(kind="close-counterexample", target="r", gain=1.0), feature="f1")
+        got = late.reconcile()
+        self.assertEqual("settled-before", got[0]["yield"], "we were credited for somebody else's fix")
+        self.assertEqual(0, late.yield_stats()["close-counterexample"]["wins"])
+
+    def test_a_reproduced_failure_is_not_credited_as_a_win(self):
+        # The rerun confirmed the bug; the bar still breaches and the feature still cannot ship. Crediting
+        # it would teach the allocator to keep measuring a defect nobody has fixed.
+        self.counterexample()
+        ag = self.spend("close-counterexample", "score-never-falls")
+        made = ag.reconcile()
+        self.assertEqual("reproduced", made[0]["yield"])
+        self.assertEqual(0, ag.yield_stats()["close-counterexample"]["wins"])
+
+    def test_reconcile_is_idempotent_and_never_double_counts(self):
+        self.capture(name="a.json", seed=7)
+        self.capture(name="b.json", seed=9)
+        ag = self.spend("reask-cause", "speed-moves-score")
+        ag.reconcile()
+        ag.reconcile()
+        again = Agenda(self.tmp, clock=_clock)
+        again.reconcile()
+        self.assertEqual(1, again.yield_stats()["reask-cause"]["observed"])
+
+    def test_an_unanswered_probe_reads_as_silence_not_as_an_answer(self):
+        from gamebuilder.core.abduction import Candidate, HypothesisLedger
+        from gamebuilder.core import counterfactual as cf
+        args = {"kind": "property_effect", "node": "Arena/Hat", "property": "spin", "value": 3,
+                "observable": "score", "predict": "increase"}
+        cand = Candidate(id="spin", kind="property_effect", text="spin raises score", args=args,
+                         observable="score", why="unexplained", origin="unexplained-fact", gain=1.0,
+                         complexity=9, cost_boots=1, posterior=None, score=0.8,
+                         fp=cf.question_fp("property_effect", args))
+        HypothesisLedger(self.tmp).record([cand])
+        ag = self.spend("probe-hypothesis", cand.fp)
+        self.assertEqual("silence", ag.reconcile()[0]["yield"])
+        # …and the same probe, once a capture has actually answered it, is credited — same identity both
+        # ways, which is the part that would silently rot if the two sides ever flattened a claim apart.
+        d = self.tmp / ".gamebuilder" / "perturb"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "probe.json").write_text(json.dumps({
+            "scene": "res://scenes/main.tscn", "frames": 180, "seed": 3, "protocol": "p",
+            "subject_fp": "f",
+            "claims": [dict(args, id="spin-moves-score")],
+            "verdicts": [{"id": "spin-moves-score", "state": "refuted"}],
+            "summary": {"total": 1}}), encoding="utf-8")
+        fresh = Agenda(self.tmp, clock=_clock)
+        made = [r for r in fresh.reconcile() if r["kind"] == "probe-hypothesis"]
+        self.assertEqual(1, len(made), made)
+        self.assertEqual("answered", made[0]["yield"])
+        self.assertIn("refuted", made[0]["detail"])
+
+    def test_one_lucky_boot_does_not_rewire_the_ranking(self):
+        # Under YIELD_MIN outcomes the prior stands, and the item says so — the alternative is a ranking
+        # that one accident can rewire.
+        self.counterexample()
+        self.capture(name="a.json", seed=7)
+        self.capture(name="b.json", seed=9)
+        ag = Agenda(self.tmp, clock=_clock)
+        ag.reconcile()                                   # one outcome for reask-cause only
+        items = {i.kind: i for i in ag.propose()}
+        self.assertAlmostEqual(BASE_GAIN["close-counterexample"], items["close-counterexample"].gain)
+        self.assertIn("below the 3 needed", items["close-counterexample"].why)
+
+    def _plan_that_promised_causes(self) -> None:
+        """The design promised causal claims — the condition under which a re-ask is load-bearing.
+
+        Without it the re-ask is honestly worth half as much (nothing in the bar leans on the cause), and
+        the ranking comparison below would be measuring that rule instead of the learning one.
+        """
+        from gamebuilder.core import production as P
+        raw = P.defaults("a snake")
+        raw["causal_claims"] = [{"kind": "property_effect", "text": "raising speed raises the score",
+                                 "node": "Arena/Snake", "property": "speed", "value": "4",
+                                 "observable": "score", "predict": "increase", "expect": "",
+                                 "tolerance": "0.5", "hold_frames": "", "baseline": "", "setting": "",
+                                 "action": ""}]
+        P.PlanStore(self.tmp).save(P.validate(raw, description="a snake", source="test"))
+
+    def _past(self, *, reruns_that_paid_off: bool) -> None:
+        """A measured history: two rules whose reruns were bought twice each, and two claims whose
+        re-asks were bought twice each. Two spends per target is the ceiling (`_spent >= 2` refuses a
+        third), which is exactly why the history has to come from several targets and not from hammering
+        one question — the bound and the sample size have to be designed together.
+        """
+        store = CounterexampleStore(self.tmp, clock=_clock)
+        for rule in ("r-old-1", "r-old-2"):
+            store.record([{"id": rule, "kind": "monotonic", "state": "fail",
+                           "evidence": "10 → 9"}], artefact=".gamebuilder/spec/a.json")
+            for _ in range(2):
+                Agenda(self.tmp, clock=_clock).note_spend(
+                    Item(kind="close-counterexample", target=rule, gain=1.0), feature="f1")
+        for cid in ("c-old-1", "c-old-2"):
+            self.capture(name=f"{cid}-a.json", cid=cid, seed=7)
+            self.capture(name=f"{cid}-b.json", cid=cid, seed=9)
+            for _ in range(2):
+                Agenda(self.tmp, clock=_clock).note_spend(
+                    Item(kind="reask-cause", target=cid, gain=1.0), feature="f1")
+        if reruns_that_paid_off:
+            for rule in ("r-old-1", "r-old-2"):
+                store.record([{"id": rule, "kind": "monotonic", "state": "pass"}],
+                             artefact=".gamebuilder/spec/later.json")
+        # Something in the project moved, or a rerun would be refused as "same bytes" and the ranking
+        # question would never be asked at all.
+        (self.tmp / "player.gd").write_text("func _ready(): pass\n", encoding="utf-8")
+
+    def _present(self) -> None:
+        """What is on offer right now: one open refutation and one believed-but-unrepeated cause."""
+        CounterexampleStore(self.tmp, clock=_clock).record(
+            [{"id": "r-new", "kind": "monotonic", "state": "fail", "evidence": "10 → 9"}],
+            artefact=".gamebuilder/spec/b.json")
+        self.capture(name="c-new.json", cid="c-new", seed=21)
+
+    def test_the_allocator_learns_which_measurements_actually_pay_off(self):
+        # The mutation check, both directions. A hard-coded prior would rank the refutation first forever
+        # and nothing else in the repo would ever notice; this fails the moment the weighting is neutered.
+        self._plan_that_promised_causes()
+        self._past(reruns_that_paid_off=False)
+        self._present()
+        items = {i.kind: i for i in Agenda(self.tmp, clock=_clock).propose()}
+        self.assertIn("close-counterexample", items)
+        self.assertIn("reask-cause", items)
+        self.assertGreater(items["reask-cause"].gain, items["close-counterexample"].gain,
+                           f"the reruns closed nothing and still rank first: {items}")
+        self.assertIn("0/4 of the boots bought for close-counterexample moved a belief",
+                      items["close-counterexample"].why)
+
+        fresh = Path(tempfile.mkdtemp(prefix="gb-agenda-learn-"))
+        self.addCleanup(shutil.rmtree, fresh, ignore_errors=True)
+        self.tmp = fresh
+        (fresh / ".gamebuilder").mkdir(parents=True)
+        self._plan_that_promised_causes()
+        self._past(reruns_that_paid_off=True)
+        self._present()
+        ranked = Agenda._sort(Agenda(fresh, clock=_clock).propose())
+        self.assertEqual("close-counterexample", ranked[0].kind,
+                         f"closing refutations pays and still queues second: {ranked}")
+
+    def test_the_why_line_carries_the_evidence_for_its_own_number(self):
+        # An operator has to be able to disagree with a gain, which means the number must arrive with the
+        # count behind it rather than as a bare float.
+        self._plan_that_promised_causes()
+        self._past(reruns_that_paid_off=False)
+        self._present()
+        row = Agenda(self.tmp, clock=_clock).yield_stats()["reask-cause"]
+        self.assertEqual({"spends": 4, "observed": 4, "wins": 4, "pending": 0, "rate": 1.0}, row)
+        item = next(i for i in Agenda(self.tmp, clock=_clock).propose() if i.kind == "reask-cause")
+        self.assertIn("4/4 of the boots bought for reask-cause moved a belief", item.why)
+
+    def test_the_summary_says_how_many_boots_bought_silence(self):
+        from gamebuilder.core.agenda import summary
+        self.capture(name="a.json", seed=7)
+        self.spend("reask-cause", "speed-moves-score")
+        self.spend("reask-cause", "speed-moves-score")
+        out = summary(self.tmp)
+        self.assertEqual(2, out["total"])
+        self.assertEqual({"reask-cause": 2}, out["spends"])
+        self.assertEqual(2, out["wasted"], "two boots bought nothing and the block said nothing about it")
 
 
 # ------------------------------------------------------------------ the decision
@@ -441,6 +674,37 @@ class FactoryAgendaLaneTests(_LaneCase):
         self.assertEqual([], self.calls, "the allocator paid a boot to a gauge that contradicts itself")
         said = " | ".join(list(lines) + list(out.flags))
         self.assertIn("instrument fault", said, said)
+
+
+    def test_the_feed_says_what_the_boots_achieved_not_only_what_they_bought(self):
+        # One voice for one fact: the same measured tally has to reach the terminal, not only the JSONL.
+        self.capture()
+        self.stub()
+        f = self.feature()
+        out = self.out(f)
+        self.gf._agenda_lane(f, out)
+        flags = " | ".join(out.flags)
+        self.assertIn("agenda gains:", flags, flags)
+        self.assertIn("reask-cause", flags)
+        self.assertIn("measured from the captures", flags)
+
+    def test_the_cost_block_reports_the_boots_that_bought_silence(self):
+        # An operator reading `gamebuilder` afterwards must be able to see that five boots moved one
+        # belief, rather than being shown five measurements.
+        from gamebuilder import report
+        from gamebuilder.core.agenda import Agenda
+        from gamebuilder.core.agenda import Item as _Item
+        ag = Agenda(self.tmp)
+        for target in ("a", "b", "c"):
+            ag.note_spend(_Item(kind="reask-cause", target=target, gain=2.0), feature="f1")
+        ag.reconcile()                                       # nothing on disk to answer them
+        # The block reads the team's own ledger and stays silent when nothing ran, so the run has to have
+        # cost something before it will talk about what it cost.
+        self.gf.metrics.role(feature="f1", role="qa", tool_calls=1, calls=["godot_cli_test"])
+        lines = "\n".join(report.cost_lines(self.gf))
+        self.assertIn("measurement(s) bought by the supervisor", lines)
+        self.assertIn("agenda gains", lines)
+        self.assertIn("bought silence", lines, lines)
 
 
 if __name__ == "__main__":

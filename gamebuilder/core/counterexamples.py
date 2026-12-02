@@ -209,6 +209,28 @@ class CounterexampleStore:
                 if rec.get("ev") == "ce" and rec.get("status") == "open"
                 and (not feature or str(rec.get("feature") or "") == feature)]
 
+    def sightings(self) -> dict[str, dict[str, Any]]:
+        """Every rule the ledger has ever seen, with the fields a *later* reader needs.
+
+        `open()` answers "what is still broken"; the allocator needs the other question — did a rerun I
+        paid for close this one, or was it closed before I paid? That is only answerable with `status`,
+        `settled_by` and `last_ts` together, and a reader should not have to reach into `_read()` for the
+        honesty-critical ledger. Newest record per rule wins (the fingerprint dedupes repeats already).
+        """
+        records, _notes = self._read()
+        out: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            if rec.get("ev") != "ce":
+                continue
+            rule = str(rec.get("rule") or "")
+            if not rule:
+                continue
+            out[rule] = {"status": str(rec.get("status") or "open"),
+                         "settled_by": str(rec.get("settled_by") or ""),
+                         "last_ts": float(rec.get("last_ts") or 0.0),
+                         "count": int(rec.get("count") or 1)}
+        return out
+
     def unmeasured(self, verdicts: list[dict[str, Any]] | None) -> list[str]:
         """Rule ids the last capture could not evidence. Absence of a measurement, said out loud."""
         return [str(v.get("id")) for v in (verdicts or []) if str(v.get("state")) == "unevidenced"]

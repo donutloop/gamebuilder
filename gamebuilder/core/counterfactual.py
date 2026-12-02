@@ -530,6 +530,44 @@ def asked_questions(root: Path | str, *, limit: int = 60) -> set[str]:
     return out
 
 
+def answered_questions(root: Path | str, *, limit: int = 60) -> dict[str, str]:
+    """Which questions a captured experiment actually **answered**, and what it said.
+
+    `asked_questions` answers "was it put to the engine"; that is the right question for dedupe, and the
+    wrong one for value. An experiment that came back `unevidenced` asked something and learned nothing,
+    and an allocator that books it as a win will keep buying the same silence. Only `held`/`refuted` count:
+    the two states where the game's behaviour moved a belief. Same flattening as `asked_questions`, so a
+    claim stored as a `Claim` and the same claim handed over flat hash to one identity.
+    """
+    out: dict[str, str] = {}
+    for cap in captures(root, limit=limit):
+        art = cap.get("artefact") or ""
+        blob: dict[str, Any] = {}
+        try:
+            blob = json.loads((Path(root).expanduser() / str(art)).read_text(encoding="utf-8"))
+        except Exception:                                                  # noqa: BLE001 - torn ≠ absent
+            continue
+        states: dict[str, str] = {}
+        for v in (blob.get("verdicts") if isinstance(blob.get("verdicts"), list) else []):
+            if isinstance(v, dict) and str(v.get("state") or "") in (HELD, REFUTED):
+                states[str(v.get("id") or "")] = str(v.get("state"))
+        for raw in (blob.get("claims") if isinstance(blob.get("claims"), list) else []):
+            if not isinstance(raw, dict) or not raw.get("kind"):
+                continue
+            flat = {k: v for k, v in raw.items() if k != "args"}
+            if isinstance(raw.get("args"), dict):
+                flat.update(raw["args"])
+            state = states.get(str(raw.get("id") or ""))
+            if not state:
+                continue                                                   # asked, and answered nothing
+            qfp = question_fp(str(raw["kind"]), flat)
+            # A refutation outranks a confirmation when the same question was asked twice: it is the
+            # answer that changes what the loop may believe, and the one worth billing a rerun for.
+            if out.get(qfp) != REFUTED:
+                out[qfp] = state
+    return out
+
+
 def subject_fingerprint(root: Path | str) -> str:
     """The bytes an experiment was run against — one function, so producer and checker can never disagree.
 
@@ -888,6 +926,139 @@ def summarise(verdicts: Iterable[Verdict]) -> dict[str, Any]:
 
 
 # -------------------------------------------------------------------- attribution
+COVARY_MIN_FRAMES = 6
+
+
+def _steps(xs: list[Any]) -> set[int]:
+    """Frame indices where the sample differs from the one before it (index 1..n-1)."""
+    out: set[int] = set()
+    for i in range(1, len(xs)):
+        a, b = xs[i - 1], xs[i]
+        if isinstance(a, bool) or isinstance(b, bool):
+            if bool(a) != bool(b):
+                out.add(i)
+        elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            if abs(float(a) - float(b)) > 1e-9:
+                out.add(i)
+        elif str(a) != str(b):
+            out.add(i)
+    return out
+
+
+def _direction(xs: list[Any], i: int) -> str:
+    a, b = xs[i - 1], xs[i]
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) \
+            and not isinstance(a, bool) and not isinstance(b, bool):
+        return "up" if float(b) > float(a) else "down"
+    return "up" if str(b) >= str(a) else "down"
+
+
+def covariance_counts(a: list[Any], b: list[Any], *, lag: int = 1) -> dict[str, int]:
+    """Raw co-movement tallies for two frame-aligned series. Counts only; no verdict here."""
+    n = min(len(a), len(b))
+    ca, cb = _steps(a[:n]), _steps(b[:n])
+    counts = {"n": n, "best_n": n, "moved_a": len(ca), "moved_b": len(cb),
+              "together": 0, "solo_a": 0, "solo_b": 0, "same_direction": 0, "opposite": 0}
+    partnered_a = {i for i in ca if any(abs(i - j) <= lag for j in cb)}
+    partnered_b = {j for j in cb if any(abs(j - i) <= lag for i in ca)}
+    # Distinct paired changes, **not** a tally over both sides: counting a coincidence at frame 5 twice
+    # (once for each series) would call a single shared event "two pairings", and two pairings is the
+    # threshold that separates a hint from a coupling below.
+    counts["together"] = len({*partnered_a, *partnered_b})
+    counts["solo_a"] = len(ca) - len(partnered_a)
+    counts["solo_b"] = len(cb) - len(partnered_b)
+    for i in sorted({*partnered_a, *partnered_b}):
+        # A pair moving the same way is a shared-variable story; moving opposite ways is just as much
+        # one, so both are counted — the distinction is reported, never used to decide anything.
+        mine = _direction(a, i) if i in ca else _direction(b, i)
+        theirs = ({_direction(b, i)} if i in cb else set()) | {
+            _direction(b, j) for j in cb if abs(i - j) <= lag and j != i}
+        if not theirs:
+            theirs = {_direction(a, j) for j in ca if abs(i - j) <= lag and j != i}
+        if mine in theirs:
+            counts["same_direction"] += 1
+        else:
+            counts["opposite"] += 1
+    return counts
+
+
+def classify_covariance(counts: dict[str, int], *, min_frames: int = COVARY_MIN_FRAMES) -> tuple[str, str]:
+    """The **one** place a co-movement gets its state. `covary()` and the abductor share this.
+
+    Every state that is not `coupled` is a refusal to conclude, and the wording says which kind of
+    absence it is: too few frames is *insufficient*, one side never moving is *one-flat* (which is **not**
+    independence — a lag longer than the window, a fact the recorder samples at the wrong rate, or a
+    threshold all look identical here), and neither side moving is *flat*, the same
+    "absence is not a pass" rule the invariant lane applies to a fact the game never reported.
+    """
+    # `best_n`, not `n`: the aggregate across several arms must not clear the floor by addition. Two runs
+    # of three frames are two short looks at the same question, not one six-frame sample — the frames are
+    # not aligned with each other, so summing them would manufacture exactly the sample the rule exists to
+    # refuse. The floor is the longest *single* aligned run.
+    n = int(counts.get("best_n") or counts.get("n") or 0)
+    ma, mb = int(counts.get("moved_a") or 0), int(counts.get("moved_b") or 0)
+    together = int(counts.get("together") or 0)
+    solo = int(counts.get("solo_a") or 0) + int(counts.get("solo_b") or 0)
+    if n < max(3, int(min_frames)):
+        return ("insufficient", f"only {n} aligned frame(s) sampled; co-movement needs "
+                                f"≥{max(3, int(min_frames))} before anything may be read out of it")
+    if not ma and not mb:
+        return "flat", "neither fact ever changed during the run: there is no movement to correlate"
+    if not ma or not mb:
+        return ("one-flat", f"{'a' if not ma else 'b'} never moved while the other did — **not** "
+                            f"independence: a lag longer than ±1 frame, a mis-sampled rate or a "
+                            f"threshold all look exactly like this")
+    if not together:
+        return ("independent", f"{ma} and {mb} changes with no partner inside ±{1} frame(s) — no "
+                               f"covariance at this sampling rate")
+    if solo:
+        return ("mixed", f"{together} change(s) had a partner and {solo} did not: sometimes together, "
+                         f"sometimes not, which is a story about two mechanisms rather than one")
+    state = "coupled" if together >= 2 else "single-event"
+    why = (f"{together} change(s) came in pairs and none came alone"
+           + (f" ({int(counts.get('same_direction') or 0)} same way, "
+              f"{int(counts.get('opposite') or 0)} opposite)"
+              if int(counts.get("same_direction") or 0) + int(counts.get("opposite") or 0) else "")
+           + " — a shared hidden variable, or one cause with two consequences, is the cheap explanation")
+    if state == "single-event":
+        why = ("one paired change only; that is a hint, not a coupling — one coincidence is what noise "
+               "looks like")
+    return state, why
+
+
+def covary(a: list[Any], b: list[Any], *, lag: int = 1,
+           min_frames: int = COVARY_MIN_FRAMES) -> dict[str, Any]:
+    """Do these two frame-aligned series move together? §3.3's cheap structure learning.
+
+    Deliberately not a regression: this box has one game at a time and a handful of observables, so the
+    honest output is *which pairs moved together, how many times, and what that cannot show* — a
+    coefficient would be precision the sampling does not support.
+    """
+    counts = covariance_counts(a, b, lag=lag)
+    state, why = classify_covariance(counts, min_frames=min_frames)
+    return {"n": counts["n"], "moved_a": counts["moved_a"], "moved_b": counts["moved_b"],
+            "together": counts["together"], "solo_a": counts["solo_a"], "solo_b": counts["solo_b"],
+            "same_direction": counts["same_direction"], "opposite": counts["opposite"],
+            "state": state, "why": why}
+
+
+def covariation(series: dict[str, list[Any]], *, lag: int = 1, min_frames: int = COVARY_MIN_FRAMES,
+                only: Iterable[str] | None = None) -> list[dict[str, Any]]:
+    """Every pair in one instrument's bag, classified — the abductor's raw material."""
+    names = sorted(str(k) for k in (series or {}))
+    if only:
+        keep = {str(x) for x in only}
+        names = [n for n in names if n in keep]
+    rows: list[dict[str, Any]] = []
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            row = covary(list((series or {}).get(a) or []), list((series or {}).get(b) or []),
+                         lag=lag, min_frames=min_frames)
+            row.update({"a": a, "b": b})
+            rows.append(row)
+    return rows
+
+
 def attribution(claims: list[Claim], capture: dict[str, Any]) -> dict[str, Any]:
     """§3.3's reduction: which levers actually carry the observable, and the fewest that explain it.
 

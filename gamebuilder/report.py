@@ -185,7 +185,7 @@ def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = F
     return out
 
 
-def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
+def cost_lines(gf: Any, *, theme: Any = None, attention: Any = None) -> list[str]:
     """What the team cost, read back out of the ledger the run wrote. Silent when it is empty."""
     t = theme or make_theme()
     try:
@@ -240,10 +240,33 @@ def cost_lines(gf: Any, *, theme: Any = None) -> list[str]:
         bought = " · ".join(f"{k}×{n}" for k, n in sorted(ag["spends"].items()))
         out.append(f"    {t.muted}agenda        {ag['total']} measurement(s) bought by the supervisor "
                    f"({bought}) — billed in run_metrics{t.reset}")
+        if ag.get("calibration"):
+            # The allocator's ranking is only defensible if its yields are visible. A run that bought five
+            # boots and moved one belief should not be able to present that as five measurements.
+            scored = " · ".join(f"{k} {v}" for k, v in sorted(ag["calibration"].items()))
+            out.append(f"    {t.muted}agenda gains{t.reset}{t.muted}  {scored} moved a belief"
+                       + (f", {ag['wasted']} bought silence" if ag.get("wasted") else "")
+                       + f"{t.reset}")
     if ag.get("quarantine"):
         # The gauge contradicting itself is news every time it is still true: an operator who sees the
         # causal gates go quiet deserves to know the instrument is parked, not that nobody asked.
         out.append(f"    {t.yellow}gauge parked{t.reset}{t.muted}  {diag.clip(ag['quarantine'], 150)}{t.reset}")
+    # §3.5's diversity instrument (§3.5): who the loop *looked at*, not how much it spent looking. A run
+    # can bill honestly and still have forced one node property for twenty hours, and nothing else on this
+    # screen says so. Read-only — it costs one directory scan, gates nothing, and says nothing when the
+    # project is too young for the question to mean anything.
+    try:
+        from .core import diversity as dv
+        # One read, one voice: the caller may hand us the report it already recorded, and computing a
+        # second one here would let the screen and the ledger answer "what did the loop look at?" from
+        # different bytes.
+        att = attention if attention is not None else dv.report(gf.workspace)
+        said = dv.note(att)
+    except Exception:                                          # noqa: BLE001 - a display line, not a gate
+        att, said = None, ""
+    if said:
+        lead = t.yellow if att is not None and att.narrowing() else t.muted
+        out.append(f"    {lead}attention   {t.reset}{t.muted}  {said}{t.reset}")
     moves = s.get("moves") or {}
     if moves:
         # Only when there is something to say: an operator who never gets stuck should not be shown
