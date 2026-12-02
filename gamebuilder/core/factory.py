@@ -798,6 +798,202 @@ class GameFactory:
         except Exception:                                                # a ledger is never a wedge
             log.debug("could not bill the causal probe", exc_info=True)
 
+    # -------------------------------------------------- the experiment allocator (§3.3)
+    def _agenda_owns_probe(self) -> bool:
+        """True when the allocator — not `_abduction_lane`'s own budget — decides on hypothesis probes.
+
+        One allocator is the entire point of §3.3. With two, a run spends its only permitted boot on a
+        fresh question while the falsified rule that blocks the commit bar at *both* levels sits
+        unmeasured, and an unrepeatable cause the bar refuses to believe never gets its second seed.
+        When the agenda is on, `_hypothesis_probe` stays the executor and this lane holds the decision.
+        """
+        return bool(getattr(getattr(self.cfg, "autopilot", None), "agenda_lane", True))
+
+    def _agenda_afford(self, tier: str):
+        """Ask the box — never a threshold table kept here. Each refusal names the probe that made it.
+
+        A probe that could not be read refuses the heavy kind rather than green-lighting it: a blind
+        instrument may be blind, but it may not be a licence to boot an engine onto a box it cannot see.
+        """
+        if tier != "engine":
+            return True, ""                                     # offline work is always afforded
+        try:
+            from ..host.dgx import SparkPlan, calibration, probe
+            from ..safety.gpu import GATE, completions_inflight
+            st = probe(inflight=completions_inflight, seat=GATE.holder)
+            d = SparkPlan(st, calibration=calibration(Path(self.workspace) / ".gamebuilder")).allow("engine")
+            return bool(getattr(d, "allowed", True)), str(getattr(d, "reason", "") or "")
+        except Exception as exc:                                 # noqa: BLE001 - blind, not permissive
+            return False, (f"the host probe could not be read ({type(exc).__name__}); heavy passes are "
+                           f"refused on a box nobody can measure")
+
+    def _agenda_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
+        """Rank the measurements that are missing *according to the artefacts*, and buy the best few.
+
+        Three things this lane may do: spend a bounded number of engine boots, say so on the feed and in
+        the cost ledger, and refuse with a sentence naming the number that ran out. Three things it may
+        not: pass a feature, veto one, or widen what a role is allowed to call. Whether a measurement
+        happened is still decided by the capture the engine wrote, read by the lanes that always read it.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "agenda_lane", True):
+            return []
+        from .agenda import Agenda, summarise
+        lines: list[str] = []
+        try:
+            ag = Agenda(self.workspace)
+            total = int(getattr(ap, "agenda_spends_per_feature", 0) or 0)
+            decisions = ag.decide(
+                ag.propose(),
+                afford=self._agenda_afford,
+                limits={"__total__": total,
+                        "agenda_spends_per_feature": total,
+                        "agenda_reask_per_feature": int(
+                            getattr(ap, "agenda_reask_per_feature", 0) or 0),
+                        "agenda_rerun_per_feature": int(
+                            getattr(ap, "agenda_rerun_per_feature", 0) or 0),
+                        "agenda_probe_per_feature": int(
+                            getattr(ap, "agenda_probe_per_feature", 0) or 0)})
+        except Exception as exc:                                 # noqa: BLE001 - scenery, not a gate
+            log.debug("the agenda lane could not run", exc_info=True)
+            out.flags.append(f"agenda: unavailable ({type(exc).__name__}); every lane kept its own budget")
+            return []
+        for note in list(ag.notes)[:3]:
+            out.flags.append("agenda: " + diag.clip(str(note), 240))
+            log.debug("agenda: %s", note)
+        for d in decisions:
+            if d.action == "run" and d.item is not None:
+                line = self._agenda_spend(feature, out, ag, d.item)
+                if line:
+                    lines.append(line)
+                    out.flags.append(diag.clip(line, 240))
+        summary = summarise(decisions)
+        if summary["run"] or summary["refused"]:
+            bought = " · ".join(summary["kinds"]) or "nothing"
+            self.progress.line(f"  agenda: {summary['run']} measurement(s) bought ({bought})"
+                               + (f", {summary['refused']} refused" if summary["refused"] else ""))
+            out.flags.append("agenda: " + diag.clip(
+                f"{summary['run']} bought, {summary['refused']} refused"
+                + (f" — {summary['reasons'][0]}" if summary["reasons"] else ""), 240))
+        return lines
+
+    def _agenda_spend(self, feature: Feature, out: FeatureOutcome, ag, item) -> str:
+        """Pay for one measurement. The receipt is written **before** the boot, not after."""
+        from .agenda import QUARANTINE_MAX_S
+        ap = getattr(self.cfg, "autopilot", None)
+        if item.kind in ("reask-cause", "probe-hypothesis"):
+            # A gauge that answered two different things about identical bytes under one seed is not
+            # worth a second boot tonight — it is worth a person. The refusal is bounded and expiring;
+            # the fault itself stays in the repeatability table whether or not anyone looks.
+            parked = ""
+            try:
+                parked = ag.gauge_quarantined(max_s=float(
+                    getattr(ap, "causal_gauge_quarantine_s", QUARANTINE_MAX_S) or QUARANTINE_MAX_S))
+            except Exception:                                    # noqa: BLE001 - unreadable ⇒ unfaulted
+                log.debug("the gauge quarantine could not be read", exc_info=True)
+            if parked:
+                out.flags.append("agenda refused: " + diag.clip(parked, 240))
+                return parked
+        harness = getattr(self, "_release_harness", None)
+        safety = getattr(getattr(harness, "cfg", None), "safety", None)
+        if safety is not None and not getattr(safety, "auto_approve", True):
+            return ("no agenda spend: the engine pass it needs would ask a human for approval, and this "
+                    "lane does not answer an approval question on somebody's behalf")
+        self._agenda_spent = int(getattr(self, "_agenda_spent", 0)) + 1
+        ag.note_spend(item, feature=feature.id)                  # bounded repetition starts here
+        started = time.time()
+        seats_before: int | None = None
+        try:
+            from ..safety.gpu import GATE
+            seats_before = GATE.acquisitions()
+        except Exception:                                        # noqa: BLE001 - telemetry is never fatal
+            log.debug("seat counter unreadable", exc_info=True)
+        # A different seed every time, and a deterministic one: re-running the same seed would be a
+        # recalibration of the same sample, and an unrepeatable experiment written with a random seed is
+        # an anecdote nobody can check.
+        seed = 4242 + 7919 * self._agenda_spent
+        ok = True
+        try:
+            if item.kind == "reask-cause":
+                args: dict[str, Any] = {"claims": list(item.args.get("claims") or []), "seed": seed,
+                                        "feature": str(feature.id or ""), "role": "supervisor:agenda"}
+                if item.args.get("scene"):
+                    args["scene"] = str(item.args["scene"])
+                if item.args.get("frames"):
+                    args["frames"] = int(item.args["frames"])
+                res = self._tool_call("godot_cli_perturb", args)
+                ok = bool(getattr(res, "ok", True))
+                line = f"agenda re-ask: {item.target} under seed {seed} — {self._agenda_words(res)}"
+            elif item.kind == "close-counterexample":
+                res = self._tool_call("godot_cli_spec", {"seed": seed, "feature": str(feature.id or ""),
+                                                         "role": "supervisor:agenda"})
+                ok = bool(getattr(res, "ok", True))
+                line = (f"agenda rerun: {item.target} on changed bytes — {self._agenda_words(res)}")
+            else:
+                cand = self._agenda_candidate(item.target)
+                if cand is None:
+                    return (f"agenda probe refused: the queued question `{item.target}` is no longer in "
+                            f"the queue — nothing was spent")
+                said = self._hypothesis_probe(feature, [cand])
+                line = "agenda probe: " + (said or "the probe helper declined; nothing was spent")
+        except Exception as exc:                                 # noqa: BLE001 - a failed spend is a line
+            log.debug("agenda spend failed", exc_info=True)
+            self._bill_agenda(feature, started, seats_before, item, ok=False)
+            return (f"agenda spend failed ({type(exc).__name__}): {item.kind} `{item.target}` is still "
+                    f"unmeasured, and nothing was credited for it")
+        self._bill_agenda(feature, started, seats_before, item, ok=ok)
+        return line
+
+    def _agenda_candidate(self, fp: str):
+        """The queued hypothesis behind a probe decision, by fingerprint — or None, said as nothing."""
+        try:
+            for c in self.hypotheses.queue(status="proposed"):
+                if str(getattr(c, "fp", "")) == str(fp):
+                    return c
+        except Exception:                                        # noqa: BLE001 - a queue is not a gate
+            log.debug("the hypothesis queue could not be read for the agenda", exc_info=True)
+        return None
+
+    @staticmethod
+    def _agenda_words(res) -> str:
+        """What the engine said, in one line — from the tool's own summary, never from the model."""
+        data = getattr(res, "data", None) or {}
+        summ = data.get("summary") or {}
+        bits = [f"{summ.get('held', summ.get('passed', 0))}/{summ.get('total', 0)} confirmed"]
+        for key, word in (("refuted", "falsified"), ("failed", "falsified"),
+                          ("unevidenced", "unreported"), ("inconclusive", "untestable")):
+            if summ.get(key):
+                bits.append(f"{summ[key]} {word}")
+        if not getattr(res, "ok", True):
+            bits.append(f"refused ({getattr(res, 'kind', '') or 'tool error'})")
+        return ", ".join(bits)
+
+    def _bill_agenda(self, feature: Feature, started: float, seats_before: int | None,
+                     item, ok: bool) -> None:
+        """Bill the allocator's boot to the team, not to a lane that happened to fire first.
+
+        Sampled around the call from `safety/gpu.py`, never inferred from a tool name (AGENTS.md rule 15):
+        the question an operator on this box asks is *how many boots did today cost*, and an agenda that
+        answers it with a name-based guess is worse than answering unknown.
+        """
+        took: int | None = None
+        if seats_before is not None:
+            try:
+                from ..safety.gpu import GATE
+                took = max(0, int(GATE.acquisitions()) - int(seats_before))
+            except Exception:                                    # noqa: BLE001 - telemetry
+                log.debug("could not read the seat counter after an agenda spend", exc_info=True)
+        tool = ("godot_cli_spec" if item.kind == "close-counterexample" else "godot_cli_perturb")
+        try:
+            self.metrics.role(feature=feature.id, role="supervisor:agenda",
+                              ok=ok, turns=0, tool_calls=1, calls=[tool], reads=0,
+                              wall_s=round(time.time() - started, 1), tokens=0,
+                              engine_passes=took, boots_from_names=False,
+                              box_tools=({tool: took} if took else None),
+                              note=f"agenda: {item.kind} {item.target}")
+        except Exception:                                        # noqa: BLE001 - a ledger is never a wedge
+            log.debug("could not bill an agenda spend", exc_info=True)
+
     # -------------------------------------------------- abduction & the surviving model
     @property
     def hypotheses(self) -> HypothesisLedger:
@@ -905,10 +1101,14 @@ class GameFactory:
             out.flags.append("abduction refused: " + diag.clip(note, 220))
             log.debug("abduction refused: %s", note)
 
-        probe = self._hypothesis_probe(feature, cands)
-        if probe:
-            lines.append(probe)
-            out.flags.append(diag.clip(probe, 240))
+        # When the allocator is on, it decides whether a probe is worth a boot (and compares that
+        # question against the falsified rule and the unrepeatable cause). When it is off, this lane
+        # keeps its own old behaviour, so `--no-agenda` is a real switch and not a new dependency.
+        if not self._agenda_owns_probe():
+            probe = self._hypothesis_probe(feature, cands)
+            if probe:
+                lines.append(probe)
+                out.flags.append(diag.clip(probe, 240))
             self.progress.line(f"  {diag.clip(probe, 160)}")
         card = self._write_model_card()
         if card:
@@ -1938,6 +2138,10 @@ class GameFactory:
             # invents hypotheses must never be able to halt the build for having invented one — its
             # powers are queueing, briefing and (bounded, billed) asking.
             self._abduction_lane(feature, out)
+            # Also deliberately outside `hard`. An allocator decides what the loop *pays to measure*; if
+            # it could halt a build, a bug in a ranking function would be a new way to stop shipping —
+            # and it would be the second allocator in the same feature, which is the failure §3.3 names.
+            self._agenda_lane(feature, out)
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)

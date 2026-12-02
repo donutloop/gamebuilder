@@ -601,6 +601,42 @@ The engine test for all of it boots the real 4.7.2 binary, asks the same questio
 sample — not proof), then under a second seed (two samples), and finally checks that the model card will not
 believe the claim when the table says it did not repeat.
 
+## Somebody has to pay to ask twice
+
+A cause that holds on one seed is an anecdote, and rule 26 says so — but nothing was **buying** the second
+seed. Three lanes each had their own boot budget (`causal_probe_per_run`, `abduction_probe_per_run`, QA's
+own pass) and nothing compared them, so a run could spend its one permitted probe on a fresh curiosity while
+the falsified rule that blocks the commit bar at both levels sat unmeasured. §3.3 of the paper states the
+missing piece directly: allocate experimental resources so expected epistemic gain is maximised under the
+cost constraints. `core/agenda.py` is that allocation.
+
+Each candidate is `(gain, cost tier, the instrument that can settle it)`, and only the artefacts on disk
+propose them:
+
+| the loop noticed | what it buys | gain |
+|---|---|---|
+| a falsified rule, still open, and the bytes changed since | rerun the spec harness so the refutation can be settled | 3.0 — it breaches the bar at both levels |
+| a cause believed on **one** sample | the same experiment under a different seed | 2.0 when the bar leans on causal evidence |
+| a queued question nobody has asked | probe it, widened onto the registered experiment | ≤ 1.2, capped so curiosity never outranks a belief |
+
+The ordering rules are the point, not the numbers: **tier first, gain only breaks ties** (free work is never
+preempted by heavy work, and `SparkPlan` at the moment of decision says whether an engine pass may start —
+a refusal names `MemAvailable`, because a bare "no" just gets retried). **Bounded repetition**: two spends on
+one target is a CrashLoop, the third is refused with a persisted reason; and a rerun against *unchanged
+bytes* is refused outright — the same experiment is not a second opinion. **A gauge that contradicts itself
+buys nothing**: same bytes + same seed + two answers parks causal spend for a bounded, expiring window, while
+the fault stays on disk for a person.
+
+It spends and never adjudicates. An import scan keeps every gate, ledger and chip from reading `agenda` and
+the lane sits outside the commit veto — a bug in a ranking function must not be a way to stop shipping. The
+closing cost block prints `agenda 3 measurement(s) bought by the supervisor (close-counterexample×2 ·
+reask-cause×1)` and, when the gauge is parked, says so instead of letting the causal gates look quietly
+satisfied.
+
+The engine test for it is the one that matters: take the item the offline table chose, hand it to the real
+4.7.2 binary with its own scene/frame/claim bytes, and check that the engine accepts it rather than answering
+`protocol-drift` — then check belief actually moved, in `docs/MODEL.md`.
+
 ## A run that lasts a day does not fill the box
 
 Every ledger here is bounded — lessons prune stale entries, counterexamples cap their records, the run

@@ -1314,15 +1314,21 @@ experiment itself when no role did, billed to the seat.
       `causal-claims-repeatable` (no `aaa=`: an answer nobody can repeat is not a measured cause). Asked
       once is `unknown`, rendered as "nobody has asked it twice". Captures are keyed by seed so a second
       sample is not overwritten, and comparison across protocols is refused. Proven on the real binary.
-      **What it still does not do:** it only sees what was *captured*. A run that never re-asks a question
-      keeps its claim in `unknown` forever, and nothing yet **pays** to re-ask — `deep=true` runs two arms
-      under one seed rather than two seeds, and there is no policy that spends a bounded engine boot on
-      "re-run the claim we are about to believe". Until that exists, repeatability is a property of
-      projects that happened to be probed twice, and the honest line in the card is the `unknown` one.
-      The quarantine shape rule 22 has (`QUARANTINE_MAX_S`, so one bad hour cannot bench the only engine)
-      is **not** wired here either: an `instrument_fault` is reported and believed, but it never parks the
-      perturb lane, so a genuinely wedged gauge keeps producing contradictions — each one cheap, none of
-      them counted against a budget.
+      **Closed by the allocator (2026-12-01, `AGENTS.md` rule 28):** `core/agenda.py` buys the second seed.
+      A claim believed on one sample becomes an item — the *registered* experiment under a different seed —
+      ranked against an open refutation and a queued hypothesis by gain inside an affordable tier, billed
+      `supervisor:agenda` with the seat sampled around the call. A gauge that answered two different things
+      about identical bytes and one seed now parks causal spend for a bounded `causal_gauge_quarantine_s`
+      (default 1800 s), with the fault left on disk for a person; expiry lifts the refusal and erases
+      nothing. A rerun against unchanged bytes is refused outright, and the receipt is written before the
+      boot so a spend whose engine pass raised is still a bounded spend.
+      **What is still open:** the allocator only ranks what the lanes already knew to record — there is no
+      item for "the sampler cannot see this class of fact at all" (function-local state, and the sequence
+      rules below), so those stay permanently `unknown` rather than becoming a question anybody is asked to
+      answer. Gains are ordinal and hand-set; nobody has measured whether `close-counterexample` at 3.0
+      actually buys more shipped features than a probe at 1.2, only that it should rank above it. And no
+      live unattended session has been observed paying for a re-ask yet — the proofs are offline plus one
+      real-engine case per item kind, not a day-long run.
 - [ ] **Nobody may propose a claim but the design call.** `from_plan()` derives nothing (rule 23), which
       is right — but it also means abduction (§3.1's *hypothesis generation*) is entirely the model's in
       one completion, and a run that resumes reuses that plan. A cheap, honest source of candidates exists

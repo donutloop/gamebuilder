@@ -177,6 +177,46 @@ class CounterfactualEngineTests(unittest.TestCase):
         return {v["id"]: v["state"] for v in res.data["verdicts"]}
 
     @need_godot
+    def test_the_measurement_the_allocator_chooses_is_one_the_engine_will_actually_run(self):
+        """The item's args must boot the *registered* experiment, not a `protocol-drift` refusal.
+
+        An allocator whose chosen measurement the engine refuses is worse than no allocator: the boot is
+        billed, the gate stays unmeasured, and the loop learns nothing. So the re-ask item is taken from
+        the offline table and handed to the real 4.7.2 binary here — same scene, same frame budget, same
+        claim bytes — and the payoff is checked where it is believed: the repeatability table and the
+        model card.
+        """
+        from gamebuilder.core.agenda import Agenda
+        from gamebuilder.core.model import ModelStore
+        ws = self.tmp / "agenda"
+        proj = build_project(ws, MAIN_CAUSAL)
+        cli = make_cli(ws, proj)
+        cli._ensure_imported = lambda: None
+        first = cli.perturb_check(scene="res://scenes/main.tscn", claims=[CLAIM_GRAVITY],
+                                  seed=9, frames=FRAMES)
+        self.assertTrue(first.ok, first.error)
+
+        ag = Agenda(proj)
+        items = [i for i in ag.propose() if i.kind == "reask-cause"]
+        self.assertEqual(1, len(items), items)
+        item = items[0]
+        self.assertIn("gravity-drives-fall", item.target)
+        self.assertEqual("res://scenes/main.tscn", item.args["scene"])
+        self.assertEqual(FRAMES, int(item.args["frames"]))
+
+        res = cli.perturb_check(scene=item.args["scene"], claims=item.args["claims"],
+                                seed=4242 + 7919, frames=int(item.args["frames"]))
+        self.assertTrue(res.ok, f"{res.error} — the allocator picked a question the engine refuses")
+        rep = cf.repeatability(proj)
+        self.assertTrue(rep["questions"]["gravity-drives-fall"]["reliable"],
+                        rep["questions"]["gravity-drives-fall"])
+        card = ModelStore(proj).build(subject_fp=cf.subject_fingerprint(proj),
+                                      captures=cf.captures(proj), repeatability=rep)
+        self.assertIn("gravity-drives-fall", card.beliefs[0].held,
+                      "the loop paid for the second seed and the card still would not believe it")
+        self.assertEqual([], card.flaky)
+
+    @need_godot
     def test_re_asking_a_question_under_new_seeds_does_not_grow_the_project_forever(self):
         """The bound is measured against the real binary, not against files I wrote by hand.
 
