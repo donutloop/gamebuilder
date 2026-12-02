@@ -94,10 +94,57 @@ class ValidateTests(unittest.TestCase):
         raw["perf"]["fps"] = 0
         self._refused(raw, "perf.fps")
 
-    def test_a_photogrammetry_plan_is_refused_because_this_node_cannot_do_it(self):
+    def test_an_unreachable_kind_is_named_and_dropped_not_taken_on_trust(self):
+        # One GB10 has no mocap rig, no scanner and no GI farm. The promise is refused out loud —
+        # it just no longer takes the other ten fields down with it.
         raw = good_raw()
         raw["assets"]["generate"] = ["mesh", "photogrammetry"]
-        self._refused(raw, "assets.generate")
+        plan = pr.validate(raw, description="a neon snake", source="model")
+        self.assertEqual(plan.assets.generate, ["mesh"])
+        self.assertTrue(any("photogrammetry" in p and "assets.generate" in p
+                            for p in plan.problems),
+                        f"the drop must name itself: {plan.problems}")
+        self.assertTrue(any("mocap" in p or "GI farm" in p for p in plan.problems),
+                        "the refusal must say why this node cannot do it")
+
+    def test_one_invented_asset_name_does_not_burn_the_whole_design(self):
+        # What actually happened on a live run: the model answered a neon-snake design whose
+        # `assets.generate` read ["mesh_snake_head_box", …] — an asset *name* where a *kind* was
+        # asked for — and the whole plan died on that one string, so the session ran for hours
+        # enforcing the generic default's look, palette and milestones against a game nobody
+        # designed. The unmakeable item is dropped and named; the design the operator asked for is
+        # kept. Dropping it costs no gate anything: nothing scores against this list.
+        raw = good_raw()
+        raw["assets"]["generate"] = ["mesh", "mesh_snake_head_box", "Material", "mesh", "prop"]
+        plan = pr.validate(raw, description="a 3d neon snake", source="model")
+        self.assertEqual(plan.source, "model")
+        self.assertEqual(plan.assets.generate, ["mesh", "material", "prop"],
+                         "known kinds survive (case-folded, deduped); the invented word goes")
+        drops = [p for p in plan.problems if "mesh_snake_head_box" in p]
+        self.assertEqual(len(drops), 1, f"one receipt for one drop, got {plan.problems}")
+        self.assertIn("known kinds", drops[0])
+        self.assertIn("dropped", drops[0])
+        self.assertEqual(plan.title, good_raw()["title"],
+                         "the design the operator described is the design the loop builds to")
+
+    def test_a_design_that_promised_art_and_named_only_unmakeable_things_is_refused(self):
+        # A typo in a list is a drop; a plan with *no* enforceable asset promise behind it is the
+        # plan-invalid case. The difference is whether anything the bar can measure survives.
+        raw = good_raw()
+        raw["assets"]["generate"] = ["mesh_snake_head_box", "neon_trail"]
+        raw["assets"]["borrow"] = []
+        raw["assets"]["blockout"] = ["greybox"]
+        self._refused(raw, "assets")
+
+    def test_a_dropped_borrow_can_never_loosen_the_licence_gate(self):
+        # Dropping `statue_pack` leaves nothing borrowed, so no licence is owed — and the direction
+        # that matters is still armed: a real borrow with no licence is refused (below, next test).
+        raw = good_raw()
+        raw["assets"]["borrow"] = ["statue_pack"]
+        raw["assets"]["licences"] = []
+        plan = pr.validate(raw, description="a neon snake", source="model")
+        self.assertEqual(plan.assets.borrow, [])
+        self.assertTrue(any("statue_pack" in p for p in plan.problems))
 
     def test_borrowing_without_a_licence_is_refused(self):
         raw = good_raw()
@@ -214,6 +261,16 @@ class AskTests(unittest.TestCase):
         self.assertIsNone(plan)
         self.assertIn("look", problems[0])
 
+    def test_the_prompt_names_the_asset_vocabulary_it_will_refuse_against(self):
+        # The refusal quoted the eleven kinds; the brief never did. That is why a model invented a
+        # twelfth: an option nobody offered is not an option anybody can pick.
+        client = StubClient(json.dumps(good_raw()))
+        pr.ask(client, description="a neon snake")
+        p = client.seen_prompt
+        for kind in pr.KINDS:
+            self.assertIn(kind, p, f"the brief never told the model about `{kind}`")
+        self.assertIn("kinds, not asset names", p)
+
     def test_the_prompt_asks_for_the_these_gates_can_measure(self):
         # A prompt that never mentions the instruments produces designs that fail them every time.
         client = StubClient(json.dumps(good_raw()))
@@ -261,6 +318,30 @@ class DesignTests(unittest.TestCase):
         self.assertTrue(plan.problems, "the fallback must admit it is the fallback")
         # …and the fallback is not a loophole: it still validates against the same rules.
         pr.validate(pr.defaults("a neon snake that eats light"), allowed_licences=[])
+
+    def test_the_fallback_keeps_its_own_admissions_as_well_as_the_reason(self):
+        # `plan.problems = problems` used to overwrite the fallback plan's own admissions with the
+        # single sentence explaining why the model's answer was unused, so production.json admitted
+        # one fact out of three and PRODUCTION.md printed a shorter truth than the code knew.
+        plan = pr.design(self.ws, "a neon snake that eats light", client=None)
+        self.assertEqual(plan.source, "default")
+        self.assertTrue(any("refused" in p or "no model" in p for p in plan.problems),
+                        "it must say why the design is not the model's")
+        self.assertTrue(any("no causal claim" in p for p in plan.problems),
+                        f"and it must keep its own admissions: {plan.problems}")
+
+    def test_the_headline_says_who_designed_the_game(self):
+        # The line that would have caught the lost design at a glance: the feed printed the
+        # fallback's look and budget exactly as it prints a real design.
+        client = StubClient(json.dumps(good_raw(title="Neon Snake")))
+        model_plan = pr.design(self.ws, "a neon snake", client=client)
+        joined = "\n".join(model_plan.headline())
+        self.assertIn("the model's own answer", joined)
+        other = self.ws / "second"
+        fallback = pr.design(other, "a neon snake", client=None)
+        text = "\n".join(fallback.headline())
+        self.assertIn("FALLBACK", text)
+        self.assertNotIn("the model's own answer", text)
 
     def test_a_corrupt_plan_is_absent_never_a_lie(self):
         (self.ws / pr.PATH).parent.mkdir(parents=True, exist_ok=True)

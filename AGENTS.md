@@ -31,11 +31,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1902 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1908 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **405s serial** and **315s wall / 418 worker-seconds** at that shape (62
+   Measured on this box: **411s serial** and **318s wall / 423 worker-seconds** at that shape (62
    modules;
-   (1902 tests; the revival lane added no boots to the table — proposing is an offline read, and the only
+   (1902 tests then, 1908 now — the design lane's asset-kind fix added six offline tests to the
+   `light` module `tests.test_production_lane` and no boots to the table; the revival lane added no boots to the table — proposing is an offline read, and the only
    engine pass it can buy is the one the factory's agenda tests already pay for; the four-arm design took the causal engine module to `engine=52, seat=49`, and the
    frame-budget/censoring case — 42 frames cannot say, 60 says held, so it is two boots of the same claim
    — to `engine=55, seat=52`; no verdict may be issued from a frozen gauge or a run that stopped mid-rise
@@ -924,6 +925,22 @@ applied one level earlier and to more than the look.
    a palette of words, a zero budget, an action name the engine could not map, a milestone with no
    criterion or no verifier: all `[plan-invalid]` naming the field, never coerced into something
    plausible. A plan the loop believes is a plan a machine can fail against.
+   **A list of offers is judged item by item.** `assets.generate|borrow|blockout` name *kinds*, and a
+   model that writes an asset *name* there (`mesh_snake_head_box` — the string a live run actually
+   returned) has that item dropped with a receipt in `problems` and the design kept; the vocabulary is
+   quoted in the brief as well as in the refusal, because an option nobody offered is not an option
+   anybody can pick. What still dies with `[plan-invalid] assets` is a design that promised art and had
+   **every** word of it refused across the three lists — an asset promise with nothing enforceable
+   behind it. Dropping an item costs no gate anything: nothing scores against these lists
+   (`core/assets.py` measures the files, `core/library.py` the receipts), and a word that is not a
+   deliverable kind could never have been failed by an instrument. The first version killed the whole
+   plan over one such string, and that session ran its entire life on the generic fallback — `title
+   Locked — a short, legible game about locked`, three default milestones, no causal claim — with every
+   gate aimed at a game nobody described. `Plan._source_line()` is why that is now visible before the
+   GPU starts (`who  NOBODY — this is the enforceable FALLBACK design…`), and
+   `tests/test_production_lane.py` holds every half of it both ways (drop-with-receipt, keep-the-design,
+   total-refusal-still-dies, a dropped borrow never loosening the licence gate, the headline naming who
+   decided it).
 2. **Prose is no answer, and the fallback admits what it is.** No client, a transport fault, or JSON
    that will not validate ⇒ `ask()` returns `(None, problems)`; the design phase shipped for its whole
    life calling `complete(model=…)` — an argument `LLMClient` never had — so every real run fell to the
@@ -933,7 +950,10 @@ applied one level earlier and to more than the look.
    and `Agent.run` for parameters the callee does not have; the session runs on
    `production.defaults()` — itself validated, opinionated, and stamped `source: "default"` with the
    refusals kept in `problems` and printed. There is no path where a half-validated model answer
-   becomes the truth the gates enforce.
+   becomes the truth the gates enforce. `design()`'s fallback **extends** `problems`, never replaces
+   them: the reason the model's answer was unused is one fact, and the fallback plan's own admissions
+   (nobody designed a causal claim, any rule the defaults got refused) are facts too — `plan.problems
+   = problems` used to print a shorter truth than the code knew.
 3. **One design per session, not per process.** A resumed run reuses the plan it is building to
    (re-designing would move the target under the features already committed and invalidate their
    reviews); `--new` archives the session and designs again. Typing a *different* sentence at an
