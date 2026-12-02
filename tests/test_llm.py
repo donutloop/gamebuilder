@@ -18,6 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tests.net_stub import serve_forever_in_thread                    # noqa: E402
+
 from gamebuilder.config import LLMConfig  # noqa: E402
 from gamebuilder.llm import LLMClient, LLMError  # noqa: E402
 from gamebuilder.llm.client import ContextOverflow  # noqa: E402
@@ -146,7 +148,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 def make_client(**over) -> tuple[LLMClient, ThreadingHTTPServer]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    serve_forever_in_thread(srv, name="gb-stub-llm")
     model = over.pop("model", "qwen3.8-flash-next")
     cfg = LLMConfig(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
                     model=model, max_retries=2, retry_base_delay_s=0.05,

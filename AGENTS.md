@@ -31,11 +31,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1902 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1913 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **405s serial** and **315s wall / 418 worker-seconds** at that shape (62
+   Measured on this box: **249s serial** and **216s wall / 268 worker-seconds** at that shape (62
    modules;
-   (1902 tests; the revival lane added no boots to the table — proposing is an offline read, and the only
+   (1902 tests then, 1913 now — six offline tests from the design lane's asset-kind fix and five
+   from the test lane's own scheduler/stub guards; the revival lane added no boots to the table — proposing is an offline read, and the only
    engine pass it can buy is the one the factory's agenda tests already pay for; the four-arm design took the causal engine module to `engine=52, seat=49`, and the
    frame-budget/censoring case — 42 frames cannot say, 60 says held, so it is two boots of the same claim
    — to `engine=55, seat=52`; no verdict may be issued from a frozen gauge or a run that stopped mid-rise
@@ -68,7 +69,32 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    305 worker-seconds, then 1358 at 280s serial / 200s wall / 291 worker-seconds, and originally 584s
    serial until the duplicated engine work was removed).
    The floor
-   left is the serialised lane's ~180s, not the scheduler.
+   left is the serialised lane's measured **222s** — ~205 real engine boots and ten real completions
+   — not the scheduler, and it is asserted as a ceiling (`box_sum < 260` in
+   `tests/test_parallel_runner.py`) rather than admired. Parallelism is never bought with the seat:
+   three waits were removed because they were **not what those tests were about**, and the one
+   serialisation that is required stayed:
+   * the two deadline tests in `tests/test_godot_lane.py` waited out the product's own 30 s test
+     budget and `eval`'s flat `+ 20 s` slack — 60 s of the box lane, GPU seat held, to prove that a
+     hang gets killed. They now use short budgets and assert the bound (the kill names itself, and
+     the wall time must be near the ask); `godot_cli.EVAL_GRACE_S = 6.0` is that change's product
+     half, measured against a 0.17-0.9 s eval boot rather than guessed;
+   * `tests/test_library_lane.py` was sitting through the installer's (3, 10, 30) s retry ladder in
+     two tests about receipts, not retries — `attempts=1` there, and `tests/test_toolchain.py` still
+     owns the ladder;
+   * `serve_forever`'s default `poll_interval=0.5` made every stub-server `shutdown()` in the suite
+     cost a poll slice (~8s total; `tests.test_vision` was 6.5s of poll and 0.4s of vision) —
+     `tests/net_stub.py` is now the one door, and a guard fails any module that re-grows the slow
+     idiom (`StubServerHygieneTests`, both directions mutation-checked).
+   Two scheduler properties came with it and are asserted in `tests/test_parallel_runner.py`: each
+   lane runs **longest-first** on the measured solo cost from `tests/lanes.json` (an alphabetical
+   queue started the 90 s engine module fifth and pushed the two ~50 s offline stragglers to the
+   back), and the serial-loader count gate runs **beside** the pool instead of pausing before it —
+   which still refuses a run that bills the wrong number, now without costing 10-20 s of wall first.
+   What did **not** change is the point: a module that takes the seat, holds a completion or boots
+   20+ engines is `box`, one at a time, because that is the product's own invariant expressed across
+   processes — a faster suite built by overlapping two engine passes would be a suite that tests a
+   box this one does not have.
    The parallel lane is not free speed: it has the same two limits as the product. A module is
    `box` (one at a time) when it **acquires the device seat even once** (`SEAT_LIMIT = 1`),
    **holds a completion** (`LIVE_LIMIT = 1`) or **boots 20+ real engines** (`ENGINE_LIMIT = 20`);
@@ -924,6 +950,22 @@ applied one level earlier and to more than the look.
    a palette of words, a zero budget, an action name the engine could not map, a milestone with no
    criterion or no verifier: all `[plan-invalid]` naming the field, never coerced into something
    plausible. A plan the loop believes is a plan a machine can fail against.
+   **A list of offers is judged item by item.** `assets.generate|borrow|blockout` name *kinds*, and a
+   model that writes an asset *name* there (`mesh_snake_head_box` — the string a live run actually
+   returned) has that item dropped with a receipt in `problems` and the design kept; the vocabulary is
+   quoted in the brief as well as in the refusal, because an option nobody offered is not an option
+   anybody can pick. What still dies with `[plan-invalid] assets` is a design that promised art and had
+   **every** word of it refused across the three lists — an asset promise with nothing enforceable
+   behind it. Dropping an item costs no gate anything: nothing scores against these lists
+   (`core/assets.py` measures the files, `core/library.py` the receipts), and a word that is not a
+   deliverable kind could never have been failed by an instrument. The first version killed the whole
+   plan over one such string, and that session ran its entire life on the generic fallback — `title
+   Locked — a short, legible game about locked`, three default milestones, no causal claim — with every
+   gate aimed at a game nobody described. `Plan._source_line()` is why that is now visible before the
+   GPU starts (`who  NOBODY — this is the enforceable FALLBACK design…`), and
+   `tests/test_production_lane.py` holds every half of it both ways (drop-with-receipt, keep-the-design,
+   total-refusal-still-dies, a dropped borrow never loosening the licence gate, the headline naming who
+   decided it).
 2. **Prose is no answer, and the fallback admits what it is.** No client, a transport fault, or JSON
    that will not validate ⇒ `ask()` returns `(None, problems)`; the design phase shipped for its whole
    life calling `complete(model=…)` — an argument `LLMClient` never had — so every real run fell to the
@@ -933,7 +975,10 @@ applied one level earlier and to more than the look.
    and `Agent.run` for parameters the callee does not have; the session runs on
    `production.defaults()` — itself validated, opinionated, and stamped `source: "default"` with the
    refusals kept in `problems` and printed. There is no path where a half-validated model answer
-   becomes the truth the gates enforce.
+   becomes the truth the gates enforce. `design()`'s fallback **extends** `problems`, never replaces
+   them: the reason the model's answer was unused is one fact, and the fallback plan's own admissions
+   (nobody designed a causal claim, any rule the defaults got refused) are facts too — `plan.problems
+   = problems` used to print a shorter truth than the code knew.
 3. **One design per session, not per process.** A resumed run reuses the plan it is building to
    (re-designing would move the target under the features already committed and invalidate their
    reviews); `--new` archives the session and designs again. Typing a *different* sentence at an

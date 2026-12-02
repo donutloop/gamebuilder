@@ -13,6 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tests.net_stub import serve_forever_in_thread                    # noqa: E402
+
 from gamebuilder.mcp import (  # noqa: E402
     MCPError, MCPManager, MCPServerSpec, load_server_specs, safe_tool_name,
 )
@@ -183,8 +185,7 @@ class HttpTransportTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.srv = HTTPServer(("127.0.0.1", 0), _HTTPHandler)
-        cls.thread = threading.Thread(target=cls.srv.serve_forever, daemon=True)
-        cls.thread.start()
+        cls.thread = serve_forever_in_thread(cls.srv, name="gb-stub-mcp")
         cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}/mcp"
 
     @classmethod

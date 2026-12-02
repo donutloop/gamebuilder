@@ -353,12 +353,38 @@ def _line(res: Result) -> str:
 
 # --------------------------------------------------------------------------- the scheduler
 
+def _solo_seconds(module: str, plan: Plan) -> float:
+    """The measured solo cost of a module, from the lane table. Unknown is 0, which puts it last —
+    an unmeasured module is in the `box` lane anyway, where order is all that matters."""
+    try:
+        return float((plan.lanes.get(module) or {}).get("seconds") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def schedule(modules: list, plan: Plan) -> tuple[list, list]:
+    """Split into (box, light) and order each lane **longest-first**.
+
+    The order is not cosmetic. The queue used to be alphabetical, so the two ~50 s stragglers of
+    the light lane (`cli_lane`, `library_lane`) reached the back of a 12-wide pool late, and the
+    module that decides the whole wall clock — `godot_lane`, ~90 s of boots — started fifth in the
+    serialised lane, behind everything alphabetically younger than it. Longest-processing-time-first
+    is the classic result for exactly this shape (makespan within 7/4 of optimal), and here the
+    per-module cost is not a guess: it is the same measurement in `tests/lanes.json` that picks the
+    lane. A schedule that started the cheap work first could finish the same number of modules and
+    still leave a 90 s boot lane running after the light pool had gone home.
+    """
+    box = [(m, p) for (m, p) in modules if lane_of(m, plan) == "box"]
+    light = [(m, p) for (m, p) in modules if lane_of(m, plan) != "box"]
+    key = lambda mp: (-_solo_seconds(mp[0], plan), mp[0])       # stable, and reproducible
+    return sorted(box, key=key), sorted(light, key=key)
+
+
 def run(plan: Plan) -> list[Result]:
     """Two lanes. `box` is serialised in this thread — one slot for the device seat, the engines
     and the endpoint, restored across worker processes. `light` fans out over `jobs`, and shares
     the wall clock with the box lane rather than queueing behind it."""
-    box = [(m, p) for (m, p) in plan.modules if lane_of(m, plan) == "box"]
-    light = [(m, p) for (m, p) in plan.modules if lane_of(m, plan) != "box"]
+    box, light = schedule(plan.modules, plan)
     results: list[Result] = []
     lock = threading.Lock()
 
@@ -479,27 +505,55 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all(r["tests"] > 0 for r in doc["modules"].values()) else 1
 
     expect = args.expect_count
+    counted: dict = {"n": -1, "err": None}
+
+    def _count_gate() -> None:
+        # The honesty gate asks the *serial* loader how many tests there are, which means importing
+        # all 62 modules in this process — 10-20 s of wall clock that used to be paid before the
+        # pool started anything. It is a check on the run, not an input to it, so it runs beside
+        # the work: the summary still refuses to be printed until the number is known, and a run
+        # that billed the wrong total still exits 1.
+        try:
+            counted["n"] = count_tests([m for m, _ in modules] if args.modules else None,
+                                       where=tests_dir())
+        except Exception as exc:                                    # noqa: BLE001 - reported below
+            counted["err"] = exc
+
+    gate = threading.Thread(target=_count_gate, daemon=True, name="gb-count-gate")
     if expect == -1 and not args.no_count_check:
-        expect = count_tests([m for m, _ in modules] if args.modules else None,
-                             where=tests_dir())
+        gate.start()
 
     unmeasured = [m for m, _ in modules if m not in plan.lanes]
     print(f"{len(modules)} modules · {plan.jobs} light workers · box lane serialised · "
           f"MemAvailable {mem_available_gib():.1f} GiB"
-          + (f" · {expect} tests expected" if expect > 0 else "")
+          + (f" · {expect} tests expected" if expect > 0 else
+             " · counting tests beside the run" if expect == -1 and not args.no_count_check else "")
           + (f" · {len(unmeasured)} unmeasured (running serially: "
              f"{', '.join(m.split('.', 1)[-1] for m in unmeasured)})" if unmeasured else ""))
     t0 = time.monotonic()
     results = run(plan)
     wall = time.monotonic() - t0
+    if expect == -1 and not args.no_count_check:
+        gate.join()
+        if counted["err"] is not None:
+            print(f"FAIL: the count gate could not load the suite: {counted['err']}",
+                  file=sys.stderr)
+            return 1
+        expect = int(counted["n"] or 0)
 
     failed = [r for r in results if not r.ok]
     total = sum(r.tests for r in results)
     skipped = sum(r.skipped for r in results)
     if args.report:
-        print(f"\n{'module':<36}{'lane':<7}{'tests':>7}{'seconds':>9}  scarce")
+        base = min((r.started for r in results if r.started), default=0.0)
+        print(f"\n{'module':<36}{'lane':<7}{'tests':>7}{'seconds':>9}{'solo':>8}"
+              f"{'start':>8}{'end':>8}  scarce")
         for r in sorted(results, key=lambda r: -r.seconds):
-            print(f"{r.module:<36}{r.lane:<7}{r.tests:>7}{r.seconds:>9.1f}  "
+            solo = _solo_seconds(r.module, plan)
+            drift = "" if not solo or r.seconds <= solo * 1.6 else "~"   # table is going stale
+            print(f"{r.module:<36}{r.lane:<7}{r.tests:>7}{r.seconds:>9.1f}"
+                  f"{solo:>8.1f}{drift:<1}"
+                  f"{max(0.0, r.started - base):>7.1f}{max(0.0, r.ended - base):>8.1f}  "
                   f"{'' if not r.touched_scarce else r.scarce}")
     if expect > 0 and total != expect:
         print(f"\nFAIL: the parallel run billed {total} tests, the serial loader counted "

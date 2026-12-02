@@ -28,6 +28,8 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tests.net_stub import serve_forever_in_thread                    # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 
 #: The heavy passes below ask `MemoryWatchdog.admission` for permission. This box idles near its
@@ -144,8 +146,7 @@ def serve(behaviour: dict | None = None):
     _Handler.behaviour = dict(behaviour or {})
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     srv.daemon_threads = True
-    import threading
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    serve_forever_in_thread(srv, name="gb-stub-vision")
     return srv
 
 

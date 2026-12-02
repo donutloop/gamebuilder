@@ -10,6 +10,7 @@ from __future__ import annotations
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from gamebuilder.safety.guard import Guard, Tier                # noqa: E402
 from gamebuilder.safety.sandbox import WorkspaceJail            # noqa: E402
 from gamebuilder.safety.watchdog import MemoryWatchdog          # noqa: E402
 from gamebuilder.caps import Caps                               # noqa: E402
-from gamebuilder.tools.godot_cli import GodotCLI                # noqa: E402
+from gamebuilder.tools.godot_cli import GodotCLI, EVAL_GRACE_S   # noqa: E402
 
 GODOT, SOURCE = find_godot_binary(Path.home())
 need_godot = unittest.skipUnless(bool(GODOT), "no Godot 4 binary on this host")
@@ -596,9 +597,20 @@ class EvalTests(unittest.TestCase):
         self.assertIn("proves nothing", r.content)
 
     def test_a_hanging_snippet_is_killed_and_reported(self):
-        r = self.cli.eval_code("var i = 0\nwhile true:\n\ti += 1\nreturn i", timeout_s=4)
+        # A wedged snippet cannot be stopped from inside (`GB_TIMEOUT` is a cooperative timer and
+        # the loop never yields), so the only thing between `while true` and a GPU seat held forever
+        # is the wall-clock kill. It used to cost 24 s of the serial lane for a 4 s ask — the outer
+        # budget was `timeout_s + 20` — and the test only said `not ok`, which the 20 s of slack
+        # made unfalsifiable: a pass that ignored the budget entirely looked identical. Both halves
+        # are asserted now: it died of the deadline, and it died *at* the deadline.
+        t0 = time.monotonic()
+        r = self.cli.eval_code("var i = 0\nwhile true:\n\ti += 1\nreturn i", timeout_s=2)
+        wall = time.monotonic() - t0
         self.assertFalse(r.ok)
         self.assertIn("timeout", r.content.lower())
+        self.assertLess(wall, 2 + EVAL_GRACE_S + 8,
+                        f"a 2 s eval held the seat for {wall:.0f}s — the grace is no longer a grace, "
+                        f"and an wedged snippet is queuing the operator's inference behind it")
 
     def test_the_lane_is_not_a_second_shell(self):
         for bad in ('OS.execute("/bin/echo", ["hi"])', "OS.create_process(['ls'])",
@@ -703,11 +715,26 @@ class TestFilterAndProfileTests(unittest.TestCase):
                       "headless frame times must not be sold as measurements")
 
     def test_a_wedged_suite_is_stopped_by_its_own_deadline(self):
+        # Same shape as the eval case one lane over: `--deadline=` is cooperative and a test that
+        # spins forever never returns to check it, so the wall-clock kill is the backstop that has
+        # to work. It used to be paid for at the product's 30 s default (33 s of wall, 40 % of this
+        # module) while asserting nothing but `not ok`. The bound is what is being proven, so the
+        # test states the bound and holds the run to it.
         (self.proj / "tests" / "test_wedge.gd").write_text(
             "extends RefCounted\nfunc test_never_ends() -> void:\n\twhile true:\n"
             "\t\tpass\n", encoding="utf-8")
-        r = self.cli.run_tests(timeout=30)
+        budget = 5.0
+        t0 = time.monotonic()
+        r = self.cli.run_tests(timeout=budget)
+        wall = time.monotonic() - t0
         self.assertFalse(r.ok)
+        text = (r.content or "").lower()
+        self.assertIn("timeout", text, f"the wedged suite must be stopped by its deadline: {r.content}")
+        self.assertIn("process group killed", text,
+                      "the kill has to take the group — a godot that survives leaves children on the box")
+        self.assertLess(wall, budget + 10,
+                        f"a {budget:.0f}s test budget took {wall:.0f}s of wall: the deadline did not "
+                        f"bind, and the GPU seat was held for the difference")
 
 
 @need_godot

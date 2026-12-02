@@ -268,16 +268,21 @@ class SourceHygieneTests(unittest.TestCase):
                          f"one add_parser is the contract, found {len(added)}")
 
     def test_no_product_module_imports_the_deleted_ui_package(self):
-        for p in (ROOT / "gamebuilder").rglob("*.py"):
+        files = sorted((ROOT / "gamebuilder").rglob("*.py"))
+        self.assertTrue(files, "no product modules to scan — a scan of nothing proves nothing")
+        for p in files:
             src = p.read_text(encoding="utf-8")
-            tree = ast.parse(src)
-            for n in ast.walk(tree):
+            # Hoisted out of the AST walk, which is where they used to sit: two substring searches
+            # over the whole file, once per node, made this one test 15 s of the fast lane — 40% of
+            # the module — to say "nobody imports the cockpit". Same bytes checked, same verdict,
+            # per file instead of per node.
+            for needle in ("ui.repl", "ui.web"):
+                self.assertNotIn(needle, src, f"{p} mentions the deleted cockpit module {needle}")
+            for n in ast.walk(ast.parse(src)):
                 mod = getattr(n, "module", None) or ""
                 if isinstance(n, (ast.ImportFrom,)) and (mod == "gamebuilder.ui" or
                                                          mod.endswith(".ui") or mod.startswith("gamebuilder.ui.")):
                     self.fail(f"{p.name} still imports the deleted cockpit package: {mod}")
-                self.assertNotIn("ui.repl", src)
-                self.assertNotIn("ui.web", src)
 
 
 if __name__ == "__main__":                                              # pragma: no cover

@@ -36,6 +36,21 @@ log = logging.getLogger("gamebuilder.godot")
 
 GODOT_MEM_GIB = 1.5            # observed footprint for an editor-less headless pass
 GODOT_CAP_GIB = 8.0
+#: An eval pass gets `timeout_s` **plus this grace** before the process group is killed.
+#
+#: The snippet's own watchdog (`gb_eval.gd`'s `GB_TIMEOUT`) is cooperative: it can only fire
+#: between frames, so a snippet that spins (`while true: i += 1`) never yields to it and the only
+#: thing that ends the pass is the wall-clock kill in `_run`. The grace is therefore boot + compile
+#: + kill, and it is measured, not guessed: an eval boot on this box — engine start, script
+#: compile, a scene and a short frame pump — is 0.17 s bare and 0.65-0.9 s with a scene
+#: (`tests/test_godot_lane.py::TemplateParseTests` runs dozens of them at that price).
+#
+#: The constant used to be a flat `+ 20.0`, i.e. ~30× the thing it was slack for, and it was paid
+#: while **holding the one GPU seat**: a 4-second ask kept the seat for 24 s and the operator's
+#: inference queue waited on a snippet that had already failed. `tests/test_godot_lane.py`
+#: pins the wall time of a wedged eval against the budget it was given, so this cannot quietly
+#: drift back into an unbounded hold.
+EVAL_GRACE_S = 6.0
 HARNESS_NAME = "gb_harness.gd"
 LINT_NAME = "gb_lint.gd"
 SCENE_NAME = "gb_scene.gd"
@@ -824,7 +839,7 @@ class GodotCLI:
         self._ensure_imported()
         argv = [self.binary(), "--headless", "--path", str(proj), "--script",
                 f"tools/{EVAL_GEN}"]
-        v = self._run(argv, timeout_s + 20.0, "eval", "eval")
+        v = self._run(argv, timeout_s + EVAL_GRACE_S, "eval", "eval")
         # map engine-reported lines in the generated file back to the snippet the agent wrote
         for e in list(v.errors) + list(v.warnings):
             if EVAL_GEN in (e.file or ""):

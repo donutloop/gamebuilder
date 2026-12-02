@@ -273,6 +273,23 @@ class Plan:
         blob = json.dumps(core, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
+    def _source_line(self) -> str:
+        """Who decided this design, said out loud.
+
+        This line exists because a run that fell back to the generic default looked byte-identical
+        to a run that had been designed. One session asked for “a 3D neon snake” and got
+        `title Locked — A short, legible game about locked`, three generic milestones and no causal
+        claim, and every gate that ran afterwards was aimed at a game nobody described — while the
+        feed printed the fallback's look and budget as if they were the answer. `source` was already
+        in the file; it just had no voice.
+        """
+        if self.source == "model":
+            return "who    the model's own answer, kept only where an instrument can fail it"
+        if self.source == "default":
+            return ("who    NOBODY — this is the enforceable FALLBACK design, not a design for this "
+                    "game; the refusals below say why the model's answer was not used")
+        return "who    reused from `.gamebuilder/production.json` (this session's earlier design)"
+
     def headline(self) -> list[str]:
         """The plan in the lines an operator should see before a GPU starts burning."""
         a = self.assets
@@ -283,11 +300,13 @@ class Plan:
                                      "to test"))
         return [
             f"title   {self.title} — {self.logline}"[:150],
+            self._source_line()[:170],
             f"look    {self.look}"[:150],
             f"budget  {self.perf.fps:g} fps · p95 {self.perf.frame_ms_p95:g} ms · "
             f"{self.perf.draw_calls} draws · {self.perf.triangles:,} tris · palette "
             f"{len(self.palette)}",
-            f"assets  make {a.generate or '—'} · borrow {a.borrow or 'nothing'} "
+            f"assets  make {', '.join(a.generate) or '—'} · borrow "
+            f"{', '.join(a.borrow) or 'nothing'} "
             f"({', '.join(a.licences) or 'no licences'})",
             f"tech    {len(self.tech.scenes)} scenes · {len(self.tech.systems)} systems · "
             f"input {', '.join(self.tech.input_actions) or 'none named'}",
@@ -399,19 +418,52 @@ def validate(raw: dict[str, Any], *, description: str = "",
     araw = raw.get("assets") or {}
     if not isinstance(araw, dict):
         raise bad("assets", "must be an object with generate/borrow/blockout/licences")
-    generate = [k.lower() for k in _words(araw.get("generate"), 8)]
-    borrow = [k.lower() for k in _words(araw.get("borrow"), 8)]
-    blockout = [k.lower() for k in _words(araw.get("blockout"), 6)]
-    for kind_, named in (("assets.generate", generate), ("assets.borrow", borrow),
-                         ("assets.blockout", blockout)):
+    def asset_kinds(field_: str, values: Any, cap: int) -> tuple[list[str], list[str], int]:
+        """The asset kinds one list promised, minus the ones no lane can deliver.
+
+        Per item, not per plan — the rule `core/invariants.validate_rules` and
+        `core/counterfactual.validate_claims` already follow two fields below: keep what an
+        instrument can check, drop what it cannot, and **name** every drop. The dropped lines land
+        in `plan.problems`, which reach the feed and the "Refused at design time" section of
+        `docs/PRODUCTION.md`, so nothing disappears.
+
+        The reason for the change is a real run: the model answered a neon-snake design whose
+        `assets.generate` read `["mesh_snake_head_box", …]` — an asset *name* where a *kind* was
+        wanted — and one bad string in a list of eleven killed the entire design, so the session
+        spent its life enforcing the generic default's look, palette and milestones against a game
+        nobody had designed. Dropping the item cannot loosen anything either: no gate reads these
+        lists (`core/assets.py` measures the files, `core/library.py` the receipts), and a word
+        that is not a deliverable kind could never have been failed by an instrument in the first
+        place. What *is* refused outright is a design that named art and had **every** word of it
+        refused across the three lists: that plan states no asset work at all, which is the
+        unenforceable-promise case (`assets` below), not a typo in a list.
+        """
+        named = [str(k).lower() for k in _words(values, cap)]
+        kept: list[str] = []
+        dropped: list[str] = []
+        seen: set[str] = set()
         for k in named:
+            if k in seen:
+                continue
+            seen.add(k)
             if k in UNREACHABLE:
-                raise bad(kind_, f"{k!r} cannot be produced on this node",
-                          "one GB10 has no mocap rig, no scanner and no GI farm (see TODO.md) — "
-                          "design around it, do not promise it")
-            if k not in KINDS:
-                raise bad(kind_, f"{k!r} is not something the asset lanes can make or borrow",
-                          f"known kinds: {', '.join(KINDS)}")
+                dropped.append(f"{field_}: {k!r} cannot be produced on this node — one GB10 has no "
+                               f"mocap rig, no scanner and no GI farm (see TODO.md); design around "
+                               f"it, do not promise it")
+            elif k not in KINDS:
+                dropped.append(f"{field_}: {k!r} is not something the asset lanes can make or "
+                               f"borrow (known kinds: {', '.join(KINDS)})")
+            else:
+                kept.append(k)
+        return kept, [f"{d} [dropped; the rest of the plan stands]" for d in dropped], len(named)
+
+    generate, gen_problems, n_gen = asset_kinds("assets.generate", araw.get("generate"), 8)
+    borrow, borrow_problems, n_borrow = asset_kinds("assets.borrow", araw.get("borrow"), 8)
+    blockout, blockout_problems, n_block = asset_kinds("assets.blockout", araw.get("blockout"), 6)
+    if (n_gen + n_borrow + n_block) and not (generate or borrow or blockout):
+        raise bad("assets", "every kind the plan promised art for was refused — "
+                            + " | ".join((gen_problems + borrow_problems + blockout_problems)[:3]),
+                  "name kinds the lanes can actually deliver: " + ", ".join(KINDS))
     licences = sorted({l.lower() for l in _words(araw.get("licences"), 6)} |
                       {str(l).lower() for l in (araw.get("licenses") or []) if str(l).strip()})
     if borrow and not licences:
@@ -516,6 +568,7 @@ def validate(raw: dict[str, Any], *, description: str = "",
             continue
         seen.add(key)
         plan.invariants.append(rule)
+    plan.problems.extend(gen_problems + borrow_problems + blockout_problems)
     plan.problems.extend(inv_problems)
     plan.problems.extend(derived_problems)
     plan.problems.extend(cf_problems)
@@ -643,6 +696,10 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
         "palette/tonemap/glow/occlusion/contrast).\n"
         "- `perf` and `feel` are budgets measured by the quality bar and the instrumented playtest. "
         "Zero is not conservative, it is a missing measurement.\n"
+        "- `assets.generate` / `assets.borrow` / `assets.blockout` list **kinds, not asset "
+        "names**: every item must be exactly one of " + ", ".join(KINDS) + ". "
+        "`mesh_snake_head_box` is not a kind — no lane can make one, and the item is dropped when "
+        "the design is checked. Name the specific things you need in a milestone instead.\n"
         "- `assets.borrow` only if you also list licences the project allowlists; otherwise make it.\n"
         "- `tech.input_actions` are the mapped action names the engine will parse.\n"
         "- Every milestone states what the player can do, ≥1 acceptance criterion a reviewer can "
@@ -857,7 +914,10 @@ def design(workspace: Path | str, description: str, *, client: Any = None,
     if plan is None:
         plan = validate(defaults(description), description=description,
                         allowed_licences=allowed_licences, source="default")
-        plan.problems = problems
+        # `extend`, not `replace`: the fallback plan carries its own admissions (no causal claim was
+        # designed, any rule the defaults got refused), and overwriting them with the single reason
+        # we fell back left `production.json` admitting one fact out of three.
+        plan.problems = problems + list(plan.problems)
         plan.cost = {"calls": 0, "tokens_in": 0, "tokens_out": 0, "wall_s": 0.0}
     store.save(plan)
     return plan
