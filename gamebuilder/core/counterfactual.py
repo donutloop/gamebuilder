@@ -90,7 +90,31 @@ VOCAB: dict[str, tuple[str, tuple[str, ...], dict[str, Any], str]] = {
     "input_effect": (
         "engine", ("action", "observable", "predict"), {"tolerance": 0.0, "hold_frames": 6},
         "the action pressed in the perturbed arm only (never in the baseline), vs the GBSpec series"),
+    # §3.3's factorial design: **two** interventions, run separately and together, in one boot. This is
+    # the one thing the single-lever lane structurally cannot see — "the score only climbs when the pitch
+    # *and* the assist are both on" is inert under each lever alone, so the one-variable loop concludes
+    # neither is a cause and the reduction drops both. Four arms (baseline / a / b / ab), one seed, one
+    # schedule; the second factor's flat fields carry a `2` because the design schema is all-strings.
+    "factorial_effect": (
+        "engine", ("observable", "predict"),
+        # Every lever field is *optional here* and mandatory in one of the two: a factorial is written
+        # either as `factors` (nested) or as the flat pair `node`/`property`/`value` + the `2` variants.
+        # They must be listed as optional or the "drop what this kind does not read" filter below deletes
+        # the first lever and the claim comes back demanding a second one it was never allowed to name.
+        {"tolerance": 0.0, "hold_frames": 6, "factors": [],
+         "node": "", "property": "", "value": "", "setting": "", "action": "",
+         "node2": "", "property2": "", "value2": "", "setting2": "", "action2": ""},
+        "two interventions applied alone and together (baseline / a / b / ab) in one boot, vs the GBSpec series"),
 }
+
+#: The four arms a factorial claim must have measured. Four short runs inside one engine boot — which
+#: is why the design is affordable at all: the boot, not the arm, is what costs.
+_FACTOR_ARMS: tuple[str, ...] = ("baseline", "a", "b", "ab")
+
+#: The kinds that name one intervention and can therefore be a *factor* of a factorial claim. A
+#: factorial is never a factor of a factorial: eight arms is not a design, it is a budget accident.
+_FACTOR_KINDS: tuple[str, ...] = ("property_effect", "setting_effect", "input_effect")
+_FACTOR_SUFFIXES: tuple[str, ...] = ("", "2")
 
 #: The closed set of predicted directions. Anything else is refused rather than guessed at.
 PREDICTS = ("increase", "decrease", "change", "unchanged", "above", "below", "equals")
@@ -223,6 +247,113 @@ def _ident(text: Any, *, field_name: str) -> str:
     return name
 
 
+def _one_factor(args: dict[str, Any], suffix: str, *, observable: str, text: str,
+                where: str, declared: Any = None) -> dict[str, Any]:
+    """One lever of a factorial, normalised to `{kind, ...}` and validated as its own claim.
+
+    Validating through `validate()` rather than checking fields by hand is deliberate: the rules a lever
+    must satisfy (an identifier the engine can resolve, a value that is a value, an action that exists as
+    a word) are exactly the rules every other claim obeys, and a second copy of them would drift.
+    """
+    raw = {"kind": None, "observable": observable, "predict": "change", "text": f"{text} (factor {where})"}
+    if declared not in (None, ""):
+        # A nested `factors` entry names its own kind, and it is honoured rather than re-derived: a
+        # factor that *says* `factorial_effect` and happens to carry a node+property would otherwise be
+        # quietly reclassified as a plain lever, and the eight-arm run nobody asked for would be an
+        # ordinary pair. Say no out loud.
+        raw["kind"] = str(declared).strip()
+    setting = str(args.get(f"setting{suffix}") or "").strip()
+    action = str(args.get(f"action{suffix}") or "").strip()
+    node = str(args.get(f"node{suffix}") or "").strip()
+    prop = str(args.get(f"property{suffix}") or "").strip()
+    value = args.get(f"value{suffix}")
+    if str(raw["kind"] or "") not in ("", "None", "factorial_effect") and str(raw["kind"]) not in _FACTOR_KINDS:
+        raise CounterfactualError("counterfactual-invalid",
+                                  f"factor {where!r} is kind {raw['kind']!r}; a factor must be one of "
+                                  f"{', '.join(_FACTOR_KINDS)} — a factorial of factorials is eight arms "
+                                  f"and no design")
+    if str(raw["kind"] or "") == "factorial_effect":
+        raise CounterfactualError("counterfactual-invalid",
+                                  f"factor {where!r} is itself a `factorial_effect` — a factorial of "
+                                  f"factorials is eight arms and no design")
+    if setting and str(raw["kind"] or "") != "factorial_effect":
+        raw["kind"], raw["setting"], raw["value"] = "setting_effect", setting, value
+    elif action and str(raw["kind"] or "") != "factorial_effect":
+        raw["kind"], raw["action"] = "input_effect", action
+    elif node and prop and str(raw["kind"] or "") not in ("factorial_effect", "input_effect"):
+        raw["kind"], raw["node"], raw["property"], raw["value"] = "property_effect", node, prop, value
+    elif str(raw["kind"] or "") in _FACTOR_KINDS:
+        pass                                   # the entry declared its kind; `validate` checks its fields
+    else:
+        raise CounterfactualError(
+            "counterfactual-invalid",
+            f"factor {where!r} names no intervention — give it a `node`+`property` and a `value`, a "
+            f"`setting` and a `value`, or an `action`; 'nothing' is a baseline, not a factor")
+    try:
+        inner = validate(raw)
+    except CounterfactualError as exc:
+        raise CounterfactualError(exc.kind, f"factor {where!r}: {exc}") from None
+    factor = dict(inner.args)
+    factor["kind"] = inner.kind
+    factor["target"] = (f"{inner.args.get('node', '')}.{inner.args.get('property', '')}"
+                        if inner.kind == "property_effect" else
+                        str(inner.args.get("setting") or inner.args.get("action") or "?"))
+    if str(factor.get("property", "")).strip().lower() == observable.strip().lower() or \
+            str(factor.get("setting", "")).strip().lower() == observable.strip().lower():
+        raise CounterfactualError(
+            "counterfactual-invalid",
+            f"factor {where!r} sets `{factor.get('property') or factor.get('setting')}` and the claim is "
+            f"about the same name — the intervention would be moving the ruler it is measured with")
+    return factor
+
+
+def _factors(args: dict[str, Any], *, observable: str, text: str) -> list[dict[str, Any]]:
+    """The two levers of a factorial claim, from a `factors` list or from the flat pair of fields.
+
+    Exactly two, and two *different* ones. Three factors is an eight-arm boot somebody has to pay for,
+    and repeating one factor is a single-lever test wearing four arms — both are refused with the shape
+    that would have worked.
+    """
+    given = args.get("factors")
+    factors: list[dict[str, Any]] = []
+    if isinstance(given, str):
+        try:
+            import json as _json
+            given = _json.loads(given)
+        except ValueError:
+            given = None
+    if isinstance(given, list) and given:
+        for i, entry in enumerate(given):
+            if not isinstance(entry, dict):
+                raise CounterfactualError("counterfactual-invalid",
+                                          f"factor {i} is {type(entry).__name__}, not an object naming "
+                                          f"one intervention (kind, node/property/value | setting | action)")
+            flat: dict[str, Any] = {}
+            for k, v in entry.items():
+                flat[f"{k}{'' if i == 0 else '2'}"] = v
+            factors.append(_one_factor(flat, "" if i == 0 else "2", observable=observable,
+                                       text=text, where=str(i), declared=entry.get("kind")))
+    else:
+        for suffix in _FACTOR_SUFFIXES:
+            if any(args.get(f"{f}{suffix}") not in (None, "") for f in
+                   ("node", "property", "setting", "action")):
+                factors.append(_one_factor(args, suffix, observable=observable, text=text,
+                                           where="'2'" if suffix else "the first"))
+    if len(factors) != 2:
+        raise CounterfactualError(
+            "counterfactual-invalid",
+            f"a factorial needs exactly two interventions, got {len(factors)} — one is "
+            f"`property_effect`/`setting_effect`/`input_effect`, three is eight arms nobody asked to pay "
+            f"for; give the second lever its `node2`/`property2`/`value2` (or `setting2`, `action2`)")
+    a, b = factors
+    if (a["kind"], str(a.get("target", ""))) == (b["kind"], str(b.get("target", ""))):
+        raise CounterfactualError(
+            "counterfactual-invalid",
+            f"both factors are the same intervention (`{a['kind']} {a.get('target')}`) — the `ab` arm "
+            f"would be a repeat of `a`, and the run would report an interaction between a lever and itself")
+    return factors
+
+
 def validate(raw: dict[str, Any], *, index: int = 0, source: str = "plan",
              feature: str = "") -> Claim:
     """One raw claim object (flat *or* nested) → a validated `Claim`, or a named refusal.
@@ -273,7 +404,7 @@ def validate(raw: dict[str, Any], *, index: int = 0, source: str = "plan",
     # engine's read-back then disagrees with the request, and this lane would rightly call the claim
     # inconclusive — a gauge problem invented by a type. Coercing once also makes `"4"` and `4` the
     # same claim in the ledger instead of two.
-    for name in ("value", "baseline"):
+    for name in ("value", "value2", "baseline"):
         if name in args and args[name] not in (None, ""):
             args[name] = _as_value(args[name])
 
@@ -294,6 +425,18 @@ def validate(raw: dict[str, Any], *, index: int = 0, source: str = "plan",
 
     # --- self-proving / unexecutable shapes, each refused rather than quietly passing -------------
     observable = _ident(args.get("observable"), field_name="observable")
+    if kind == "factorial_effect":
+        # Built here rather than in the harness: by the time a factor reaches the engine it has to be a
+        # dictionary of things to set, and every refusal worth making about it is a refusal about
+        # *design* — which the loop can still act on, in the brief, rather than an engine error.
+        args["factors"] = _factors(args, observable=observable, text=text)
+        # The flat lever fields were the *material* for those factors, and they are dropped once built:
+        # kept, `node=Player…` + `factors=[…]` would fingerprint differently from the nested spelling of
+        # the same experiment, and the ledger would count one test as two hypotheses (rule: one claim,
+        # one fingerprint).
+        for flat_field in ("node", "property", "value", "setting", "action",
+                           "node2", "property2", "value2", "setting2", "action2"):
+            args.pop(flat_field, None)
     if kind == "property_effect":
         prop = _ident(args.get("property"), field_name="property")
         _ident(args.get("node"), field_name="node")
@@ -684,6 +827,55 @@ def _compare(predict: str, b: dict[str, Any], p: dict[str, Any], *, expect: Any,
             "" if ok else "the value settled somewhere else")
 
 
+def _interaction(claim: "Claim", baseline: dict[str, Any], singles: dict[str, dict[str, Any]],
+                 paired: dict[str, Any], *, tol: float) -> dict[str, Any]:
+    """What the pair did that neither half did — the only question a one-lever lane cannot ask.
+
+    The classification is deliberately coarse and every bucket is named by what was *seen*, because the
+    alternative (fitting an effect size) would be a model of the game's internals that nothing here can
+    validate. `synergy` and `cancel` are the two cases where a single-lever loop would be **wrong**: an
+    effect that exists only in the combination reads as "this lever does nothing" from either half, and
+    the reduction would drop both and call that parsimony.
+    """
+    obs = claim.observable
+    base = _arm_observable(baseline, obs)
+    vals = {n: _arm_observable(a, obs) for n, a in singles.items()}
+    vals["ab"] = _arm_observable(paired, obs)
+
+    def moved(other: Any) -> bool:
+        if base is None or other is None:
+            return False
+        # `HELD` under `predict="change"` is the one definition of "this arm differed from the baseline"
+        # the lane has, and reusing it is the point: an interaction computed by a second, looser notion of
+        # "moved" would be a second judge, and this project has been bitten by those three times.
+        return _compare("change", base, other, expect=None, tol=tol)[0] == HELD
+
+    a_moved, b_moved, ab_moved = moved(vals.get("a")), moved(vals.get("b")), moved(vals.get("ab"))
+    if ab_moved and not a_moved and not b_moved:
+        kind = "synergy"
+        why = (f"neither lever alone moved `{obs}` and the pair did — the effect exists only in the "
+               f"combination, which a lane that moves one variable at a time cannot see")
+    elif a_moved and b_moved and not ab_moved:
+        kind = "cancel"
+        why = (f"each lever alone moved `{obs}` and the two together did not — they interfere, and "
+               f"believing either claim about it alone is wrong in the other direction")
+    elif a_moved and b_moved and ab_moved:
+        kind = "additive"
+        why = f"both halves moved `{obs}` and so did the pair: no interaction to explain"
+    elif ab_moved and (a_moved != b_moved):
+        kind = "carried"
+        why = (f"`{obs}` moved with one lever alone"
+               f" ({'a' if a_moved else 'b'}) and the pair added nothing — the other is not a cause "
+               f"of this")
+    else:
+        kind = "none"
+        why = f"nothing moved `{obs}` in any arm"
+    return {"kind": kind, "why": why, "arms": {k: _fmt(v) for k, v in vals.items()},
+            "base": _fmt(base), "moved": {"a": a_moved, "b": b_moved, "ab": ab_moved},
+            "factors": [str(f.get("kind", "")) + " " + str(f.get("target", ""))
+                        for f in (claim.args.get("factors") or []) if isinstance(f, dict)]}
+
+
 def _values_emitted(s: dict[str, Any] | None) -> set[Any]:
     """The distinct values one instrument actually produced for one observable's stats block."""
     if not s:
@@ -852,6 +1044,47 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
         arms = rec.get("arms") if isinstance(rec.get("arms"), dict) else {}
         baseline = arms.get("baseline") or {}
         perturbed = arms.get("perturbed") or {}
+        # §3.3's four-arm design: the claim is judged on `ab` against the baseline exactly as a plain
+        # claim is judged on `perturbed` — the two extra arms are not a second verdict, they are what
+        # makes the first one interpretable. An incomplete design is refused rather than quietly read
+        # as a two-arm one: three arms cannot say whether the pair interacted.
+        singles: dict[str, dict[str, Any]] = {}
+        if claim.kind == "factorial_effect":
+            missing = [n for n in _FACTOR_ARMS if not arms.get(n)]
+            if missing:
+                out.append(Verdict(**base, state=INCONCLUSIVE,
+                                   evidence=(f"the factorial needs all four arms "
+                                             f"({', '.join(_FACTOR_ARMS)}); this capture has "
+                                             f"{', '.join(sorted(arms)) or 'nothing'} — no "
+                                             f"{', '.join(missing)} arm, so nothing about the pair was "
+                                             f"measured"),
+                                   hint="re-run godot_cli_perturb against this build — an unfinished "
+                                        "experiment is not a refutation of the game",
+                                   detail={"arms_present": sorted(arms), "args": dict(claim.args)}))
+                continue
+            for name in ("a", "b"):
+                arm = arms.get(name) or {}
+                if int(arm.get("frames") or 0) <= 0 or not arm.get("loaded", True):
+                    out.append(Verdict(**base, state=INCONCLUSIVE,
+                                       evidence=(f"the `{name}` arm pumped no frames "
+                                                 f"({arm.get('error') or 'no reason given'})"),
+                                       hint="godot_cli_validate first — one dead arm and the interaction "
+                                            "cannot be computed, so the pair says nothing"))
+                    continue
+                if not bool(arm.get("applied", False)):
+                    out.append(Verdict(**base, state=INCONCLUSIVE,
+                                       evidence=(f"the `{name}` arm never landed: "
+                                                 f"{arm.get('error') or 'the engine refused it'} — the "
+                                                 f"interaction cannot be computed from an arm that did "
+                                                 f"not run its intervention"),
+                                       hint="fix that one lever (node path, property, setting key, or "
+                                            "map the action); the judge will not blame the game for a "
+                                            "lever the engine would not move"))
+                    continue
+                singles[name] = arm
+            if len(singles) != 2:
+                continue
+            perturbed = arms.get("ab") or {}
         broken = [str(baseline.get("error") or ""), str(perturbed.get("error") or "")]
         if int(baseline.get("frames") or 0) <= 0 or int(perturbed.get("frames") or 0) <= 0 \
                 or not baseline.get("loaded", True) or not perturbed.get("loaded", True):
@@ -983,6 +1216,15 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
             detail["observable_key"] = ob_key
         if capped:
             detail["observed_capped"] = True
+        if singles:
+            inter = _interaction(claim, baseline, singles, perturbed,
+                                 tol=float(claim.args.get("tolerance") or 0.0))
+            detail["interaction"] = inter
+            if inter["kind"] in ("synergy", "cancel", "carried"):
+                # The interaction is stated in the sentence, not only in the json: a person reading the
+                # feed, and a reviewer reading the diff evidence, must be able to see that the pair was
+                # tested and what it said, without opening the artefact.
+                evidence = f"{evidence} | pair: {inter['why']}"
         out.append(Verdict(**base, state=state,
                            evidence=f"{evidence} | baseline {_fmt(b)} | perturbed {_fmt(p)}"
                                     f" | intervention {claim.intervention} landed="
@@ -1213,6 +1455,17 @@ def attribution(claims: list[Claim], capture: dict[str, Any]) -> dict[str, Any]:
                 f"`{obs}`: every sample this instrument produced was "
                 f"{(sorted(str(v) for v in seen)[:1] or ['nothing'])[0]} — nothing about it can be "
                 f"distinguished, so no verdict about it is credited (see the positive-control hint)")
+    # A pair that only works together cannot be reduced to one of its halves, and a reduction that does
+    # not know that deletes the effect while looking like parsimony. The verdicts carry the classification
+    # (`_interaction` ran under the four arms); this names it where the minimal set is assembled.
+    for v in (capture.get("verdicts") or []) if isinstance(capture.get("verdicts"), list) else []:
+        inter = ((v or {}).get("detail") or {}).get("interaction") or {}
+        if inter.get("kind") in ("synergy", "cancel"):
+            pair = " + ".join(str(f) for f in (inter.get("factors") or [])) or "the two levers"
+            out["notes"].append(
+                f"`{v.get('observable')}`: {pair} — {inter.get('why', '')} "
+                f"(arms {', '.join(f'{k}={x}' for k, x in sorted((inter.get('arms') or {}).items()))}); "
+                f"the minimal set above may not drop either half and keep this effect")
     unmeasured = sum(len(e["unmeasured"]) for e in out["observables"].values())
     if unmeasured:
         out["notes"].append(f"{unmeasured} claim(s) were never measured: the minimal set above covers "

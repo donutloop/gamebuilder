@@ -966,6 +966,20 @@ missing control is a flaw in the loop's experiment rather than in the game, it i
 explanation (a note below the AAA bar, a breach at it) and never as a falsification, which would have
 vetoed the commit.
 
+One instrument was still missing from §3.3's controlled perturbation, and it is the one that changes a
+conclusion rather than sharpening one: the loop could only ever move **one** variable. For most
+mechanisms that is merely weaker; for one class it is flatly wrong. If a combo only counts while the
+charge **and** the dash are both on, then each lever tested alone reports a flat zero, the claim is
+refused, both levers are dropped from the model as "not a cause", and the reduction that follows looks
+like parsimony. So a `factorial_effect` claim names two levers and the harness plays the scene **four
+times in one boot** — untouched, A, B, both — under one seed and one input schedule, then reports what
+the pair did that neither half did: *synergy* (only the pair moved it), *cancel* (each half did, together
+they did not), *carried* (one lever is the cause, the pair added nothing), *additive*. The claim is judged
+on the paired arm exactly as any other claim is, so a pair cannot launder a verdict; the model card gains
+a `**pair**` row saying these two may not be reduced apart, and the reduction's own notes carry the same
+sentence. Writing it as one lever does not even get to accuse — the observable never leaves one value, so
+rule 30 returns `inconclusive` and names the missing control.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

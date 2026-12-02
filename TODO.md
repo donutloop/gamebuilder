@@ -1520,3 +1520,15 @@ What is still not bought, kept here rather than in a commit message:
       registry of "observables this game has been seen to move", is a small addition and is **not** built
       because it would weaken currency; if a real run shows the pair-claim advice being ignored, revisit it
       with the ledger of who measured what and when.
+
+- [x] **Interactions were invisible: the perturbation lane moved one variable at a time (§3.3)** — closed
+      2026-12-01 (`AGENTS.md` rule 31). `factorial_effect` runs four arms (untouched / A / B / both) in one
+      boot under one seed, `_interaction()` is the single judge of what the pair did, and the model card
+      carries a `**pair**` row so the reduction cannot drop either half and keep the effect. Verified
+      against the real 4.7.2 binary: a combo that needs both a node property and a project setting comes
+      back `synergy`, and the same lever tested alone is refused even an accusation.
+      **What it still cannot do:** three or more factors (eight arms, and the design prompt refuses the
+      request rather than billing it), and any *ordered* interaction — "A first then B" vs "B first then A"
+      would need per-arm schedules, which the harness deliberately shares today so the arms differ by
+      nothing but the intervention. If a real game shows a timing-dependent mechanism, the honest move is
+      a new claim kind with its own arms, not a looser `moved()`.

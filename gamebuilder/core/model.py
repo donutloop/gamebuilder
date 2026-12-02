@@ -73,6 +73,11 @@ class Belief:
     #: compared against anything is not minimal, it is untested.
     necessary: list[str] = field(default_factory=list)
     redundant: list[str] = field(default_factory=list)
+    #: Sentences from the **four-arm** design (`factorial_effect`): what the pair did that neither half
+    #: did. A reduction that has never seen an interaction is a list of single-lever results, and an
+    #: effect that exists only when two levers move together looks like "neither lever does anything"
+    #: from each half — so the card has to carry the pairing or the parsimony deletes the effect.
+    interactions: list[str] = field(default_factory=list)
 
     def line(self) -> str:
         measured = bool(self.held or self.refuted)
@@ -162,6 +167,9 @@ class ModelCard:
             "sufficiency_gaps": len(self.sufficiency),
             "uncompared": len(self.uncompared),
             "coupled_pairs": len(self.coupled),
+            # Counted apart from `held`, because a belief that only survives when *two* levers move is a
+            # different thing than a belief, and it is the only class the one-lever lane cannot produce.
+            "paired_effects": sum(len(b.interactions) for b in self.beliefs),
         }
         return d
 
@@ -221,6 +229,12 @@ class ModelCard:
                                     + " is the only cause ever measured responsible, and nothing has been"
                                     " tested against it: the model is **not reduced** here, because"
                                     " calling a lone cause minimal would claim a comparison nobody ran")
+            for b in sorted(self.beliefs, key=lambda x: x.observable):
+                for line in b.interactions:
+                    rows_red.append(f"- `{b.observable}` — **pair**: {line}. The reduction may not drop"
+                                    " either half and keep this effect: a four-arm run is the only way"
+                                    " this was knowable, and a single-lever loop would have concluded"
+                                    " that neither lever does anything")
             for gap in self.sufficiency:
                 rows_red.append(f"- `{gap}` — **gap**: this fact had believed causes and the reduced model"
                                 " retains none that the instrument left standing as responsible. It is"
@@ -357,6 +371,13 @@ class ModelStore:
                 # Where this verdict's number came from. Only a measured verdict gets to say: an
                 # `unevidenced` row has no number to have come from anywhere, and labelling it `game`
                 # would claim a source for an absence.
+                inter = ((v.get("detail") or {}).get("interaction") or {})
+                if isinstance(inter, dict) and inter.get("kind") in ("synergy", "cancel", "carried"):
+                    pair = " + ".join(str(f) for f in (inter.get("factors") or [])) or "two levers"
+                    arms = ", ".join(f"{k}={x}" for k, x in sorted((inter.get("arms") or {}).items()))
+                    line = f"{pair}: {inter.get('why', '')}" + (f" ({arms})" if arms else "")
+                    if line not in entry.interactions:
+                        entry.interactions.append(line)
                 if state in ("held", "refuted"):
                     raw_via = str(((v.get("detail") or {}).get("observable_via")) or "")
                     kind = "engine" if raw_via.startswith("engine") else "game"

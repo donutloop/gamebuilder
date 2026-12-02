@@ -83,6 +83,29 @@ func _process(delta: float) -> void:
 \t_report()
 """
 
+MAIN_FACTORIAL = """extends Node3D
+var _combo := 0
+var _spec: Node
+
+func _ready() -> void:
+\t_spec = get_node_or_null("/root/GBSpec")
+\t_report()
+
+func _report() -> void:
+\tif _spec == null:
+\t\treturn
+\t# the effect a one-lever lane cannot see: it exists only when both levers are on, so each lever
+\t# tested alone reports a flat zero and the loop would conclude that neither is a cause
+\t_spec.call("report", "combo", _combo)
+
+func _process(delta: float) -> void:
+\tvar pitch := float(get_node("Player").get("pitch_scale"))
+\tvar assist := bool(ProjectSettings.get_setting("game/assist", false))
+\tif pitch >= 1.9 and assist:
+\t\t_combo += 1
+\t_report()
+"""
+
 FRAMES = 42
 
 CLAIM_PITCH = {"id": "pitch-drives-distance", "kind": "property_effect",
@@ -713,3 +736,84 @@ class AbductiveLoopEngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class FactorialEngineTests(unittest.TestCase):
+    """§3.3's four-arm design against the real 4.7.2 binary: what the pair did that neither half did.
+
+    The fixture's `combo` counts a frame only when `Player.pitch_scale` is raised **and** the project
+    setting `game/assist` is on. That is the case the single-lever lane gets *wrong* rather than merely
+    weak: each half alone reports a flat zero, the claim is refuted, the lever is dropped from the model
+    as "not a cause", and the reduction that follows is a tidy list of two mistakes. Here the same bytes
+    answer both questions in one boot.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-factorial-engine-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.proj = build_project(self.tmp, MAIN_FACTORIAL)
+        self.cli = make_cli(self.tmp, self.proj)
+
+    def _pair(self, **over):
+        claim = {"id": "combo-needs-both", "kind": "factorial_effect",
+                 "text": "the combo only counts while the pitch is raised and the assist is on",
+                 "node": "Player", "property": "pitch_scale", "value": 6,
+                 "setting2": "game/assist", "value2": True,
+                 "observable": "combo", "predict": "increase", "tolerance": "0.5"}
+        claim.update(over)
+        return claim
+
+    @need_godot
+    def test_the_pair_moves_it_and_the_lane_names_the_interaction(self):
+        res = self.cli.perturb_check(scene="res://scenes/main.tscn", claims=[self._pair()],
+                                     seed=11, frames=FRAMES, feature="pair-probe")
+        self.assertTrue(res.ok, res.content)
+        v = [x for x in res.data["verdicts"] if x["id"] == "combo-needs-both"][0]
+        self.assertEqual("held", v["state"], res.data["verdicts"])
+        inter = (v.get("detail") or {}).get("interaction") or {}
+        self.assertEqual("synergy", inter.get("kind"), inter)
+        self.assertEqual({"a": False, "b": False, "ab": True}, inter.get("moved"), inter)
+        self.assertEqual(["property_effect Player.pitch_scale", "setting_effect game/assist"],
+                         inter.get("factors"), inter)
+        self.assertIn("only in the combination", v["evidence"], v["evidence"])
+
+    @need_godot
+    def test_the_same_lever_alone_cannot_even_accuse_which_is_the_point(self):
+        """The contrast that makes the four-arm design worth a boot.
+
+        One lever, same game, same property: the loop learns nothing, and the reason is named. `combo`
+        never left zero in either arm, so "the change did not happen" is not a refutation the game has to
+        answer — it is a gauge with no resolution (rule 30), and the lane says so instead of filing a
+        true-looking sentence that would have removed the lever from the model. The pair is the only way
+        this fact is knowable at all.
+        """
+        single = {"id": "pitch-alone", "kind": "property_effect",
+                  "text": "raising the pitch drives the combo",
+                  "node": "Player", "property": "pitch_scale", "value": 6,
+                  "observable": "combo", "predict": "change", "tolerance": "0.5"}
+        res = self.cli.perturb_check(scene="res://scenes/main.tscn", claims=[single],
+                                     seed=11, frames=FRAMES, feature="pair-probe-single")
+        v = [x for x in res.data["verdicts"] if x["id"] == "pitch-alone"][0]
+        self.assertEqual("inconclusive", v["state"], res.data["verdicts"])
+        self.assertTrue((v.get("detail") or {}).get("no_positive_control"), v)
+        self.assertNotIn("interaction", v.get("detail") or {},
+                         "a two-arm run may not report an interaction it never measured")
+        self.assertEqual(1, res.data["summary"].get("frozen_gauge"), res.data["summary"])
+        # …and widening the design to the pair is what makes the same observable measurable at all.
+        pair = self.cli.perturb_check(scene="res://scenes/main.tscn", claims=[self._pair()],
+                                      seed=11, frames=FRAMES, feature="pair-probe-both")
+        v2 = [x for x in pair.data["verdicts"] if x["id"] == "combo-needs-both"][0]
+        self.assertEqual("held", v2["state"], pair.data["verdicts"])
+        self.assertEqual("synergy", ((v2.get("detail") or {}).get("interaction") or {}).get("kind"), v2)
+
+    @need_godot
+    def test_the_card_keeps_the_pairing_a_flat_list_of_causes_would_lose(self):
+        res = self.cli.perturb_check(scene="res://scenes/main.tscn", claims=[self._pair()],
+                                     seed=11, frames=FRAMES, feature="pair-card")
+        self.assertTrue(res.ok, res.content)
+        card = ml.ModelStore(self.proj).build(
+            subject_fp=cf.subject_fingerprint(self.proj), captures=cf.captures(self.proj))
+        self.assertTrue(any(b.interactions for b in card.beliefs),
+                        "the pair was measured and the card forgot it")
+        self.assertIn("**pair**", card.render())
+        self.assertEqual(1, card.to_dict()["counts"]["paired_effects"])
