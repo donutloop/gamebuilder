@@ -139,6 +139,13 @@ class GodotConfig:
     smoke_timeout_s: float = 150.0
     export_timeout_s: float = 900.0
     renderer: str = "mobile"
+    #: How many captures each engine lane directory keeps on disk (`spec`, `perturb`, `playtest`).
+    #: Captures are keyed by scene *and seed*, so a re-ask under a new seed writes a new file rather
+    #: than overwriting — the pile is real (measured: one question set, six seeds, 501 KiB) and every
+    #: byte of it is re-read per feature by `harvest`, `repeatability` and `observations`. Pruning is
+    #: oldest-first and never deletes a file a ledger still cites (`core/artefacts.py`); negative keeps
+    #: everything, which is what an operator auditing a stuck run should do rather than by hand-copying.
+    capture_keep: int = 24
     # Perf budgets are assertions, not decoration: a milestone may not commit while breached.
     min_fps: float = 55.0
     perf_budget_max: dict[str, float] = field(default_factory=lambda: {

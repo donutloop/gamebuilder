@@ -601,6 +601,35 @@ The engine test for all of it boots the real 4.7.2 binary, asks the same questio
 sample — not proof), then under a second seed (two samples), and finally checks that the model card will not
 believe the claim when the table says it did not repeat.
 
+## A run that lasts a day does not fill the box
+
+Every ledger here is bounded — lessons prune stale entries, counterexamples cap their records, the run
+journal drops torn lines. The engine **captures** were the exception, and making a causal claim provable
+twice made it worse on purpose: captures are keyed by scene *and seed*, so re-asking a question under a
+new seed writes a new file. Measured before the fix: one question set, six seeds, **7 files and 501 KiB**
+— all of it re-read by `harvest`, `repeatability` and the abductor on every following feature.
+
+`core/artefacts.py` bounds it, called by the lane that writes rather than by a sweeper. The interesting
+part is what it is *not* allowed to delete: the evidence gate, the causal ledger and the model card all
+re-read the bytes behind a claim, so a pruner that ate one would produce a refusal indistinguishable from
+the box having lost the evidence. So protection is a scan of every `.json` mention in every ledger, not a
+list of known fields — deliberately over-broad, because keeping a file that could have gone costs a
+kilobyte and deleting a believed one costs a feature. `.gamebuilder/perturb/claims.json` (the lane's own
+*input*) is never capture material either; eating it would quietly un-ask every question the design
+promised.
+
+`godot.capture_keep` (default 24) is the knob, and every drop names itself: the count, the directory, and
+the knob to raise. Past a sanity ceiling it refuses to delete anything at all and says prune by hand —
+bulk deletion is not a mistake a loop gets to make on its second guess.
+
+| check | what it proves |
+|---|---|
+| six seeds, one question set | the directory never exceeds the cap, per write |
+| a capture cited by `causal_claims.jsonl` | survives, over the cap, and says it was kept regardless |
+| an uncited old capture | goes — the bound has to bite, or it is decoration |
+| `..`, a symlink, a missing directory | refused / not followed / reported as an absence, never as `0 files` |
+| the real 4.7.2 binary | the same, with captures produced by real boots (`engine=41, seat=38` billed) |
+
 ## Commands
 
 There is **one command**. Everything else in this document describes lanes the loop runs, not

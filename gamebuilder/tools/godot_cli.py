@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from ..caps import Caps
+from ..core import artefacts
 from ..safety.guard import Guard, Tier
 from ..safety import gpu
 from ..safety.sandbox import WorkspaceJail
@@ -1049,6 +1050,7 @@ class GodotCLI:
             ev = proj / ".gamebuilder" / "env"
             ev.mkdir(parents=True, exist_ok=True)
             art = ev / (scene.split("/")[-1].replace(".tscn", "") + ".json")
+            self._prune_captures("env")          # scene renames pile these up
             art.write_text(json.dumps(facts, indent=2, sort_keys=True), encoding="utf-8")
 
         lines = [f"GODOT ENVIRONMENT ({'apply' if apply else 'report'}): "
@@ -1210,7 +1212,8 @@ class GodotCLI:
                                 "unevidenced": verdict["unevidenced"],
                                 "instrumented": bool(facts.get("instrumented")),
                                 "contract": verdict.get("contract", {}),
-                                "artefact": str(art)},
+                                "artefact": str(art),
+                                "pruned": self._prune_captures("playtest")},
                           kind="playtest" if not ok else "ok",
                           hint="" if ok else (
                               "the feel contract is not implemented, or cannot be evidenced: press "
@@ -1554,7 +1557,8 @@ class GodotCLI:
                                 "rules": [r.as_dict() for r in rules], "source": source,
                                 "trials": len(facts.get("trials") or []), "replays": replays,
                                 "instrumented": bool(facts.get("instrumented")),
-                                "artefact": str(art)},
+                                "artefact": str(art),
+                                "pruned": self._prune_captures("spec")},
                           kind="spec" if not ok else "ok",
                           hint="" if ok else (
                               "a rule the design promised is falsified: the repro sequence in this "
@@ -1799,8 +1803,30 @@ class GodotCLI:
                                                if x.state in (cf.UNEVIDENCED, cf.INCONCLUSIVE)],
                                 "attribution": attrib,
                                 "artefact": str(art.relative_to(proj)),
-                                "claims": len(parsed)},
+                                "claims": len(parsed),
+                                "pruned": self._prune_captures("perturb", keep_names=(cf.CLAIMS_FILE,))},
                           meta={"verdict": v})
+
+    def _prune_captures(self, subdir: str, *,
+                        keep_names: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Bound a lane's capture directory and say what it dropped (`core/artefacts.py`).
+
+        Called by the lane that *writes*, not by a sweeper: the writer knows which directory it filled,
+        and a prune living beside the write cannot drift from the naming rule that grew the pile
+        (captures are keyed by scene **and seed**, so every re-ask under a new seed is a new file).
+        Housekeeping may never cost a feature, so nothing raises here — a failed prune comes back as a
+        note, and the pass still runs with its evidence intact.
+        """
+        try:
+            receipt = artefacts.prune(self.project(), subdir,
+                                      keep=int(getattr(self.cfg.godot, "capture_keep", 24)),
+                                      ledger_root=self.jail.root, keep_names=keep_names)
+        except Exception as exc:                                # noqa: BLE001 - tidying is not a gate
+            log.debug("capture prune failed for %s", subdir, exc_info=True)
+            return {"directory": f".gamebuilder/{subdir}", "notes": [f"prune failed: {exc}"]}
+        if receipt.deleted or receipt.protected or receipt.notes:
+            log.info("%s", receipt)
+        return receipt.to_dict()
 
     def _perturb_run(self, proj: Path, scene: str, seed: int, frames: int):
         """One boot, two arms per claim. Returns `(verdict, facts)` or `(ToolResult, None)`.
