@@ -451,6 +451,9 @@ class GameFactory:
         self._hyp_probes = 0            # boots spent on candidates the team did not test
         self._hyp_probed: set[str] = set()      # candidate question-fps already asked this run
         self._hyp_lines: list[str] = []         # last proposal round, for a rework brief to reuse
+        #: One feed line per measured narrowing habit, ever (§3.5). A repeated warning is the feed's
+        #: "same red line eight times" bug, and a habit does not change between features.
+        self._diversity_said: set[str] = set()
         self._causal_probes = 0        # boots spent on explanations the team did not test
         self._causal_probed: set[str] = set()
         self._causal_since = time.time()
@@ -1249,6 +1252,43 @@ class GameFactory:
                               note=f"hypothesis probe: {getattr(cand, 'id', '?')}")
         except Exception:                                                  # a ledger is never a wedge
             log.debug("could not bill the hypothesis probe", exc_info=True)
+
+    def _diversity_lane(self, feature: Feature, out: FeatureOutcome) -> None:
+        """One feed line per measured narrowing habit. Refuses, staffs and gates nothing.
+
+        Deliberately *not* wired to the stuck ladder, the roadmap or the allocator: "you have not looked
+        at the rest of the game" is not a task with an instrument, and queueing boot-buying work because
+        a counter looked narrow is rule 18's invented work in a productive costume. Its powers are
+        speaking and recording; the record goes to `run_metrics.jsonl` so a person can check the sentence
+        against the artefacts afterwards.
+        """
+        try:
+            from . import diversity as dv
+            # The shared cached scan, so the denominator comes from the same read every other lane uses
+            # (rule 15: the project is read once, not once per role). If the board cannot supply it the
+            # report says the denominator is unknown rather than scanning the tree a second time here.
+            scan: Any = False
+            try:
+                scan = self.board.scan() or False
+            except Exception:                                     # noqa: BLE001 - unknown, not zero
+                scan = False
+            att = dv.report(self.workspace, scan=scan)
+        except Exception as exc:                                  # noqa: BLE001 - a sentence, not a gate
+            log.debug("the diversity read failed; the feature is unaffected", exc_info=True)
+            return
+        for line in att.narrowing():
+            if line in self._diversity_said:
+                continue                        # one line per finding per run, not ten (the feed's rule)
+            self._diversity_said.add(line)
+            clipped = diag.clip(line, 200)
+            self.progress.line(f"  {getattr(self, 'glyph_attention', '◔')} attention: {clipped}")
+            out.flags.append(f"attention: {clipped}")
+            try:
+                self.metrics.note(ev="diversity", feature=feature.id, text=line,
+                                  distinct_levers=len(att.levers), forcing_boots=att.boots,
+                                  forceable=att.forceable)
+            except Exception:                                     # noqa: BLE001 - a ledger line
+                log.debug("the diversity record could not be written", exc_info=True)
 
     def _write_model_card(self) -> str:
         """Regenerate `docs/MODEL.md` + `.gamebuilder/model.json` from the captures on disk.
@@ -2160,6 +2200,10 @@ class GameFactory:
             # it could halt a build, a bug in a ranking function would be a new way to stop shipping —
             # and it would be the second allocator in the same feature, which is the failure §3.3 names.
             self._agenda_lane(feature, out)
+            # Also outside `hard`, and with good reason: this lane's whole output is a sentence about the
+            # run's own habits. §3.5's self-narrowing is invisible from inside the loop, so the one place
+            # it can be caught is a line the operator reads while the box is still busy.
+            self._diversity_lane(feature, out)
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)

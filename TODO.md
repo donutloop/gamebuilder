@@ -1494,3 +1494,14 @@ What is still not bought, kept here rather than in a commit message:
       confounding still need the experiment, and two levers that are redundant only *together* (a genuine
       interaction) stay invisible until perturbation goes multi-variable, which is the factorial item below
       and is a boot-cost decision, not a missing reader.
+
+- [x] **No diversity instrument (§3.5 self-narrowing)** — closed 2026-12-01 (`AGENTS.md` rule 29).
+      `core/diversity.py` measures the run's measurement attention from the artefacts the other lanes already
+      wrote, says a named, counted sentence while the run is live when one lever/scene/seed carries the whole
+      effort, and records it to `run_metrics.jsonl`. Missing denominators are `unknown`, never a percentage,
+      and nothing at all is said below the habit floor or above a run that spread out.
+      **What it deliberately does not do:** act. The allocator has no diversity term — ranking by
+      "unfamiliarity" would buy engine boots for curiosity's sake, which is the failure §3.3's cost
+      constraint exists to stop, so the lane speaks and records only. Whether a diversity bonus in
+      `Agenda._weighted` earns its boots is an empirical question, and the honest answer today is that we have
+      not measured a long enough run to ask it.

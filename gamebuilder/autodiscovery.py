@@ -310,7 +310,21 @@ def run(args) -> int:                                            # noqa: ANN001 
         print()
         for line in summary_lines(rep, ledger, theme=t, resumed=resumed, session=session_id):
             print(line)
-        for line in cost_lines(gf, theme=t):
+        # §3.5's diversity instrument, recorded once per run by the lane that closes it — not by the
+        # display function, which stays a reader. The screen and the ledger then answer "what did the
+        # loop actually look at?" from the same bytes. It gates nothing and staffs nothing: if reading it
+        # fails, the run loses a line and says why in the log.
+        att = None
+        try:
+            # `workspace` is a real GameFactory attribute; a stand-in may not carry one, and a missing
+            # display input is a missing row, not a stack trace in the middle of somebody's run.
+            ws = getattr(gf, "workspace", None)
+            if ws:
+                from .core import diversity
+                att = diversity.observe(ws)
+        except Exception:                                        # noqa: BLE001 - instrumentation only
+            log.debug("the diversity record could not be written", exc_info=True)
+        for line in cost_lines(gf, theme=t, attention=att):
             print(line)
         if log.enabled:
             st = log.status()

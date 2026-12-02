@@ -31,10 +31,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1808 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1829 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **387s serial** and **299s wall / 403 worker-seconds** at that shape
-   (1808 tests; the co-movement probe cost no boots and holds no seat — `tests.test_abduction_lane` was
+   Measured on this box: **387s serial** and **291s wall / 393 worker-seconds** at that shape
+   (1829 tests; the diversity lane is a directory read — `tests.test_diversity_lane` measured `light`
+   with `seat=0, engine=0, live=0` and 0.1s, so the table grew without the schedule changing; the
+   co-movement probe cost no boots and holds no seat — `tests.test_abduction_lane` was
    re-measured `light`, and the causal engine module absorbed its pair assertion into a run it already made
    rather than buying another boot, so it still bills `engine=43, seat=40` as it did for the allocator's and
    the seed-bound cases before it; the new pure-offline `tests.test_artefact_bounds` was
@@ -1515,6 +1517,56 @@ offline table is handed to the engine with its own scene/frame/claim bytes, it i
 refusal, and the payoff is checked where belief actually lives — the repeatability table flips to
 `reliable` and `docs/MODEL.md`'s card puts the claim in its held column. An allocator whose chosen
 measurement the instrument refuses is worse than none: the boot is billed and the loop learns nothing.
+
+### 29. The diversity lane: what the loop looked at is a measurement, and self-narrowing is said while the run is live
+
+§3.5's warning about the outer loop is the one failure of an unattended factory that no existing ledger
+could see: "without extrinsic incentives or explicit diversity constraints, closed-loop systems may
+**self-narrow**, converging on locally familiar patterns rather than exploring the wider space" — and from
+inside, every step was locally rational, so nothing looks wrong. `run_metrics.jsonl` said how much a run
+spent and `core/agenda.py` says what the boots achieved; **nothing said what they were pointed at**. A run
+can bill honestly, ship features, and have forced one node property on one scene for twenty hours.
+
+`core/diversity.py` reads the artefacts the other lanes already wrote (`.gamebuilder/perturb/`,
+`.gamebuilder/spec/`, `agenda.jsonl`, `run_metrics.jsonl`) plus the shared offline scan, and reports
+**attention**: levers forced ×count, observables sampled, scenes, seeds, oracles. Powers: one feed line
+while the run is live (`GameFactory._diversity_lane`, outside `hard`), one row in the closing cost block,
+one `run_metrics.jsonl` record. Nothing more, and that is asserted three ways in
+`tests/test_diversity_lane.py`: no gate/bar/ledger/chip/scope imports it; its own imports are scanned
+**line by line** (a scan over the whole file would "pass" because the docstring is full of the words for
+what it promises not to touch); and `factory.py` — the one module licensed to import it, because it is the
+one that speaks it — is checked to keep `dv.report()` inside `_diversity_lane`, with no `hard.append`,
+`out.status`, `out.error` or veto anywhere in that body.
+
+The thresholds are the content, and each fires only on a *habit*:
+
+* `MIN_BOOTS = 6` — three boots on one lever is a focused investigation, not a pattern; below the floor
+  the module says nothing at all (`test_three_boots_on_one_lever_is_a_focus_not_a_habit`);
+* `CONCENTRATION = 0.8` with ≥2 distinct levers absent → "`12 of 12 perturbation boots forced one lever
+  (`Player.pitch_scale`)`", stated as a count so a person can check it in the artefacts;
+* `COVERAGE_FLOOR = 0.15` of the **forceable** table (the abductor's own `levers()` definition, not a second
+  vocabulary) → "1 of 12 forceable levers have ever been forced";
+* one seed across ≥6 forcing boots, and one scene while others exist, each with their own sentence;
+* `test_a_run_that_spread_out_is_not_called_narrow` is the other direction — a threshold that fires on
+  healthy behaviour turns the one line that carries a finding into noise, and the file refuses that.
+
+**Absence is unknown here more strictly than anywhere else.** No capture directory, no scan, an
+unreadable `project.godot` or a torn artefact each produce a `missing` line, and the coverage figure
+becomes `None`, printed as `coverage unknown (no scan denominator)`. With `scan=False` the coverage
+sentence is *forbidden* even when 12 of 12 boots hit one lever (`test_no_scan_means_unknown_never_an_-
+accusation_and_never_a_percent`) — a missing denominator must never become an accusation, and the habit
+the artefacts do prove is still said. A `claims.json` in the capture directory is not a capture either;
+counting the lane's question list as an observation would inflate every coverage number by the size of the
+plan.
+
+It may **never staff work**. "You have not looked at the rest of the game" is not a feature with an
+instrument, and queueing boot-buying jobs because a counter looked narrow is rule 18's invented work in a
+productive costume; the allocator, which does spend, is where a diversity term would belong *if* one were
+ever justified, and it is not — so `observe()` writes one record and creates no file
+(`test_it_staffs_no_work_and_queues_nothing`). The record exists so the sentence survives the terminal:
+`{"ev":"diversity","distinct_levers":1,"forcing_boots":9,"forceable":null}` is checkable afterwards, with
+`forceable` staying `null` rather than 0 (`RunMetrics.note` is the append that no summary reads, which is
+what makes it safe for a lane that measures attention).
 
 ## Godot gotchas already paid for (do not re-learn them)
 

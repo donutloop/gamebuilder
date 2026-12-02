@@ -938,6 +938,15 @@ same lever causes the other" to the top of the queue with that measurement as it
 the same claim, a far better motive — and `docs/MODEL.md` keeps the pair in the reduction section so nobody
 reduces two facts into two causes without noticing they were one.
 
+And because a loop that only ever re-probes what already answers looks healthy from the inside, the run now
+reports **what it looked at**: how many of the forceable levers have ever been forced, which observables were
+sampled, how many seeds and scenes were used. Twelve boots on one node property, nine captures on one seed,
+or twenty hours on the scene that already works each get one line while the run is still going, with the count
+in it so you can check it against the artefacts — and nothing at all is said when the project is too young for
+the question, when the denominator is missing, or when the loop genuinely spread out. It records that sentence
+and never acts on it: no gate, bar, ledger or role scope reads it, and it cannot queue work, because "you have
+not looked at the rest of the game" is an observation, not a task with an instrument.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a
