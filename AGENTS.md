@@ -31,10 +31,11 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1884 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1902 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **409s serial** and **319s wall / 424 worker-seconds** at that shape
-   (1884 tests; the revival lane added no boots to the table — proposing is an offline read, and the only
+   Measured on this box: **405s serial** and **315s wall / 418 worker-seconds** at that shape (62
+   modules;
+   (1902 tests; the revival lane added no boots to the table — proposing is an offline read, and the only
    engine pass it can buy is the one the factory's agenda tests already pay for; the four-arm design took the causal engine module to `engine=52, seat=49`, and the
    frame-budget/censoring case — 42 frames cannot say, 60 says held, so it is two boots of the same claim
    — to `engine=55, seat=52`; no verdict may be issued from a frozen gauge or a run that stopped mid-rise
@@ -1795,6 +1796,52 @@ Three things keep it inside the honesty discipline:
 `gamebuilder factory` prints `agenda revisit: <claim>@<bytes> under seed <n> — …`, the spend is billed to
 the team's cost block like any other engine pass, and the reconciliation row lands in `.gamebuilder/agenda.jsonl`
 where the yield statistics — and a person asking "what is it spending boots on?" — can read it back.
+### 34. The cycle's own clock: §2.4's phase accounting, and the refusal to answer the question it cannot answer
+
+§2.4 is not poetic about this: it asks for "fine-grained quantification of discovery time, interaction
+overhead, and error propagation across these stages", writes the loop as
+`T = T_obs + T_hyp + T_exp + T_eval + T_int` plus a hybrid coordination term `C_int`, and makes the
+open problem empirical — *when does automation stop accelerating*, given that "in interpretive domains
+`C_int` may dominate the loop, turning potential acceleration into drag". §4 repeats it: "determine when
+the interaction cost `C_int` turns from synergy to friction". The loop billed itself per role and per
+feature and still could not answer either question about itself.
+
+`core/cycle.py` is the attribution: an offline read of `run_metrics.jsonl` (which already carries
+`wall_s`, `tokens`, `reads`, `engine_passes`, `box_tools`) plus the steering receipts
+(`.gamebuilder/steer.jsonl` / `.delivered`, which already carry `ts` and `at`). It produces the six phases
+— the paper's five plus **`construct`**, declared rather than smuggled in: the scientist of §2.4 does not
+have to grow the crystal, a loop that builds games does, and folding implementation into "experiment"
+would make the dominant phase a lie about the wrong thing.
+
+Four rules, each the shape of a bug this repo has already been bitten by:
+
+* **a boot belongs to the tool that took the seat, never to the session's job title.** `box_tools` is the
+  only honest key: a QA session that ran `godot_cli_screenshot` paid for an *observation* and a session
+  that ran `godot_cli_perturb` paid for an *experiment*, whatever the role was called — the name-based
+  billing bug of rule 15, one layer up. Undifferentiated `engine_passes` fall to the session's own phase
+  only when the row names no tools at all, which is the recorded truth rather than a guess.
+* **an unattributed second is a named second.** An unknown role lands in `unattributed_s` with its name,
+  and an unmapped tool produces *"the tool table is stale: … add them to TOOL_PHASE — this lane reports,
+  it does not guess"*. `test_every_seat_taking_shipped_tool_lands_in_a_phase` asserts it against the whole
+  shipped table via `tests.test_tool_scope.universe()`, the same parity discipline as `chips.TOOL_SAY` and
+  `HARNESS_ARGS`.
+* **absence is `None`, said.** No run log ⇒ "the cycle is unmeasured, not free", and `lines()` prints
+  nothing at all; a phase with no sessions has no seconds, not zero seconds; an endpoint that reported no
+  usage leaves the phase's tokens `None` and counts `unknown_tokens`.
+* **`C_int` is two claims, not one.** The receipts line (`operator input: 4/6 note(s) heard, C_int ≈ 40s,
+  median 20s to be heard`) is a measurement and prints whenever the receipts exist; the paper's own question
+  (`human-in-the-loop: …`) is refused below `MIN_FEATURES = 5` with the sample named — an n of two is a
+  story. The rows carry different prefixes precisely so nobody reads the measurement as the verdict.
+
+It is instrumentation, never a gate, and that is structural rather than promised: the module imports
+stdlib only, and `NeverGatesTests` scans `quality/acceptance/evidence/circuit/livelock/insights/lessons/
+roadmap/factory/protocol` for an import of it. The single consumer is the closing cost block
+(`report.cost_lines(..., cycle=...)`), which degrades silently — a display line may not cost a run, and a
+stand-in factory with no workspace has no cycle to report and no cycle to invent.
+
+One limit is printed rather than hidden: a session's wall time is attributed whole to its role's phase
+because the run log does not record where *inside* a session the minutes went. Only its boots are split
+per tool. Inventing the intra-session split would be inventing a measurement.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

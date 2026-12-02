@@ -1554,3 +1554,27 @@ What is still not bought, kept here rather than in a commit message:
       `Plan.fingerprint` excludes cost). If a real run shows design-only changes genuinely overturning
       physical rejections, the honest move is a claim kind whose oracle covers the design change, not a
       second trigger here.
+
+- [x] **The loop kept no timesheet of its own cycle (§2.4/§4)** — closed 2026-12-02 (`AGENTS.md` rule 34).
+      `core/cycle.py` attributes `run_metrics.jsonl` + the steering receipts to the paper's phases (plus
+      `construct`, declared), names the dominant one, measures `C_int` from the delivery receipts, and
+      refuses the "is the human in the loop worth it" question below five features. Stdlib-only, so it
+      structurally cannot gate; the only consumer is the closing cost block.
+      **What it still cannot do:** a session's wall time is attributed whole to its role (the run log does
+      not record where inside a session the minutes went) — only boots are split per tool. Per-tool
+      wall time would need `Agent` to timestamp each call, which is a change to the session loop and is
+      **not** built because it would be instrumentation paid for with the thing it measures.
+- [ ] **Priors are still imposed from outside, never identified from data (§1, §2.2)** — the paper's
+      third level of operation is "models constrained by human-defined priors enforcing symmetries and
+      invariants", and it names the hard part: "the challenge is to identify such useful priors directly
+      from data rather than imposing them externally". `core/invariants.py` only ever judges rules the
+      **design** authored; nothing proposes a candidate from what the box has measured. The design (not
+      built, deliberately left as the next paper item): `core/priors.py`, stdlib-only, reading the
+      captures already on disk — an observable that never decreased across N captured runs becomes a
+      *candidate* `monotonic` rule, a pair measured `coupled` becomes a candidate shared-variable rule, a
+      state transition seen in every run becomes a candidate `guarded_transition`. Candidates land in
+      `.gamebuilder/priors.candidates.jsonl` with their evidence and their sample size, are **never**
+      enforceable (only the design's registered `invariants` are), are staffed as a registration proposal
+      on the feed, and are refused below the same `unevidenced` floor the invariant lane uses. The bound
+      that must not be negotiable: a candidate may no more change `Agent.allow_only` or a scorecard than a
+      library listing can, or the loop has started writing its own laws.

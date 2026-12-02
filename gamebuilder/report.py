@@ -185,7 +185,8 @@ def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = F
     return out
 
 
-def cost_lines(gf: Any, *, theme: Any = None, attention: Any = None) -> list[str]:
+def cost_lines(gf: Any, *, theme: Any = None, attention: Any = None,
+             cycle: Any = None) -> list[str]:
     """What the team cost, read back out of the ledger the run wrote. Silent when it is empty."""
     t = theme or make_theme()
     try:
@@ -264,6 +265,17 @@ def cost_lines(gf: Any, *, theme: Any = None, attention: Any = None) -> list[str
         said = dv.note(att)
     except Exception:                                          # noqa: BLE001 - a display line, not a gate
         att, said = None, ""
+    # §2.4's phase accounting, from the same ledger the cost block already reads. Optional on purpose:
+    # this is a report, and a lane that cannot run must cost the run nothing (instrumentation, never a
+    # gate). A stand-in factory with no workspace simply has no cycle to report — and no cycle to lie about.
+    try:
+        from .core import cycle as _cycle
+        cyc = cycle if cycle is not None else (
+            _cycle.report(gf.workspace) if getattr(gf, "workspace", None) else None)
+        if cyc is not None:
+            out += list(cyc.lines() if hasattr(cyc, "lines") else list(cyc))
+    except Exception:                                          # noqa: BLE001 - display, not a decision
+        pass
     if said:
         lead = t.yellow if att is not None and att.narrowing() else t.muted
         out.append(f"    {lead}attention   {t.reset}{t.muted}  {said}{t.reset}")
