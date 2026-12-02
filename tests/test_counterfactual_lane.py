@@ -419,10 +419,18 @@ class JudgeTests(unittest.TestCase):
             ("increase", (0.0, 1.0), (0.0, 1.0), {}, cf.REFUTED),
             ("decrease", (5.0, 5.0), (1.0, 5.0), {}, cf.HELD),
             ("decrease", (5.0, 5.0), (5.0, 6.0), {}, cf.REFUTED),
-            ("change", (1.0, 1.0), (2.0, 2.0), {}, cf.HELD),
-            ("change", (1.0, 1.0), (1.0, 1.0), {}, cf.REFUTED),
-            ("unchanged", (1.0, 1.0), (1.0, 1.0), {}, cf.HELD),
+            ("change", (1.0, 2.0), (3.0, 4.0), {}, cf.HELD),
+            # A verdict that rests on *no difference* needs the gauge to have demonstrated it can show a
+            # difference, so the honest rows here give both arms an intra-arm spread. Without one they
+            # are the frozen-gauge rows at the bottom of the table, not measurements.
+            ("change", (1.0, 4.0), (1.0, 4.0), {}, cf.REFUTED),
+            ("unchanged", (1.0, 4.0), (1.0, 4.0), {}, cf.HELD),
             ("unchanged", (1.0, 1.0), (9.0, 9.0), {}, cf.REFUTED),
+            # …and the rows the positive control exists for: a frozen observable cannot acquit an
+            # invariance or refute a cause, because both answers are the same bytes.
+            ("change", (1.0, 1.0), (1.0, 1.0), {}, cf.INCONCLUSIVE),
+            ("unchanged", (1.0, 1.0), (1.0, 1.0), {}, cf.INCONCLUSIVE),
+            ("increase", (2.0, 2.0), (2.0, 2.0), {}, cf.INCONCLUSIVE),
             ("above", (0.0, 1.0), (0.0, 20.0), {"expect": 10}, cf.HELD),
             ("above", (0.0, 1.0), (0.0, 5.0), {"expect": 10}, cf.REFUTED),
             ("below", (9.0, 9.0), (1.0, 9.0), {"expect": 5}, cf.HELD),
@@ -503,10 +511,18 @@ class JudgeTests(unittest.TestCase):
                   pert_facts={"lists": {"cells": [["0,0"], ["0,0", "1,0", "2,0", "3,0"]]},
                               "reported": True})
         self.assertEqual(v.state, cf.HELD, v.evidence)
+        # Same spread of segment counts in both arms: the gauge demonstrably registers a growing snake
+        # (so "the lever did not raise it" is a fact about the lever), and the refutation is earned.
         still = judge(claim,
-                      base_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True},
-                      pert_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True})
+                      base_facts={"lists": {"cells": [["0,0"], ["0,0", "1,0"]]}, "reported": True},
+                      pert_facts={"lists": {"cells": [["0,0"], ["0,0", "1,0"]]}, "reported": True})
         self.assertEqual(still.state, cf.REFUTED, still.evidence)
+        frozen = judge(claim,
+                       base_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True},
+                       pert_facts={"lists": {"cells": [["0,0", "1,0"]]}, "reported": True})
+        self.assertEqual(frozen.state, cf.INCONCLUSIVE, frozen.evidence)
+        self.assertTrue((frozen.detail or {}).get("no_positive_control"),
+                        "the summary would count it as an ordinary untestable run instead")
 
     def test_the_summary_keeps_the_four_states_apart(self):
         vs = [judge(self.claim),
@@ -708,6 +724,122 @@ class HarvestTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------- the quality bar
+class PositiveControlTests(unittest.TestCase):
+    """§3.2's other half. The lane has always refused to *accuse* the game on a gauge that could not
+    move; this is the symmetric rule it was missing — a gauge that never left one value must not
+    **acquit** either, because "the lever does not touch `score`" and "nothing in this game ever moves
+    `score`" are the same bytes.
+
+    The rule bites in one direction only: it refuses verdicts that rest on *no difference*. A verdict
+    that saw a difference is its own proof that the instrument can register one, and the last two tests
+    here are the mutation checks that keep it that way.
+    """
+
+    def _inv(self, **over):
+        return cf.validate(raw(observable="score", predict="unchanged",
+                               text="score does not depend on speed", **over))
+
+    def test_an_invariance_is_not_credited_from_an_observable_that_never_left_one_value(self):
+        v = judge(self._inv(), base=(3.0, 3.0), pert=(3.0, 3.0))
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertIn("never left one value", v.evidence, v.evidence)
+        self.assertIn("seen to change", v.hint, "the refusal has to name the control that is missing")
+        self.assertTrue((v.detail or {}).get("no_positive_control"),
+                        "the tool's summary would count it as an ordinary untestable run")
+        self.assertNotIn(v.state, (cf.HELD, cf.REFUTED),
+                         "a frozen gauge settled a claim about the game")
+
+    def test_the_same_invariance_is_credited_when_another_claim_showed_it_moving(self):
+        # The positive control, in the classic form: one experiment, two claims — the one that must
+        # move proves the gauge has resolution, and only then does the invariance mean anything.
+        control = cf.validate(raw(id="control", observable="score", predict="increase",
+                                 text="raising speed raises the score"))
+        inv = self._inv(id="invariance")
+        vs = cf.evaluate([inv, control],
+                         capture(record_for(inv, base=(3.0, 3.0), pert=(3.0, 3.0)),
+                                 record_for(control, base=(0.0, 1.0), pert=(0.0, 9.0))))
+        by = {v.id: v for v in vs}
+        self.assertEqual(cf.HELD, by["control"].state, by["control"].evidence)
+        self.assertEqual(cf.HELD, by["invariance"].state,
+                         f"the experiment did show `score` moving: {by['invariance'].evidence}")
+
+    def test_the_game_moving_it_during_play_is_itself_a_control(self):
+        v = judge(self._inv(), base=(0.0, 7.0), pert=(0.0, 7.0))
+        self.assertEqual(cf.HELD, v.state, v.evidence)
+        self.assertFalse((v.detail or {}).get("no_positive_control"))
+
+    def test_a_frozen_gauge_never_hands_out_a_pass_in_either_direction(self):
+        # MUTATION CHECK for "inconclusive on the frozen path, held on the happy path": the same
+        # frozen observable asked as a positive prediction must not come back held either.
+        up = cf.validate(raw(observable="score", predict="increase"))
+        v = judge(up, base=(2.0, 2.0), pert=(2.0, 2.0))
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertNotEqual(cf.HELD, v.state)
+
+    def test_a_refutation_the_instrument_earned_still_stands(self):
+        # MUTATION CHECK the other way: the control must not swallow well-founded accusations.
+        v = judge(self._inv(), base=(0.0, 4.0), pert=(9.0, 12.0))
+        self.assertEqual(cf.REFUTED, v.state, v.evidence)
+        self.assertFalse((v.detail or {}).get("no_positive_control"))
+
+    def test_a_confession_does_not_lend_its_resolution_to_the_instrument(self):
+        # Bags stay separate (rule 25). The node the game holds sat at 5 through both arms, so the
+        # reading nobody authored has no resolution — and another claim in the same capture moving the
+        # *game's reported* `score` must not buy an acquittal for it. Two instruments that flatly
+        # disagree are caught earlier as a contradiction; this is the quiet case where they agree and
+        # only one of them has ever moved.
+        claim = self._inv(id="invariance")
+        control = cf.validate(raw(id="control", observable="score", predict="increase",
+                                 text="raising speed raises the score"))
+        vs = cf.evaluate([claim, control], capture(
+            record_for(claim,
+                       base_facts={"values": {"score": [5.0, 5.0]}, "observed": {"score": [5.0, 5.0]}},
+                       pert_facts={"values": {"score": [5.0, 5.0]}, "observed": {"score": [5.0, 5.0]}}),
+            record_for(control, base=(0.0, 1.0), pert=(0.0, 9.0))))
+        by = {v.id: v for v in vs}
+        self.assertEqual(cf.HELD, by["control"].state, by["control"].evidence)
+        v = by["invariance"]
+        self.assertEqual(cf.INCONCLUSIVE, v.state, v.evidence)
+        self.assertTrue(str((v.detail or {}).get("observable_via", "")).startswith("engine"),
+                        "it was judged on the instrument's reading, as the lane promises")
+        self.assertEqual(["5.0"], (v.detail or {}).get("values_emitted"), v.detail)
+
+    def test_the_tool_counts_them_apart_from_an_ordinary_inconclusive(self):
+        frozen = judge(self._inv(), base=(3.0, 3.0), pert=(3.0, 3.0))
+        broken = judge(self._inv(), applied=False, error="no such property")
+        summ = cf.summarise([frozen, broken])
+        self.assertEqual(2, summ["inconclusive"], summ)
+        self.assertEqual(1, summ["frozen_gauge"], summ)
+
+    def test_the_reduction_names_the_observable_nothing_can_distinguish(self):
+        claim = self._inv()
+        att = cf.attribution([claim], capture(record_for(claim, base=(4.0, 4.0), pert=(4.0, 4.0))))
+        self.assertTrue(any("no verdict about it is credited" in n for n in att["notes"]),
+                        att["notes"])
+
+    def test_the_bar_charges_it_to_untested_and_never_to_the_veto(self):
+        # Feature completion, held down: the game did nothing wrong when the experiment was designed
+        # without a control, so this must not fire `causal-claims-falsified` (which vetoes the commit at
+        # both bars). It is an untested explanation — a note below AAA, a breach at it.
+        from gamebuilder.core.quality import Evidence, QualityBar
+        base = dict(verify_tool="godot_cli_test", verdict="1 passed, 0 failed", tests_passed=1,
+                    changed_code=1, causal_ran=True, causal_claims=1, causal_claims_expected=1,
+                    causal_unmeasured=["score-does-not-depend-on-speed"])
+        # `breaches`/`notes` carry the sentences (the names are in `gates`), so the assertions are on
+        # the wording a human or a model would actually read.
+        falsified = "falsified by a controlled perturbation"
+        sc = QualityBar("slice").assess(Evidence(**base))
+        self.assertFalse(any(falsified in b for b in sc.breaches),
+                         f"a missing control vetoed the commit: {sc.breaches}")
+        self.assertTrue(any("no positive control" in n for n in sc.notes),
+                        "said below the AAA bar as a note, not hidden: " + str(sc.notes))
+        self.assertTrue(sc.ok, f"a missing control must not block a commit: {sc.breaches}")
+        aaa = QualityBar("aaa").assess(Evidence(**base))
+        self.assertTrue(any("no positive control" in b for b in aaa.breaches), aaa.breaches)
+        self.assertFalse(any(falsified in b for b in aaa.breaches),
+                         "a missing control is not a falsified explanation")
+
+
 class QualityBarTests(unittest.TestCase):
     def _ev(self, **over):
         from gamebuilder.core.quality import Evidence

@@ -684,6 +684,68 @@ def _compare(predict: str, b: dict[str, Any], p: dict[str, Any], *, expect: Any,
             "" if ok else "the value settled somewhere else")
 
 
+def _values_emitted(s: dict[str, Any] | None) -> set[Any]:
+    """The distinct values one instrument actually produced for one observable's stats block."""
+    if not s:
+        return set()
+    if str(s.get("kind") or "") == "text":
+        uniq = {str(x) for x in (s.get("distinct") or [])}
+        last = s.get("last")
+        if last is not None:
+            uniq.add(str(last))
+        return uniq
+    out: set[Any] = set()
+    for key in ("first", "last", "max", "min"):
+        v = s.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out.add(round(float(v), 9))
+        elif isinstance(v, bool):
+            out.add(bool(v))
+    return out
+
+
+#: The verdicts that rest on *"there was no difference"* rather than on one being seen. They are the ones
+#: a dead gauge can manufacture, and they are the only ones the positive-control rule is applied to — a
+#: verdict that *did* see a difference is its own proof that the instrument can register one.
+NO_DIFFERENCE = {("unchanged", HELD), ("change", REFUTED), ("increase", REFUTED), ("decrease", REFUTED)}
+
+
+def capture_resolution(capture: dict[str, Any],
+                       claims: Iterable["Claim"] = ()) -> tuple[dict[str, set[Any]], dict[str, set[Any]]]:
+    """Every value each instrument emitted for each observable, over *all* the claims in one capture.
+
+    Two bags, never merged — the same rule the judge applies to a single arm (rule 25): an invariance
+    judged on the game's own numbers is acquitted or refused by the game's numbers, and a reading the
+    sampler took off a live node does not lend its resolution to a confession.
+
+    The observable name comes from the **claim**, not from the harness's echo. An echo that left its
+    `observable` field out used to make every gauge look frozen (the first draft of this function read
+    the echo and refused a whole run's verdicts on that silence), and the claim is the thing the
+    experiment was about anyway.
+    """
+    game: dict[str, set[Any]] = {}
+    node: dict[str, set[Any]] = {}
+    by_id = {str(c.get("id")): c for c in (capture.get("claims") or []) if isinstance(c, dict)}
+    for claim in claims:
+        obs = str(getattr(claim, "observable", "") or "")
+        rec = by_id.get(str(getattr(claim, "id", "") or ""))
+        if not obs or not isinstance(rec, dict):
+            continue
+        bucket_g, bucket_n = game.setdefault(obs, set()), node.setdefault(obs, set())
+        for arm in (rec.get("arms") or {}).values():
+            if not isinstance(arm, dict):
+                continue
+            st = _arm_observable(arm, obs)
+            if st:
+                bucket_g.update(_values_emitted(st))
+            ob, key, _capped = _observed_observable(arm, obs)
+            if ob:
+                bucket_n.update(_values_emitted(ob))
+                if key:
+                    node.setdefault(key, set()).update(_values_emitted(ob))
+    return game, node
+
+
 def conflicts(a: dict[str, Any] | None, b: dict[str, Any] | None, tol: float = 0.05) -> bool:
     """Public form: does a report contradict the instrument, same name, same sample?"""
     return _conflicts(a, b, tol)
@@ -774,6 +836,7 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
     mapped = {str(a) for a in (mapped_actions or [])}
     errors = [str(e) for e in engine_errors or ()]
     by_id = {str(c.get("id")): c for c in (capture.get("claims") or []) if isinstance(c, dict)}
+    res_game, res_node = capture_resolution(capture, claims)
     seed = int(capture.get("seed") or 0)
     out: list[Verdict] = []
     for claim in claims:
@@ -879,6 +942,33 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
         state, evidence, hint = _compare(str(claim.args.get("predict")), b, p,
                                         expect=claim.args.get("expect"),
                                         tol=float(claim.args.get("tolerance") or 0.0))
+        # 4. §3.2's positive control, and the half the lane was missing. The gauge has always been
+        # checked before an *accusation* — a lever that could not move never refutes the game. But a
+        # verdict of "no difference" is equally manufactured by an observable that never emitted more
+        # than one value: "the lever does not touch `score`" and "nothing in this game ever moves
+        # `score`" are the same bytes, and both currently read as an acquittal. A claim about a fact
+        # that has never been seen to change is refused, in both directions — it may not refute a cause
+        # and it may not certify an invariance.
+        predict = str(claim.args.get("predict") or "")
+        if (predict, state) in NO_DIFFERENCE:
+            seen = (res_node if str(prov).startswith("engine") else res_game).get(claim.observable) or set()
+            if len(seen) <= 1:
+                only = (f"{sorted(seen)[0]!r}" if seen else "nothing at all")
+                out.append(Verdict(**base, state=INCONCLUSIVE,
+                                   evidence=(f"every sample of `{claim.observable}` this instrument "
+                                             f"produced in either arm was {only} — a gauge that never "
+                                             f"left one value cannot tell '{predict}' apart from a "
+                                             f"report that is simply frozen"),
+                                   hint=(f"make the baseline actually move `{claim.observable}` at least "
+                                         f"once during the run (score one point, fire once, die once) or "
+                                         f"put a claim in the same experiment that does — the loop "
+                                         f"credits an invariance, or a refutation, only against an "
+                                         f"observable that has been seen to change"),
+                                   detail={"baseline": b, "perturbed": p, "args": dict(claim.args),
+                                           "no_positive_control": True,
+                                           "values_emitted": sorted(str(v) for v in seen)[:6],
+                                           "observable_via": prov}))
+                continue
         detail = {"baseline": b, "perturbed": p,
                   # The claim's own args, stamped by the judge onto the verdict. The artefact is the
                   # record of the experiment, and `core/abduction.py` re-proposes a refuted claim from
@@ -922,7 +1012,13 @@ def summarise(verdicts: Iterable[Verdict]) -> dict[str, Any]:
                                if str(((x.detail or {}).get("observable_via"))
                                       or "").startswith("engine")),
             "conflicted": sum(1 for x in v
-                              if "two instruments" in (x.evidence or ""))}
+                              if "two instruments" in (x.evidence or "")),
+            # Counted separately from `inconclusive`, because the fix is different: an inconclusive
+            # verdict from a lever that would not move is a broken intervention, and one from an
+            # observable that never left its first value is a missing positive control. The first is
+            # fixed in the scene, the second in the experiment design.
+            "frozen_gauge": sum(1 for x in v
+                                if isinstance(x.detail, dict) and x.detail.get("no_positive_control"))}
 
 
 # -------------------------------------------------------------------- attribution
@@ -1106,6 +1202,17 @@ def attribution(claims: list[Claim], capture: dict[str, Any]) -> dict[str, Any]:
             out["notes"].append(
                 f"`{obs}`: {', '.join(c.id for c in pool[1:])} move it the way {chosen.id} does — "
                 f"{chosen.id} is the one the game is actually wired to")
+    # The same instrument fact, said where the reduction is reported: a "minimal" set built while some
+    # observable never left its first value is a reduction over half the measurement. `evaluate()` is
+    # still the only judge — this is the sentence, not the verdict.
+    res_game, res_node = capture_resolution(capture, claims)
+    for obs, entry in sorted(out["observables"].items()):
+        seen = res_game.get(obs) or res_node.get(obs) or set()
+        if len(seen) <= 1 and (entry["responsive"] or entry["inert"] or entry["unmeasured"]):
+            out["notes"].append(
+                f"`{obs}`: every sample this instrument produced was "
+                f"{(sorted(str(v) for v in seen)[:1] or ['nothing'])[0]} — nothing about it can be "
+                f"distinguished, so no verdict about it is credited (see the positive-control hint)")
     unmeasured = sum(len(e["unmeasured"]) for e in out["observables"].values())
     if unmeasured:
         out["notes"].append(f"{unmeasured} claim(s) were never measured: the minimal set above covers "

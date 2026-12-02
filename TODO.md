@@ -1506,3 +1506,17 @@ What is still not bought, kept here rather than in a commit message:
       constraint exists to stop. Whether even the tie-break improves long runs is an empirical question this
       box has not yet run long enough to answer; the number is recorded (`diversified` in
       `run_metrics.jsonl`/`agenda.jsonl`) precisely so a person can answer it from the ledger later.
+
+- [x] **No positive control on causal experiments (§3.2 measurement validity)** — closed 2026-12-01
+      (`AGENTS.md` rule 30). Verdicts resting on "no difference" now require the observable's gauge to have
+      emitted more than one distinct value anywhere in the capture, per instrument bag, and come back
+      `inconclusive` naming the missing control. Charged to untested explanations, never to falsifications,
+      so it cannot veto a commit; verified against the real 4.7.2 binary, which now refuses to acquit a
+      frozen `hud_version`.
+      **What it still cannot do:** resolution is judged *within one capture*. An observable that some older
+      experiment moved is still refused today — deliberate (an artefact from another experiment is not
+      evidence about this one, the same currency rule as frame reviews and playtests), but it means a design
+      that asks one claim per experiment will keep paying the control cost. The alternative, a cross-capture
+      registry of "observables this game has been seen to move", is a small addition and is **not** built
+      because it would weaken currency; if a real run shows the pair-claim advice being ignored, revisit it
+      with the ledger of who measured what and when.

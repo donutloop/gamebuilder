@@ -953,6 +953,19 @@ tie-break, never a bonus — payoff still decides, the tier still decides, and i
 order is exactly what it always was — because buying an engine boot for novelty is the failure the cost
 constraint exists to prevent. The feed says when it happened (`1 sent to fresher ground`).
 
+One asymmetry was still open, and it is the classic experimental-design rule: every experiment needs a
+**positive control**. The judge has always refused to blame the game for "nothing changed" when the lever
+could not move — but it was crediting the mirror image. A fact the game reports every frame and never once
+changes ("the hud build number does not depend on gravity") came back *held*, because nothing differed
+between the arms; so did the opposite claim come back *refuted*. Both answers were free, from a gauge that
+had never produced more than one value. Now a verdict that rests on *no difference* requires the instrument
+to have emitted at least two somewhere in the capture — per instrument, never borrowed across the game's
+confession and the node's reading — and the answer is `inconclusive`, naming the control that was missing.
+A verdict that *did* see a difference is its own proof of sensitivity and is untouched. And because the
+missing control is a flaw in the loop's experiment rather than in the game, it is charged as an untested
+explanation (a note below the AAA bar, a breach at it) and never as a falsification, which would have
+vetoed the commit.
+
 What the lane pointedly does **not** claim: that its ranking is probabilistic (the posterior is a Laplace
 count over a handful of measurements, and the parsimony figure is a description-length proxy, both
 labelled as such in the code), or that any of it is believed. Every number in `hypotheses.jsonl` is a

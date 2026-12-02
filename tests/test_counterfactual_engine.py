@@ -47,6 +47,7 @@ var _distance := 0.0
 var _fall := 0.0
 var _velocity := 0.0
 var _score := 0
+var _hud_version := 3
 var _gravity := 980.0
 var _spec: Node
 
@@ -62,6 +63,9 @@ func _report() -> void:
 \t_spec.call("report", "distance", _distance)
 \t_spec.call("report", "fall", _fall)
 \t_spec.call("report", "score", _score)
+\t# reported and never changed by anything in the game: the positive-control case needs a gauge with
+\t# no resolution to prove, and inventing one would be testing the fixture
+\t_spec.call("report", "hud_version", _hud_version)
 \t# `hi_score` is deliberately never reported: the claim about it must come back unevidenced.
 
 func _process(delta: float) -> void:
@@ -603,6 +607,41 @@ class AbductiveLoopEngineTests(unittest.TestCase):
 
     def _states(self, res):
         return {v["id"]: v["state"] for v in res.data["verdicts"]}
+
+    def test_an_invariance_about_an_observable_that_never_moved_is_no_acquittal(self):
+        """§3.2's positive control, on bytes Godot wrote rather than bytes a test typed.
+
+        `hud_version` is reported every frame and never changes, so "changing gravity leaves
+        `hud_version` unchanged" is free: a frozen gauge hands back `held` for anything written against
+        it, and the loop would have committed the story. The sibling claim on `distance` is in the same
+        capture on purpose — it proves the experiment ran fine, and that a control on one observable
+        buys nothing at all for another.
+        """
+        hud = {"id": "gravity-not-hud", "kind": "property_effect",
+               "text": "gravity has nothing to do with the hud build number",
+               "node": "Player", "property": "pitch_scale", "value": 6,
+               "observable": "hud_version", "predict": "unchanged", "tolerance": "0.5"}
+        control = {"id": "pitch-drives-distance", "kind": "property_effect",
+                   "text": "pitch_scale drives how far the world scrolls",
+                   "node": "Player", "property": "pitch_scale", "value": 6,
+                   "observable": "distance", "predict": "increase", "tolerance": "0.5"}
+        res = self._perturb([hud, control], feature="control-probe")
+        states = self._states(res)
+        self.assertEqual("held", states["pitch-drives-distance"], res.content)
+        self.assertEqual("inconclusive", states["gravity-not-hud"], res.data["verdicts"])
+        v = [x for x in res.data["verdicts"] if x["id"] == "gravity-not-hud"][0]
+        self.assertTrue((v.get("detail") or {}).get("no_positive_control"), v)
+        self.assertIn("never left one value", v["evidence"], v)
+        self.assertEqual(1, res.data["summary"].get("frozen_gauge"), res.data["summary"])
+        # …and nothing was accused: an unmeasurable invariance is untested work, not a counterexample
+        # the engineer has to answer for, and not a belief the model card may carry either.
+        self.assertEqual([], cf.CausalLedger(self.tmp).open("control-probe"),
+                         "a frozen gauge opened a work item against a game that did nothing wrong")
+        card = ml.ModelStore(self.proj).build(
+            subject_fp=cf.subject_fingerprint(self.proj), captures=cf.captures(self.proj))
+        for b in card.beliefs:
+            if b.observable == "hud_version":
+                self.assertEqual([], b.held, "the card believed a frozen gauge")
 
     def test_the_loop_proposes_its_own_question_and_the_engine_answers_it(self):
         from gamebuilder.core import abduction as ab

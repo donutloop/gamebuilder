@@ -657,7 +657,11 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
         "through GBSpec and a `predict` of increase, decrease, change, unchanged, above, below or "
         "equals (with a numeric `expect` for the last three). Say what would count as the claim being "
         "WRONG — 'faster should feel better' is a mood, not a hypothesis, and watching a lever move "
-        "because you moved it is refused. 1-3 claims, the ones the game's design actually rests on."
+        "because you moved it is refused. A claim predicting `unchanged` (or naming a cause you expect "
+        "to be inert) is only believed if the experiment has *seen* that observable move somewhere: "
+        "pair it with a claim that must move the same observable, or make the game change it during "
+        "play, or it comes back `inconclusive` and is charged as untested — a gauge that never left one "
+        "value cannot acquit anything. 1-3 claims, the ones the game's design actually rests on."
     )
     t0 = time.time()
     try:
