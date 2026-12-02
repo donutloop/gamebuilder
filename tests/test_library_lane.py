@@ -111,6 +111,13 @@ def closed_port_url() -> str:
     return f"http://127.0.0.1:{port}/api/v1"
 
 
+#: The installer's retry ladder sleeps (3, 10, 30) between attempts — by design, and asserted in
+#: `tests/test_toolchain.py`. Nothing in *this* lane is about the ladder: a refused port and a
+#: not-ok `/health` are both transient-shaped faults, so each of those two tests was spending 13 s
+#: in `time.sleep` to conclude "the step failed and named the fault". One attempt, same verdict.
+ATTEMPTS_ONCE = 1
+
+
 def call(tools: AssetLibraryTools, name: str, **args):
     """Through the registry, because that is where a raised `ToolError` becomes the `[kind]` + HINT
     the model actually reads — a test that calls the handler directly tests a path nobody uses."""
@@ -737,7 +744,7 @@ class InstallLaneTests(unittest.TestCase):
                              env=lambda n: closed_port_url())
         (st,) = steps
         self.tc.apply_plan(steps, cwd=Path(self._tmp.name), opener=safe_opener,
-                           progress=lambda m: None)
+                           attempts=ATTEMPTS_ONCE, progress=lambda m: None)
         self.assertTrue(st.failed)
         self.assertIn(st.fault.kind, ("refused", "dns", "timeout", "http", "size"))
         self.assertTrue(st.fault.hint)
@@ -748,7 +755,7 @@ class InstallLaneTests(unittest.TestCase):
         steps = self.tc.plan(["asset-library"], arch="aarch64", env=lambda n: base)
         (st,) = steps
         self.tc.apply_plan(steps, cwd=Path(self._tmp.name), opener=safe_opener,
-                           progress=lambda m: None)
+                           attempts=ATTEMPTS_ONCE, progress=lambda m: None)
         self.assertTrue(st.failed, st.result)
 
     def test_the_installer_and_the_lane_agree_on_what_is_safe(self):

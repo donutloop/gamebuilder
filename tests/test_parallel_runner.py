@@ -254,7 +254,10 @@ class T(unittest.TestCase):
     def test_talk_to_the_endpoint(self):
         port = int(os.environ["GB_TEST_SERVER_PORT"])
         srv = HTTPServer(("127.0.0.1", port), _H)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        # poll_interval is not decoration: the default 0.5 s makes every `shutdown()` in this
+        # generated module cost a poll slice (see tests/net_stub.py for the suite-wide version).
+        threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.02),
+                         daemon=True).start()
         base = "http://127.0.0.1:" + str(port)
         for _ in range(%d):
             if "%s" == "POST":
@@ -365,6 +368,36 @@ class T(unittest.TestCase):
         with mock.patch("sys.stderr", err2), mock.patch("sys.stdout", out2):
             self.assertEqual(pt.main(["test_two", "--expect-count", "2"]), 0)
 
+    def test_the_count_gate_counts_beside_the_run_and_still_bites(self):
+        """The default path — nobody passes `--expect-count`, so the runner counts the suite itself
+        while the workers are already running. Moving that 10-20 s import off the critical path must
+        not have moved it out of the verdict: a wrong total still exits 1.
+        """
+        for name in ("one", "two"):
+            _write(self.dir, f"test_{name}.py", HEAD + """
+
+class T(unittest.TestCase):
+    def test_a(self):
+        pass
+""")
+        truth = pt.count_tests(where=self.dir)
+        self.assertEqual(truth, 2, "the fixture suite is not what this test thinks it is")
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+            self.assertEqual(pt.main([]), 0, out.getvalue())
+        self.assertIn("counting tests beside the run", out.getvalue(),
+                      "the gate went back to being a pause before the pool started")
+        self.assertIn("2 tests", out.getvalue())
+        err2, out2 = io.StringIO(), io.StringIO()
+        real = pt.count_tests
+        try:
+            with mock.patch.object(pt, "count_tests", lambda *a, **kw: 99):
+                with mock.patch("sys.stderr", err2), mock.patch("sys.stdout", out2):
+                    self.assertEqual(pt.main([]), 1, "a mis-counted suite was allowed to look green")
+                self.assertIn("billed 2 tests", err2.getvalue())
+        finally:
+            pt.count_tests = real
+
     def test_a_typo_must_not_look_like_a_green_run(self):
         _write(self.dir, "test_real.py", HEAD + """
 
@@ -435,6 +468,121 @@ class T(unittest.TestCase):
         self.assertTrue(all(r.ok for r in results), [r.tail for r in results if not r.ok])
 
 
+class ScheduleOrderTests(Fixture):
+    """The order inside each lane is a decision, so it is asserted as one.
+
+    A queue that happens to be alphabetical starts the cheapest work first and the thing that
+    decides the wall clock last: on the shipped table that meant `godot_lane` (~90 s of real boots)
+    beginning fifth in the serialised lane while four cheap modules went before it, and the two
+    ~50 s light stragglers reaching the back of the pool. Both cost wall clock for no reason.
+    """
+
+    def _modules(self) -> dict:
+        # Named so that alphabetical order is the *opposite* of cost order — otherwise the test
+        # passes for the wrong reason, which is the kind of fixture that lets a scheduler ship
+        # broken. LPT: m_heavy(9s) → a_middle(4s), z_cheap(1s) → a_quick(0.5s).
+        for name, secs, engine in (("z_cheap", 1.0, 0), ("m_heavy", 9.0, 25),
+                                   ("a_middle", 4.0, 25), ("a_quick", 0.5, 0)):
+            _write(self.dir, f"test_{name}.py", HEAD + """
+
+class T(unittest.TestCase):
+    def test_a(self):
+        time.sleep(0.05)
+""")
+        return {"tests.test_z_cheap": {"tests": 1, "seconds": 1.0, "engine": 0, "live": 0, "seat": 0},
+                "tests.test_m_heavy": {"tests": 1, "seconds": 9.0, "engine": 25, "live": 0, "seat": 0},
+                "tests.test_a_middle": {"tests": 1, "seconds": 4.0, "engine": 25, "live": 0, "seat": 0},
+                "tests.test_a_quick": {"tests": 1, "seconds": 0.5, "engine": 0, "live": 0, "seat": 0}}
+
+    def test_each_lane_starts_with_its_heaviest_measured_module(self):
+        lanes = self._modules()
+        # One light worker: order is only observable when the lane is a queue rather than a crowd.
+        results = pt.run(self.plan(jobs=1, lanes=lanes))
+        by = {r.module: r for r in results}
+        self.assertTrue(all(r.ok for r in results), [r.tail for r in results if not r.ok])
+        box = sorted((m for m in by if by[m].lane == "box"), key=lambda m: by[m].started)
+        light = sorted((m for m in by if by[m].lane == "light"), key=lambda m: by[m].started)
+        self.assertEqual(box, ["tests.test_m_heavy", "tests.test_a_middle"],
+                         "the serialised lane ran its cheapest module first and left the engine "
+                         "lane to the end — that ordering is the wall clock")
+        self.assertEqual(light, ["tests.test_z_cheap", "tests.test_a_quick"],
+                         "the light lane's queue was alphabetical, not longest-first")
+
+    def test_ordering_never_turns_the_box_lane_into_a_crowd(self):
+        """Whatever the order, the seat promise is the invariant — the sort must not buy speed with
+        two engine passes on one GB10."""
+        lanes = self._modules()
+        results = pt.run(self.plan(jobs=4, lanes=lanes))
+        self.assertEqual(pt.max_lane_concurrency(results, "box"), 1)
+
+
+class StubServerHygieneTests(unittest.TestCase):
+    """`tests/net_stub.py` is the suite's own tooling, so it is asserted like tooling.
+
+    It exists because `socketserver`'s default `serve_forever(poll_interval=0.5)` made every
+    `shutdown()` in the suite wait out a poll slice: seven modules had grown the same five-line
+    stub-server idiom, and the arithmetic was ~8 s of wall clock spent in `select()` being told to
+    leave — serialisation nobody was testing for. `tests/test_vision.py` was the proof: 6.5 s of its
+    6.9 s was poll slices, not vision.
+    """
+
+    def test_a_stub_shuts_itself_down_promptly(self):
+        import http.server
+        import urllib.request
+        from tests import net_stub
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        thread = net_stub.serve_forever_in_thread(srv, name="gb-stub-selftest")
+        serving = False
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{srv.server_address[1]}/", timeout=5) as resp:
+                self.assertEqual(resp.read(), b"{}")
+            serving = thread.is_alive()          # asked *before* shutdown: afterwards it is gone,
+                                                 # which is the point of the test
+            t0 = time.monotonic()
+            srv.shutdown()
+            closed = time.monotonic() - t0
+        finally:
+            srv.server_close()
+        self.assertTrue(serving, "the helper returned a thread that never served")
+        self.assertLess(closed, 0.2,
+                        f"`shutdown()` took {closed:.2f}s: the stub is back to waiting out a default "
+                        f"0.5s poll slice — start it through tests/net_stub.py")
+        self.assertLessEqual(net_stub.POLL_S, 0.05, "the poll interval grew back")
+
+    def test_no_module_starts_a_stub_the_slow_way(self):
+        """The idiom, not just the constant: a lane that re-grows its own `serve_forever` thread
+        re-adds a half-second per test that no assertion is measuring.
+
+        Matched on the construction — a spawned thread whose target calls the server's own
+        forever-loop directly — not on the string appearing anywhere in the file; otherwise every
+        call to the helper and every sentence explaining why it exists becomes an offender, which
+        is a test that can only be satisfied by deleting the explanation.
+        """
+        bad = re.compile(r"Thread\([^)]*\bserve_forever\b")
+        offenders = []
+        for path in sorted(list((ROOT / "tests").glob("*.py")) +
+                           list((ROOT / "tests" / "fakes").glob("*.py"))):
+            if path.name == "net_stub.py":
+                continue
+            for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if bad.search(line) and "poll_interval" not in line:
+                    offenders.append(f"{path.name}:{no}: {line.strip()[:80]}")
+        self.assertFalse(offenders,
+                         "stub servers must come from tests/net_stub.py (serve_forever_in_thread) or "
+                         "pass poll_interval themselves: " + "; ".join(offenders))
+
+
 class LaneTableTests(unittest.TestCase):
     """The checked-in measurement has to stay a measurement of *this* tree."""
 
@@ -466,14 +614,28 @@ class LaneTableTests(unittest.TestCase):
         doc = json.loads((ROOT / "tests" / "lanes.json").read_text(encoding="utf-8"))
         recs = list(doc["modules"].values())
         heavy = [r for r in recs if pt.is_heavy(r)]
+        light = [r for r in recs if not pt.is_heavy(r)]
         self.assertLess(len(heavy), len(recs), "every module is box: there is no parallel suite")
-        serial_sum = sum(r["seconds"] for r in recs) or 1.0
+        # What used to be asserted here was `box_sum < serial_sum * 0.8`. That ratio was a proxy for
+        # "there is something worth overlapping", and it broke the opposite way to the one it was
+        # written for: making the offline lanes ~3× cheaper raised the box lane's *share* of the
+        # total past 80% and failed the run while `make test` was faster than it had ever been. The
+        # direct claims are: enough cheap work exists to keep a pool fed, and the serialised lane
+        # stays inside its measured ceiling.
+        self.assertGreaterEqual(len(light), 20,
+                        "only a handful of modules are parallel; the fan-out is decorative")
+        self.assertGreaterEqual(sum(r["seconds"] for r in light), 30.0,
+                        "the parallel lane has ~no work in it: `make test` is the serial suite with "
+                        "extra steps")
+        # and the claim the whole exercise is about, stated as a number rather than a hope.
+        # 260 s is a measured ceiling, not a taste: the lane measured 222 s after the three costs
+        # that were removed from it — two deadline tests that waited out the product's own 30 s and
+        # 20 s of eval slack while holding the GPU seat, the installer's 3+10 s retry ladder being
+        # paid inside tests that are not about the ladder (`toolchain.retry` asserts it), and
+        # `serve_forever`'s 0.5 s poll slice on every stub shutdown in the suite. What is left is
+        # ~205 real engine boots and ten real completions: verification, not waiting.
         box_sum = sum(r["seconds"] for r in heavy)
-        self.assertLess(box_sum, serial_sum * 0.8,
-                        "the serialised lane holds ~all the wall clock; there is nothing to "
-                        "overlap, so `make test` is not actually parallel")
-        # and the claim the whole exercise is about, stated as a number rather than a hope
-        self.assertLess(box_sum, 300.0,
+        self.assertLess(box_sum, 260.0,
                         f"the box lane alone is {box_sum:.0f}s; go and make the heavy lane cheaper")
 
 

@@ -28,6 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tests.net_stub import serve_forever_in_thread                    # noqa: E402
+
 from gamebuilder.safety.gpu import GATE, GpuGate                 # noqa: E402
 
 
@@ -201,7 +203,7 @@ class LlmClientReportsItsOwnWork(unittest.TestCase):
                 self.wfile.write(body)
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        serve_forever_in_thread(srv, name="gb-stub-gpu")
         try:
             cli = LLMClient(LLMConfig(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
                                       model="m", max_retries=0, request_timeout_s=10.0),

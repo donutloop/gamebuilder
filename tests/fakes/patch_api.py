@@ -414,11 +414,21 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def serve(records: list[dict[str, Any]], **kw: Any):
-    """Start the stub; returns (server, base_url). Call `server.shutdown()` when done."""
+    """Start the stub; returns (server, base_url). Call `server.shutdown()` when done.
+
+    The accept loop is started through `tests/net_stub.py`: the default `serve_forever` poll is
+    0.5 s, so a stub per test used to cost a poll slice on the way out — 60 tests of this lane was
+    most of a second of pure `select()`, and the same idiom was spread over seven modules.
+    """
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     srv.daemon_threads = True
     srv.stub = Stub(records, **kw)                                  # type: ignore[attr-defined]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
+    try:
+        from tests.net_stub import serve_forever_in_thread
+    except ImportError:                                   # loaded by file path: no package on the path
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from tests.net_stub import serve_forever_in_thread
+    serve_forever_in_thread(srv, name="gb-stub-library")
     port = srv.server_address[1]
     return srv, f"http://127.0.0.1:{port}/api/v1"

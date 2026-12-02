@@ -42,6 +42,7 @@ from gamebuilder.core.agent import Agent
 from gamebuilder.harness import Harness
 from gamebuilder.llm.models import ChatResult, Message, StreamEvent, ToolCall, Usage
 from gamebuilder.util.term import Theme, term_width
+from tests.net_stub import serve_forever_in_thread
 
 from .test_core import make_fixture
 from .test_llm import chunk, sse
@@ -263,7 +264,7 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         self.root = make_fixture(Path(self._tmp.name))
         PAYLOADS.clear()
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubVLM)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        serve_forever_in_thread(self.srv, name="gb-stub-cli")
         self.addCleanup(self.srv.shutdown)
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self._tmp.cleanup)
@@ -273,7 +274,18 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
                     "GB_MODEL": "qwen3.8-flash-next",
                     "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
-                    "AUTOPILOT_IDLE_S": "1",
+                    # The loop's own waits, off. `AUTOPILOT_IDLE_S` below is an alias for
+                    # `idle_replan_s` (the empty-backlog replan wait), so it never touched the
+                    # between-session sleep at all — the child was sleeping `idle_sleep_s`=2s per
+                    # cycle and the failure backoff's 5s on top, and each of these four tests paid
+                    # ~7s of wall clock to sit through the loop's courtesy pauses. Those governors
+                    # are asserted where they live (`tests/test_stuck.py`, `test_autopilot.py`);
+                    # what is asserted *here* is the narration, the log and the timeline, none of
+                    # which is a stopwatch.
+                    "AUTOPILOT_IDLE_S": "0",
+                    "GB_AUTOPILOT_IDLE_SLEEP_S": "0",
+                    "GB_AUTOPILOT_FAILURE_BACKOFF_BASE_S": "0",
+                    "GB_AUTOPILOT_FAILURE_BACKOFF_CAP_S": "0",
                     "NO_COLOR": "1", "COLUMNS": "140"})
         # Same two paths as the shell test: the checkout, or the *installed* console script, which
         # is a separate tree and must import from site-packages rather than here.
