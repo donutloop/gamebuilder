@@ -213,6 +213,35 @@ _SESSION_SEQ = [0]
 _WRITE_SEQ = [0]
 
 
+class FakeJournal:
+    """Mirrors the two write doors of `core/journal.py`, because the old double had neither.
+
+    It used to be two lambdas that dropped the write on the floor. That is precisely how the team
+    lane got away with never writing a handover note: the single-role lane called `write_state`, the
+    double pretended it had worked, and no test could tell a written file from a swallowed call.
+    """
+
+    def __init__(self, workspace: Path):
+        self.workspace = Path(workspace)
+        self.states: list[str] = []
+        self.appended: list[tuple[str, str]] = []
+
+    def write_state(self, summary, meta=None) -> Path:
+        p = self.workspace / "docs" / "STATE.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(summary).rstrip() + "\n", encoding="utf-8")
+        self.states.append(str(summary))
+        return p
+
+    def append(self, kind, text) -> Path:
+        p = self.workspace / "docs" / f"{str(kind).upper()}.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text((p.read_text(encoding="utf-8") if p.is_file() else "") + str(text),
+                     encoding="utf-8")
+        self.appended.append((str(kind), str(text)))
+        return p
+
+
 class RoleHarness:
     def __init__(self, workspace, brief="", roadmap=None, behaviour=None, verdicts=None,
                  git=None, shared=None, client=None, qa_client=None, **kwargs):
@@ -221,8 +250,7 @@ class RoleHarness:
         self.role = brief.split(":", 1)[-1].split(":")[0].strip() if ":" in brief else "?"
         self.roadmap = roadmap
         self.factory_seen_roles: list[str] = []
-        self.journal = type("J", (), {"write_state": lambda s, summary, meta=None: None,
-                                      "append": lambda s, k, t: Path("x")})()
+        self.journal = FakeJournal(workspace)
         self.git = git if git is not None else FakeGit({})
         # Injectable so a test can put the *reviewer's* client on the table without touching the
         # role agents': the reviewer answers through it, and whether a silent reviewer can buy a
@@ -1713,6 +1741,55 @@ class BoxPassLedgerTests(_TeamCase):
         self.assertEqual(rec["tool_calls"], 6)
         self.assertEqual(rec["engine_passes"], 0,
                          "a measured zero must not be quietly replaced by a guessed figure")
+
+
+class HandoverNoteTests(_TeamCase):
+    """The team lane owes the next, amnesiac session a handover — and never wrote one.
+
+    The single-role lane has always closed a feature by writing `docs/STATE.md` (what shipped, what
+    the verify pass said, what the next session needs to know). The team lane — the one
+    `gamebuilder autodiscovery` actually runs — never called it, so across `Workspace/snake_03122026`
+    the file was never written: the blackboard's handover section was permanently absent, and roles
+    spent nine calls between them opening a file the loop was supposed to have filled.
+    """
+
+    def _state_doc(self):
+        p = self.tmp / "docs" / "STATE.md"
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+    def test_a_finished_feature_leaves_a_handover_note(self):
+        git = FakeGit({"diff": "+func _jump() -> void:\n\tpassed = true\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA, "reviewer": "approve"}, git=git)
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Player can jump", detail="a jump on press", acceptance="the player leaves the ground",
+                   verify="godot_cli_test")
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(len(rep.outcomes), 1)
+        text = self._state_doc()
+        self.assertTrue(text.strip(), "the team lane closed a feature and wrote no handover at all")
+        self.assertIn("Player can jump", text)
+        self.assertIn(rep.outcomes[0].status.upper(), text)
+        self.assertIn("backlog:", text, "the next session needs the queue shape, not just the verdict")
+
+    def test_a_failed_feature_leaves_one_too_because_that_is_the_one_that_matters(self):
+        git = FakeGit({"diff": "+func jump()\n"})
+        team = TeamFactory(behaviour={"qa": {**GOOD_QA, "verify_exit": 3}, "reviewer": "approve"},
+                          git=git)
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Player can jump", detail="a jump on press", acceptance="the player leaves the ground",
+                   verify="godot_cli_test")
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 0, "the fixture must actually be a feature that did not ship")
+        out = rep.outcomes[0]
+        self.assertNotIn(out.status, ("done", ""), "the fixture must not be a shipped feature")
+        text = self._state_doc()
+        self.assertIn("why:", text, "a feature that failed is the one worth handing over")
+        self.assertIn(out.status.upper(), text)
+        self.assertIn("verify: none captured", text,
+                      "the handover must say no machine verdict exists, not leave it unsaid")
+
 
 
 if __name__ == "__main__":

@@ -2382,6 +2382,18 @@ class GameFactory:
             # Same reason for the livelock ledger: the attempts that proved nothing are exactly the
             # ones the fixed-point rule needs in order to refuse a third reprint.
             self._note_attempt(feature, out)
+            # And the same reason for the handover note. The single-role lane has always written
+            # `docs/STATE.md`; the **team** lane never did, so across the whole of
+            # `Workspace/snake_03122026` it was never written at all: the blackboard's handover
+            # section was permanently absent, nine role calls across two features went into opening
+            # a file the loop was supposed to have written, and the only memory that survived a
+            # feature boundary was the lesson store.
+            try:
+                lane = getattr(self, "_last_harness", None)
+                if lane is not None and hasattr(ap, "_write_state"):
+                    ap._write_state(lane, feature, out)
+            except Exception as exc:                                # noqa: BLE001
+                log.debug("state handover failed", exc_info=True)   # docs never stop the loop
 
     def _checkpoint(self, label: str) -> str:
         """Freeze the project; return the checkpoint id, or "" when there is no lane to do it with."""
@@ -3259,6 +3271,10 @@ class GameFactory:
         t_role = self.clock()
         try:
             harness = ap._build_harness(feature, out, label=role.name)
+            # The journal behind it is the project's, not the role's: the feature's handover note
+            # (see `_feature_pipeline`) writes through the last one we built rather than opening a
+            # session just to get at a file handle.
+            self._last_harness = harness
             if harness is None:
                 run.note = out.error or "session could not start"
                 self.progress.role_end(role.name, ok=False, note=run.note)
