@@ -2076,6 +2076,58 @@ and each is asserted in `tests/test_architecture_lane.py`:
   `allow`/`deny`/`needs`/`brief` are now a gate, as is "every granted or refused tool is one the lanes
   actually ship".
 
+### 36. The decision lane: an accepted ADR before the code, and a bar that can tell a decision from a caption
+
+Rule 35 made the *shape* falsifiable; the question that survived it was "why is it shaped this way", and
+the only place it could be answered was a commit message written after the fact. `core/adr.py` is a
+required artefact in the same family as the evidence ledger and the acceptance report: an accepted
+decision must exist for a code path **before** anything writes to it, and the commit is scored on whether
+that decision predates the bytes. These hold, and each is asserted in `tests/test_adr_lane.py`:
+
+* **the gate is the write, not a paragraph.** `Agent._adr_gate` refuses `fs_write`/`fs_edit`/
+  `godot_cli_scene`/`godot_cli_resource` on a code path no *accepted* record covers, before the tool is
+  dispatched — the same seam as `read-first`, so a human driving the shell meets it too. `kind
+  =adr-missing`, and the hint names the one call (`adr_write`) that unlocks it. `circuit.REFUSAL_KINDS`
+  counts it as a decision, not a broken box.
+* **a gate with no door is a wall, not a gate.** A session whose toolkit cannot author a decision is not
+  gated: the engineer holds `adr_write`, the designer/QA/reviewer deny it, and the check is against the
+  **registry** (what the session can call), not the scope list. The commit bar scores the register either
+  way, so turning the gate off hides the refusal and not the fact.
+* **absence is `unknown`, never `covered`.** No record is not an approved record (the fail-closed pair,
+  asserted in both directions); a `proposed` record gates a write without licensing one
+  (`adr-unaccepted`); a record the store could not parse answers `unknown` naming the file — the loop
+  will not guess whether its decision is inside something it could not read (rule 22's state).
+  A non-code path (`docs/**`, `project.godot`, `.godot/**`, `.import` sidecars) is silent: a gate that
+  refuses a screenshot for lack of an ADR is a broken gate, not an honest one.
+* **currency comes from the filesystem, not from a memory of ours.** `coverage()` compares the deciding
+  record's `decided_at` against the file's own mtime, because the disk is the witness that the code came
+  first; a ledger of our own write times would be a second, contradicting account of the same event (the
+  `budget.spend`/`metrics.role` lesson, one layer up). A file not on disk yet is *covered* — the write
+  gate was the check, and refusing a brand-new file for having no mtime is refusing the thing the lane
+  exists to allow.
+* **the two gates are on two bars, and that split is the climbability rule.** `adr-missing` blocks at
+  **both** bars (writing the record down is always still possible — the repair pass can do it with the
+  evidence it has), while `adr-after-the-fact` breaches at **AAA only**: the bytes already exist, so the
+  honest readings are "pay for the paper now", which the slice bar ships, and "say it before you build
+  next time", which is what an AAA project is held to. Making the late-record gate blocking at the
+  default bar would strand working code over the loop's own late paperwork — rule 19's wall.
+* **the register is never pruned and never deleted.** Decisions are retired by `supersedes`/`superseded_by`
+  with the successor named; a commit cites these records for the life of the project, so deleting one
+  would turn "this change is justified" into a refusal indistinguishable from the box having lost the
+  justification (rule 27's argument, applied to paper instead of captures).
+* **the document is generated and the JSON is the truth.** `docs/adr/<id>.md` equals `render(record)`
+  (asserted), and `save()` re-renders **from disk after the write**, so a page can never describe a
+  record that failed to land. `fingerprint()` excludes the clock and the author: the same decision
+  restated later is the same decision.
+* **prose grants nothing.** An ADR that says "use `git_milestone` and `vision_inspect`" is a sentence,
+  not a scope change; `Agent.allow_only` is untouched by anything in the register, and the bar receives
+  the factory's `adr_*` fields as data — `quality.py` must not open `.gamebuilder/adr/` (import-scan
+  asserted), because a second reader of the store is a second judge of one fact.
+* **`safety.adr_required` is a real off,** like `read_before_edit`: friction, not safety — the model
+  undoes the refusal by doing the work. The jail, the watchdog, the evidence gate and the GPU seat stay
+  refusals whatever it says. With the knob off the bar's `adr_expected` goes false, because a gate whose
+  instrument cannot run is a wall with no door (the `causal_lane`/`architecture_lane` precedent).
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint

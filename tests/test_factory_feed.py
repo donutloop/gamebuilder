@@ -719,11 +719,19 @@ class CliNarrationTests(unittest.TestCase):
         # The seam is the lane's setup, not a CLI private: below `GameFactory` everything is real,
         # and above it the endpoint/caps/planner are stubbed so this stays a narration test.
         self._setup = report.autopilot_setup
-        report.autopilot_setup = lambda args, t, *, workspace, seed: {
-            "seed": seed, "ws": self.tmp, "cfg": self.cfg, "ledger": self.ledger,
-            "client": None, "caps": None, "planner": None if getattr(args, "no_planner", False)
-            else (lambda s, l: []),
-            "endpoint_ok": True, "endpoint_msg": "fake"}
+        # `say` is the boot announcer (A-3): the seam grew it so the run can narrate its own startup,
+        # and a double that silently drops it is the same API drift the feed lane exists to catch — so
+        # it is taken explicitly, and *used*, rather than absorbed by `**kw`.
+        def _fake_setup(args, t, *, workspace, seed, say=None):
+            if say is not None:
+                say("backlog: fake ledger, no disk read (test setup)")
+            return {
+                "seed": seed, "ws": self.tmp, "cfg": self.cfg, "ledger": self.ledger,
+                "client": None, "caps": None, "planner": None if getattr(args, "no_planner", False)
+                else (lambda s, l: []),
+                "endpoint_ok": True, "endpoint_msg": "fake"}
+
+        report.autopilot_setup = _fake_setup
         self.addCleanup(lambda: setattr(report, "autopilot_setup", self._setup))
 
     def _args(self, argv):
@@ -777,6 +785,23 @@ class CliNarrationTests(unittest.TestCase):
         self.assertIn("62s", out)                         # the wall clock, not "0.0 min"
         self.assertNotIn("0.0 min", out)
         self.assertEqual(rc, 1, "nothing verified: the exit code must say so")
+
+    def test_the_command_says_what_it_is_doing_before_it_asks_anybody_anything(self):
+        # A-3. The operator's complaint was a silent terminal while the run booted — a config merge, an
+        # endpoint round trip and a godot version pass, all invisible. The ordering proof across two
+        # processes lives in `tests/test_cli_lane.py::BootNarrationTests`; this one pins the plane that
+        # must not be allowed to split: the setup seam announces through the *run's own feed*, so the
+        # boot steps land on the terminal, the live journal and the run log alike (rule 16).
+        rc, out, captured = self._run_factory(["autodiscovery", "neon", "snake", "--dir", str(self.tmp),
+                                               "--no-planner", "--features", "1", "--quiet"])
+        lines = [l for l in out.splitlines() if l.strip()]
+        self.assertTrue(any("boot   session:" in l for l in lines),
+                        f"the run decided the session in silence:\n{out}")
+        self.assertTrue(any("boot   backlog: fake ledger" in l for l in lines),
+                        "the setup seam announced into a different voice than the run's feed")
+        stamped = [l for l in lines if STAMP.search(l)]
+        self.assertTrue(stamped and "boot" in stamped[0],
+                        f"the first stamped line must be the run saying hello: {stamped[:3]}")
 
     def test_quiet_still_prints_a_stamped_timeline(self):
         rc, out, captured = self._run_factory(["autodiscovery", "neon", "snake", "--dir", str(self.tmp),

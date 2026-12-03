@@ -162,6 +162,18 @@ class Evidence:
     #: a state value its owner never writes, a dependency the code never uses, a boundary it crossed.
     arch_drift: list[str] = field(default_factory=list)
     arch_summary: str = ""
+    # ---- ADR lane (`core/adr.py`): the decision before the code it decides about -------------
+    # Same shape as the architecture fields and the same reason: the factory computes them once from
+    # the register plus the diff and hands them over as data. A second reader of `.gamebuilder/adr/`
+    # would be a second answer to "is this change decided?", and this repo has been bitten by that
+    # three times. `adr_expected` is a fact about the *diff*, not an echo of a config knob: code
+    # changed in this feature, so a decision was owed for it.
+    adr_ran: bool = False
+    adr_expected: bool = False
+    adr_missing: list[str] = field(default_factory=list)
+    adr_after_the_fact: list[str] = field(default_factory=list)
+    adr_unknown: bool = False          # the register could not be read: unknown, never covered
+    adr_covered: int = 0
     env_report_ran: bool = False
     env_report_path: str = ""
     env_ok: bool = False
@@ -530,6 +542,37 @@ class QualityBar:
                          "value two scripts can each write is how a score gets clobbered, and a "
                          "module the scan cannot find is a feature that was never implemented"),
               aaa=aaa_only, applies=bool(ev.arch_ran))
+        # ---- the ADR lane: the decision had to exist before the code did ------------------
+        # Two gates on two different bars, and the reason is climbability (rule 19: a refusal that
+        # cannot be satisfied is a bug report, not a retry).
+        #
+        # `adr-missing` blocks at **both** bars, with no `aaa=` — recording the decision is always
+        # still possible: the repair pass can `adr_write` the choice it already made, with the evidence
+        # it has. That converts "no paper" into "late but honest paper", which the slice bar ships and
+        # the aaa bar does not. The ladder is therefore "say why", then "say it before you build".
+        check("adr-missing", not (ev.adr_missing or ev.adr_unknown),
+              (lambda: ("the decision register could not be read, so nothing in this diff is credited "
+                        "with a decision behind it — fix or remove the unreadable record(s) under "
+                        "`.gamebuilder/adr/`") if ev.adr_unknown else
+                       (lambda: f"{len(ev.adr_missing)} file(s) changed with no accepted decision: "
+                                + ", ".join(ev.adr_missing[:4])
+                                + " — `adr_write(title, decision, affects=[…])` for each: the code is "
+                                  "on disk and nobody has written down why the project is shaped this "
+                                  "way"))(),
+              # `applies` is a fact about the diff, not about a config knob: no code changed, nothing
+              # was owed. The switch that turns the *gate* off lives in the factory (`adr_expected`).
+              applies=bool(ev.adr_expected and ev.changed_code))
+        check("adr-after-the-fact", not ev.adr_after_the_fact,
+              lambda: (f"{len(ev.adr_after_the_fact)} file(s) were decided AFTER their own bytes "
+                       "existed: " + ", ".join(ev.adr_after_the_fact[:4])
+                       + " — a decision dated after the code is a caption, not a decision; write it "
+                         "before the first `fs_write`, or supersede it with a record that says what "
+                         "changed since"),
+              # `aaa`: the bytes already exist, so the only honest readings of this complaint are "pay
+              # for the paper now" (which the slice bar allows) and "do it properly next time" — which
+              # is what an AAA project is being held to. Blocking the default bar with it would be
+              # honesty machinery stopping a ship over the loop's own late paperwork (rule 30).
+              aaa=aaa_only, applies=bool(ev.adr_expected and ev.changed_code))
         if ev.target_expected:
             check("look-target-reviewed", ev.target_stamp == ev.target_expected,
                   "the frame was judged against a different look target — re-run `vision_inspect` "
@@ -667,6 +710,10 @@ class QualityBar:
                          # write code for a gate that does not exist.
                          arch_ran=True, arch_ready=True,
                          arch_expected=True, arch_drift=[],
+                         # …and the decision register likewise: a probe that never owed a decision
+                         # would publish a contract with the ADR gates missing, and an author
+                         # coding to that list would be surprised at the commit.
+                         adr_expected=True, adr_ran=True, adr_covered=1,
                          causal_ran=bool(self.require_causal),
                          causal_claims=1 if self.require_causal else 0,
                          causal_claims_expected=1 if self.require_causal else 0,

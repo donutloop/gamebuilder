@@ -15,6 +15,7 @@ this module keeps:
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -23,6 +24,8 @@ from typing import Any, Callable
 from .config import load_config
 from .util import diag
 from .util.term import human_dur, make_theme, truncate_to
+
+log = logging.getLogger("gamebuilder.report")
 
 __all__ = ["theme_for", "machine_plane", "autopilot_setup", "make_feed", "feed_hint",
            "summary_lines", "cost_lines", "team_row"]
@@ -58,26 +61,48 @@ def machine_plane(args: Any) -> bool:
 # --------------------------------------------------------------------------- #
 # setup: config, ledger, endpoint, planner — the four things a run cannot start without
 # --------------------------------------------------------------------------- #
-def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str) -> dict[str, Any]:
-    """Everything `GameFactory` needs, or the reason it cannot start. No engine, no tokens spent."""
+def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str,
+                    say: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Everything `GameFactory` needs, or the reason it cannot start. No engine, no tokens spent.
+
+    `say` is the boot announcer, and every step that can take seconds is announced **before** it is
+    attempted. Three silences used to add up into the operator's question “is it wedged or is it
+    booting?”: a config merge that reads files, a toolchain probe that boots godot for
+    `--headless --version`, and one HTTP round trip that blocks for the whole request timeout when the
+    inference server is up but wedged. A line printed on the way *in* is also the diagnosis when the
+    process dies inside the step — the last thing said is what it was doing, which is the point.
+    """
     from .caps import Caps
     from .core.planner import caps_note_for, plan_features
     from .core.roadmap import Roadmap
     from .llm.client import LLMClient
     from .llm.tokens import TokenEstimator
 
+    def _say(text: str) -> None:
+        if say is not None:
+            try:
+                say(text)
+            except Exception:                                       # noqa: BLE001 - a boot line is not a run
+                log.debug("the boot announcer swallowed a line", exc_info=True)
+
     ws = Path(workspace).expanduser().resolve()
+    _say("config: merging GB_* with the project's own config …")
     cfg = load_config(workspace=ws)                          # the workspace resolves *first* (rule 7)
     if getattr(args, "turns", 0):
         cfg.autopilot.max_turns_per_feature = int(args.turns)
     cfg.ensure_dirs()
 
+    _say(f"backlog: reading the feature ledger at {cfg.paths.artifacts_dir / 'roadmap.json'} …")
     ledger = Roadmap(cfg.paths.artifacts_dir / "roadmap.json",
                      cfg.paths.docs_dir / "ROADMAP.md",
                      max_attempts=cfg.autopilot.max_feature_attempts)
 
     client = LLMClient(cfg.llm, TokenEstimator(cfg.ctx.chars_per_token))
+    # Announced *before* the call, because this is the one boot step that can block for the whole
+    # request timeout: a server that is up-but-wedged answers `/v1/models` never.
+    _say(f"endpoint: asking {cfg.llm.base_url}/v1/models whether {cfg.llm.model} is resident …")
     ok, msg = client.health()
+    _say(f"endpoint: {msg}")
 
     # The 2026-process governors are opt-out, not opt-in: each removes sessions, engine passes or
     # tokens, and none of them can remove a gate.
@@ -96,7 +121,22 @@ def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str) -> dict[st
     # behaviour asks for it here or with GB_STOP_AFTER_FAILURES.
     cfg.autopilot.stop_after_failures = max(0, int(getattr(args, "stop_after_failures", 0) or 0))
 
-    caps = Caps(cfg, ws)
+    # The engine row is the expensive silence of the whole boot: `--headless --version` is an engine
+    # pass of up to 30 s, and it used to happen lazily inside the first thing that asked for a
+    # capability — which is exactly where a run looked hung with no explanation. A dry run may not boot
+    # what it is only describing, so it says "not probed" instead of spending the pass.
+    if getattr(args, "dry_run", False):
+        caps = Caps(cfg, ws, spawn_probes=False)
+        _say("host: not probed (--dry-run boots nothing; the toolchain is not asked for its version)")
+    else:
+        _say("host: probing the toolchain — godot answers `--headless --version`, a real engine pass "
+             "of up to 30 s …")
+        caps = Caps(cfg, ws)
+        eng = caps.get("godot")
+        if eng.present:
+            _say(f"host: godot {eng.version or 'version unknown'} · {eng.path}")
+        else:
+            _say(f"host: no godot binary — {eng.install or 'run make doctor to find out why'}")
     planner: Callable[[str, Any], Any] | None = None
     if not getattr(args, "no_planner", False):
         def planner(sd: str, ledger_obj: Any) -> Any:        # noqa: ANN001 - injected callable

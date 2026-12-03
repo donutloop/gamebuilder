@@ -382,6 +382,13 @@ class RoleScopeTests(unittest.TestCase):
         for n in ("godot_cli_validate", "fs_write", "fs_read", "git_commit", "blender_cli_generate"):
             reg.register(ToolSpec(n, f"{n} stub", {}, lambda **kw: ToolResult(True, content="ok"),
                                   tier=Tier.WRITE))
+        # The decision register is registered for real, not stubbed: the ADR gate is asserted below by
+        # writing a decision and then a file, and a stub `adr_write` that recorded nothing would make
+        # that assertion a fiction about a fake (the rule `tests/fakes` exists to enforce).
+        from gamebuilder.core.adr import ADRStore                        # noqa: E402
+        from gamebuilder.tools.adr import AdrTools, specs as adr_specs   # noqa: E402
+        reg.extend(adr_specs(AdrTools(cfg, None, None, workspace=tmp,
+                                      store=ADRStore(tmp))))
         a = Agent(cfg, client=None, registry=reg, caps=None, jail=None, guard=Guard(),
                   watchdog=None, journal=None, session=Session(tmp / "s.jsonl"),
                   estimator=None, ctx=type("Ctx", (), {"record_tool_result": lambda *x, **k: None})(),
@@ -400,6 +407,20 @@ class RoleScopeTests(unittest.TestCase):
 
     def test_the_engineer_may_edit_but_may_not_commit(self):
         a = self._agent(list(F.ROLES["engineer"].allow), "engineer")
+        # …and may only edit a code path a decision already covers. The ADR gate binds the one role
+        # that holds the tool which satisfies it, so this is the real flow rather than a fixture that
+        # quietly pre-approves the write: refused first (naming `adr_write`), then accepted once the
+        # decision is on the record, and `git_commit` stays refused through all of it — the commit is
+        # the loop's act, not the author's.
+        early = a.execute_tool("fs_write", {"path": "a.gd", "content": "x"})
+        self.assertFalse(early.ok, "a code write went through with no decision behind it")
+        self.assertEqual(early.kind, "adr-missing")
+        self.assertIn("adr_write", early.hint)             # the hint names the one call that unlocks it
+        rec = a.execute_tool("adr_write", {"title": "One owner for the score",
+                                          "decision": "Score lives in ScoreModel, not in the HUD, so "
+                                                      "two systems cannot own it.",
+                                          "affects": ["a.gd"]})
+        self.assertTrue(rec.ok, rec.error)
         self.assertTrue(a.execute_tool("fs_write", {"path": "a.gd", "content": "x"}).ok)
         self.assertFalse(a.execute_tool("git_commit", {"message": "ship it"}).ok)
 

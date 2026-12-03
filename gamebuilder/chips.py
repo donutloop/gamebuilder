@@ -320,6 +320,13 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
     if name == "arch_amend":
         return "amend ✓" if ok else f"amend ✗ {kind or 'refused'}"
 
+    if name in ("adr_status", "adr_write"):
+        # `decision ✓` for a record that landed, `register ✓` for a read that answered. The failure
+        # names the register's own kind (`adr-invalid`, `missing`) so a red line here reads as "the
+        # paper is wrong", not "the box is broken" — the distinction every refusal in this file draws.
+        verb = "decision" if name == "adr_write" else "register"
+        return f"{verb} ✓" if ok else f"{verb} ✗ {kind or 'refused'}"
+
     if name == "vision_inspect" and (d.get("polish") is not None or d.get("palette_ok") is not None):
         # the AAA dimensions ride on the same artefact as the blank/readable check
         bits = [("pal", d.get("palette_ok")), ("lit", d.get("lighting_ok")),

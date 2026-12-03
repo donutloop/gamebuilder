@@ -431,5 +431,123 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         self.assertIn("model", design[0]["note"], "the line says who designed the game")
 
 
+class BootNarrationTests(unittest.TestCase):
+    """`autodiscovery` must say what it is doing the **instant** it starts.
+
+    The operator's report: typing the command produced *nothing* for a visible stretch, so a booting
+    run and a wedged one were indistinguishable from the terminal — the same failure AGENTS.md names
+    for a minutes-long tool. What actually ran in that silence was the config merge, a `/v1/models`
+    round trip that blocks for the whole request timeout when the server is up-but-stuck, and (off a
+    dry run) `godot --headless --version`, a real engine pass of up to 30 s.
+
+    The assertion is an ordering one, taken across two processes: the stub endpoint holds the
+    `/v1/models` request open until this test lets it go, and while the child is parked *inside* that
+    request the test reads the child's own stdout file. Boot lines that are already there could only
+    have been written before the endpoint was contacted — and the feed's own `flush()` on every
+    committed line is what makes them readable at all, so a feed that stopped flushing fails here too
+    rather than shipping a screen that updates in 4 KB bursts.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.hits: list[str] = []
+        outer = self
+
+        class _HeldEndpoint(BaseHTTPRequestHandler):
+            """Answers `/v1/models` only when the test says so — a controllable place to be slow."""
+
+            def do_GET(self):                                        # noqa: N802 - http.server API
+                outer.hits.append(self.path)
+                outer.entered.set()
+                outer.release.wait(20.0)
+                body = json.dumps({"data": [{"id": "qwen3.8-flash-next"}]}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a, **k):                          # pragma: no cover - quiet
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _HeldEndpoint)
+        serve_forever_in_thread(self.srv, name="gb-boot-stub")
+        self.addCleanup(self.release.set)
+        self.addCleanup(self.srv.shutdown)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _child(self, out_path: Path) -> subprocess.Popen:
+        env = dict(os.environ, **LANE_HEADROOM)
+        env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
+                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "NO_COLOR": "1", "COLUMNS": "140",
+                    # The checkout, or the installed console script — the same two paths the rest of
+                    # this module runs the shipped command by.
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+        return subprocess.Popen([sys.executable, "-m", "gamebuilder", "autodiscovery",
+                                 "a neon snake that eats light", "--dir", str(self.root),
+                                 "--dry-run", "--no-planner", "--no-input"],
+                                stdout=self._open(out_path),
+                                stderr=subprocess.STDOUT, cwd=str(self.root), env=env)
+
+    def _open(self, out_path: Path):
+        """The child's stdout, in a file the *parent* can read while the child is still running."""
+        fh = open(out_path, "w", encoding="utf-8")                # noqa: SIM115 - handed to the child
+        self.addCleanup(fh.close)
+        return fh
+
+    def test_the_first_line_lands_before_the_endpoint_is_even_asked(self):
+        out = Path(self._tmp.name) / "stdout.log"
+        child = self._child(out)
+        try:
+            self.assertTrue(self.entered.wait(60.0),
+                            "the child never asked the endpoint — the test proves nothing")
+            # …and here is the assertion: the child is still inside that request, and the terminal
+            # must already have something to say.
+            said = out.read_text(encoding="utf-8") if out.exists() else ""
+            self.assertIn("boot   session:", said,
+                          "silent through the session decision: the run looks wedged while it boots")
+            self.assertIn("boot   config:", said,
+                          "silent through the config merge")
+            self.assertIn("boot   endpoint:", said,
+                          "the slow step was announced only after it returned")
+            first = [l for l in said.splitlines() if l.strip()][0]
+            self.assertRegex(first, r"^\[\d{2}:\d{2}:\d{2}\] boot",   # stamped, and the first of them
+                             "the first thing the operator sees must be a boot line, not a banner")
+        finally:
+            self.release.set()
+            try:
+                child.wait(timeout=90)
+            except subprocess.TimeoutExpired:                        # pragma: no cover - wedged child
+                child.kill()
+        text = out.read_text(encoding="utf-8")
+        self.assertNotIn("Traceback", text)
+        self.assertIn("--dry-run boots nothing", text,
+                      "a dry run that spends the engine pass it is only describing is a lie")
+
+    def test_the_boot_lines_reach_the_run_log_too_not_only_the_screen(self):
+        # One voice, three listeners (rule 16): a boot step the terminal sees and the file does not is
+        # a fact with two answers, and the 04:00 question is always asked of the file.
+        out = Path(self._tmp.name) / "stdout.log"
+        child = self._child(out)
+        try:
+            self.assertTrue(self.entered.wait(60.0))
+        finally:
+            self.release.set()
+            try:
+                child.wait(timeout=90)
+            except subprocess.TimeoutExpired:                        # pragma: no cover
+                child.kill()
+        logs = sorted((self.root / ".gamebuilder" / "runlog").glob("*.log"))
+        self.assertTrue(logs, "the run wrote no log at all")
+        body = logs[-1].read_text(encoding="utf-8")
+        self.assertIn("boot", body, "the terminal narrated the boot and the log never heard about it")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

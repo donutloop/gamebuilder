@@ -170,6 +170,32 @@ def run(args) -> int:                                            # noqa: ANN001 
     store = RunStore(ws)
     typed = " ".join(getattr(args, "description", []) or []).strip()
 
+    # ---- the announcer: nothing below this line is silent --------------------------------------
+    # The run log and the feed need nothing from config — a workspace, argv and a theme — so they are
+    # built **before** the first slow step. Building them after the setup was the bug the operator
+    # reported: `autodiscovery` printed nothing for a visible stretch while the config merged, the
+    # endpoint answered `/v1/models`, and godot was booted for `--headless --version` (a 30 s engine
+    # pass). "Is it wedged or is it booting?" was unanswerable from the terminal, which is the same
+    # failure AGENTS.md names for a minutes-long tool. One voice, three listeners (rule 16): these are
+    # ordinary feed lines, so the terminal, the live journal and the run log all get them, in order.
+    prior_description = ""
+    try:
+        prior_description = str(getattr(store.load(), "description", "") or "")
+    except Exception:                                       # noqa: BLE001 - a slug, not a decision
+        log.debug("the stored run record could not be read for the log's session slug", exc_info=True)
+    runlog = RunLog(ws, session=_slug(typed) or _slug(prior_description)
+                    or time.strftime("%Y%m%d-%H%M%S"),
+                    min_level=str(getattr(args, "log_level", "") or "info"))
+    feed = make_feed(args, theme=t, workspace=ws, runlog=runlog)
+
+    def boot(text: str) -> None:
+        """One stamped line about a boot step, on every plane, before the step is attempted."""
+        feed.line(f"boot   {text}")
+
+    boot(f"opening {ws.name}" + (f" · brief: {typed[:72]}" if typed else " · resuming this project's brief")
+         + " …")
+    boot("session: reading .gamebuilder/run.json and /proc to decide new-vs-continue …")
+
     decision = plan_session(store, typed, new=bool(getattr(args, "new", False)),
                             resume_flag=bool(getattr(args, "resume", False)))
     if not decision.ok:
@@ -177,8 +203,9 @@ def run(args) -> int:                                            # noqa: ANN001 
         if decision.hint:
             print(f"  {t.muted}{decision.hint}{t.reset}", file=sys.stderr)
         return decision.code
+    boot(f"session: {decision.action} — building {decision.description[:72]!r}")
 
-    parts = autopilot_setup(args, t, workspace=ws, seed=decision.description)
+    parts = autopilot_setup(args, t, workspace=ws, seed=decision.description, say=boot)
     cfg, ledger = parts["cfg"], parts["ledger"]
 
     if not parts["endpoint_ok"] and not getattr(args, "dry_run", False):
@@ -192,8 +219,6 @@ def run(args) -> int:                                            # noqa: ANN001 
     archived = ""
     if decision.action == "archive-and-start":
         archived = store.archive()
-    runlog = RunLog(ws, session=_slug(decision.description) or time.strftime("%Y%m%d-%H%M%S"),
-                    min_level=str(getattr(args, "log_level", "") or "info"))
     if decision.action == "start" or decision.action == "archive-and-start":
         rec = store.begin(decision.description, model=cfg.llm.model, log_path=str(runlog.paths.human))
     else:
@@ -206,7 +231,6 @@ def run(args) -> int:                                            # noqa: ANN001 
     # question "why did the ledger stay empty at 04:00" has an answer the next morning.
     diag.install_log_bridge(runlog)
 
-    feed = make_feed(args, theme=t, workspace=ws, runlog=runlog)
     inbox = SteerInbox(ws, file=getattr(cfg.autopilot, "steer_file", ""),
                        max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)))
     gf = None                                                          # bound before the handler can fire
@@ -276,27 +300,36 @@ def run(args) -> int:                                            # noqa: ANN001 
                      rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)),
                      architect=None if arch_client is None else _architect)
 
-    # The design happens once per session, before any role is convened: five amnesiac roles each
-    # inventing their own look is what this lane replaces. A dry run may not spend a completion to
-    # describe itself, so it reads/derives the plan without the model.
-    # The factory owns the cost ledger, so the design line is billed into *it* — one ledger, one
-    # answer to "what did this run cost". A stand-in factory (the feed lane's `FakeGameFactory`) has
-    # no ledger to hand over, and a display input that does not exist is a missing row, not a stack
-    # trace: `_design_phase` then writes the line itself at `<project>/.gamebuilder/`.
+    # The operator's own words, printed once — and printed *before* the design completion, not after
+    # it. The banner used to arrive minutes into the run because the design phase sat in front of it,
+    # so the first thing a person saw was whatever the model eventually answered with.
+    if not getattr(args, "dry_run", False):
+        banner()                                                   # the operator's own words
+        feed.attach()
+
+    # The design happens once per session, before any role is convened (rule: five amnesiac roles each
+    # inventing their own look is what this lane replaces). A dry run may not spend a completion to
+    # describe itself, so it reads/derives the plan without the model. The factory owns the cost ledger,
+    # so the design line is billed into *it* — one ledger, one answer to "what did this run cost".
+    boot("design: asking the model for the plan — one completion, and the role prompts are cold, so "
+         "this is the slow one …")
     plan = _design_phase(cfg, ws, parts, decision, args, metrics=getattr(gf, "metrics", None))
     design_holder["plan"] = plan
     # The architecture is designed *after* the plan and *before* any role is convened: the module
     # contract has to exist before the engineer is told to build to it, and it is the plan's own
     # claims (scenes, systems, actions, milestones) that the coverage gate is checked against.
+    boot("architecture: designing the module contract, then reviewing it four ways …")
     arch = _architecture_phase(cfg, ws, parts, decision, args, plan,
                                metrics=getattr(gf, "metrics", None),
                                board=getattr(gf, "board", None))
+    if arch is None:
+        boot("architecture: the phase failed, so the team builds without a contract")
+    else:
+        boot(f"architecture: {'ready' if arch.ready else 'NOT ready'} after {arch.rounds} draft(s)")
 
     if getattr(args, "dry_run", False):
         return _dry_run(gf, ledger, decision, t, plan=plan)
 
-    banner()                                                   # the operator's own words, printed once
-    feed.attach()
     if lane.start():
         feed.attach_input(lane)
     # The live journal (the timeline `report.read_journal` and the cost block read) is built by the

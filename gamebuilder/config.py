@@ -414,6 +414,15 @@ class SafetyConfig:
     # calling `fs_read`, unlike the jail, the watchdog admission and the evidence gate, which refuse
     # whatever this says. Off with safety.read_before_edit=false or GB_READ_BEFORE_EDIT=0.
     read_before_edit: bool = True
+    # ADR-before-code (see `core/adr.py`, `Agent._adr_gate`). The engineer's second required artefact:
+    # a mutating call to a code path is refused until an *accepted* decision covers that path, so the
+    # design gets argued where it is still arguable and the code is where it stops being arguable.
+    # Like read-before-edit this is friction, not safety — the model undoes the refusal by writing the
+    # record, which is the whole point — so it is a knob, and unlike the jail/watchdog/evidence gate it
+    # is not a refusal nobody can lift. Off with safety.adr_required=false or GB_ADR_REQUIRED=0; the
+    # bar keeps scoring the register either way, because "we have no decisions recorded" is a fact a
+    # person should still see, not a thing the switch hides.
+    adr_required: bool = True
     # git subcommands that must never run, however the model phrases them.
     git_blocked_subcommands: list[str] = field(
         default_factory=lambda: ["push", "filter-branch", "gc --prune=now"]
@@ -511,7 +520,7 @@ _SECTIONS = {
     "safety": SafetyConfig, "paths": PathsConfig,
 }
 
-_BOOLS = {"allow_shell", "read_before_edit", "block_force_push", "block_hard_reset", "block_clean",
+_BOOLS = {"allow_shell", "read_before_edit", "adr_required", "block_force_push", "block_hard_reset", "block_clean",
           "require_approval_for_heavy", "require_approval_for_risk", "auto_approve",
           "allow_push", "enable_thinking", "verbose", "trace_llm",
           "push", "plan_from_transcript",
