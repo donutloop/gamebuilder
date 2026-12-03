@@ -839,6 +839,27 @@ def scan_project(project: Path) -> ProjectScan:
                          severity="warning",
                          hint='an action body is {"deadzone": 0.5, "events": […]}')
 
+    # A *count* of declared actions is not an answer. An action with an empty `events` list parses,
+    # is in the InputMap, and can never be pressed: `is_action_just_pressed` is false forever, so the
+    # controller reading it is dead code that every tool swears is fine. `Workspace/snake_03122026`
+    # had eight of them, every one empty, and the audit line read `input actions: 8`; the design, the
+    # architecture and the acceptance criteria all asked for a ninth (`restart`) nobody had declared.
+    # The invariant and causal harnesses press the project's own mapped actions, so with nothing
+    # mapped they press nothing and the box measures nothing while reporting a run.
+    unbound = [a for a, events in scan.input_actions.items() if not events]
+    if unbound:
+        shown = ", ".join(f"`{a}`" for a in sorted(unbound)[:8])
+        more = f", +{len(unbound) - 8} more" if len(unbound) > 8 else ""
+        every = len(unbound) == len(scan.input_actions)
+        scan.add("project.godot", "input-actions-unbound",
+                 f"{len(unbound)} of {len(scan.input_actions)} input action(s) have no key or "
+                 f"controller binding ({shown}{more})"
+                 + (" — nothing in the game can ever be pressed" if every else ""),
+                 severity="error" if every else "warning",
+                 hint='bind them with godot_cli_input_map(action="…", keys=["up", "w"]) — '
+                      'an action body is {"deadzone": 0.5, "events": [Object(InputEventKey,…])}')
+
+
     # --- scenes / resources
     for f in _iter_files(project, SCENE_EXTS + RESOURCE_EXTS):
         rel, res = _rel(project, f), _res(project, f)
@@ -1018,9 +1039,12 @@ def scan_project(project: Path) -> ProjectScan:
             continue
         scan.unreachable.append(sc.rel)
 
+    # `input_actions` alone is the number that lied: eight declared actions with empty `events`
+    # lists count as eight and none of them can be pressed.
     counts = {"scenes": len(scan.scenes), "scripts": len(scan.scripts),
               "assets": len(scan.assets), "autoloads": len(scan.autoloads),
-              "input_actions": len(scan.input_actions)}
+              "input_actions": len(scan.input_actions),
+              "input_bound": sum(1 for ev in scan.input_actions.values() if ev)}
     counts["nodes"] = sum(len(s.nodes) for s in scan.scenes.values())
     counts["signals"] = sum(len(s.connections) for s in scan.scenes.values())
     scan.counts = counts
