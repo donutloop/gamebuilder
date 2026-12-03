@@ -24,6 +24,12 @@ machine checked it, with the checking test named in the line.
 - **A-7 — Give the coder the engine's own answer, not its memory of it (`godot_cli_api` + `godot_docs`).**
   The engineer guesses framework APIs: wrong arg counts, methods that belong to another class, enums by
   number, `SceneTree.create_timer`'s fourth argument invented. Two sources, and they are not equal:
+  0. **First: measure what `godot_cli_inspect` and `godot_cli_gdtool` already answer.** Both are granted
+     to the engineer today, and a tool hint already says *"do not guess the API: `godot_cli_inspect`
+     reports what this build really has"*. If that sentence oversells a project-level scan (scripts,
+     settings), the honest fix is to **deepen the tool that already makes the claim**, not to add a third
+     name with overlapping scope — three ways to ask "what does this build have" is the two-voices-one-fact
+     bug with a boot attached. Decide from the measurement, then write the tool once.
   1. **`godot_cli_api` (authoritative, offline-of-the-internet, machine truth).** Dumped from *the build the
      project runs on* through `ClassDB` — methods with args/defaults/return type, properties with
      `hint_string` (so `ACES` is index 3 *because 4.7 says so*, the lighting lane's rule generalised),
