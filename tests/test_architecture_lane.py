@@ -1283,3 +1283,169 @@ class ToolLaneTests(unittest.TestCase):
         self.assertNotIn("git_milestone", engineer.allow,
                          "the engineer may not commit, so scrubbing it is not a hypothetical")
         self.assertIn("scripts/hud.gd", cleaned, "scrubbing a tool name may not eat the file it names")
+
+
+# ------------------------------------------------------- order before code (production) --
+class OrderBeforeCodeTests(unittest.TestCase):
+    """No contract, no code — and no contract-shaped excuse either.
+
+    Written against a live run (`snake_03122026`, 2026-12-03): the design wrote `scenes[1].path =
+    "res://Main"`, the fallback inherited it, `validate` refused the whole document, the phase saved
+    **nothing**, the engineer's `arch_status` answered `missing`, and a feature was implemented with no
+    contract and no review while the terminal said only `NOT ready after 1 draft(s)`. Two things were
+    wrong at once — the loop let itself run with nothing to build against, and it hid the reason — and
+    both are asserted here, in the direction that hurt.
+    """
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="gb-arch-order-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.ws = Path(tmp)
+        self.plan = plan_of()
+
+    def _broken_plan(self):
+        """The plan the model actually produced for a 3D neon snake: names, not engine paths."""
+        self.plan.tech.scenes = ["Main", "res://Game.tscn", "HUD", "GameOver"]
+        return self.plan
+
+    def test_a_plan_that_names_scenes_without_extensions_still_leaves_a_contract_on_disk(self):
+        out = A.refine(self.ws, "make a 3D neon snake with a game-over screen",
+                       plan=self._broken_plan(), client=None, rounds=0)
+        self.assertIsNotNone(out.arch, "the loop must never be in the state where there is nothing to "
+                                       "build against")
+        self.assertTrue((self.ws / ".gamebuilder" / "architecture.json").is_file(),
+                        "an unready-but-present contract is a thing to iterate on; an absent one is "
+                        "the hole the whole lane exists to close")
+        self.assertTrue({s.path for s in out.arch.scenes} >= {"res://Main.tscn", "res://HUD.tscn"},
+                        [s.path for s in out.arch.scenes])
+
+    def test_the_repair_is_named_rather_than_performed_in_silence(self):
+        out = A.refine(self.ws, "make a 3D neon snake", plan=self._broken_plan(), client=None,
+                       rounds=0)
+        receipts = " ".join(out.problems)
+        self.assertIn("without an extension", receipts,
+                      "a silent normalisation is the coercion this repository refuses everywhere else")
+        self.assertIn("res://Main.tscn", receipts)
+
+    def test_the_model_keeps_its_own_document_when_the_refusal_was_a_naming_fact(self):
+        # The beast gets the benefit of the doubt on dialect, and none at all on claims: the model wrote
+        # `scripts/score` in the editor's idiom, the rest of its design stands, and nothing about the
+        # game is filled in on its behalf.
+        raw = healthy_raw()
+        declared = raw["contracts"][1]["path"]                              # res://scripts/<x>.gd
+        raw["contracts"][1]["path"] = declared.replace("res://", "").replace(".gd", "")
+        self.assertEqual(raw["contracts"][1]["path"].count("."), 0,
+                         "the fixture must be the mistake a model actually makes: the editor's dialect "
+                         "for the same file, not a different file")
+        client = _Client([json_answer(raw)])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=1)
+        self.assertIsNotNone(out.arch)
+        self.assertEqual(out.arch.source, "model", "the model's design is what got believed")
+        self.assertIn(declared, {c.path for c in out.arch.contracts})
+        self.assertTrue(any("engine's own form" in p for p in out.arch.problems), out.arch.problems)
+
+    def test_an_item_that_cannot_be_saved_is_dropped_and_the_design_survives(self):
+        raw = healthy_raw()
+        raw["scenes"].append({"path": "res://notes.txt", "root": "Node", "script": "",
+                              "purpose": "not a scene at all", "milestones": []})
+        client = _Client([json_answer(raw)])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=1)
+        self.assertIsNotNone(out.arch, "one bad list item must not confiscate the other fifteen")
+        self.assertEqual(out.arch.source, "model")
+        self.assertNotIn("res://notes.txt", {s.path for s in out.arch.scenes})
+        self.assertTrue(any("dropped" in p for p in out.arch.problems), out.arch.problems)
+
+    def test_a_claim_that_cannot_be_failed_is_still_refused_after_the_repairs(self):
+        # The creative half stays unfree in exactly one way: an unenforceable claim is refused however
+        # many neighbouring fields the harness was willing to fix.
+        raw = healthy_raw()
+        raw["contracts"][0]["purpose"] = "stuff"                            # uncheckable: no instrument
+        declared = raw["contracts"][1]["path"]
+        raw["contracts"][1]["path"] = declared.replace("res://", "").replace(".gd", "")
+        client = _Client([json_answer(raw)] * 3)
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=1)
+        # The *fallback* is what the loop ends up believing, and the model's refused claim is on the
+        # record — not because the repair loop was lenient, but because a claim that cannot be failed is
+        # not repairable by anyone: naming that field is the whole product.
+        self.assertEqual("default", out.arch.source)
+        self.assertTrue(any("purpose" in p for p in out.problems), out.problems)
+        self.assertEqual(1, out.cost.get("calls"),
+                         "one uncheckable claim is one refusal: the loop must not re-roll it four times "
+                         "on the same answer, and must not pretend it never asked")
+
+    def test_an_answer_in_prose_costs_another_attempt_and_an_outage_costs_none(self):
+        client = _Client([{"text": "I think a scene graph is best", "usage": None},
+                          json_answer(healthy_raw())])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=2)
+        self.assertEqual(2, len(client.calls), "a draft that answered wrongly is a draft, ask again")
+        self.assertTrue(out.ready)
+        self.assertTrue(any("prose" in p for p in out.problems),
+                        "the retry may not erase the fact that the first answer was prose")
+
+    def test_a_dead_endpoint_is_not_billed_for_every_round(self):
+        client = _Client([ConnectionError("down")] * 3)
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=3)
+        self.assertEqual(1, len(client.calls),
+                         "an outage is one fact; paying it three times for the same nothing is the "
+                         "shape of every CrashLoop this repo has had to fix")
+        self.assertIsNotNone(out.arch, "and the team still gets an enforceable document")
+        self.assertEqual(out.arch.source, "default")
+
+
+class ContractGateTests(unittest.TestCase):
+    """`Agent._arch_gate`: the code write waits for the contract, and the gate has a door."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="gb-arch-gate-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.ws = Path(tmp)
+        (self.ws / ".gamebuilder").mkdir(parents=True, exist_ok=True)
+        (self.ws / "project.godot").write_text("[application]\n", encoding="utf-8")
+
+    def _agent(self, *, arch_tools=True):
+        from gamebuilder.config import load_config
+        from gamebuilder.core.agent import Agent
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.core.session import Session
+        from gamebuilder.tools.base import ToolRegistry, ToolSpec, ToolResult
+        from gamebuilder.safety.guard import Tier
+        cfg = load_config(workspace=self.ws)
+        reg = ToolRegistry()
+        for n in ("fs_write", "fs_edit", "godot_cli_scene"):
+            reg.register(ToolSpec(n, "stub", {}, lambda **kw: ToolResult(True, content="ok"),
+                                  tier=Tier.WRITE))
+        if arch_tools:
+            from gamebuilder.tools.arch import ArchTools, specs
+            reg.extend(specs(ArchTools(cfg, None, None, workspace=self.ws)))
+        return Agent(cfg, client=None, registry=reg, caps=None, jail=None, guard=Guard(),
+                     watchdog=None, journal=None, session=Session(self.ws / "s.jsonl"),
+                     estimator=None,
+                     ctx=type("C", (), {"record_tool_result": lambda *x, **k: None})(),
+                     breaker=None)
+
+    def test_a_code_write_waits_for_the_contract_that_explains_it(self):
+        res = self._agent().execute_tool("fs_write", {"path": "scripts/score.gd", "content": "x"})
+        self.assertFalse(res.ok, "code got written into a project nobody designed")
+        self.assertEqual(res.kind, "arch-missing")
+        self.assertIn("arch_status", res.hint)
+
+    def test_an_existing_contract_unlocks_the_write_even_before_it_is_ready(self):
+        # Absence is the refusal; imperfection is the thing the loop iterates on. Blocking an *unready*
+        # document here would be the wall rule 19 names, and would contradict "re-draft without stopping".
+        A.refine(self.ws, DESC, plan=plan_of(), client=None, rounds=0)
+        self.assertTrue(self._agent().execute_tool("fs_write", {"path": "scripts/score.gd",
+                                                                "content": "x"}).ok)
+
+    def test_the_docs_and_the_engine_are_not_this_gates_business(self):
+        ok = self._agent().execute_tool("fs_write", {"path": "docs/NOTES.md", "content": "x"})
+        self.assertTrue(ok.ok, ok.error)
+
+    def test_a_session_that_cannot_read_the_contract_is_not_judged_by_it(self):
+        res = self._agent(arch_tools=False).execute_tool("fs_write", {"path": "scripts/s.gd",
+                                                                      "content": "x"})
+        self.assertTrue(res.ok, "a gate whose door is missing is not a gate, it is a wall")
+
+    def test_the_knob_is_a_real_off(self):
+        a = self._agent()
+        a.cfg.safety.arch_required = False
+        self.assertTrue(a.execute_tool("fs_write", {"path": "scripts/s.gd", "content": "x"}).ok)

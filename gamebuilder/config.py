@@ -423,6 +423,14 @@ class SafetyConfig:
     # bar keeps scoring the register either way, because "we have no decisions recorded" is a fact a
     # person should still see, not a thing the switch hides.
     adr_required: bool = True
+    # Contract-before-code (see `Agent._arch_gate`, `core/architecture.py`). The third door in the same
+    # family — the module contract exists, then the decision is recorded, then the code is written — and
+    # the third knob for the same reason: it is friction the model undoes by doing the work, not safety.
+    # The supervisor guarantees a document exists before an authoring session (`GameFactory
+    # ._prepare_contract`: stored file → the injected drafter → the enforceable fallback), so a refusal
+    # here means the loop's own drafting failed and the reason is in the run log. Off with
+    # safety.arch_required=false or GB_ARCH_REQUIRED=0; the bar keeps scoring the contract either way.
+    arch_required: bool = True
     # git subcommands that must never run, however the model phrases them.
     git_blocked_subcommands: list[str] = field(
         default_factory=lambda: ["push", "filter-branch", "gc --prune=now"]
@@ -520,7 +528,7 @@ _SECTIONS = {
     "safety": SafetyConfig, "paths": PathsConfig,
 }
 
-_BOOLS = {"allow_shell", "read_before_edit", "adr_required", "block_force_push", "block_hard_reset", "block_clean",
+_BOOLS = {"allow_shell", "read_before_edit", "adr_required", "arch_required", "block_force_push", "block_hard_reset", "block_clean",
           "require_approval_for_heavy", "require_approval_for_risk", "auto_approve",
           "allow_push", "enable_thinking", "verbose", "trace_llm",
           "push", "plan_from_transcript",

@@ -73,6 +73,21 @@ machine checked it, with the checking test named in the line.
 
 ## done
 
+- **A-6 — The architecture phase must hand the engineer a contract, not a verdict.** Observed live
+  (`snake_03122026`): the phase spent a completion, the gates refused the document, nothing was written
+  to disk, `arch_status` said `missing`, and the engineer improvised a feature nobody designed — with
+  the terminal showing `NOT ready after 1 draft(s)` and no reason.
+  *(done: no contract, no code — `Agent._arch_gate`; the precondition is guaranteed by
+  `GameFactory._prepare_contract` before any authoring session; the model's draft survives naming
+  mistakes with receipts; refusals reach the terminal; the escalation writer is actually threaded; the
+  cycle lane knows the phase; the prose/outage retry split. AGENTS.md rule 37.)*
+  → *verified*: `tests/test_architecture_lane.py::OrderBeforeCodeTests` (the live plan as the fixture:
+  a contract lands, is READY, names every repair, keeps the model's document when the refusal was
+  dialect, drops an unnammable item and still believes the rest, refuses an uncheckable claim outright,
+  retries prose once and an outage zero times) and `::ContractGateTests` (both directions of the gate:
+  refused while absent, allowed when present-but-unready, silent for non-code, never binds a session
+  without the door, and the knob is a real off).
+
 - **A-2 — One ADR per code change, written before the code.** *(done — `core/adr.py`, *
   `tools/adr.py`, `Agent._adr_gate`, two bar gates, AGENTS.md rule 36.)* An accepted decision must exist
   for a code path before anything writes to it, and the commit is scored on whether that decision

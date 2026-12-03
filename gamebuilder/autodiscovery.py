@@ -291,7 +291,11 @@ def run(args) -> int:                                            # noqa: ANN001 
         allowed = [str(x) for x in (getattr(getattr(cfg, "library", None), "licenses", []) or [])]
         return arch_lane.refine(ws, decision.description, plan=design_holder["plan"],
                                 client=arch_client, rounds=1, allowed_licences=allowed,
-                                livelock=None)
+                                # Not None. An escalation that goes nowhere is a gate that never fires:
+                                # the livelock ledger is the ONE writer of NEEDS_OPERATOR.md, and on the
+                                # live run the phase died with no file, no line, nobody told — because
+                                # this argument was never passed at all.
+                                livelock=getattr(gf, "livelock", None))
 
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=ws,
                      reporter=lambda m: feed.line(m),
@@ -321,11 +325,13 @@ def run(args) -> int:                                            # noqa: ANN001 
     boot("architecture: designing the module contract, then reviewing it four ways …")
     arch = _architecture_phase(cfg, ws, parts, decision, args, plan,
                                metrics=getattr(gf, "metrics", None),
-                               board=getattr(gf, "board", None))
+                               board=getattr(gf, "board", None), gf=gf)
     if arch is None:
         boot("architecture: the phase failed, so the team builds without a contract")
     else:
-        boot(f"architecture: {'ready' if arch.ready else 'NOT ready'} after {arch.rounds} draft(s)")
+        _why = "" if arch.ready else _arch_reason(arch)
+        boot(f"architecture: {'ready' if arch.ready else 'NOT ready'} after {arch.rounds} "
+             f"draft(s){_why}")
 
     if getattr(args, "dry_run", False):
         return _dry_run(gf, ledger, decision, t, plan=plan)
@@ -345,6 +351,11 @@ def run(args) -> int:                                            # noqa: ANN001 
     if arch is not None:                                # the same transcript rule, one lane over
         for _line in arch.headline():
             feed.line(f"arch    {_line}")
+        # A refusal the screen never shows is a refusal nobody fixes. The design prints its own
+        # `refused:` lines for exactly this reason; the contract had one line ("NOT ready") for a
+        # document that died on `scenes[1].path`, and the operator saw the outcome without the cause.
+        for _p in (arch.problems or [])[:4]:
+            feed.line(f"arch    refused: {str(_p)[:140]}")
     journal = getattr(feed, "journal", None)
     _live_run_opened(feed, decision.description, ws, features=int(getattr(args, "features", 0) or 0))
     store.heartbeat(features=int(getattr(args, "features", 0) or 0))
@@ -470,9 +481,30 @@ def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
     return plan
 
 
+def _arch_reason(arch: Any) -> str:                                    # noqa: ANN001 - ArchOutcome
+    """The first thing the four gates blamed, in the boot line itself.
+
+    `NOT ready after 1 draft(s)` is a verdict with no address: on the live run the whole architecture
+    phase died on `scenes[1].path: 'res://Main' is not a res://….tscn path`, and that sentence existed
+    only in a variable nobody printed. Rule 20: a diagnostic may be shortened, never silenced.
+    """
+    defects = [str(p) for p in (getattr(arch, "problems", None) or []) if str(p).strip()]
+    if not defects:
+        report = getattr(arch, "report", None)
+        try:
+            defects = [f"{v.gate}: {v.detail}" for v in (report.verdicts if report else [])
+                       if getattr(v, "state", "pass") != "pass" or getattr(v, "detail", "")]
+        except Exception:                                           # noqa: BLE001 - a display line
+            defects = []
+    if not defects:
+        return ""
+    extra = f", +{len(defects) - 1} more in .gamebuilder/architecture.json" if len(defects) > 1 else ""
+    return f" — {defects[0][:120]}{extra}"
+
+
 def _architecture_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
                         plan: Any = None, *, metrics: Any = None,
-                        board: Any = None) -> Any:                  # noqa: ANN001 - ArchOutcome
+                        board: Any = None, gf: Any = None) -> Any:   # noqa: ANN001 - ArchOutcome
     """Design the module contract, review it four ways, and re-draft until it is ready.
 
     Runs once per session, after the plan and before any role is convened: the engineer is told to
@@ -505,6 +537,7 @@ def _architecture_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, a
     try:
         out = arch_lane.refine(ws, decision.description, plan=plan, client=client, scan=scan,
                                rounds=rounds, allowed_licences=allowed,
+                               livelock=getattr(gf, "livelock", None),
                                force=bool(getattr(args, "new", False)))
     except Exception as exc:                                # noqa: BLE001 - no contract, but never no run
         # A missing contract is a named absence the bar scores as unmeasured; a crash here would be an

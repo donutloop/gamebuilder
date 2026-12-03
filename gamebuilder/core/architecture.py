@@ -1449,13 +1449,39 @@ def ask(client: Any, *, description: str, plan: Any = None,
     data = _extract(text)
     if not data:
         return None, [f"the architecture came back as prose, not JSON: {text[:120]!r}"], cost
-    try:
-        arch = validate(data, description=description, source="model")
-        return arch, [], cost
-    except ArchError as exc:
-        # Refused, not repaired: the problems go to the artefact so the operator can see *why* the
-        # loop is building to the fallback document rather than the one the model proposed.
-        return None, [f"{exc.kind}: {exc}" + (f" — hint: {exc.hint}" if exc.hint else "")], cost
+    problems: list[str] = []
+    receipts: list[str] = []
+    for _ in range(5):
+        try:
+            arch = validate(data, description=description, source="model")
+            # The model's own document, kept — with every repair it needed printed in `problems`. The
+            # alternative (return None on the first bad field) is what left a live run building on the
+            # fallback because the model wrote `res://Main` instead of `res://Main.tscn`: the design
+            # work survives the typo, the *uncheckable* claims still never get through, and a person can
+            # read exactly what the harness changed on the model's behalf.
+            arch.problems = list(receipts) + list(arch.problems or [])
+            return arch, problems, cost
+        except ArchError as exc:
+            said = f"{exc.kind}: {exc}" + (f" — hint: {exc.hint}" if exc.hint else "")
+            # The helpers blame a field by reading the *rendered* refusal, kind prefix included: `str(exc)`
+            # alone carries "contracts[1].path: …" without it, and the first draft of this loop therefore
+            # never matched, never repaired, and quietly confiscated the model's whole document — which
+            # is precisely the failure this repair loop was written to end.
+            blamed = f"{exc.kind}: {exc}"
+            if _repair_field(data, blamed, receipts):
+                problems.append(said)                       # said, then repaired: never silently
+                continue
+            if _drop_blamed(data, blamed, receipts):
+                # Drop the item, keep the design (A-1's rule, one level up): a module that is wrong in
+                # one of sixteen fields must not take the other fifteen with it. `coverage` will say
+                # which system the surviving document no longer owns.
+                problems.append(said)
+                continue
+            # Nothing here is a naming fact and nothing is a single list item: the document is refused,
+            # and the reason goes to the artefact so the operator can see *why* the loop ends up on the
+            # fallback rather than the draft the model proposed.
+            return None, [said], cost
+    return None, problems or ["the document could not be repaired within 4 attempts"], cost
 
 
 def _extract(text: str) -> dict[str, Any] | None:
@@ -1479,6 +1505,246 @@ def _extract(text: str) -> dict[str, Any] | None:
         except Exception:                                         # noqa: BLE001
             return None
     return None
+
+
+def _blamed(raw: dict[str, Any], message: str) -> tuple[str, int, str] | None:
+    """Which list item the refusal is actually about: `(key, index, field)`.
+
+    The index in the message is *not* trusted on its own. `validate` reports the position it reached
+    after its own normalisation, and the first version of this repair loop cheerfully "fixed"
+    `contracts[2]` — the input map — because the refusal had been about the module the model had
+    mis-named at some other index: the document was then refused again, four times, and the loop ended
+    on the fallback while the log claimed the repair had run. So the quoted value is the address and the
+    index is the hint.
+    """
+    m = re.match(r"^\s*arch-invalid:\s*(scenes|contracts)\[(\d+)\](?:\.([a-z_]+))?", message or "")
+    if not m:
+        return None
+    key, idx, field = m.group(1), int(m.group(2)), (m.group(3) or "path")
+    items = raw.get(key)
+    if not isinstance(items, list):
+        return None
+    quoted = re.search(r"'([^']*)'", message or "")
+    if quoted:
+        want = quoted.group(1)
+        for i, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            have = str(item.get(field, ""))
+            # The validator speaks in normalised paths (`_path` prefixes `res://` before it refuses), the
+            # author speaks in whatever they typed — `'scripts/player'` in the document and
+            # `'res://scripts/player'` in the message are the same line. Matching only the exact string
+            # aimed the repair at an innocent item, which repaired nothing, and the loop then refused the
+            # model's document four times over while the receipt claimed a fix had been made.
+            for cand in (have, have.lstrip("/"), f"res://{have.lstrip('/')}",
+                         have.replace("res://", "") if have.startswith("res://") else have):
+                if cand == want:
+                    return key, i, field
+    return (key, idx, field) if idx < len(items) else None
+
+
+def _rewrite_path_refs(raw: dict[str, Any], old: str, new: str) -> int:
+    """Move a repaired module path through the rest of the document, or the repair breaks the document.
+
+    Renaming `scripts/player` → `res://scripts/player.gd` while `state_owners`, `input_map`,
+    `depends_on` and the scenes still point at the old spelling produces a contract that is *worse* than
+    the one that was refused: it now contradicts itself, and the consistency check (rightly) refuses it.
+    The engine has one name for one file, so the harness moves the name it changed — it does not choose
+    owners, dependencies or handlers, which are the parts only an instrument may decide.
+    """
+    def norm(v: str) -> str:
+        v = str(v or "").strip().replace("\\", "/")
+        return v if v.startswith("res://") else "res://" + v.lstrip("/")
+
+    old_n, new_n, moved = norm(old), norm(new), 0
+    if old_n == new_n:
+        return 0
+
+    def sub(v):
+        nonlocal moved
+        if isinstance(v, str) and norm(v) == old_n:
+            moved += 1
+            return new
+        return v
+
+    for key in ("state_owners", "data_owners", "input_map", "autoloads"):
+        block = raw.get(key)
+        if isinstance(block, dict):
+            for k in list(block):
+                block[k] = sub(block[k])
+    for c in raw.get("contracts") or []:
+        if not isinstance(c, dict):
+            continue
+        for key in ("depends_on", "forbidden_deps", "reads", "writes"):
+            if isinstance(c.get(key), list):
+                c[key] = [sub(x) for x in c[key]]
+    for sc in raw.get("scenes") or []:
+        if isinstance(sc, dict) and "script" in sc:
+            sc["script"] = sub(sc["script"])
+    return moved
+
+
+def _repair_field(raw: dict[str, Any], message: str, receipts: list[str]) -> bool:
+    """Fix the ONE field a refusal blamed, when the fix is a naming fact and not a claim.
+
+    This is where the model gets the benefit of the doubt, and the doubt is bounded by arithmetic
+    rather than taste: Godot opens `Main.tscn` and nothing else, a script lives at `….gd`, and a
+    `res://` prefix is how the engine names a file inside the project. A model that writes
+    `{"path": "scripts/player"}` has said the true thing in the editor's dialect, and confiscating a
+    whole architecture over the missing `.gd` is how a review lane ends up building on a fallback
+    nobody designed — which is what happened on the live run (`scenes[1].path: 'res://Main'`).
+
+    Nothing about the *game* is ever filled in here: no system, owner, case, budget or boundary is
+    invented. Those are the parts only an instrument can fail, and an uncheckable claim stays refused.
+    Every repair is returned as a receipt that travels into the document's `problems`.
+    """
+    hit = _blamed(raw, message)
+    if hit is None:
+        return False
+    key, idx, field = hit
+    items = raw.get(key)
+    if not isinstance(items, list) or idx >= len(items) or not isinstance(items[idx], dict):
+        return False
+    item = items[idx]
+    current = str(item.get(field) or "")
+    if field != "path":
+        return False
+    if key == "scenes":
+        fixed, rec = _scene_path(current)
+        if fixed is None or fixed == current:
+            return False                                # see the script branch: no-op repairs are refusals
+        item["path"] = fixed
+        receipts.append(rec or f"the scene path {current!r} was written as {fixed!r}")
+        return True
+    fixed, rec = _script_path(current)
+    if fixed is None or fixed == current:
+        return False                                    # a "repair" that changes nothing is a refusal
+    item["path"] = fixed
+    moved = _rewrite_path_refs(raw, current, fixed)
+    receipts.append(rec or f"the script path {current!r} was written as {fixed!r}")
+    if moved:
+        receipts.append(f"and {moved} reference(s) to it moved with the name (one module, one name — "
+                        "owners, dependencies and handlers were not chosen by the harness)")
+    return True
+
+
+def _scene_path(current: str) -> tuple[str | None, str | None]:
+    """`Main`, `res://Main`, `scenes/Main.tscn` → `res://Main.tscn`. Nothing else is inferred."""
+    s = str(current or "").strip().replace("\\", "/")
+    if not s:
+        return None, None
+    if not s.startswith("res://"):
+        s = "res://" + s.lstrip("/")
+    head, _dot, ext = s.rpartition(".")
+    if not head or len(ext) > 5 or not ext.isalnum():
+        return s + ".tscn", (f"the design named the scene {current!r} without an extension; the "
+                             "contract names the engine's own form, `<name>.tscn`")
+    return (None, None) if ext != "tscn" else (s, None)
+
+
+def _script_path(current: str) -> tuple[str | None, str | None]:
+    """`scripts/player` → `res://scripts/player.gd`, said out loud; `.tscn`/`.gd` mismatches are not."""
+    s = str(current or "").strip().replace("\\", "/")
+    if not s or s.endswith((".tscn", ".tres")):
+        return None, None
+    if not s.startswith("res://"):
+        s = "res://" + s.lstrip("/")
+    head, _dot, ext = s.rpartition(".")
+    if not head or len(ext) > 5 or not ext.isalnum():
+        return s + ".gd", (f"the model named the script {current!r} without an extension; the "
+                           "contract names the engine's own form, `<name>.gd`")
+    return (s, None) if ext == "gd" else (None, None)
+
+
+def _normalise_scenes(paths: list[Any]) -> tuple[list[str], list[str]]:
+    """Turn the design's scene names into paths the engine can open, and **say** every repair.
+
+    A plan that says `res://Main` means `res://Main.tscn` — that is the engine's own naming rule, not a
+    guess about intent. This exists because of a specific live failure: the design wrote
+    `scenes[1].path = "res://Main"`, the fallback contract inherited it verbatim, `validate` refused the
+    whole document, and the run shipped a feature with **no architecture at all** — the engineer called
+    `arch_status`, got `missing`, and improvised, which is the exact hole rule 35 exists to close.
+
+    A silent repair would be the coercion this repository refuses everywhere else, so every change and
+    every drop is returned as a receipt that lands in the document's `problems` — printed by the feed,
+    written into `docs/ARCHITECTURE.md`, readable by a person.
+    """
+    out: list[str] = []
+    receipts: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        s = str(raw or "").strip().replace("\\", "/")
+        if not s:
+            receipts.append("a scene entry was empty and was dropped")
+            continue
+        if not s.startswith("res://"):
+            s = "res://" + s.lstrip("/")
+        head, _dot, ext = s.rpartition(".")
+        if not head or len(ext) > 5 or not ext.isalnum():
+            fixed = s + ".tscn"
+            receipts.append(f"the design named scene {raw!r} without an extension; the contract names "
+                            f"{fixed!r}, because `.tscn` is the only thing the engine opens")
+            s = fixed
+        elif ext != "tscn":
+            receipts.append(f"the design named {raw!r} as a scene but it is a .{ext} file; dropped — "
+                            "a scene the engine cannot load is a milestone nobody can reach")
+            continue
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out, receipts
+
+
+def _drop_blamed(raw: dict[str, Any], message: str, receipts: list[str]) -> bool:
+    """Drop the one item a refusal blamed, so the rest of the document can still be believed.
+
+    A-1's rule for a bad field in a list — **drop the item, keep the design, print the receipt** —
+    applied to the fallback. Deleting a whole contract because one of its sixteen fields was wrong is
+    how a lane throws away an architecture over a comma; keeping a partial document is honest as long
+    as the coverage gate still names what is missing, which it does.
+    """
+    hit = _blamed(raw, message)
+    if hit is None:
+        return False
+    key, idx, field = hit
+    # Only an item that cannot be *named* is a dropped item. Deleting a module because its `purpose`
+    # sentence was thin is not "keep the design, lose the bad field" — it silently orphans the state
+    # that module owns, and the coverage gate then reports a missing system nobody removed on purpose.
+    # An unenforceable claim is refused outright (the document falls back, with the reason on the
+    # record); an unnammable file is simply not a module.
+    if field != "path":
+        return False
+    items = raw.get(key)
+    if not isinstance(items, list) or idx >= len(items):
+        return False
+    dropped = items.pop(idx)
+    ident = (dropped.get("path") if isinstance(dropped, dict) else dropped) or f"{key}[{idx}]"
+    receipts.append(f"{ident} was refused ({(message or '')[:140]}) and dropped; the rest of the "
+                    "contract still stands and the coverage gate will name what is missing")
+    return bool(items)
+
+
+def _fallback_document(description: str, plan: Any) -> tuple["Architecture | None", list[str]]:
+    """The enforceable fallback, with a bounded repair loop in front of the validator.
+
+    Returning `None` here used to mean "the team improvises", which is not an acceptable state for a lane
+    whose whole purpose is that the shape is decided before the code. So: validate; if the validator
+    blames one list item, drop that item and try again (bounded at 4 drops, so a document that is wrong
+    in every field still stops). Nothing is invented — every surviving field came from the plan.
+    """
+    raw = defaults(description, plan)
+    receipts: list[str] = []
+    for _ in range(5):
+        try:
+            arch = validate(raw, description=description, source="default")
+            arch.problems = list(receipts) + [str(x) for x in (raw.get("problems") or [])]
+            return arch, receipts
+        except ArchError as exc:
+            if not _drop_blamed(raw, str(exc), receipts):
+                receipts.append(f"{exc.kind}: {exc}")
+                return None, receipts
+    receipts.append("the fallback contract could not be repaired within 4 dropped items")
+    return None, receipts
 
 
 def defaults(description: str, plan: Any = None) -> dict[str, Any]:
@@ -1587,6 +1853,12 @@ def defaults(description: str, plan: Any = None) -> dict[str, Any]:
              "oracle": "godot_cli_test"})
     if not scenes:
         scenes = ["res://scenes/main.tscn"]
+    scenes, scene_receipts = _normalise_scenes(scenes)
+    if not scenes:
+        scenes = ["res://scenes/main.tscn"]
+        scene_receipts.append("nobody named a scene the engine could open: the contract names "
+                              "res://scenes/main.tscn, and the coverage gate will say which milestone "
+                              "has no scene serving it")
     milestone_names = [str(getattr(m, "name", "")) for m in
                        list(getattr(plan, "milestones", []) or [])][:8]
     scene_contracts = [{"path": s if s.startswith("res://") else "res://" + s.lstrip("/"),
@@ -1602,12 +1874,17 @@ def defaults(description: str, plan: Any = None) -> dict[str, Any]:
     if len(scenes) > 1:                            # anything the split left unserved goes to the first
         served = {m for sc in scene_contracts for m in sc["milestones"]}
         scene_contracts[0]["milestones"] += [m for m in milestone_names if m not in served]
-    return {"title": f"{hook.title()} — module map", "summary":
+    # The plan already named this game, and the plan is the truth the rest of the run is built on: a
+    # fallback card called "Locked — module map" beside a design called "Neon Grid Serpent" is two
+    # voices for one fact, which this repository has been bitten by three times. The hook word is the
+    # fallback for when there is no plan at all.
+    planned = str(getattr(plan, "title", "") or "").split("—")[0].strip()
+    return {"title": f"{planned or hook.title()} — module map", "summary":
             f"How {hook.title()} is put together: one module per design system, one owner per "
             f"state value, one handler per input action.",
             "contracts": contracts, "scenes": scene_contracts, "autoloads": {},
             "input_map": imap, "state_owners": owners, "data_owners": owners_data,
-            "decisions": []}
+            "decisions": [], "problems": scene_receipts}
 
 
 # ---------------------------------------------------------------------- store
@@ -1830,7 +2107,11 @@ class ArchOutcome:
 
     def line(self) -> str:
         if self.arch is None:
-            return "architecture: nothing was produced — the team is improvising"
+            # "Nothing was produced" is the fact; the *reason* is the part that has to reach the
+            # terminal, or the run is undiagnosable from the screen (rule 20). Clipped, never cut.
+            why = diag.clip(self.problems[0], 140) if self.problems else \
+                "the four gates could not reach a verdict"
+            return f"architecture: nothing was produced — {why} — the team is improvising"
         return (f"{summarise(self.report)} after {self.rounds} draft(s)"
                 + (" (reused from this session)" if self.reused else "")
                 + (" — escalated to NEEDS_OPERATOR.md" if self.escalated else ""))
@@ -1917,18 +2198,32 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
             cost_total["wall_s"] = round(cost_total["wall_s"] + float(cost.get("wall_s") or 0.0), 2)
         if candidate is None:
             problems.extend(problems_now)
-            # The endpoint refused, died, or wrote prose. Keep what we have and stop asking this
-            # call — an outage must not be burned through every round and every re-draft.
-            break
+            # Two different facts used to be one `break`. An endpoint that is *down* must not be burned
+            # through every round (that is paying an outage four times for the same nothing); an
+            # endpoint that answered in prose, or wrote a field nothing can check, is a draft — and the
+            # motto is redefine till it is ready, so the round is spent asking again with the defect
+            # quoted back. The distinction is the call's own billing: `calls: 1` means it answered.
+            if not cost.get("calls"):
+                break
+            prior = problems_now or prior
+            continue
         report = review(candidate, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
         candidate.review = report
-        candidate.problems = list(problems_now)
+        # `problems_now` carries what the validators refused *and repaired* on the way in, and
+        # `candidate.problems` carries the receipts `_ask` made on the model's behalf; both are facts
+        # about this draft and both have to survive into the document, or the repairs become invisible.
+        candidate.problems = list(problems_now) + [p for p in (candidate.problems or [])
+                                                   if p not in problems_now]
         if best is None or _score(report) > best:
             best, best_arch, best_report = _score(report), candidate, report
             candidate.cost = dict(cost_total)
         if report.ready:
             out.arch, out.report, out.ready, out.cost = candidate, report, True, candidate.cost
-            out.problems = candidate.problems
+            # A fact that happened is not dropped because a later one is better: an earlier answer that
+            # came back as prose, or a field the validators refused and repaired, stays in the record
+            # even though the draft that finally passed is ready. "Ready" describes the document, not
+            # the whole session that produced it.
+            out.problems = list(problems) + list(candidate.problems or [])
             store.save(candidate)
             return out
         # Not ready: the four gates' own words are the brief for the next draft. This is the
@@ -1940,20 +2235,30 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
         # Nobody produced anything: neither the model nor a previous session. The fallback is still
         # an enforceable document that must pass the same four gates — a fallback that dodged the
         # review would be the confident gap this repository refuses everywhere else.
-        try:
-            fallback = validate(defaults(description, plan), description=description,
-                                source="default")
-        except ArchError as exc:
-            out.problems = problems + [f"{exc.kind}: {exc}"]
+        fallback, receipts = _fallback_document(description, plan)
+        if fallback is None:
+            # The one remaining way to hand the team nothing. It is still not an exit (rule 18), but it
+            # must never be a shrug either: the reasons go to the run log at WARNING, to the ledger's
+            # note, to the terminal, and to a person through the single NEEDS_OPERATOR.md writer.
+            out.problems = problems + list(receipts)
             out.cost = cost_total
+            log.warning("the architecture lane produced no document at all: %s",
+                        "; ".join(out.problems[:4]) or "no reason reported")
             _escalate(livelock, description, out.problems)
             out.escalated = True
             return out
         report = review(fallback, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
         fallback.review = report
-        fallback.problems = problems + ["nobody designed this architecture: the model produced "
-                                        "nothing this session could keep, so the enforceable "
-                                        "fallback is in force and it has not passed review"]
+        # One voice, one fact (rule 20): the sentence may not claim the fallback failed review in the
+        # same breath that the gates say it passed. And the *repairs* the fallback had to make to become
+        # valid — a scene the design named without its `.tscn`, an item the validator blamed and was
+        # dropped — survive here, because a document that quietly fixed the design is the coercion this
+        # repository refuses, and a person has to be able to see what was changed on their behalf.
+        verdict = ("it has not passed review" if not report.ready
+                   else "it passed all four gates")
+        fallback.problems = (list(fallback.problems or []) + list(problems) + list(receipts)
+                             + [f"nobody designed this architecture: the model produced nothing this "
+                               f"session could keep, so the enforceable fallback is in force and {verdict}"])
         best_arch, best_report = fallback, report
         out.rounds = max(out.rounds, 0)
     out.arch, out.report, out.ready, out.cost = best_arch, best_report, bool(

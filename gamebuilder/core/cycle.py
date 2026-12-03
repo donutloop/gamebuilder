@@ -56,6 +56,12 @@ PHASES = ("observe", "hypothesise", "construct", "experiment", "evaluate", "inte
 ROLE_PHASE = {
     "design": "hypothesise",                  # the design completion, the plan
     "planner": "hypothesise",
+    # The module contract is a hypothesis about how the game is shaped, written before the code that
+    # tests it — the paper's own ordering. It billed itself as `architecture` and the table did not
+    # know the name, so the whole 72 s of the live run's arch phase sat in `unattributed_s` and the
+    # cost block had to say it could not account for the phase it had just paid for.
+    "architecture": "hypothesise",
+    "supervisor:architecture": "hypothesise",
     "engineer": "construct",
     "artist": "construct",
     "qa": "evaluate",                          # QA's session is the measurement *and* its judgement
@@ -348,12 +354,21 @@ def report(workspace: Path | str, *, records: Iterable[dict[str, Any]] | None = 
             continue
 
     feats = [r for r in rows if str(r.get("ev") or "") == "feature"]
-    if unattr_names and any(k in unattr_names for k in TOOL_PHASE) is False:
-        # An unmapped *tool* is worse than an unmapped role: it means a boot was counted in no phase at
-        # all, and the honest move is to say the table is stale rather than let the number go missing.
+    # An unmapped *tool* is worse than an unmapped role: it means a boot was counted in no phase at
+    # all, and the honest move is to say the table is stale rather than let the number go missing.
+    # The names are collected first and the line is printed **only if there are names** — on the live
+    # run the filter matched nothing (the unknown name was the *role* `architecture`, not a tool) and
+    # the box still asserted `boots taken by  are attributed to no phase`, a confident complaint with
+    # an empty subject. An unbacked accusation is worse than silence, and silence is free here.
+    stale = sorted(n for n in unattr_names
+                   if str(n).startswith(("godot_", "blender_", "vision_", "assets_", "library_",
+                                         "docs_", "fs_", "git_", "arch_", "adr_", "art_", "asset_"))
+                   and str(n).strip())
+    if stale and not any(k in TOOL_PHASE for k in stale):
         notes.append("the tool table is stale: boots taken by "
-                     + ", ".join(sorted(n for n in unattr_names if str(n).startswith(("godot_", "blender_", "vision_", "assets_", "library_", "docs_", "fs_", "git_")))[:4])
-                     + " are attributed to no phase — add them to TOOL_PHASE (this lane reports, it does not guess)")
+                     + ", ".join(stale[:4])
+                     + " are attributed to no phase — add them to TOOL_PHASE (this lane reports, it "
+                       "does not guess)")
     features = len(feats) if feats else None
     shipped = sum(1 for r in feats if str(r.get("status") or "").lower() in ("done", "shipped", "ok")) if feats else None
     total = _num(sum(_num(r.get("wall_s")) or 0.0 for r in feats)) if feats else None
