@@ -1,0 +1,356 @@
+"""The research-paper lane (`core/paper.py`): the write-up, its citations, and its lack of power.
+
+The obligations this file holds are the paper's own obligations, and each was written against the
+failure it prevents:
+
+* a claim with no artefact is reported under Threats, never as a finding;
+* absence renders as *unknown*, never as a flattering zero (the token figure, the test tally,
+  the whole system model when no contract could be read);
+* `docs/RESEARCH.md` equals `paper.render()` byte for byte (the generated-document rule every
+  other doc here obeys);
+* the lane may speak and record — never gate, veto, staff, or widen (asserted by import scans,
+  the `livelock.py` discipline).
+
+Offline by construction: no engine, no GPU seat, no completion, no stub server.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from gamebuilder.core import paper as P
+
+
+def _plan() -> SimpleNamespace:
+    return SimpleNamespace(
+        title="Neon Grid Snake", description="a 3d neon snake at 60fps",
+        milestones=[{"name": "crawl", "playable_claim": "the snake crawls one cell per tick"},
+                    {"name": "eat", "playable_claim": "food respawns only off the body"}],
+        invariants=[{"kind": "monotonic", "args": {"subject": "score"}}],
+        tech=SimpleNamespace(systems=["move", "food"], scenes=[], data=[], input_actions=["up"]),
+    )
+
+
+def _case(kind: str) -> SimpleNamespace:
+    return SimpleNamespace(kind=kind)
+
+
+def _contract(path: str, owns: list[str], *, forbidden: list[str] | None = None,
+              weird_case: bool = False) -> SimpleNamespace:
+    kinds = ["happy", "edge", "fault", "race"] + (["spelunking"] if weird_case else [])
+    return SimpleNamespace(
+        path=path, systems=["move"], api=["setup", "reset"], signals=["changed"],
+        owns_state=owns, depends_on=[], forbidden_deps=forbidden or [],
+        reports=["score"], reads=[], cases=[_case(k) for k in kinds],
+        verify="godot_cli_test",
+    )
+
+
+def _arch(source: str = "model") -> SimpleNamespace:
+    return SimpleNamespace(
+        source=source, contracts=[_contract("res://scripts/move.gd", ["score"]),
+                                  _contract("res://scripts/food.gd", ["combo"],
+                                            forbidden=["res://scripts/move.gd"],
+                                            weird_case=True)],
+        state_owners={"score": "res://scripts/move.gd", "combo": "res://scripts/food.gd"},
+        input_map={"up": "res://scripts/move.gd"}, data_owners={},
+        scenes=[SimpleNamespace(path="res://Main.tscn")],
+        review=SimpleNamespace(fingerprint="abc123", verdicts=[
+            SimpleNamespace(reviewer="coverage", verdict="pass"),
+            SimpleNamespace(reviewer="enforceability", verdict="pass")]),
+        problems=[],
+    )
+
+
+def _capture(artefact: str = ".gamebuilder/perturb/main-s1.json", seed: int = 1) -> dict:
+    return {"artefact": artefact, "seed": seed,
+            "verdicts": [
+                {"id": "q-held", "kind": "property_effect", "observable": "fall",
+                 "state": "held", "predict": "increase",
+                 "detail": {"observable_via": "engine"}},
+                {"id": "q-quiet", "kind": "input_effect", "observable": "combo",
+                 "state": "unevidenced", "detail": {}},
+            ]}
+
+
+class _Ws(unittest.TestCase):
+    """A scratch project with the artefacts a mid-run loop would have left behind."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="gb-paper-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.ws = Path(tmp)
+        (self.ws / ".gamebuilder").mkdir(parents=True)
+
+    def _write(self, rel: str, text: str) -> None:
+        p = self.ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def _midrun(self) -> None:
+        """The registers a real feature boundary would have produced."""
+        self._write(".gamebuilder/architecture.json", json.dumps({"title": "x"}))
+        self._write(".gamebuilder/perturb/main-s1.json", json.dumps({"seed": 1}))
+        self._write(".gamebuilder/spec/main.json", json.dumps({"verdicts": []}))
+        self._write(".gamebuilder/protocols.jsonl",
+                    json.dumps({"ev": "register", "lane": "causal"}) + "\n")
+        self._write(".gamebuilder/agenda.jsonl", json.dumps({"ok": True, "kind": "reask-cause"}) + "\n")
+        self._write(".gamebuilder/run_metrics.jsonl", "\n".join([
+            json.dumps({"ev": "role", "role": "engineer", "tokens": 4000, "engine_passes": 0}),
+            json.dumps({"ev": "role", "role": "qa", "tokens": 2000, "engine_passes": 3}),
+            json.dumps({"ev": "feature", "feature": "f1", "status": "committed"}),
+        ]) + "\n")
+        self._write(".gamebuilder/evidence.jsonl", json.dumps({
+            "tests": {"total": 3, "passed": 2, "failed": 1}, "exit": 3,
+            "perf": {"fps": 58}}) + "\n")
+
+
+class AssemblyTests(_Ws):
+    def test_an_unstarted_project_gets_no_paper(self):
+        # rule 8: a read may not manufacture its subject — a title page over nothing is fiction.
+        got = P.PaperStore(self.ws).build(description="a game")
+        self.assertIsNone(got)
+        self.assertFalse((self.ws / P.DOC).exists())
+
+    def test_the_document_is_generated_from_the_dataclass_byte_for_byte(self):
+        self._midrun()
+        store = P.PaperStore(self.ws)
+        paper = store.build(description="a game", plan=_plan(), arch=_arch(),
+                            captures=[_capture()], subject_fp="fp123")
+        assert paper is not None
+        out = store.save(paper)
+        self.assertEqual(paper.render(), (self.ws / P.DOC).read_text(encoding="utf-8"),
+                         "docs/RESEARCH.md must equal render() — the human doc cannot drift")
+        self.assertEqual(P.DATA, out["data"])
+        saved = json.loads((self.ws / P.DATA).read_text(encoding="utf-8"))
+        self.assertEqual(saved["fingerprint"], paper.fingerprint())
+
+    def test_the_fingerprint_is_the_content_not_the_clock(self):
+        self._midrun()
+        store = P.PaperStore(self.ws)
+        a = store.build(description="a game", plan=_plan(), arch=_arch(), captures=[_capture()])
+        b = P.PaperStore(self.ws, clock=lambda: 10_000.0).build(
+            description="a game", plan=_plan(), arch=_arch(), captures=[_capture()])
+        assert a is not None and b is not None
+        self.assertEqual(a.fingerprint(), b.fingerprint())
+        c = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch(),
+                                        captures=[_capture(), _capture(
+                                            ".gamebuilder/perturb/main-s2.json", 2)])
+        assert c is not None
+        self.assertNotEqual(a.fingerprint(), c.fingerprint(),
+                            "one new capture must move the identity — the up-to-date check has to bite")
+
+    def test_concepts_are_written_down_and_cited_to_the_code_that_enforces_them(self):
+        # The operator's requirement, literally: the paper must contain the concepts and the
+        # technical architecture, and the vocabulary section is where a reader learns what
+        # `held`, `unevidenced` or a `capture` mean before any number claims anything.
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch(),
+                                            captures=[_capture()])
+        assert paper is not None
+        text = paper.render()
+        terms = {c[0] for c in paper.concepts}
+        for must in ("Module contract", "Four-gate review", "Positive control",
+                     "Pre-registered protocol", "Repeatability", "Machine-captured verdict"):
+            self.assertIn(must, terms)
+        for line in text.splitlines():
+            if line.startswith("| **") and "** |" in line:
+                self.assertRegex(line, r"`[^`]+` \|$",
+                                 "every definition cites the code that enforces it")
+
+    def test_the_system_model_is_the_contract_rendered_as_definitions(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch(),
+                                            captures=[_capture()])
+        assert paper is not None
+        text = paper.render()
+        self.assertIn("Definition 1 (modules)", text)
+        self.assertIn("`score` ↦ `res://scripts/move.gd`", text)         # ownership map
+        self.assertIn("`up` ↦ `res://scripts/move.gd`", text)             # input map
+        self.assertIn("must not reach", text)                             # forbidden boundary
+        self.assertIn("`res://Main.tscn`", text)
+        self.assertIn("coverage: **pass**", text)
+        self.assertIn("1/1/1/1/1", text,
+                      "a case kind outside the four still counts, under `other`")
+
+    def test_a_missing_contract_is_an_absence_said_not_an_empty_model(self):
+        self._midrun()
+        (self.ws / ".gamebuilder/architecture.json").unlink()   # the lane could not read it
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=None)
+        assert paper is not None
+        text = paper.render()
+        self.assertIn("unmeasured, not empty", text)
+        self.assertIn(".gamebuilder/architecture.json", "\n".join(paper.threats))
+
+
+class CitationTests(_Ws):
+    def test_a_result_row_cites_the_capture_whose_bytes_it_reports(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", arch=_arch(),
+                                            captures=[_capture()])
+        assert paper is not None
+        rows = [c for c in paper.claims if c.id == "q-held"]
+        self.assertEqual(1, len(rows))
+        self.assertEqual("held", rows[0].verdict)
+        self.assertEqual("engine", rows[0].via)
+        self.assertTrue(rows[0].cite.startswith("[R"), rows[0].cite)
+        refs = {r.path for r in paper.references}
+        self.assertIn(".gamebuilder/perturb/main-s1.json", refs)
+        # and the reference carries a content hash — believed through its bytes
+        for r in paper.references:
+            if r.path.endswith("main-s1.json"):
+                self.assertEqual(16, len(r.sha), r.as_dict())
+
+    def test_a_claim_whose_bytes_are_gone_is_a_threat_not_a_finding(self):
+        self._midrun()   # note: main-s1.json exists; delete it to make the artefact unreadable
+        (self.ws / ".gamebuilder/perturb/main-s1.json").unlink()
+        paper = P.PaperStore(self.ws).build(description="a game", arch=_arch(),
+                                            captures=[_capture()])
+        assert paper is not None
+        self.assertTrue(any("main-s1.json" in t and "unverified" in t for t in paper.threats),
+                        paper.threats)
+        self.assertTrue(any("no readable capture" in t for t in paper.threats), paper.threats)
+        text = paper.render()
+        self.assertIn("no artefact", text)      # the row survives, disowned
+
+    def test_references_are_deduped_and_numbered(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", arch=_arch(),
+                                            captures=[_capture(), _capture()])
+        assert paper is not None
+        paths = [r.path for r in paper.references]
+        self.assertEqual(len(paths), len(set(paths)), "one artefact, one reference")
+
+
+class HonestyTests(_Ws):
+    def test_an_endpoint_that_reported_no_usage_leaves_the_figure_unknown_never_zero(self):
+        self._midrun()
+        self._write(".gamebuilder/run_metrics.jsonl", json.dumps(
+            {"ev": "role", "role": "engineer", "tokens": None, "engine_passes": 0}) + "\n")
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan())
+        assert paper is not None
+        self.assertEqual("unknown", paper.costs["tokens"])
+        self.assertIn("unknown, not zero", paper.render())
+
+    def test_zero_tests_is_never_green_and_no_record_is_never_a_zero_tally(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan())
+        assert paper is not None
+        self.assertEqual(3, paper.verify["total"], "the tally comes from the captured record")
+        self.assertEqual(1, paper.verify["failed"])
+        # now: no evidence ledger at all
+        (self.ws / ".gamebuilder/evidence.jsonl").unlink()
+        bare = P.PaperStore(self.ws).build(description="a game", plan=_plan())
+        assert bare is not None
+        self.assertEqual({}, bare.verify)
+        self.assertIn("verification is unmeasured", bare.render())
+
+    def test_a_quarantined_gauge_is_a_named_threat(self):
+        self._midrun()
+        self._write(".gamebuilder/causal_gauge.json",
+                    json.dumps({"faults": [{"rule": "r", "key": "k"}]}))
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan())
+        assert paper is not None
+        self.assertTrue(any("quarantine" in t for t in paper.threats), paper.threats)
+
+    def test_the_fallback_contract_is_admitted_in_the_threats_section(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(),
+                                            arch=_arch(source="default"))
+        assert paper is not None
+        self.assertTrue(any("FALLBACK" in t for t in paper.threats),
+                        "a scaffold believed as a reviewed design is the lie this section exists for")
+        # …said exactly once, even though arch.problems carries the same admission
+        paper2 = P.PaperStore(self.ws).build(
+            description="a game", plan=_plan(),
+            arch=SimpleNamespace(**{**_arch("default").__dict__,
+                                    "problems": ["nobody designed this architecture: …"]}))
+        assert paper2 is not None
+        said = [t for t in paper2.threats if t.startswith("nobody designed")]
+        self.assertEqual([], said, "the FALLBACK threat is the one voice for that fact")
+
+    def test_unrepeatable_claims_are_labelled_not_silently_believed(self):
+        self._midrun()
+        rep = {"questions": {"q-held": {"reliable": False, "why": "answered held/refuted"}},
+               "notes": ["one note"]}
+        paper = P.PaperStore(self.ws).build(description="a game", arch=_arch(),
+                                            captures=[_capture()], repeatability=rep)
+        assert paper is not None
+        row = next(c for c in paper.claims if c.id == "q-held")
+        self.assertFalse(row.repeatable)
+        self.assertIn("no (flaky)", paper.render())
+        self.assertTrue(any("repeatability instrument: one note" in t for t in paper.threats))
+
+
+class PowerTests(unittest.TestCase):
+    """The lane may speak and record. Everything else is asserted away, structurally."""
+
+    def test_paper_py_imports_stdlib_only(self):
+        # The livelock discipline: a module that physically cannot reach the toolkit cannot
+        # grow a gate later either. Line-by-line, so docstring words cannot "pass" the scan.
+        src = (Path(__file__).resolve().parents[1] / "gamebuilder" / "core" / "paper.py") \
+            .read_text(encoding="utf-8")
+        allowed = {"__future__", "json", "hashlib", "time", "dataclasses", "pathlib", "typing"}
+        for line in src.splitlines():
+            m = re.match(r"^(?:from|import)\s+([A-Za-z_][\w.]*)", line)
+            if not m:
+                continue
+            root = m.group(1).split(".")[0]
+            self.assertIn(root, allowed, f"paper.py grew a reach into {m.group(1)!r}")
+
+    def test_no_gate_bar_ledger_or_chip_imports_the_paper(self):
+        core = Path(__file__).resolve().parents[1] / "gamebuilder" / "core"
+        for name in ("quality.py", "acceptance.py", "evidence.py", "circuit.py", "livelock.py",
+                     "insights.py", "lessons.py", "roadmap.py", "protocol.py", "agenda.py",
+                     "architecture.py", "adr.py"):
+            text = (core / name).read_text(encoding="utf-8")
+            self.assertNotIn("from .paper", text, f"{name} may not read the paper to decide anything")
+            self.assertNotIn("import paper", text, f"{name} may not read the paper to decide anything")
+
+    def test_the_lanes_body_can_only_speak(self):
+        src = (Path(__file__).resolve().parents[1] / "gamebuilder" / "core" / "factory.py") \
+            .read_text(encoding="utf-8")
+        start = src.index("def _paper_lane(")
+        body = src[start:start + src[start:].index("def _adr_lane(")]
+        for forbidden in ("hard.append", "hard +=", "out.status", "out.error", "allow_only",
+                          "QualityBar", "settle("):
+            self.assertNotIn(forbidden, body,
+                             f"the paper lane grew power it was never given: {forbidden}")
+
+    def test_the_knob_is_a_real_off(self):
+        from gamebuilder.core.factory import GameFactory
+        fake = SimpleNamespace(cfg=SimpleNamespace(autopilot=SimpleNamespace(paper_lane=False)),
+                               workspace=Path("/nonexistent-no-paper"))
+        self.assertEqual("", GameFactory.write_paper(fake))
+
+
+class SummaryTests(_Ws):
+    def test_the_summary_says_what_the_paper_can_and_cannot_say(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch(),
+                                            captures=[_capture()])
+        assert paper is not None
+        line = P.summarise(paper)
+        self.assertIn("1 held", line)
+        self.assertIn("docs/RESEARCH.md", line)
+        no_claims = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch())
+        assert no_claims is not None
+        self.assertIn("reports an absence, not a pass", P.summarise(no_claims))
+
+    def test_questions_come_from_the_plan_not_from_wishful_thinking(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch())
+        assert paper is not None
+        joined = "\n".join(paper.questions)
+        self.assertIn("crawls one cell per tick", joined)       # milestone claim
+        self.assertIn("monotonic", joined)                      # rule from the design
+        self.assertIn("score", joined)                          # the rule's subject
+
+
+if __name__ == "__main__":   # pragma: no cover
+    unittest.main()

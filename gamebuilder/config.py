@@ -366,6 +366,11 @@ class AutopilotConfig:
     #: Amendments one feature may propose before the lane stops paying for opinions and calls a person
     #: (`NEEDS_OPERATOR.md`). A bound on spending, not on working: the loop keeps building.
     arch_amend_per_feature: int = 3
+    #: The research paper (`core/paper.py`): `docs/RESEARCH.md` + `.gamebuilder/paper.json`,
+    #: regenerated at every feature boundary from artefacts already on disk. Free (offline reads —
+    #: no engine, no seat, no completion), reports verdicts and holds none; switching it off hides
+    #: the document, not the facts the ledgers already record.
+    paper_lane: bool = True
     # ---- the experiment allocator (§3.3): which measurement to pay for next, by gain per cost tier.
     # These are *spending* knobs only: no gate, bar, ledger or role scope reads the agenda to decide
     # anything, and every one of them refuses with a sentence naming the number that ran out.

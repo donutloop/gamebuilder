@@ -1369,8 +1369,19 @@ ASK_SYSTEM = (
 )
 
 
+#: One completion has to hold the *whole* contract: five modules with sixteen cases, oracles and
+#: dependency edges is comfortably past the 4000 tokens the first default asked for, and the live
+#: `snake_03122026` run (2026-12-03) answered a perfectly good `{"title": "Neon Grid Snake"…}` three
+#: times over, cut each time mid-string, and all three drafts were filed as "prose, not JSON" — the
+#: run shipped the fallback contract while the terminal said `READY — 4/4 gates`. The box is not
+#: short of memory (DGX Spark, 121 GiB, 262k window); the cheap thing is a wrong verdict, not tokens.
+#: `refine` doubles this on a truncation, bounded by `MAX_ASK_TOKENS`.
+ASK_TOKENS = 16000
+MAX_ASK_TOKENS = 64000
+
+
 def ask(client: Any, *, description: str, plan: Any = None,
-        prior_defects: list[str] | None = None, max_tokens: int = 4000,
+        prior_defects: list[str] | None = None, max_tokens: int = ASK_TOKENS,
         allowed: list[str] | None = None) -> tuple[Architecture | None, list[str], dict[str, Any]]:
     """One strict-schema completion that writes the document. `(arch, problems, cost)`.
 
@@ -1441,13 +1452,23 @@ def ask(client: Any, *, description: str, plan: Any = None,
     except Exception as exc:                                     # noqa: BLE001 - no answer is one answer
         return None, [f"the architecture call failed: {exc}"], {}
     usage = getattr(res, "usage", None)
+    finish = str(getattr(res, "finish_reason", "") or "")
     cost = {"calls": 1, "model": str(getattr(res, "model", "") or ""),
             "tokens_in": int(getattr(usage, "prompt_tokens", 0) or 0),
             "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
-            "wall_s": round(time.time() - t0, 2)}
+            "wall_s": round(time.time() - t0, 2), "truncated": finish == "length"}
     text = getattr(res, "text", "") or ""
     data = _extract(text)
     if not data:
+        # Two different failures used to be one sentence, and the more expensive one wore the other's
+        # clothes: an answer cut mid-JSON by the token cap is *not* prose, it is a document that got
+        # refused for its binding rather than its content. It must name itself and its remedy (rule 20:
+        # a diagnostic may be shortened, never silenced; rule 3: the hint names the fix).
+        if finish == "length":
+            return None, [f"the architecture hit its {max_tokens}-token cap mid-document "
+                          f"({len(text)} chars produced, finish_reason=length) — it began as JSON "
+                          f"and never closed: the next draft asks for a larger cap, this one is "
+                          f"not evidence the model answers in prose"], cost
         return None, [f"the architecture came back as prose, not JSON: {text[:120]!r}"], cost
     problems: list[str] = []
     receipts: list[str] = []
@@ -2101,6 +2122,16 @@ class ArchOutcome:
     rounds: int = 0
     report: ReviewReport | None = None
     problems: list[str] = field(default_factory=list)
+    #: Why a draft was refused on the way here — prose, a cut-off completion, an unrepairable field.
+    #: Kept apart from `problems` (the receipts the harness made on the author's behalf) because the
+    #: terminal used to print the *same list* twice under two wrong labels: `dropped:` for refusals
+    #: and `refused:` for the receipts, one fact in two voices (rule 20). One list, one label, once.
+    refusals: list[str] = field(default_factory=list)
+    #: Admissions the lane makes about itself — currently the one sentence that says the document on
+    #: disk is the enforceable FALLBACK, not a draft anybody reviewed. `production.Plan` prints its
+    #: equivalent (`source: "default"`); it is a note, not a refusal and not a repair receipt, and
+    #: the screen says which.
+    notes: list[str] = field(default_factory=list)
     escalated: bool = False
     cost: dict[str, Any] = field(default_factory=dict)
     reused: bool = False
@@ -2132,8 +2163,19 @@ class ArchOutcome:
                  f"{len(self.arch.state_owners)} owned state value(s) — source {self.arch.source}"]
         for d in (self.report.defects[:3] if self.report is not None else []):
             lines.append("refused: " + diag.clip(d, 160))
-        for p in self.problems[:2]:
-            lines.append("dropped: " + diag.clip(p, 160))
+        # Each fact once, in its own voice: refusals are refusals, receipts are receipts. The old
+        # shape printed `problems[:2]` here and autodiscovery re-printed `problems[:4]` as `refused:`
+        # — six lines for four facts, two of them mislabelled. A refusal the same draft made three
+        # times is one fact; the count rides along with it rather than printing three clones.
+        _seen: dict[str, int] = {}
+        for r in self.refusals:
+            _seen[r] = _seen.get(r, 0) + 1
+        for r, n in list(_seen.items())[:4]:
+            lines.append("refused: " + diag.clip(r, 160) + (f" (×{n})" if n > 1 else ""))
+        for n in self.notes[:2]:
+            lines.append("note:    " + diag.clip(n, 160))
+        for p in [x for x in self.problems if x not in self.refusals and x not in self.notes][:3]:
+            lines.append("receipt: " + diag.clip(p, 160))
         return lines
 
 
@@ -2147,7 +2189,8 @@ def _score(report: ReviewReport) -> tuple[int, int]:
 def refine(workspace: Path | str, description: str, *, plan: Any = None, client: Any = None,
            scan: Any = None, store: ArchStore | None = None, rounds: int = 3,
            force: bool = False, livelock: Any = None, allowed_licences: list[str] | None = None,
-           subject_fp: str = "", clock: Callable[[], float] = time.time) -> ArchOutcome:
+           subject_fp: str = "", max_tokens: int = 0,
+           clock: Callable[[], float] = time.time) -> ArchOutcome:
     """Design the document, review it four ways, and **re-draft until it is ready** — without ever
     ending the run.
 
@@ -2184,12 +2227,21 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
     best_arch: Architecture | None = existing
     best_report: ReviewReport | None = out.report
     problems: list[str] = list(existing.problems) if existing is not None else []
+    refused_drafts: list[str] = []
+    notes_out: list[str] = []
     cost_total = {"calls": 0, "tokens_in": 0, "tokens_out": 0, "wall_s": 0.0}
+    # The token cap is a hypothesis about the document's size, not a resource limit (this box has
+    # 121 GiB and a 262k window). When an answer hits it, the next draft asks for more — the live
+    # `snake_03122026` run watched one good document die three times as "prose" because a 4000-token
+    # default cut it mid-string every time. Bounded by MAX_ASK_TOKENS so a runaway schema cannot
+    # spend the whole context on one draft.
+    budget = max(1024, int(max_tokens or ASK_TOKENS))
 
     prior = best_report.refusals() if best_report else []
     for attempt in range(1, rounds + 1):
         candidate, problems_now, cost = ask(client, description=description, plan=plan,
-                                            prior_defects=prior, allowed=allowed_licences)
+                                            prior_defects=prior, allowed=allowed_licences,
+                                            max_tokens=budget)
         out.rounds = attempt
         if cost:
             cost_total["calls"] += int(cost.get("calls") or 0)
@@ -2198,6 +2250,7 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
             cost_total["wall_s"] = round(cost_total["wall_s"] + float(cost.get("wall_s") or 0.0), 2)
         if candidate is None:
             problems.extend(problems_now)
+            refused_drafts.extend(problems_now)
             # Two different facts used to be one `break`. An endpoint that is *down* must not be burned
             # through every round (that is paying an outage four times for the same nothing); an
             # endpoint that answered in prose, or wrote a field nothing can check, is a draft — and the
@@ -2205,6 +2258,10 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
             # quoted back. The distinction is the call's own billing: `calls: 1` means it answered.
             if not cost.get("calls"):
                 break
+            if cost.get("truncated"):
+                # Not prose — too small a letterbox. The next draft gets a wider one; the defect the
+                # draft itself named still goes back as the brief.
+                budget = min(max(budget * 2, ASK_TOKENS), MAX_ASK_TOKENS)
             prior = problems_now or prior
             continue
         report = review(candidate, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
@@ -2224,6 +2281,7 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
             # even though the draft that finally passed is ready. "Ready" describes the document, not
             # the whole session that produced it.
             out.problems = list(problems) + list(candidate.problems or [])
+            out.refusals = list(refused_drafts)
             store.save(candidate)
             return out
         # Not ready: the four gates' own words are the brief for the next draft. This is the
@@ -2241,6 +2299,7 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
             # must never be a shrug either: the reasons go to the run log at WARNING, to the ledger's
             # note, to the terminal, and to a person through the single NEEDS_OPERATOR.md writer.
             out.problems = problems + list(receipts)
+            out.refusals = list(refused_drafts)
             out.cost = cost_total
             log.warning("the architecture lane produced no document at all: %s",
                         "; ".join(out.problems[:4]) or "no reason reported")
@@ -2256,14 +2315,18 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
         # repository refuses, and a person has to be able to see what was changed on their behalf.
         verdict = ("it has not passed review" if not report.ready
                    else "it passed all four gates")
+        _note = (f"nobody designed this architecture: the model produced nothing this "
+                 f"session could keep, so the enforceable fallback is in force and {verdict}")
         fallback.problems = (list(fallback.problems or []) + list(problems) + list(receipts)
-                             + [f"nobody designed this architecture: the model produced nothing this "
-                               f"session could keep, so the enforceable fallback is in force and {verdict}"])
+                             + [_note])
         best_arch, best_report = fallback, report
+        notes_out = [_note]
         out.rounds = max(out.rounds, 0)
     out.arch, out.report, out.ready, out.cost = best_arch, best_report, bool(
         best_report and best_report.ready), dict(cost_total)
     out.problems = problems + list(best_arch.problems or [])
+    out.refusals = list(refused_drafts)
+    out.notes = list(notes_out)
     store.save(best_arch)
     if not out.ready:
         # A person's decision, not the loop's. Routed through the livelock ledger so there is still

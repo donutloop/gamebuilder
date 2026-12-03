@@ -888,11 +888,13 @@ class _Client:
         self.calls: list[dict] = []
 
     def complete(self, prompt, system="", thinking=False, max_tokens=0, extra=None):
-        self.calls.append({"prompt": prompt, "system": system})
+        self.calls.append({"prompt": prompt, "system": system, "max_tokens": max_tokens,
+                           "extra": extra})
         answer = self.answers.pop(0) if self.answers else {"text": "not json at all"}
         if isinstance(answer, Exception):
             raise answer
         return type("R", (), {"text": answer.get("text", ""), "model": answer.get("model", "stub"),
+                              "finish_reason": answer.get("finish_reason", "stop"),
                               "usage": answer.get("usage", _Usage())})()
 
 
@@ -926,6 +928,57 @@ class RefineTests(unittest.TestCase):
         raw = A.defaults(DESC, self.plan)
         raw.update(overrides)
         return raw
+
+    def test_an_answer_cut_by_the_token_cap_names_the_cap_and_never_calls_itself_prose(self):
+        # The `snake_03122026` failure (2026-12-03): the model answered
+        # `{"title": "Neon Grid Snake", …}` three times, each cut mid-string by a 4000-token cap,
+        # and every draft was filed as "prose, not JSON" while the terminal printed `READY — 4/4`
+        # about the *fallback*. A truncated answer must name its cap, and must not be re-labelled.
+        cut = json.dumps(self._raw())[:400]
+        client = _Client([{"text": cut, "finish_reason": "length"}, json_answer(self._raw())])
+        arch, problems, cost = A.ask(client, description=DESC, plan=self.plan)
+        self.assertIsNone(arch)
+        self.assertTrue(any("token cap" in p and "finish_reason=length" in p for p in problems),
+                        problems)
+        self.assertFalse(any("prose, not JSON" in p for p in problems),
+                         "a completion the box cut off is not an answer in prose — it is a cap "
+                         "somebody has to raise")
+        self.assertTrue(cost.get("truncated"), cost)
+
+    def test_a_truncated_draft_buys_a_wider_cap_on_the_next_one(self):
+        cut = json.dumps(self._raw())[:400]
+        client = _Client([{"text": cut, "finish_reason": "length"}, json_answer(self._raw())])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=2)
+        self.assertTrue(out.ready, out.problems)
+        self.assertEqual(2, len(client.calls))
+        first, second = client.calls[0]["max_tokens"], client.calls[1]["max_tokens"]
+        self.assertGreater(second, first,
+                           "the retry brief for a cut-off document must ask for more room, not "
+                           "the same letterbox that cut it")
+        self.assertLessEqual(second, A.MAX_ASK_TOKENS, "the escalation is bounded")
+        self.assertTrue(any("token cap" in r for r in out.refusals),
+                        "the first draft's fate survives the second draft's success")
+
+    def test_prose_and_truncation_are_two_facts_with_two_sentences(self):
+        # The mutation pair: a genuine prose answer keeps its own wording, so the cap message
+        # cannot quietly become the catch-all that swallowed the real bug.
+        client = _Client([{"text": "I think a scene graph is best", "finish_reason": "stop"}])
+        arch, problems, cost = A.ask(client, description=DESC, plan=self.plan)
+        self.assertIsNone(arch)
+        self.assertTrue(any("prose, not JSON" in p for p in problems), problems)
+        self.assertFalse(cost.get("truncated"), cost)
+
+    def test_the_headline_says_each_refusal_once_and_under_the_right_label(self):
+        # The old shape printed the same `problems` list twice — as `dropped:` from the headline
+        # and as `refused:` from autodiscovery — one fact in two voices, both wrong (rule 20).
+        cut = json.dumps(self._raw())[:400]
+        client = _Client([{"text": cut, "finish_reason": "length"}, json_answer(self._raw())])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=2)
+        lines = out.headline()
+        said = [ln for ln in lines if "token cap" in ln]
+        self.assertEqual(1, len(said), f"one fact must be printed exactly once: {lines}")
+        self.assertTrue(all(ln.startswith("refused:") for ln in said), said)
+        self.assertFalse(any(ln.startswith("dropped:") and "token cap" in ln for ln in lines), lines)
 
     def test_a_ready_document_is_reused_without_spending_a_completion(self):
         client = _Client([json_answer(self._raw())])

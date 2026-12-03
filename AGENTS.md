@@ -35,7 +35,12 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1926 then, 1940 now — fourteen offline tests from the eight-hour `snake`
+   (1902 tests then, 1926 then, 1940 then, 2160 now — the newest twenty-four are the paper lane
+   and the architecture token-cap fix: twenty offline tests in `tests/test_paper_lane.py`
+   (`rule 39`; measured `light` with `seat=0, engine=0, live=0` — `tests/lanes.json` was
+   re-measured with a subset calibration, not edited) and four in
+   `tests/test_architecture_lane.py` on the cap itself; neither buys a boot. Before them, fourteen
+   offline tests from the eight-hour `snake`
    post-mortem (rule 9's truncation/team-share half and rule 19's digest half): eight in
    `tests/test_factory.py` driving the real supervisor with fake sessions (six on the truncated
    session — author vs measurement lane, operator stop vs timer, what may not reach the fixer's
@@ -2075,6 +2080,19 @@ and each is asserted in `tests/test_architecture_lane.py`:
   was skipped for every feature of every run while the suite stayed green. The types of
   `allow`/`deny`/`needs`/`brief` are now a gate, as is "every granted or refused tool is one the lanes
   actually ship".
+* **An answer the token cap cut off is not "prose"** (`snake_03122026`, 2026-12-03). The model
+  answered a real `{"title": "Neon Grid Snake", …}` three times, each cut mid-string by the 4000-token
+  default of `ask()`; every draft was filed as `came back as prose, not JSON`, the run shipped the
+  *fallback* contract, and the terminal printed `READY — 4/4 gates` over a document nobody reviewed.
+  `finish_reason=length` now names itself and its remedy (`hit its N-token cap mid-document … this
+  one is not evidence the model answers in prose`), and `refine` doubles the ask — bounded by
+  `ASK_TOKENS` → `MAX_ASK_TOKENS` — because this box is short of neither memory nor tokens; the cheap
+  thing on it is a wrong verdict. The mutation pair pins that a *genuine* prose answer keeps its own
+  wording, so the cap message cannot quietly become the catch-all that swallowed the bug.
+  `ArchOutcome` now separates `refusals` from `problems` (receipts) from `notes`, and `headline()`
+  is the single renderer of all three: autodiscovery used to print the same `problems` list twice —
+  as `dropped:` for refusals and `refused:` for receipts, six lines for four facts. One fact, one
+  voice, one label, once (rule 20), with a repeated refusal carrying `(×N)` rather than clones.
 
 ### 36. The decision lane: an accepted ADR before the code, and a bar that can tell a decision from a caption
 
@@ -2203,6 +2221,52 @@ broken box). **QA keeps the majority and every certification**: its runs are unb
 `factory._run_feature_rounds` still takes a capture only from `role == "qa"` — narrowing the author's
 inner loop moved no verdict, no gate and no sha. An unfiltered run is an engine boot; the budget is
 box economics, and the author still cannot ship a test file it never executed.
+
+### 39. The paper lane: the loop writes up what it built, every claim cites an artefact, every absence is a threat
+
+Rules 21–34 gave the loop instruments and rules 15–16 gave it ledgers; what it never produced is what
+a researcher produces *from* them — a write-up with a system model, a method, results, and threats to
+validity. `core/paper.py` renders `docs/RESEARCH.md` + `.gamebuilder/paper.json` from artefacts already
+on disk (`.gamebuilder/perturb/`, `.gamebuilder/spec/`, `protocols.jsonl`, `agenda.jsonl`,
+`run_metrics.jsonl`, `evidence.jsonl` plus the injected plan, contract, ADR register, model card and
+open ledgers), regenerated at session start and at every feature boundary — **no engine, no GPU seat,
+no completion**, which is exactly why it can afford to run every time. These hold, each asserted in
+`tests/test_paper_lane.py`:
+
+* **A claim cites its artefact or it is not a claim.** Every results row carries a `[Rn]` whose
+  reference holds the artefact path and a content hash — believed through its bytes, the evidence
+  gate's rule applied to prose. A row whose capture is unreadable survives disowned
+  (`no artefact — reported in Threats`) and the threats section names the file: the paper reports
+  verdicts and must not host a verdict without a witness.
+* **Absence is `unknown`, said.** No contract → "the system model is unmeasured, not empty"; no
+  evidence record → "verification is unmeasured"; an endpoint with no usage block → tokens
+  `unknown` plus a threat. None of these render as a flattering zero — the confident-zero bug this
+  repository has refused three times is refused a fourth time here.
+* **Concepts are written down.** §2 is a definitions table (*Module contract, Four-gate review,
+  Positive control, Pre-registered protocol, Repeatability, Machine-captured verdict, Experiment
+  allocator, Attention report…* — the shipped `CONCEPTS` table), each entry cited to the code that
+  enforces it, so a reader learns what `held` or `unevidenced` means before any number claims
+  anything. §3 renders the contract as numbered definitions: the module set, the ownership map
+  (one owner per state value), the input map (one handler per action), the dependency graph,
+  forbidden boundaries, the reporting responsibility map, and the four gates' own verdicts —
+  formal structure the gates already check, not a paragraph about it.
+* **The document is generated, the fingerprint is the currency.** `docs/RESEARCH.md` equals
+  `paper.render()` byte for byte (asserted), and `fingerprint()` excludes the clock: two assemblies
+  of the same facts keep one document, one new capture moves it (the up-to-date check bites), and
+  the JSON lands *before* the page so a page can never describe an assembly that failed to save —
+  the ADR `save()` rule, one level up.
+* **It may speak and record; nothing else.** `paper.py` imports stdlib only (line-by-line import
+  scan — the `livelock.py` discipline: a module that cannot reach the toolkit cannot grow a gate
+  later either), no gate, bar, ledger or chip imports it (source scan over
+  `quality/acceptance/evidence/circuit/livelock/insights/lessons/roadmap/protocol/agenda/architecture/adr`),
+  and `_paper_lane`'s body contains no `hard.append`, `out.status`, `out.error` or `allow_only`
+  (asserted). It sits outside the commit veto beside the attention, abductive and architecture
+  lanes, prints one feed line per *content* change (the summary carries the fingerprint, so an
+  unchanged reassembly is silent rather than a second voice) and records one `run_metrics.jsonl`
+  `ev=paper` line — `note` being the append no summary reads. `autopilot.paper_lane` is a real off:
+  it hides the document, never the facts the ledgers already hold.
+* **A paper over an unstarted project is fiction with a title page.** With no plan, no contract, no
+  capture and no ledger line, `build()` returns `None` and writes nothing (rule 8, one level up).
 
 ## Godot gotchas already paid for (do not re-learn them)
 
