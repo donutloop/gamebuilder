@@ -62,6 +62,11 @@ SPECRUN_NAME = "gb_specrun.gd"
 PERTURB_NAME = "gb_perturb.gd"
 EVAL_TEMPLATE = "gb_eval.gd"
 EVAL_GEN = "gb_eval_gen.gd"
+API_TEMPLATE = "gb_api.gd"
+API_REQ = "gb_api_req.json"
+API_OUT = "gb_api_out.json"
+API_MAX_CLASSES = 16
+API_CACHE_KEEP = 40
 SHOT_NAME = "gb_screenshot.gd"
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates" / "godot"
 
@@ -85,6 +90,19 @@ class _PassCache:
     verdict: GodotVerdict
     lint_verdict: GodotVerdict | None
     log_path: str
+
+
+def _caps_version(caps: Any) -> str:
+    """The engine version the api cache keys on. Unknown is its own key: a probe that cannot read the
+    binary must never make two different builds look like the same question and replay an answer."""
+    for name in ("godot_version", "version", "version_of"):
+        fn = getattr(caps, name, None)
+        if callable(fn):
+            try:
+                return str(fn() or "unknown")
+            except Exception:      # noqa: BLE001 - a blind probe is allowed, a wrong cache key is not
+                return "unprobed"
+    return "unprobed"
 
 
 class GodotCLI:
@@ -437,6 +455,158 @@ class GodotCLI:
         return h.hexdigest()[:12]
 
     # ------------------------------------------------------------ introspection
+    def api_info(self, classes: Any = "", deep: bool = True,
+                 timeout_s: float = 45.0) -> ToolResult:
+        """Ask this build what it actually has, out of `ClassDB`, instead of trusting a memory of the docs.
+
+        Why the lane needed a second door next to `inspect`: `inspect` reads the **project**, and a tool
+        hint had been telling the engineer "`godot_cli_inspect` reports what this build really has" for
+        the life of the repo — a rumour. Nothing answered `create_timer`'s arity, `Label`'s enum names or
+        whether a method exists on *this* version, so the coder guessed and the box paid in red tests.
+        Measured on 4.7.2 arm64: `create_timer` takes 4 args with 3 defaults and returns a **Signal**
+        (not a `SceneTreeTimer`) — exactly the kind of fact no model gets right from memory and no
+        scraped HTML page states usefully.
+
+        Inherited members come back too (`deep=True`), because half the answer lives on an ancestor and a
+        wrapper that trims the surface to a curated whitelist makes the coder *dumber*, which is the one
+        regression this tool exists to avoid.
+
+        One engine boot per uncached question, through `_run` — guard, capability probe, jail, watchdog
+        admission and the single GPU seat all behind it, exactly as every other engine pass.
+        """
+        proj = self.project()
+        if not (proj / "project.godot").is_file():
+            return ToolResult(False, error="no project.godot", kind="no-project",
+                              hint="godot_cli_new_project first, or point GB_GODOT_PROJECT at the game")
+        if isinstance(classes, str):
+            want = [c.strip() for c in classes.replace(";", ",").split(",") if c.strip()]
+        else:
+            want = [str(c).strip() for c in (classes or []) if str(c).strip()]
+        want = [c for c in dict.fromkeys(want) if c]
+        if not want:
+            return ToolResult(False, error="no classes named",
+                              kind="bad-arguments",
+                              hint="classes=['CharacterBody2D','Timer'] — name the classes you are about "
+                                   "to call into; godot_cli_api is not a search engine over prose")
+        if len(want) > API_MAX_CLASSES:
+            return ToolResult(False, error=f"{len(want)} classes in one call",
+                              kind="bad-arguments",
+                              hint=f"ask for at most {API_MAX_CLASSES} per call — each call is one engine "
+                                   "boot when uncached; ask the next batch after reading this answer")
+        for c in want:
+            if "/" in c or c.lower().endswith((".gd", ".tscn", ".tres")):
+                return ToolResult(False, error=f"{c!r} is a path, not a class", kind="bad-arguments",
+                                  hint="pass the engine class name (SceneTree2D…) for ClassDB, or "
+                                       "godot_cli_inspect(target='script', path=…) for your own file")
+        binp = self.binary()
+        try:
+            st = Path(binp).stat()
+            ident = f"{Path(binp).resolve()}|{st.st_size}|{st.st_mtime_ns}"
+        except OSError:
+            ident = str(binp)          # unreadable binary: cache on the name alone, still version-keyed
+        cache_dir = self.artifacts() / "api"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        # The key is the identity of the thing the answer depends on: this binary's bytes (resolved
+        # path + size + mtime_ns — a replaced build moves all three) and the question. The version
+        # *probe* is deliberately not in the key: `Caps(spawn_probes=False)` answers lazily, so a probe
+        # that filled itself in between calls would re-key the same question and replay a boot, and a
+        # blind probe would make two builds look like one question. The version the answer carries is
+        # recorded in the payload instead, where a person can read it back.
+        key = hashlib.sha1(json.dumps({"b": ident, "c": sorted(want), "d": bool(deep)},
+                                      sort_keys=True).encode("utf-8")).hexdigest()[:20]
+        cached = cache_dir / f"{key}.json"
+        if cached.is_file():
+            try:
+                payload = json.loads(cached.read_text(encoding="utf-8"))
+                if payload.get("ok"):
+                    return self._api_result(payload, cached=True)
+            except (OSError, ValueError) as exc:
+                log.debug("api cache unreadable at %s: %s", cached, exc, exc_info=True)
+        req = proj / "tools" / API_REQ
+        out = proj / "tools" / API_OUT
+        try:
+            req.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(TEMPLATES / API_TEMPLATE, req.parent / API_TEMPLATE)
+            req.write_text(json.dumps({"classes": want, "deep": bool(deep)}), encoding="utf-8")
+            # A stale answer is worse than none: read the previous run's bytes and the coder is told
+            # `create_timer` returns a SceneTreeTimer by a build that died an hour ago.
+            if out.exists():
+                out.unlink()
+        except OSError as exc:
+            return ToolResult(False, error=f"cannot stage the api pass: {exc}", kind="io",
+                              hint="the project's tools/ directory is not writable")
+        argv = [binp, "--headless", "--path", str(proj), "--script", f"tools/{API_TEMPLATE}"]
+        v = self._run(argv, timeout_s, "api", "api")
+        if not out.is_file():
+            why = "; ".join(getattr(v, "crashes", []) or []) or f"exit {getattr(v, 'exit_code', '?')}"
+            return ToolResult(False, error=f"the api pass produced no answer ({why})",
+                              kind="engine",
+                              hint="godot_cli_audit for a broken project; the template is "
+                                   "tools/gb_api.gd and reports via GB_RESULT")
+        try:
+            payload = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return ToolResult(False, error=f"the api answer is not readable JSON: {exc}",
+                              kind="engine", hint="re-run; if it persists the template printed partial "
+                                                  "output — check tools/gb_api_out.json")
+        if not payload.get("ok"):
+            return ToolResult(False, error=str(payload.get("error") or "api pass refused"),
+                              kind="engine", hint="check tools/gb_api_req.json was written for this call")
+        payload["cached"] = False
+        try:
+            cached.write_text(json.dumps(payload), encoding="utf-8")
+            self._prune_api_cache(cache_dir)
+        except OSError as exc:
+            log.debug("api cache not written at %s: %s", cached, exc, exc_info=True)
+        return self._api_result(payload, cached=False)
+
+    def _prune_api_cache(self, cache_dir: Path) -> None:
+        """Bound the derived cache. Nothing cites these bytes (unlike a capture or an evidence artefact),
+        so the oldest goes — but the count is said in the log rather than silently reclaimed."""
+        try:
+            files = sorted((p for p in cache_dir.glob("*.json") if p.is_file()),
+                           key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        except OSError:
+            return
+        for stale in files[API_CACHE_KEEP:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        if len(files) > API_CACHE_KEEP:
+            log.debug("api cache pruned to %d entries (%d dropped)", API_CACHE_KEEP, len(files) - API_CACHE_KEEP)
+
+    def _api_result(self, payload: dict, cached: bool) -> ToolResult:
+        classes = payload.get("classes") or {}
+        lines: list[str] = []
+        missing: list[str] = []
+        for cname, d in classes.items():
+            if not isinstance(d, dict) or not d.get("exists"):
+                near = ", ".join(str(x) for x in (d or {}).get("suggestions", [])[:6]) if isinstance(d, dict) else ""
+                missing.append(cname)
+                lines.append(f"{cname}: NOT in this build"
+                             + (f" — names it is close to: {near}" if near else
+                                " — no such class; check the spelling against ClassDB"))
+                continue
+            meth = int(d.get("n_methods", 0)) or len(d.get("methods") or {})
+            lines.append(
+                f"{cname} -> {d.get('inherits')} · {meth} methods · "
+                f"{len(d.get('properties') or {})} props · {len(d.get('signals') or {})} signals"
+                + (" · inherited included" if d.get("deep", True) else ""))
+            for name, m in list((d.get("methods") or {}).items())[:12]:
+                args = ", ".join(f"{a.get('name')}: {a.get('type')}" for a in (m.get("args") or []))
+                opt = f" (+{m.get('n_defaults')} optional)" if m.get("n_defaults") else ""
+                lines.append(f"    {name}({args}) -> {m.get('returns')}" + opt)
+            for name, p in list((d.get("properties") or {}).items())[:8]:
+                hs = p.get("hint_string")
+                lines.append(f"    .{name}: {p.get('type')}" + (f"  [{hs}]" if hs else ""))
+        engine = (payload.get("engine") or {}).get("string", "?")
+        head = (f"ClassDB of Godot {engine}" + ("  [cached — same binary, same question]" if cached else ""))
+        return ToolResult(True, content="\n".join([head] + lines),
+                          data={"classes": classes, "engine": engine, "cached": cached,
+                                "missing": missing,
+                                "asked": sorted(classes.keys())})
+
     def inspect(self, target: str = "project", path: str = "", limit: int = 60) -> ToolResult:
         """Answer "what is in this project?" with no engine, no GPU seat and no tokens.
 
@@ -879,7 +1049,7 @@ class GodotCLI:
          "this snippet runs inside a script that *extends SceneTree*: it IS the tree, so there is no "
          "`get_tree()` — use `Engine.get_main_loop() as SceneTree` and take nodes from its `root`"),
         ("nonexistent function",
-         "do not guess the API: `godot_cli_inspect` reports what this build really has, and "
+         "do not guess the API: `godot_cli_api` reports what this build really has (ClassDB of the exact binary), and "
          "godot_cli_eval on `ClassDB.class_exists(...)` settles the rest"),
     )
 
@@ -2044,6 +2214,26 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                  cli.audit, tier=Tier.READ, category="godot", requires=req,
                  when_to_use="Cheap enough to run before every expensive pass, and right after "
                              "writing or editing any .tscn/.tres by hand."),
+        ToolSpec("godot_cli_api",
+                 "Ask the engine — not your memory, not a scraped doc page — what this build has: real "
+                 "methods with argument names/types/return, how many trailing arguments are optional, "
+                 "properties with their hint_string (so an enum's names and indices come from the build), "
+                 "signals, integer constants and the parent class. Answers 'does X exist on this version' "
+                 "and 'what exactly does this call take' before a line of GDScript is written.",
+                 {"type": "object", "properties": {
+                     "classes": {"anyOf": [{"type": "array", "items": {"type": "string"}},
+                                           {"type": "string"}],
+                                 "description": "engine class names, e.g. ['CharacterBody2D','Timer'] "
+                                                "or 'CharacterBody2D,Timer'"},
+                     "deep": {"type": "boolean", "default": True,
+                              "description": "include inherited members (almost always what you want)"},
+                     "timeout_s": {"type": "number", "default": 45.0}},
+                  "additionalProperties": False},
+                 cli.api_info, tier=Tier.READ, category="godot", requires=req,
+                 when_to_use="Before writing or fixing any call into the engine you have not already "
+                             "seen work in this project — arity, argument order, return type, enum "
+                             "indices, 'is this class even in 4.7'. One boot per uncached batch: ask the "
+                             "classes you are about to use together, not one at a time."),
         ToolSpec("godot_cli_inspect",
                  "Read the project as data instead of reading raw .tscn text: node trees with the "
                  "real class and attached script of each node, signal connections, scripts with "

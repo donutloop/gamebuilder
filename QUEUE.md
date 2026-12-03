@@ -117,6 +117,22 @@ machine checked it, with the checking test named in the line.
 
 ## done
 
+- **A-7 — Equip the coder with the framework itself, and split the testing lane.** The engineer guessed
+  APIs while a hint sent it to a tool that reads the project, not the build.
+  *(done: `godot_cli_api` dumps ClassDB of the exact binary through the audited engine lane — arity,
+  optional trailing args, return type, `hint_string` enums, signals, parent class, inherited included —
+  cached on binary identity; invented classes refused with neighbours; refusals cost no boot; the lying
+  hint corrected; `Agent._test_budget_gate` gives the author smoke + `only=` and one unfiltered run, QA
+  keeps the suite and every certification. AGENTS.md rule 38.)*
+  → *verified*: `tests/test_api_lane.py` (23 tests, calibrated `box`, `engine=4, seat=4`) — the 4.7.2
+  binary really says `create_timer(4 args, 3 optional) -> Signal`, `Label.horizontal_alignment`'s enum
+  names come out of `hint_string`, `Node2D` sees `add_child`, a fake signature cannot pass, and the two
+  test-split halves are mutation-checked. **Not built:** the online `godot_docs` fetcher — deliberately,
+  because ClassDB answers the questions the coder actually gets wrong and a scraped page is prose about
+  the API; it stays in `TODO.md` as the unreachable-on-one-box nicety rather than shipping a network
+  dependency nobody needed.
+
+
 - **A-6 — The architecture phase must hand the engineer a contract, not a verdict.** Observed live
   (`snake_03122026`): the phase spent a completion, the gates refused the document, nothing was written
   to disk, `arch_status` said `missing`, and the engineer improvised a feature nobody designed — with

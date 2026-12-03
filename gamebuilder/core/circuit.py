@@ -63,7 +63,8 @@ REFUSAL_KINDS = frozenset({"role-scope", "refused", "needs-approval", "declined"
                           # The two order gates: a session told "write the decision first" / "the
                           # contract does not exist yet" has been refused by a guard whose own hint
                           # names the fix, not met a broken box.
-                          "adr-missing", "adr-unaccepted", "arch-missing"})
+                          "adr-missing",
+    "test-budget", "adr-unaccepted", "arch-missing"})
 
 
 class CircuitBreaker:
