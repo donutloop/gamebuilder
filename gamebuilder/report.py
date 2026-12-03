@@ -100,7 +100,15 @@ def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str,
     client = LLMClient(cfg.llm, TokenEstimator(cfg.ctx.chars_per_token))
     # Announced *before* the call, because this is the one boot step that can block for the whole
     # request timeout: a server that is up-but-wedged answers `/v1/models` never.
-    _say(f"endpoint: asking {cfg.llm.base_url}/v1/models whether {cfg.llm.model} is resident …")
+    # The URL the probe *actually* requests, not one assembled by hand next to it: `base_url` already
+    # carries `/v1` on this box, and the first version printed `…/v1/v1/models`, which read like a bug
+    # in the client to everyone who saw the line. A display line states facts (rule 8) — so it asks the
+    # client what it will call.
+    try:
+        _probe_url = client.url("models")
+    except Exception:                                                # noqa: BLE001 - a display line
+        _probe_url = f"{cfg.llm.base_url.rstrip('/')}/v1/models"
+    _say(f"endpoint: asking {_probe_url} whether {cfg.llm.model} is resident …")
     ok, msg = client.health()
     _say(f"endpoint: {msg}")
 

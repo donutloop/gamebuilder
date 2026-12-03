@@ -838,12 +838,13 @@ class ReadBeforeEditTests(unittest.TestCase):
         self.root = make_fixture(Path(self._tmp.name))
         (self.root / "player.gd").write_text(self.SRC, encoding="utf-8")
         self.h = Harness.build(workspace=self.root, brief="test brief", mcp_enabled=False)
-        # This class is about *read-before-edit*. The ADR gate is a different door with its own net
-        # (`tests/test_adr_lane.py`), and leaving it armed here would test the ADR lane's fixture
-        # setup instead of the gate under discussion — the two refusals would arrive interleaved and
-        # the assertion would name whichever one fired first. One knob per class, both still armed
-        # where they are the subject.
+        # This class is about *read-before-edit*. The ADR gate and the contract gate are different
+        # doors with their own nets (`tests/test_adr_lane.py`, `tests/test_architecture_lane.py`), and
+        # leaving them armed here would test those lanes' fixture setup instead of the gate under
+        # discussion — three refusals would arrive interleaved and the assertion would name whichever
+        # one fired first. One knob per class; all three stay armed where they are the subject.
         self.h.cfg.safety.adr_required = False
+        self.h.cfg.safety.arch_required = False
 
     def tearDown(self):
         self.h.shutdown()

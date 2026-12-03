@@ -144,7 +144,7 @@ class Agent:
                       # because "the engineer never wrote anything" has two very different causes — it
                       # had nothing to say, or it never found the door — and only the count tells them
                       # apart.
-                      "adr_blocks": 0}
+                      "adr_blocks": 0, "arch_blocks": 0}
 
     # ------------------------------------------------------------------ prep
     def _render_system_prompt(self) -> str:
@@ -293,10 +293,20 @@ class Agent:
         # ADR before code: the engineer's second required artefact. Same shape as read-first — a
         # decision is friction, not safety, so it is a knob (`safety.adr_required`) and a refusal kind
         # (`circuit.REFUSAL_KINDS`), and the hint names the one call that unlocks the write.
+        # Order first, everywhere: the module contract, then the decision, then the code. Each of the
+        # two gates below has the same shape for the same reason — it binds only a session that holds
+        # the door that unlocks it, it refuses with the fix in the hint, and it is a decision
+        # (`circuit.REFUSAL_KINDS`), not the box breaking.
         adr_refusal = self._adr_gate(name, args)
         if adr_refusal is not None:
             kind, err, hint = adr_refusal
             self.stats["adr_blocks"] = int(self.stats.get("adr_blocks") or 0) + 1
+            return ToolResult(False, error=err, kind=kind, hint=hint)
+
+        arch_refusal = self._arch_gate(name, args)
+        if arch_refusal is not None:
+            kind, err, hint = arch_refusal
+            self.stats["arch_blocks"] = int(self.stats.get("arch_blocks") or 0) + 1
             return ToolResult(False, error=err, kind=kind, hint=hint)
 
         if name in ("godot_cli_new_project", "fs_write", "fs_edit") and self.journal:
@@ -429,6 +439,70 @@ class Agent:
         if ok:
             return None
         return (kind, f"{name} refused: no accepted architecture decision covers {path}", hint)
+
+    def _arch_gate(self, name: str, args: dict[str, Any]) -> tuple[str, str, str] | None:
+        """No module contract, no code. `(kind, error, hint)` or None.
+
+        The document is what the engineer is *told* to build against — the shared brief names the owner
+        of every state value and the handler for every action out of it — so writing a script while the
+        project has none is not "moving fast", it is the run improvising an interface that four gates
+        have never seen. That is the exact state the live `snake` run shipped in: the architecture phase
+        died on a malformed scene path, nothing was written, `arch_status` answered `missing`, and the
+        engineer wrote a feature nobody had designed.
+
+        Three things keep it a gate and not a wall (rule 19):
+
+        * the supervisor guarantees a document before any authoring session is convened
+          (`GameFactory._prepare_contract`: existing file → the injected drafter → the enforceable
+          fallback, in that order), so being refused here means the loop's own production of the
+          document failed and the run log says why;
+        * a session that cannot even *read* the contract (`arch_status` absent from its registry) is
+          not gated by it — no door, no gate;
+        * a document that exists but has **not** passed its four gates is allowed: the order exists, the
+          bar keeps scoring readiness, and the lane re-drafts at each feature boundary. Absence is the
+          refusal; imperfection is the thing the loop is supposed to iterate on.
+
+        Like `read_before_edit` and `adr_required` this is friction, not safety: `safety.arch_required`
+        turns it off, and the jail, the watchdog, the evidence gate and the GPU seat refuse whatever it
+        says.
+        """
+        if name not in self.ADR_TOOLS:
+            return None
+        cfg = self.cfg
+        if not bool(getattr(getattr(cfg, "safety", None), "arch_required", True)):
+            return None
+        if not bool(getattr(getattr(cfg, "autopilot", None), "architecture_lane", True)):
+            return None                                        # switched off is off, not silently off
+        a = args or {}
+        path = str(a.get("path") or a.get("scene") or a.get("resource") or "").strip()
+        if not path:
+            return None
+        try:
+            from . import adr as _adr
+            if not _adr.is_code_path(path):
+                return None                                    # docs and engine files: not my business
+        except Exception:                                      # noqa: BLE001 - the tool will judge it
+            return None
+        try:
+            if "arch_status" not in self.tools.names():
+                return None
+        except Exception:                                      # noqa: BLE001 - fail the honest way
+            return None
+        try:
+            from .architecture import ArchStore
+            arch = ArchStore(Path(str(self.cfg.paths.workspace))).load()
+        except Exception as exc:                               # noqa: BLE001 - a gate, not a fault line
+            log.debug("the module contract could not be read; letting the write through", exc_info=True)
+            return None
+        if arch is not None:
+            return None
+        return ("arch-missing",
+                f"{name} refused: this project has no module contract, so nothing here was designed "
+                f"before it was written ({path})",
+                'the supervisor writes the enforceable contract before any code (read it with '
+                'arch_status(action="read"); four gates decide it, and `arch_amend` with measured '
+                'drift rows repairs a wrong one). If you are a human at a shell and mean it: '
+                'safety.arch_required=false or GB_ARCH_REQUIRED=0')
 
     def _blind_edit(self, name: str, args: dict[str, Any]) -> str | None:
         """The path this edit would be written blind, or None to let it through.

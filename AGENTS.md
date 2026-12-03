@@ -2128,6 +2128,47 @@ that decision predates the bytes. These hold, and each is asserted in `tests/tes
   refusals whatever it says. With the knob off the bar's `adr_expected` goes false, because a gate whose
   instrument cannot run is a wall with no door (the `causal_lane`/`architecture_lane` precedent).
 
+### 37. Order before code: the contract must exist before the first write, and the model keeps its own draft
+
+A live run (`Workspace/snake_03122026`, 2026-12-03) made the whole thing concrete in one screenful. The
+design phase wrote a plan with `scenes[1].path = "res://Main"`; the architecture phase inherited it,
+`validate` refused the document, `refine` saved **nothing**, `arch_status` answered `missing`, and the
+engineer wrote a feature nobody had designed while the terminal said only `NOT ready after 1 draft(s)`.
+The lane was enforcing and losing; the operator saw a verdict with no address. Three rules, all asserted:
+
+* **no contract, no code.** `Agent._arch_gate` refuses `fs_write`/`fs_edit`/`godot_cli_scene`/
+  `godot_cli_resource` on a code path while the project has no `.gamebuilder/architecture.json`
+  (`kind=arch-missing`, hint naming `arch_status`), at the same seam as `read-first` and the ADR gate.
+  The order is contract → decision → code, everywhere, in the live loop.
+* **a precondition must be satisfiable by construction, or it is a wall.** `GameFactory
+  ._prepare_contract(feature)` runs before any authoring session is convened: the stored document (one
+  small JSON read) → the injected drafter (may spend a completion, bounded) → `refine(client=None)`, the
+  enforceable fallback. "There is nothing to build against" is no longer a state the loop can be in; if
+  it still is, the reason is warned to the run log and escalated through the livelock ledger's single
+  `NEEDS_OPERATOR.md` writer — which `_architecture_phase` now actually passes (`livelock=` was never
+  threaded, so escalation wrote nothing, ever).
+* **absence is the refusal; imperfection is the iteration.** A document that exists and has *not* passed
+  its four gates is allowed — blocking it would contradict "re-draft till ready, without stopping" and
+  the bar keeps scoring readiness. `safety.arch_required` is the knob, real like the other two.
+
+The model gets the benefit of the doubt on **dialect** and none at all on **claims** (`core/adr.py`'s
+discipline, one level up). `_repair_field` fixes what the engine's own naming rules make unambiguous —
+`res://Main` → `res://Main.tscn`, `scripts/player` → `res://scripts/player.gd` — and `_rewrite_path_refs`
+carries the renamed module through `state_owners`, `input_map`, `depends_on` and the scenes, because a
+half-renamed contract contradicts itself worse than the refused one did. Every repair is a receipt in the
+document's `problems`, printed by the feed as `arch refused: …` and written into `docs/ARCHITECTURE.md`:
+a silent normalisation is the coercion this repository refuses everywhere else. An item that cannot be
+*named* is dropped with a receipt (`_drop_blamed`, identity only — dropping a module over a thin
+`purpose` sentence orphans the state it owns); a claim that cannot be **failed** is refused outright, and
+the fallback is believed instead, with the model's refusal kept on the record.
+
+Two more things the same log said, both fixed where they lived: the loop retried a prose answer zero
+times (one bad answer burned every remaining draft, while a *dead endpoint* was billed for all three —
+the two facts are now separated by the call's own billing: an endpoint that answered is asked again, one
+that is down is asked once), and the cycle lane could not attribute its own architecture phase (`72s
+unattributed … architecture`) while asserting `boots taken by  are attributed to no phase` — an
+accusation with an empty subject, now printed only when there are names to print.
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint

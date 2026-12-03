@@ -34,6 +34,8 @@ from typing import Any, Callable
 
 from .acceptance import Report as AcceptanceReport
 from .adr import coverage as adr_coverage                                                   # noqa: E402
+from .architecture import ArchStore as arch_store                                             # noqa: E402
+from .architecture import refine as arch_refine                                               # noqa: E402
 from .adr import ADRStore as ADRStore, is_code_path as adr_is_code_path                   # noqa: E402
 from .acceptance import (
     ask as ask_acceptance, criteria_from, fingerprint as criteria_fingerprint, is_current,
@@ -1408,6 +1410,70 @@ class GameFactory:
             log.debug("the architecture lane could not be read for the bar", exc_info=True)
             return {**empty, "arch_summary": f"the document could not be read ({type(exc).__name__})"}
 
+    def _prepare_contract(self, feature: Feature) -> dict[str, Any]:
+        """Make sure a module contract exists on disk before anybody is asked to write code.
+
+        The precondition the engineer is held to (`Agent._arch_gate`) has to be satisfiable by
+        construction, or the lane has built a wall and called it a gate (rule 19). Three ways down, in
+        the cheapest order, and none of them is "give up":
+
+        1. the document is already there (the normal case — the design phase wrote it at session start),
+           which costs one small JSON read;
+        2. a driver was injected (`self.architect`), which may spend a completion and is bounded by
+           `arch_redraft_per_feature`, because a model that designed the game is the one who should say
+           how it is shaped;
+        3. nobody can: `refine(client=None)` derives the **enforceable fallback** — one module per
+           design system, one owner per state value, one handler per action — which still has to pass
+           the same four gates, and is stamped `source: "default"` so nobody mistakes it for a designed
+           one.
+
+        Returning a document is not the same as returning a *ready* one; readiness belongs to the four
+        gates and the bar keeps scoring it. This method's whole job is that "there is nothing to build
+        against" stops being a state the loop can be in.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "architecture_lane", True):
+            return {}                                        # switched off is off, not silently off
+        try:
+            arch = arch_store(self.workspace).load()
+        except Exception:                                    # noqa: BLE001 - absence is handled below
+            log.debug("the module contract could not be read", exc_info=True)
+            arch = None
+        if arch is not None:
+            return {"arch_ran": True, "arch_ready": bool(getattr(arch, "review", None)
+                                                         and arch.review.ready)}
+        defects = [f"no module contract exists for {feature.title!r} yet"]
+        made = None
+        if callable(self.architect):
+            try:
+                made = self.architect(defects)
+            except Exception:                                # noqa: BLE001 - a draft, not a fault line
+                log.debug("the architecture driver could not draft a contract", exc_info=True)
+        if getattr(made, "arch", None) is None:
+            try:
+                plan = None
+                try:
+                    from .production import PlanStore
+                    plan = PlanStore(self.workspace).load()
+                except Exception:                            # noqa: BLE001 - a planless fallback is a
+                    plan = None                              # named absence, printed by the document
+                made = arch_refine(self.workspace, feature.title, plan=plan, client=None, rounds=0,
+                                   livelock=self.livelock)
+            except Exception:                                # noqa: BLE001 - never stops a feature
+                log.warning("the enforceable fallback contract could not be written; the team will "
+                            "be told to improvise, and the bar will score it as unmeasured",
+                            exc_info=True)
+                return {"arch_ran": False}
+        if getattr(made, "arch", None) is None:
+            return {"arch_ran": False}
+        # Said once, plainly: whoever reads the terminal knows the contract they are about to build
+        # against was derived, not designed — and the gates that verdict came from are in the file.
+        self.progress.line(f"  {getattr(self, 'glyph_arch', '◇')} contract: none existed — wrote the "
+                           f"enforceable fallback "
+                           f"({'ready' if getattr(made, 'ready', False) else 'not ready'}) before any "
+                           "code was written")
+        return {"arch_ran": True, "arch_ready": bool(getattr(made, "ready", False))}
+
     def _architecture_lane(self, feature: Feature, out: FeatureOutcome) -> None:
         """Say, at the feature boundary, whether the contract exists, is reviewed, and still fits.
 
@@ -2318,6 +2384,12 @@ class GameFactory:
             self._skips[name] = why
             self.progress.role_skipped(name, f"not convened — {why}")
         self.progress.feature(len(ap.outcomes) + 1, feature, roles)
+        # Order first, everywhere: **no contract, no code.** The module document is the thing the
+        # engineer is told to build against, so it has to exist before a session is convened to write
+        # against it — `Agent._arch_gate` refuses a code write while the project has none, and refusing
+        # without first doing everything this loop can do to produce one would be a wall, not a gate.
+        # So this is the guarantee half, and it is offline-cheap when the document already exists.
+        self._prepare_contract(feature)
         self._ran: list[str] = []
         self._writes: list[bool | None] = []
         # How many sessions this feature will *actually* run. The feature's wall clock is shared by
