@@ -49,7 +49,11 @@ SECTION_LIMITS = {"feature": 1400, "project": 900, "problems": 1400, "handover":
                   "history": 700, "backlog": 700, "release": 500, "gates": 900,
                   # The design outranks a git log line for what a role needs to know, so it gets a
                   # real budget rather than the 1200-char default it would quietly be cut to.
-                  "plan": 2200}
+                  "plan": 2200,
+                  # The contract a feature is written against, handed over rather than go-looked-up.
+                  # Cheaper than the five `arch_status` calls it replaces, and it cannot be cut to the
+                  # 1200-char default without dropping the state owners — the one line roles got wrong.
+                  "contract": 1800}
 #: structural codes that make a feature unshippable and are *provable without the engine*. These are
 #: the ones the pre-QA gate acts on; anything softer is printed and left to QA's judgement.
 BLOCKING_CODES = frozenset({
@@ -303,6 +307,94 @@ class Blackboard:
                          + " | ".join(p[:160] for p in plan.problems[:4]))
         return lines[:60]
 
+
+    def _architecture_lines(self) -> list[str] | None:
+        """The module contract, handed over instead of being go-looked-up.
+
+        Every role was being told to call `arch_status` — one offline read per session, five per
+        feature, for bytes the supervisor already knows how to find. The blackboard's rule is *read the
+        project once*; the contract is part of the project. It arrives compact (paths, owners, handlers,
+        the four gate verdicts) because every byte here is paid by five sessions per feature, and
+        `docs/ARCHITECTURE.md` stays the long form a human reads.
+
+        Returns `None` when the file exists but could not be read — that is MISSING ("read it
+        yourself"), while `[]` is ABSENT ("do not spend a call opening it"). The two render as
+        different instructions, so they must not share a return value.
+
+        No clock in here: a volatile byte would move every role's cached prefix each session, and the
+        prefill bill is the only thing that would notice (rule 15's cache-shape test).
+        """
+        try:
+            from .architecture import ArchStore
+            arch = ArchStore(self.workspace).load()
+        except Exception as exc:                               # noqa: BLE001 - unreadable is data, not a fault line
+            self._arch_error = str(exc)
+            return None
+        if arch is None:
+            return []            # nothing on disk: ABSENT, "do not open it" — not "could not read it"
+
+        def flat(v: Any, n: int = 64) -> str:
+            """One line, clipped. A purpose with a newline in it glued two contracts into a single
+            'line' and the pair read as one module — the section is joined on \n, so every byte that
+            comes out of a document has to be flattened on the way in."""
+            return " ".join(str(v or "").split())[:n]
+
+        def short(p: Any) -> str:
+            t = str(p or "").replace("res://", "").rstrip("/")
+            return t.rsplit("/", 1)[-1] if t else "—"
+
+        lines: list[str] = []
+        gates = " ".join(f"{v.reviewer}={v.verdict}"
+                         for v in (arch.review.verdicts if arch.review else ())) or "not reviewed yet"
+        lines.append(f"… the module contract this feature's code has to match (arch "
+                     f"{arch.fingerprint()}, source {arch.source}; gates: {gates})")
+        lines.append("- drift against the real project (missing/undeclared scripts, unhandled actions, "
+                     "state owned by the wrong file) is `arch_status(action=\"drift\")`; propose a "
+                     "change to this contract with `arch_amend`, citing the measurement — never by "
+                     "editing docs/ARCHITECTURE.md")
+        if arch.title:
+            lines.append(f"«{arch.title}»" + (f" — {arch.summary}" if arch.summary else ""))
+        if arch.state_owners:
+            lines.append("- state owners (the file that WRITES it, not the file that mentions it): "
+                         + ", ".join(f"{k}→{short(v)}" for k, v in list(arch.state_owners.items())[:8]))
+        if arch.data_owners:
+            lines.append("- save/load owners: "
+                         + ", ".join(f"{k}→{short(v)}" for k, v in list(arch.data_owners.items())[:6]))
+        if arch.input_map:
+            lines.append("- input handlers (action→script; must exist in [input]): "
+                         + ", ".join(f"{k}→{short(v)}" for k, v in list(arch.input_map.items())[:8]))
+        if arch.autoloads:
+            lines.append("- autoloads: " + ", ".join(f"{k}→{short(v)}"
+                                                     for k, v in list(arch.autoloads.items())[:6]))
+        for sc in list(arch.scenes or [])[:6]:
+            lines.append(f"- scene {sc.path} [root {sc.root or '?'}] script {short(sc.script)}"
+                         + (f" — {flat(sc.purpose, 60)}" if sc.purpose else ""))
+        for c in list(arch.contracts or [])[:14]:
+            bits = [f"- {short(c.path)}"]
+            bits.append(f"extends {c.class_name or ''}".strip() + (f" : {c.extends}" if c.extends else ""))
+            if c.purpose:
+                bits.append(flat(c.purpose, 58))
+            if c.api:
+                bits.append("api " + ", ".join(c.api[:4]))
+            if c.signals:
+                bits.append("signals " + ", ".join(c.signals[:3]))
+            if c.depends_on:
+                bits.append("deps " + ", ".join(short(d) for d in c.depends_on[:3]))
+            if c.forbidden_deps:
+                bits.append("MUST NOT use " + ", ".join(short(d) for d in c.forbidden_deps[:3]))
+            if c.owns_state:
+                bits.append("owns " + ", ".join(c.owns_state[:4]))
+            lines.append(" · ".join(b for b in bits if b))
+        for r in list(arch.retired or [])[:3]:
+            lines.append(f"- retired contract: {short(r.get('path'))} — "
+                         f"{flat(r.get('reason') or 'lifted by an accepted amendment')[:70]}")
+        if arch.decisions:
+            lines.append("- rests on decisions: " + ", ".join(str(d) for d in arch.decisions[:4])
+                         + " (`adr_status` reads the register)")
+        if arch.problems:
+            lines.append("- said, not hidden: " + " | ".join(str(pr)[:120] for pr in arch.problems[:3]))
+        return lines[:34]
+
     def _build(self, feature: Any, *, roadmap: Any = None, gates: Iterable[str] | None = None,
                history: Iterable[str] | None = None,
                last_release: dict[str, Any] | None = None) -> ContextPack:
@@ -335,6 +427,22 @@ class Blackboard:
             absent.append("the production plan (.gamebuilder/production.json) — nobody designed "
                            "this game, so there is no look target, no budget and no licence list to "
                            "hold the work to; say so rather than inventing one")
+
+        # The contract, in the hand it is handed to. Roles were each paying a tool call to fetch what
+        # the supervisor can read once; the block is scrubbed by the same rule as every other quoted
+        # fact, so a withheld tool's name cannot become an option in front of a model.
+        arch_lines = self._architecture_lines()
+        if arch_lines:
+            add("contract", arch_lines, cap="contract")
+        elif arch_lines is None:
+            missing.append("the module contract (.gamebuilder/architecture.json) exists but could not "
+                           "be read — read it yourself with arch_status(action='read') and say what is "
+                           "unreadable rather than assuming the project matches it")
+        else:
+            absent.append("the module contract (.gamebuilder/architecture.json) — nothing has been "
+                          "written yet, so there is no owner, dependency edge or input handler to "
+                          "match; the supervisor writes the enforceable fallback before any code is "
+                          "created (`arch_status` reads it once it exists)")
 
         scan = self.scan()
         if scan is None:

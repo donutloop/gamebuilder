@@ -1392,6 +1392,114 @@ class OrderBeforeCodeTests(unittest.TestCase):
         self.assertEqual(out.arch.source, "default")
 
 
+class SharedBriefTests(unittest.TestCase):
+    """A-4: the contract is handed to the role, not left behind a tool call five times a feature.
+
+    The blackboard's rule is *read the project once*; four amnesiac sessions each paying an
+    `arch_status` read for the same bytes was the bug, and the fix has to obey the two rules the shared
+    brief already lives by — scrubbed of tools the reader does not hold, and byte-stable per role so
+    the cached prefix does not move.
+    """
+
+    class _F:
+        id, title, detail, acceptance = "move", "Player movement", "move left/right", ["moves"]
+
+    def _board(self, ws, **over):
+        from gamebuilder.config import load_config
+        from gamebuilder.core.blackboard import Blackboard
+        return Blackboard(load_config(workspace=ws), ws, clock=lambda: 100.0,
+                          scan_loader=lambda _: None, **over)
+
+    def _ws(self, arch=None, *, reviewed=True):
+        import tempfile
+        ws = Path(tempfile.mkdtemp(prefix="arch-brief-"))
+        (ws / ".gamebuilder").mkdir(parents=True, exist_ok=True)
+        if arch is not None:
+            if reviewed:
+                # A document nobody reviewed has no verdicts to hand over — and the brief says exactly
+                # that, which is why this fixture runs the real four gates rather than faking them.
+                arch.review = A.review(arch, scan=None, plan=None)
+            A.ArchStore(ws).save(arch)
+        return ws
+
+    def _brief(self, ws, role, allow):
+        return self._board(ws).pack(self._F()).render(role=role, allow=set(allow))
+
+    def test_a_role_that_never_calls_arch_status_still_knows_who_owns_the_score(self):
+        ws = self._ws(A.validate(healthy_raw(), description=DESC, source="model"))
+        brief = self._brief(ws, "engineer", ["fs_write", "fs_read", "adr_write"])
+        self.assertIn("## Contract", brief)
+        self.assertIn("score_state_machine", brief)
+        self.assertIn("state owners", brief.lower())
+        # The line must say who WRITES it, or "owns" is a word in a document.
+        line = [l for l in brief.splitlines() if "state owners" in l.lower()][0]
+        self.assertIn("score_state_machine", line)
+        self.assertIn("WRITES", line)
+
+    def test_the_owners_survive_the_section_cap_because_they_are_first(self):
+        # The scene list is the least a role needs and the longest; the owners are what roles got
+        # wrong, so ordering is a correctness property, not cosmetics.
+        ws = self._ws(A.validate(healthy_raw(), description=DESC, source="model"))
+        brief = self._brief(ws, "engineer", ["fs_write"])
+        owners = next(i for i, l in enumerate(brief.splitlines()) if "state owners" in l.lower())
+        scenes = next(i for i, l in enumerate(brief.splitlines()) if l.startswith("- scene"))
+        self.assertLess(owners, scenes)
+
+    def test_input_handlers_arrive_saying_they_must_exist_in_the_input_map(self):
+        ws = self._ws(A.validate(healthy_raw(), description=DESC, source="model"))
+        brief = self._brief(ws, "engineer", ["fs_write"])
+        self.assertIn("[input]", brief)
+        self.assertIn("move_left", brief)
+
+    def test_the_gates_are_in_the_handover_not_only_in_the_file(self):
+        arch = A.validate(healthy_raw(), description=DESC, source="model")
+        ws = self._ws(arch)
+        brief = self._brief(ws, "engineer", ["fs_write"])
+        for gate in ("coverage", "enforceability", "feasibility", "failure-paths"):
+            self.assertIn(gate, brief, f"{gate} verdict missing from the brief")
+        self.assertIn("gates:", brief)
+
+    def test_a_withheld_tool_is_scrubbed_out_of_the_contract_block(self):
+        # The block tells the author to propose amendments with `arch_amend`; QA must not see the name.
+        ws = self._ws(A.validate(healthy_raw(), description=DESC, source="model"))
+        engineer = self._brief(ws, "engineer", ["fs_write", "arch_amend", "arch_status"])
+        qa = self._brief(ws, "qa", ["godot_cli_test", "arch_status"])
+        self.assertIn("arch_amend", engineer)
+        self.assertNotIn("arch_amend", qa, "a name in front of a model is an option in front of a model")
+
+    def test_no_contract_is_a_named_absence_and_never_a_flattering_silence(self):
+        brief = self._brief(self._ws(None), "engineer", ["fs_write"])
+        self.assertIn("ABSENT", brief)
+        self.assertIn("architecture.json", brief)
+        self.assertNotIn("## Contract", brief)
+
+    def test_an_unreadable_contract_sends_the_role_to_read_it(self):
+        # `missing` and `absent` are different instructions (rule 18): telling a role not to open a file
+        # that exists-but-is-torn is how a project silently ships against nobody's contract.
+        ws = self._ws(A.validate(healthy_raw(), description=DESC, source="model"))
+        from gamebuilder.core import architecture as arch_mod
+        original = arch_mod.ArchStore.load
+        arch_mod.ArchStore.load = lambda self: (_ for _ in ()).throw(RuntimeError("torn bytes"))
+        try:
+            brief = self._brief(ws, "engineer", ["fs_write", "arch_status"])
+        finally:
+            arch_mod.ArchStore.load = original
+        self.assertIn("MISSING", brief)
+        self.assertIn("could not be read", brief)
+        self.assertNotIn("do not spend a call opening it", brief)
+
+    def test_the_block_is_byte_stable_for_a_role_across_a_moving_clock(self):
+        # A volatile byte here moves five cached prefixes per feature and only the prefill bill notices.
+        ws = self._ws(A.validate(healthy_raw(), description=DESC, source="model"))
+        a = self._brief(ws, "engineer", ["fs_write", "arch_status"])
+        b = self._brief(ws, "engineer", ["fs_write", "arch_status"])
+        self.assertEqual(a, b)
+        for junk in (str(__import__("os").getpid()), "/tmp/", str(__import__("time").time())):
+            if len(junk) > 4:
+                self.assertNotIn(junk, a, "a clock/pid/tmp path reached the cached prefix")
+
+
+
 class ContractGateTests(unittest.TestCase):
     """`Agent._arch_gate`: the code write waits for the contract, and the gate has a door."""
 

@@ -223,8 +223,14 @@ NOT_YOURS = "a tool you do not have"
 #: The whole vocabulary of tool ids, by lane prefix. One place, because three places (a role's
 #: brief, the blackboard's shared block, the gate posture line) all have to answer the same
 #: question — "does this sentence order a call?" — and two vocabularies drift.
-TOOL_RX = re.compile(r"\b((?:fs|docs|git|godot_cli|blender_cli|assets|art|vision"
-                     r"|roadmap|memory|shell)_[a-z0-9_]+)\b")
+#: The tool-name namespaces `scrub_names` recognises. Every family the registry ships must be listed
+#: here, and `tests/test_tool_scope.py` fails the run when a shipped tool's name is invisible to it —
+#: a name in front of a model is an option in front of a model, so `arch_amend` reaching a QA session
+#: (or `adr_write` reaching a reviewer) is a scope hole, not a typo. It rotted silently once exactly
+#: because the list below was hand-maintained and nothing measured it against the tool table.
+TOOL_PREFIXES = ("fs", "docs", "git", "godot_cli", "blender_cli", "assets", "art", "vision",
+                 "roadmap", "memory", "shell", "arch", "adr", "library", "gaps", "objective")
+TOOL_RX = re.compile(r"\b((?:%s)_[a-z0-9_]+)\b" % "|".join(TOOL_PREFIXES))
 
 
 def named_in(text: str) -> list[str]:

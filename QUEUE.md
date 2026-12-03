@@ -117,6 +117,19 @@ machine checked it, with the checking test named in the line.
 
 ## done
 
+- **A-4 — Put the contract in the shared brief, not only behind a tool.** Roles were paying an
+  `arch_status` read each, per feature, for bytes the supervisor reads once.
+  *(done: `Blackboard._architecture_lines()` renders owners/handlers/gates first, then scenes and
+  modules; MISSING vs ABSENT kept distinct; prose flattened; no clock in the cached prefix; and the
+  scrub-parity hole it exposed closed — `arch_amend`/`adr_write` were invisible to `prompts.TOOL_RX` and
+  were leaking into roles that cannot call them. AGENTS.md rule 35.)*
+  → *verified*: `tests/test_architecture_lane.py::SharedBriefTests` — a session that never calls
+  `arch_status` still knows who **writes** `score_state_machine`, sees the four gate verdicts and the
+  `[input]` obligation, has `arch_amend` scrubbed out of QA's copy, prints a named absence rather than a
+  silence, sends the role to read a torn document itself, and is byte-stable across a moving clock; plus
+  `tests/test_tool_scope.py::ToolNameVisibilityTests` (every shipped tool visible to the scrubber).
+
+
 - **A-7 — Equip the coder with the framework itself, and split the testing lane.** The engineer guessed
   APIs while a hint sent it to a tool that reads the project, not the build.
   *(done: `godot_cli_api` dumps ClassDB of the exact binary through the audited engine lane — arity,

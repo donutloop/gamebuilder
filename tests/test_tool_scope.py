@@ -431,6 +431,36 @@ class PromptCacheShapeTests(unittest.TestCase):
                           "every session now pays a full prefill for it")
 
 
+class ToolNameVisibilityTests(unittest.TestCase):
+    """Every shipped tool must be *visible* to the scrubber, or its name leaks into a role that cannot
+    call it — and a name in front of a model is an option in front of a model (rule 2).
+
+    `TOOL_RX` is hand-maintained by design (`scrub_names` runs on prose the registry never saw), so the
+    list rots silently unless something measures it against the real table. `arch_amend` and
+    `adr_write` were both invisible when this was written: the brief told a QA session it could propose
+    an amendment and write a decision, and nothing failed.
+    """
+
+    def test_every_shipped_tool_name_is_recognised_as_a_tool_name(self):
+        from gamebuilder.core.prompts import named_in, TOOL_PREFIXES
+        invisible = [n for n in sorted(universe().names()) if named_in(n) != [n]]
+        self.assertEqual(invisible, [],
+                         "these tool names are invisible to scrub_names — add their namespace to "
+                         f"gamebuilder.core.prompts.TOOL_PREFIXES: {invisible}")
+        self.assertTrue(TOOL_PREFIXES, "the scrubber has no namespaces at all")
+
+    def test_a_withheld_lane_is_scrubbed_out_of_the_role_that_cannot_call_it(self):
+        from gamebuilder.core.prompts import scrub_names
+        prose = ("read `arch_status`, propose with `arch_amend`, write `adr_write`, "
+                 "then run `godot_cli_test`")
+        scoped = scrub_names(prose, {"godot_cli_test"})
+        self.assertNotIn("arch_amend", scoped)
+        self.assertNotIn("adr_write", scoped)
+        self.assertIn("godot_cli_test", scoped)
+        self.assertEqual(scrub_names(prose, None), prose,
+                         "allow=None means unscoped — byte for byte, no editorialising")
+
+
 class RoleShapeTests(unittest.TestCase):
     """A `Role(...)` is built from positional arguments, so a misplaced comma is a type bug.
 

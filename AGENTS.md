@@ -2204,6 +2204,25 @@ broken box). **QA keeps the majority and every certification**: its runs are unb
 inner loop moved no verdict, no gate and no sha. An unfiltered run is an engine boot; the budget is
 box economics, and the author still cannot ship a test file it never executed.
 
+**The contract is handed over, and the scrubber's vocabulary is a tested set (A-4).** Four amnesiac
+sessions per feature were each paying an `arch_status` call for bytes the supervisor already knows how to
+find, so `core/blackboard.py::_architecture_lines` puts the contract in the shared brief: owners,
+handlers, gates first (an owners list the section cap cut would be the same bug as the silently-omitted
+fact it replaces — ordering is a correctness property), then scenes and modules, with every prose field
+flattened because a `purpose` containing a newline glued two contracts into one *line* and the pair read
+as one module. `None`/`[]` are kept as different returns so an unreadable document renders as MISSING
+("read it yourself") and an absent one as ABSENT ("do not open it") — the same pair rule as `missing` vs
+`absent` in rule 18. No clock reaches the block: it is part of five cached prefixes per feature (rule 15).
+
+The parity hole this exposed is the one rule 2 was always about: `prompts.TOOL_RX` is a **hand-maintained
+list of tool namespaces**, and `arch_*`/`adr_*` were not in it — so `scrub_names` left `arch_amend`
+standing in QA's brief and `adr_write` in a reviewer's. A withheld tool's name surviving into the session
+that cannot call it is a scope hole, not a typo, and it was invisible because *the scrubber's own vocabulary
+was never measured against the tool table*. `tests/test_tool_scope.py::ToolNameVisibilityTests` now fails
+the run when any name in `universe()` is invisible to `named_in`, plus both directions of the scrub
+(withheld names gone, granted names kept, `allow=None` byte-identical). If you add a tool family, the test
+names the list to widen.
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
