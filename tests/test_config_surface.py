@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import json
 import os
 import tempfile
 import typing
@@ -317,6 +318,90 @@ class EnvironmentAliasTests(unittest.TestCase):
                                      f"— the alias does not reach {sec}.{key}")
                     checked += 1
             self.assertGreater(checked, 30, "the table went missing and the loop proved nothing")
+
+
+
+class EmptyValueMergeTests(unittest.TestCase):
+    """An empty string in a config file is nobody answering — not a withdrawal.
+
+    Reproduced from the `snake_03122026` box: a project `.gamebuilder/config.json` carrying
+    `"binary": ""` (written by something dumping defaults, never edited by a person) silently
+    un-pinned the Godot the operator had pinned in `~/.config/gamebuilder/config.json`. The
+    resolver then fell through to `detect.find_godot_binary` — PATH, then a depth-3 sweep of the
+    home directory — and the whole run booted an engine *nobody chose*, with no line anywhere
+    saying that the pin had been dropped. Same failure family as rule 7 (name the override rather
+    than swallowing it), one level down: file-over-file instead of env-over-file.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-cfg-"))
+        self.ws = self.tmp / "proj"
+        (self.ws / ".gamebuilder").mkdir(parents=True)
+        self.home = self.tmp / "home"
+        (self.home / ".config" / "gamebuilder").mkdir(parents=True)
+        self._home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        self._saved = {k: os.environ.get(k) for k in
+                       ("GB_GODOT_BIN", "GB_GODOT_PATH", "GB_GODOT_BINARY", "GODOT_BIN", "GODOT_PATH")}
+
+    def tearDown(self):
+        os.environ["HOME"] = self._home
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _files(self, user: dict, project: dict) -> None:
+        (self.home / ".config" / "gamebuilder" / "config.json").write_text(
+            json.dumps(user), encoding="utf-8")
+        (self.ws / ".gamebuilder" / "config.json").write_text(json.dumps(project), encoding="utf-8")
+
+    def test_an_empty_value_may_not_un_pin_a_binary_another_file_named(self):
+        self._files({"godot": {"binary": "/opt/pinned/Godot_v4.7.2"}},
+                    {"godot": {"binary": "", "renderer": "forward_plus"}})
+        with self.assertLogs("gamebuilder.config", level="WARNING") as cap:
+            cfg = load_config(self.ws)
+        self.assertEqual(cfg.godot.binary, "/opt/pinned/Godot_v4.7.2",
+                         "the box silently changed engine because a file said nothing")
+        self.assertEqual(cfg.godot.renderer, "forward_plus",
+                         "a real value in the same file still merges — this is a clobber rule, not a freeze")
+        self.assertIn("ignoring the empty godot.binary", " ".join(cap.output),
+                      "the refusal has to be a line the operator sees, not a behaviour")
+
+    def test_the_path_fields_get_the_same_protection(self):
+        """`Path("")` is `.`, so an empty value here is worse than a wrong one: it repoints the
+        workspace at the current directory."""
+        self._files({"paths": {"state_dir": "/opt/state"}}, {"paths": {"state_dir": ""}})
+        cfg = load_config(self.ws)
+        self.assertEqual(str(cfg.paths.state_dir), "/opt/state")
+
+    def test_the_environment_is_still_the_operators_voice(self):
+        """The rule is about files second-guessing files. The operator's own environment is an act
+        of will and wins outright — rule 7's precedence, unchanged."""
+        self._files({"godot": {"binary": "/opt/pinned/Godot"}}, {"godot": {"binary": ""}})
+        os.environ["GB_GODOT_BIN"] = "/opt/operator/Godot"
+        self.assertEqual(load_config(self.ws).godot.binary, "/opt/operator/Godot")
+
+    def test_an_empty_env_var_is_no_opinion_at_all(self):
+        self._files({"godot": {"binary": "/opt/pinned/Godot"}}, {})
+        os.environ["GB_GODOT_BIN"] = ""
+        self.assertEqual(load_config(self.ws).godot.binary, "/opt/pinned/Godot")
+
+    def test_a_field_nobody_set_may_still_be_set_from_a_file(self):
+        """The guard must never refuse a *setting* — only a clobber. `binary` defaults to "" (probe),
+        so the first non-empty value must always land."""
+        self._files({}, {"godot": {"binary": "/opt/from/project"}})
+        self.assertEqual(load_config(self.ws).godot.binary, "/opt/from/project")
+
+    def test_a_bool_and_a_number_are_not_touched_by_the_rule(self):
+        """`false` and `0` are answers. Only an empty *string* over a *set* value is refused, so the
+        documented off-switches (`GB_...=0`, `"allow_shell": false`) must keep working."""
+        self._files({"safety": {"allow_shell": True}}, {"safety": {"allow_shell": False}})
+        self.assertFalse(load_config(self.ws).safety.allow_shell)
+        self._files({"godot": {"min_fps": 60}}, {"godot": {"min_fps": 0}})
+        self.assertEqual(load_config(self.ws).godot.min_fps, 0)
+
 
 
 if __name__ == "__main__":

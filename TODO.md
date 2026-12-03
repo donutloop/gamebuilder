@@ -1630,3 +1630,66 @@ What is still not bought, kept here rather than in a commit message:
       on the feed, and are refused below the same `unevidenced` floor the invariant lane uses. The bound
       that must not be negotiable: a candidate may no more change `Agent.allow_only` or a scorecard than a
       library listing can, or the loop has started writing its own laws.
+
+## Observed on the live 2026-12-03 run (`snake_03122026`, 2 h, 2 features, 0 commits)
+
+`autodiscovery "make a 3D neon snake, 60fps, grid-locked"`, 4761 run-log lines, 205 tool calls, ~318k
+tokens, both features ending `unverified`, `run.json` reporting `done 0 failed 0 features 0`. Everything
+below came from that log or from reproducing it against the 4.7.2 arm64 binary; all of it is fixed and
+asserted (AGENTS rule 40 is the rule these became), and the log is kept in
+`~/Workspace/snake_03122026/.gamebuilder/runlog/` as the primary source.
+
+- `tools/gb_harness.gd` had been rewritten into `async func _run_screenshot()` — a keyword GDScript has
+  never had — so `test`, `smoke` and `screenshot` failed **on the gauge** while QA, the bar, the chips and
+  the reviewer all blamed the game (instruments are the install's now: drift is restored, a marked human
+  patch is kept and named, and the agent has no write door on them at all).
+- Three screenshot boots, three GPU-seat holds, three `Couldn't create Vulkan device (VkResult error -3)`
+  — and the same command with `VK_DRIVER_FILES` on the Mesa lavapipe ICD renders real frames as
+  `Vulkan 1.4.318 … llvmpipe`. Probed once, cached per binary+ICD, and a box that cannot make a context is
+  declined with `no-gl` instead of paying for the dead boot again every feature.
+- Both engineer sessions died mid-stream on their clocks (700 s / 180 s, 33 tool calls between them, one
+  write). The second was the *repair* of the run's only blocker and got 180 s — an instrument-queued fix
+  now gets the `repair_minutes` floor, and an author cut off having written nothing no longer convenes two
+  measurement lanes onto three empty directories.
+- The boot pass reported `FAIL exit=1` with **zero** diagnostics, because Godot's
+  `Error: Can't run project: no main scene defined in the project.` matches none of the parser's
+  signatures — a red verdict with no sentence in it, which the model answered by guessing (rule 5's failure
+  with no text, in a costume nobody had looked at).
+- 4191 of 4761 log lines were heartbeat `stats` rows: 88% of the file saying *still here* over the two
+  hundred tool calls that explain a feature. And `◆ feature 2` for the first feature, because the header
+  counted a list the outcome had already been published into.
+- A role spent **123 s** of a 700 s session on `grep -rl "GBSpec" /home/donutloop …`, which timed out
+  mid-search (recursive reads outside the jail are refused now, and the refusal names `fs_grep`/`fs_find`/
+  `godot_cli_api`). The tool hint that should have prevented it named `godot_cli_inspect`, which reads the
+  *project*, not the engine — the API door is `godot_cli_api`.
+- QA closed `ok=true` and the feature still read `QA produced no machine-captured verdict`: red passes were
+  never captured, so "the machine measured a failure" and "nobody measured anything" were one string. The
+  interrupted feature likewise billed `0t 0c 0s`, and the config file the run answered from had an empty
+  `"binary"` in the *project* file un-pinning the engine the operator pinned in their user file — the box
+  booted an engine nobody chose, silently.
+
+**Still open, deliberately:**
+
+- [ ] **The GL policy is per-child, not per-process.** `VK_DRIVER_FILES` is passed to the engine pass that
+      needs it (and never overrides an operator's own export). It is *not* exported into the run's
+      environment on purpose — mutating the process env would leak a software rasteriser into every later
+      subprocess, including ones that never touch GL, under a stamp that says `usable`. If a future lane
+      needs GL outside `godot_cli._run`, the answer is a second probe beside that lane, not a global env.
+- [ ] **`strip_display` vs the GL stamp.** `procs` pops `DISPLAY` for every pass and `xvfb-run` supplies its
+      own; the stamp records the *engine's* banner, not the compositor's absence. A pass that ever needs a
+      pre-existing DISPLAY must say so at its own call site.
+- [ ] **Vision critique** (unchanged gap): frames are captured and hashed, `vision_inspect` reviews bytes
+      under an art-bible target, and nobody can hold it to "this is a neon snake" — a VLM review with teeth
+      needs a model we do not have on this box. The camera and the stamp stay honest in the meantime.
+- [ ] **The perf floor is uncharacterised.** fps/draw-call numbers under llvmpipe are reported with their
+      caveat (`renderer is a software rasteriser — these frame numbers are not a frame-rate measurement`)
+      and gate nothing; a noise-floor study is what would let `aaa`'s frame gates mean anything here.
+- [ ] **Setting the renderer coherently is still two calls.** `snake_03122026` ended with
+      `rendering/renderer/rendering_method="forward_plus"` beside
+      `application/config/features=PackedStringArray("4.7", "GL Compatibility")` — the runtime obeys the
+      first, the editor and the export lane read the second, and every in-engine pass reported green while
+      the project held two answers to one question. `scan_project` now files `renderer-features-mismatch`
+      (warning, hint naming both halves — `RendererCoherenceTests`), but the *write* side is still
+      `godot_cli_project_setting` called twice by whoever remembers both keys. The fix is one door — a
+      `renderer=` argument on `godot_cli_new_project`/a small `godot_cli_renderer` that writes the pair and
+      reads it back, the way the lighting lane refuses to believe a property it did not re-read.

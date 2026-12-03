@@ -59,6 +59,11 @@ PRELOAD_RE = re.compile(r"\b(?:load|preload|ResourceLoader\.exists)\s*\(\s*[\"']
 TOOL_RE = re.compile(r"^\s*@tool\b", re.M)
 
 #: `project.godot` values that must come from this set for the engine to boot at all.
+#: What the editor calls each renderer inside `application/config/features` (Godot stores the
+#: display name there, not the setting token — the two vocabularies are why this check exists).
+RENDERER_FEATURE_NAMES = {"forward_plus": "Forward Plus", "mobile": "Mobile",
+                          "gl_compatibility": "GL Compatibility"}
+
 RENDERERS = ("forward_plus", "mobile", "gl_compatibility")
 
 
@@ -839,6 +844,29 @@ def scan_project(project: Path) -> ProjectScan:
         scan.add("project.godot", "bad-rendering-method",
                  f"rendering/renderer/rendering_method = {renderer!r} is not a known renderer",
                  hint=f"use one of {', '.join(RENDERERS)}")
+    # The project may not hold two answers to "which renderer". `application/config/features` is the
+    # editor's record of the last renderer chosen (`"Forward Plus"`, `"Mobile"`, `"GL Compatibility"`)
+    # and the export lane reads it; `rendering_method` is what the runtime obeys. On
+    # `snake_03122026` the two disagreed — `forward_plus` beside `"GL Compatibility"` — because a
+    # session set one half and never the other, and the mismatch is exactly the kind of thing an
+    # export lane trips over while every in-engine pass reports green. Absence on either side is
+    # unknown, not a contradiction, and is said by neither line.
+    features = get_setting(scan.settings, "application/config/features") or ""
+    if renderer in RENDERERS and features:
+        named = {v.lower() for k, v in RENDERER_FEATURE_NAMES.items() if k != renderer}
+        # Whatever the settings line looked like (`PackedStringArray("4.7", "GL Compatibility")`),
+        # the entries are the quoted strings inside it. Splitting on commas and stripping quotes
+        # leaves a trailing `)` on the last entry, which matched nothing — the confident "no
+        # mismatch" of a parser that could not read its own subject.
+        said = {m.lower() for m in re.findall(r'"([^"]+)"', features)}
+        clash = sorted(named & said)
+        if clash:
+            scan.add("project.godot", "renderer-features-mismatch",
+                     f"rendering_method = {renderer!r} but application/config/features advertises "
+                     f"{clash[0]!r} — the project names two renderers",
+                     severity="warning",
+                     hint="set both halves with godot_cli_project_setting: the method and "
+                          f"application/config/features should name {RENDERER_FEATURE_NAMES[renderer]!r}")
 
     # --- input map
     for k, v in scan.settings.items():
