@@ -640,7 +640,7 @@ def _number(section: str, key: str, raw: str, cast: Callable[[str], Any], curren
         return current
 
 
-def _apply_json(cfg: AppConfig, data: dict[str, Any]) -> None:
+def _apply_json(cfg: AppConfig, data: dict[str, Any], origin: str = "") -> None:
     for sec, values in data.items():
         if sec in ("verbose", "trace_llm"):
             setattr(cfg, sec, str(values).lower() in ("1", "true", "yes", "on"))
@@ -652,6 +652,25 @@ def _apply_json(cfg: AppConfig, data: dict[str, Any]) -> None:
             if not hasattr(section, k):
                 continue
             current = getattr(section, k)
+            # **An empty string may not erase a value another file named.** A project's
+            # `.gamebuilder/config.json` that never mentioned the engine — but carried
+            # `"binary": ""` because something wrote its defaults out — used to silently un-pin the
+            # Godot the operator had pinned in `~/.config/gamebuilder/config.json`, and the box then
+            # booted whatever a bounded home sweep happened to find: a different engine, chosen by
+            # nobody, with no line anywhere saying so (rule 7's "name the override rather than
+            # swallowing it", pointed at file-over-file instead of env-over-file). Empty means
+            # "nobody answered", not "I withdraw it" — and the field's own default is already empty,
+            # so this only ever refuses a *clobber*, never a setting. The same rule protects a `Path`
+            # field, where `""` would become `.`. An operator who really wants the probe back names
+            # it below; an env var set to empty is already no opinion (`_env`).
+            if isinstance(v, str) and not v.strip() and (
+                    isinstance(current, str) and current.strip() or isinstance(current, Path)):
+                log.warning("config %s: ignoring the empty %s.%s — %s.%s=%r is kept. An empty "
+                            "value in a config file is nobody answering, not a withdrawal; to ask "
+                            "for the built-in default instead, delete the key from the file that "
+                            "set it, or override it in the environment with GB_%s_%s=…",
+                            origin or "<file>", sec, k, sec, k, current, sec.upper(), k.upper())
+                continue
             if isinstance(current, bool):
                 v = (v if isinstance(v, bool)
                      else str(v).lower() in ("1", "true", "yes", "on"))
@@ -676,7 +695,7 @@ def _merge_file(cfg: AppConfig, path: Path) -> bool:
     except Exception as exc:                                # noqa: BLE001
         print(f"[gamebuilder] ignoring unreadable config {path}: {exc}", file=sys.stderr)
         return False
-    _apply_json(cfg, data)
+    _apply_json(cfg, data, origin=str(path))
     return True
 
 
