@@ -301,6 +301,7 @@ class _RecordingProgress:
         self.closes: dict[str, dict] = {}
         self.skips: list[tuple[str, str]] = []
         self.lines: list[str] = []
+        self.features: list[int] = []
 
     def role_start(self, role, title="", *, turns=0, limit_s=0.0, stats=None):
         self.limits[role] = float(limit_s)
@@ -316,7 +317,8 @@ class _RecordingProgress:
         self.lines.append(str(text))
 
     def banner(self, text): pass
-    def feature(self, seq, feature, roles): pass
+    def feature(self, seq, feature, roles):
+        self.features.append(int(seq))
     def event(self, ev): pass
     def quality(self, score): pass
     def result(self, out): pass
@@ -1759,7 +1761,7 @@ class HandoverNoteTests(_TeamCase):
 
     def test_a_finished_feature_leaves_a_handover_note(self):
         git = FakeGit({"diff": "+func _jump() -> void:\n\tpassed = true\n"})
-        team = TeamFactory(behaviour={"qa": GOOD_QA, "reviewer": "approve"}, git=git)
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, verdicts=["approve"])
         cfg, ledger, gf = make(self.tmp)
         ledger.add("Player can jump", detail="a jump on press", acceptance="the player leaves the ground",
                    verify="godot_cli_test")
@@ -1857,6 +1859,54 @@ class MeasureNothingTests(_TeamCase):
         rep = gf.run("neon snake", max_features=1)
         self.assertIn("qa", [h.role for h in team.built],
                       "a truncated author that wrote files is a half-built feature, not an empty one")
+
+
+
+
+class FeatureNumberingTests(_TeamCase):
+    """`◆ feature 1` must be the first feature, not the second.
+
+    The header counts how many features this run has swung at, and it used to compute that as
+    `len(ap.outcomes) + 1` — correct only while an outcome entered that list *after* the feature
+    finished. Publishing the outcome up front (so an interrupted feature is still in the report)
+    shifted every header by one: the terminal and the journal both said `feature 2` about the first
+    feature of the run, which is the number an operator quotes when they say what broke.
+    """
+
+    def _run(self, n=2):
+        git = FakeGit({"diff": "+func _jump() -> void:\n\tpassed = true\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        for i in range(n):
+            ledger.add(f"Feature {i}", detail="a detail long enough to be machine-complete here",
+                       acceptance="an acceptance criterion for it", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        gf.run("neon snake", max_features=n)
+        return rec
+
+    def test_the_headers_count_from_one(self):
+        rec = self._run(2)
+        self.assertEqual(rec.features[:2], [1, 2],
+                         "the operator reads this number to say which feature broke")
+
+    def test_an_interrupted_feature_does_not_shift_the_next_one(self):
+        def stop():
+            raise SystemExit(130)
+        git = FakeGit({"diff": "+x\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA, "reviewer": {"on_run": stop, "turns": 2,
+                                                                   "calls": 3}}, git=git)
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Feature one", detail="a detail long enough to be machine-complete here",
+                   acceptance="an acceptance criterion for it", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        with self.assertRaises(SystemExit):
+            gf.run("neon snake", max_features=1)
+        self.assertEqual(rec.features, [1],
+                         "a published outcome is not a second feature")
 
 
 

@@ -953,5 +953,64 @@ class TeamCostTests(unittest.TestCase):
                          "the row bills turns, calls and seconds in fixed columns")
 
 
+class BeatIsAPulseNotATranscript(unittest.TestCase):
+    """The heartbeat is a repaint; the run log has no use for one row every half second.
+
+    `Workspace/snake_03122026`'s log was 4761 lines, of which **4191 were `stats`** — 88% of the
+    file saying *still here*, while the two hundred tool calls that explain the feature were pushed
+    off the page and the bytes went to a disk on a box that has no room for them.
+    """
+
+    class Journal:
+        def __init__(self):
+            self.rows: list[dict] = []
+
+        def __getattr__(self, name):
+            def rec(**kw):
+                self.rows.append({"ev": name, **kw})
+            return rec
+
+        def stats_rows(self):
+            return [r for r in self.rows if r["ev"] == "stats"]
+
+    def _feed(self, journal):
+        stream = io.StringIO()
+        return FactoryFeed(theme=Theme(enabled=False), stream=stream, enabled=False,
+                           clock=lambda: NOW[0], heartbeat_s=3600.0, mem_probe=lambda: 96.5,
+                           journal=journal)
+
+    def test_a_still_session_beats_once_per_pulse_not_once_per_repaint(self):
+        NOW[0] = 1000.0
+        jr = self.Journal()
+        feed = self._feed(jr)
+        feed.role_start("engineer", "implements", turns=20, limit_s=700.0,
+                        stats={"turns": 4, "prompt_tokens": 9000, "completion_tokens": 800})
+        for _ in range(40):                       # 40 repaints across 40 seconds of streaming
+            NOW[0] += 1.0
+            feed.beat()
+        rows = jr.stats_rows()
+        self.assertGreater(len(rows), 0, "a run that is quiet must still prove it is alive")
+        self.assertLess(len(rows), 12,
+                        f"40 repaints wrote {len(rows)} identical rows — the pulse is a rate, not a "
+                        f"repaint")
+
+    def test_real_progress_is_recorded_even_between_pulses(self):
+        NOW[0] = 1000.0
+        jr = self.Journal()
+        feed = self._feed(jr)
+        stats = {"turns": 1, "prompt_tokens": 100, "completion_tokens": 10}
+        feed.role_start("engineer", "implements", turns=20, limit_s=700.0, stats=stats)
+        feed.beat()
+        first = len(jr.stats_rows())
+        stats["turns"] = 7                                   # a turn boundary, two seconds later
+        NOW[0] += 2.0
+        feed.beat()
+        self.assertEqual(len(jr.stats_rows()), first + 1,
+                         "a turn moved and the journal did not hear about it")
+        self.assertEqual(jr.stats_rows()[-1]["turns"], 7)
+
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

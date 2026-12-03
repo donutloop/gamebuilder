@@ -2537,7 +2537,15 @@ class GameFactory:
             out.flags.append(f"{name} not convened: {why}")
             self._skips[name] = why
             self.progress.role_skipped(name, f"not convened — {why}")
-        self.progress.feature(len(ap.outcomes) + 1, feature, roles)
+        # The number the operator reads means "how many features this run has swung at". This
+        # feature's outcome is published *before* any session is convened (Autopilot
+        # .publish_outcome, so an interrupted feature still appears in the report), so it is already
+        # in the list. `+ 1` was correct while the list only ever gained an entry after a feature
+        # finished — and printed `◆ feature 2` for the first feature of the run the moment that
+        # lifetime changed, in the terminal and in the journal alike.
+        swing = (len(ap.outcomes) if any(o is out for o in ap.outcomes)
+                 else len(ap.outcomes) + 1)
+        self.progress.feature(swing, feature, roles)
         # Order first, everywhere: **no contract, no code.** The module document is the thing the
         # engineer is told to build against, so it has to exist before a session is convened to write
         # against it — `Agent._arch_gate` refuses a code write while the project has none, and refusing
