@@ -442,6 +442,20 @@ class RoleRun:
     box_tools: dict[str, int] | None = None
 
 
+#: Who queued a feature. A session (`agent`/`seed`/`fallback`) or a person (`operator`) writes
+#: features as *intent*; every other origin — `scan`, `spec-lane`, `causal-lane`, `quality-bar`,
+#: `playtest`, `toolchain`, `robot`, `spine`, `counterexample` — is an instrument reporting that
+#: something it measured is broken and asking for the file that makes it stop reporting. That is the
+#: difference between a feature and a repair, and it is a field, not prose: reading the `detail`
+#: would let any session declare itself a repair job and claim the budget floor.
+INTENT_ORIGINS = frozenset({"", "agent", "seed", "fallback", "operator"})
+
+
+def _is_repair_feature(feature: Feature) -> bool:
+    """Did an instrument, rather than a designer, put this feature on the queue?"""
+    return str(getattr(feature, "origin", "") or "").strip().lower() not in INTENT_ORIGINS
+
+
 class GameFactory:
     """The team scheduler. Inject everything: it must be drivable with fake sessions in CI."""
 
@@ -3345,6 +3359,20 @@ class GameFactory:
             else:
                 limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(
                     1, getattr(self, "_team", 0) or len(self.roles))
+                # A *repair* feature — "fix the thing the machine just measured" — is the shortest
+                # job in the loop and the first to starve: it is one named file and one named defect,
+                # and a session killed at 180 s has not finished opening them. `Workspace
+                # /snake_03122026` ran exactly this: the second engineer died at 180.01 s with
+                # 11 reads and 0 writes, so the blocker the whole run was built around was handed a
+                # three-minute session and a red `✗`. The floor is `repair_minutes` (the same knob
+                # the named repair pass already uses) and belongs to authoring roles only — a
+                # measurement lane is bounded by its own pass, not by the author's clock.
+                if role.name in AUTHOR_ROLES and _is_repair_feature(feature):
+                    floor = float(getattr(self.cfg.autopilot, "repair_minutes", 3.0) or 0.0) * 60.0
+                    if limit < floor:
+                        log.debug("repair feature %s: raising the %s budget %.0fs -> %.0fs",
+                                  feature.id, role.name, limit, floor)
+                        limit = floor
             # The operator's only view of a minutes-long role session is this line and the beat that
             # keeps it moving: without it "running Blender" and "wedged" are the same terminal.
             self.progress.role_start(role.name, role.title, turns=budget, limit_s=limit,

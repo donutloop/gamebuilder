@@ -1911,6 +1911,53 @@ class FeatureNumberingTests(_TeamCase):
 
 
 
+class RepairBudgetFloorTests(_TeamCase):
+    """A repair is the shortest job in the loop and the first one to starve.
+
+    `Workspace/snake_03122026`, 18:10: the feature that existed to fix the one blocker the whole run
+    was built around (`application/run/main_scene` points at a scene that does not exist) was queued,
+    picked, and handed **180 s** — the feature's clock divided by the roster, with one feature in the
+    queue. The engineer died at 180.01 s having made 11 calls, all reads, no writes; the terminal
+    printed `✗ engineer 5t 11c 3m00s — nothing was written, so this feature is NOT implemented`, and
+    the run ended with the defect unfixed. A session that cannot finish opening the file it was told
+    to change is not a bounded budget, it is a guaranteed red.
+    """
+
+    def _limits(self, origin: str):
+        git = FakeGit({"diff": "+func _fix() -> void:\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        cfg.autopilot.minutes_per_feature = 0.12           # 7.2 s to divide between the team
+        ledger.add("Fix the structural error: missing-main-scene",
+                   detail="the offline scan reports the defect", priority=0, origin=origin,
+                   acceptance="the scan reports zero errors for the project",
+                   verify="godot_cli_validate")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        gf.run("neon snake", max_features=1)
+        return rec.limits, cfg
+
+    def test_an_instrument_queued_repair_gets_at_least_the_repair_floor(self):
+        limits, cfg = self._limits("scan")
+        floor = float(cfg.autopilot.repair_minutes) * 60.0
+        self.assertGreaterEqual(limits["engineer"], floor,
+                                "the fixer was handed a share of the feature clock and died reading")
+
+    def test_an_ordinary_feature_keeps_the_operators_budget(self):
+        """The floor is for repairs. `minutes_per_feature` belongs to the operator, and a feature the
+        designer asked for must not quietly inherit a bigger budget than they set."""
+        limits, cfg = self._limits("agent")
+        self.assertLess(limits["engineer"], float(cfg.autopilot.repair_minutes) * 60.0)
+
+    def test_a_measurement_lane_does_not_claim_the_authors_floor(self):
+        limits, cfg = self._limits("scan")
+        self.assertLess(limits["qa"], float(cfg.autopilot.repair_minutes) * 60.0,
+                        "QA's pass is bounded by the pass, not by the author's clock")
+
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 class OverReachTests(_TeamCase):
