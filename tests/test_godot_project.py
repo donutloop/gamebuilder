@@ -687,6 +687,51 @@ class ScaffoldHonestyTests(unittest.TestCase):
 
 
 
+class RendererCoherenceTests(unittest.TestCase):
+    """The project may not hold two answers to "which renderer".
+
+    `snake_03122026` ended with `rendering/renderer/rendering_method="forward_plus"` beside
+    `application/config/features=PackedStringArray("4.7", "GL Compatibility")`: a session set one
+    half and never the other. The runtime obeys the first, the editor and the export lane read the
+    second, and every in-engine pass reported green while the two disagreed.
+    """
+
+    def _scan(self, features: str, method: str):
+        root = Path(tempfile.mkdtemp(prefix="gb-render-")) / "P"
+        root.mkdir(parents=True)
+        lines = ['[application]', '', 'run/main_scene="res://scenes/main.tscn"']
+        if features:
+            lines += ['', f'config/features=PackedStringArray({features})']
+        if method:
+            lines += ['', '[rendering]', '', f'renderer/rendering_method="{method}"']
+        (root / "project.godot").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (root / "scenes").mkdir()
+        (root / "scenes" / "main.tscn").write_text('[gd_scene format=3]\n', encoding="utf-8")
+        return gp.scan_project(root)
+
+    def test_a_project_naming_two_renderers_says_so(self):
+        codes = [p.code for p in self._scan('"4.7", "GL Compatibility"', "forward_plus").problems]
+        self.assertIn("renderer-features-mismatch", codes,
+                      "the last entry's trailing paren used to defeat the parse and report coherence")
+
+    def test_an_agreement_is_not_accused(self):
+        codes = [p.code for p in self._scan('"4.7", "GL Compatibility"', "gl_compatibility").problems]
+        self.assertNotIn("renderer-features-mismatch", codes)
+
+    def test_a_missing_half_is_unknown_not_a_contradiction(self):
+        for feats, method in (("", "forward_plus"), ('"4.7", "GL Compatibility"', "")):
+            codes = [p.code for p in self._scan(feats, method).problems]
+            self.assertNotIn("renderer-features-mismatch", codes,
+                             f"nobody said {feats or method!r}; absence is not a clash")
+
+    def test_the_hint_names_the_setting_call_that_fixes_both_halves(self):
+        hit = [p for p in self._scan('"4.7", "GL Compatibility"', "forward_plus").problems
+               if p.code == "renderer-features-mismatch"][0]
+        self.assertIn("godot_cli_project_setting", hit.hint)
+        self.assertIn("Forward Plus", hit.hint, "the hint must name the word the features array wants")
+
+
+
 class BootLogParseTests(unittest.TestCase):
     """A failure the model cannot read is not a failure — it is a guess.
 

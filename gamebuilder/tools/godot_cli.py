@@ -13,6 +13,7 @@ appears on this box is through `xvfb-run`, which is what the screenshot lane use
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import logging
 import shutil
@@ -490,8 +491,16 @@ class GodotCLI:
             full += [self.cfg.godot.xvfb_path or "xvfb-run", "-a",
                      "--server-args=-screen 0 1280x720x24"]
             cached = self._gl_env()
-            if cached:                    # the ICD that was measured to work on this box, if any
-                env = {**(env or {}), **cached}
+            if cached:
+                # The ICD that was *measured* to work on this box — as a fallback, never an override.
+                # `procs` builds the child env from `os.environ` and lets `spec.env` win, so an
+                # unconditional merge here let our own probe's answer stomp a `VK_DRIVER_FILES` the
+                # operator exported (or that a caller named for this one pass): the box would go on
+                # using the software rasteriser after somebody plugged in a real device and said so.
+                # Precedence, same shape as rule 7: this call's explicit env > the operator's own
+                # environment > what the probe measured > nothing.
+                named = set(env or {}) | {k for k in GL_ENV_KEYS if os.environ.get(k)}
+                env = {**{k: v for k, v in cached.items() if k not in named}, **(env or {})}
         full += argv
         v = self._exec(full, timeout, cwd or self.jail.root, need, kind, stem, env)
         if gl and v.render_problem:

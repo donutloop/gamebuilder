@@ -1054,6 +1054,41 @@ class InstrumentIntegrityTests(unittest.TestCase):
         self.assertEqual(len(again), 1, "a probed box must not re-probe every feature")
         self.assertIn("lvp_icd.json", (again[0].env or {}).get("VK_DRIVER_FILES", ""))
 
+    def test_the_measured_icd_fills_in_and_never_overrides_an_operator(self):
+        """The fallback ICD is what the probe measured; the operator's word outranks it.
+
+        `procs` builds the child env from `os.environ` and lets the call's `spec.env` win, so the
+        first version of this lane let our own probe's cached answer stomp a `VK_DRIVER_FILES` the
+        operator had exported. The visible failure: somebody plugs the box into a real GPU (or names
+        a different ICD for one pass), and the loop goes on rendering with llvmpipe — under a stamp
+        that says `usable`, in a project whose perf numbers are now measured off the wrong device.
+        """
+        import os
+        self.cli._gl_write({"VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"},
+                           device="llvmpipe")
+        calls = self._fake_execute(lambda spec: _Proc(GL_WOKING, 0, log_dir=self.ws))
+        saved = os.environ.get("VK_DRIVER_FILES")
+        try:
+            os.environ["VK_DRIVER_FILES"] = "/opt/operator/icd.json"
+            self.cli._run([self.cli.binary(), "--screenshot"], 20.0, "screenshot", "screenshot",
+                          use_xvfb=True)
+            # what the child actually sees: `procs` starts from os.environ and lets spec.env win
+            def effective(spec):
+                return {**os.environ, **(spec.env or {})}
+            got = effective(calls[-1]).get("VK_DRIVER_FILES")
+            self.assertEqual(got, "/opt/operator/icd.json",
+                             "our probe is a fallback, not a veto on the operator's hardware")
+            # and this call's own explicit env outranks both
+            self.cli._run([self.cli.binary(), "--screenshot"], 20.0, "screenshot", "screenshot",
+                          use_xvfb=True, env={"VK_DRIVER_FILES": "/opt/for-this-pass.json"})
+            self.assertEqual(effective(calls[-1]).get("VK_DRIVER_FILES"),
+                             "/opt/for-this-pass.json")
+        finally:
+            if saved is None:
+                os.environ.pop("VK_DRIVER_FILES", None)
+            else:
+                os.environ["VK_DRIVER_FILES"] = saved
+
     def test_a_box_with_no_gl_is_declined_before_the_boot_not_after_it(self):
         calls = self._fake_execute(lambda spec: _Proc(GL_BROKEN))
         self.cli._gl_write({}, dead="no device anywhere")
