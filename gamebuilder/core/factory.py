@@ -53,6 +53,7 @@ from .lessons import LESSONS_FILE, LessonStore
 from .livelock import LivelockLedger, content_fingerprint
 from .livelock import fingerprint as inputs_fingerprint                    # noqa: E402
 from ..util import diag                                                     # noqa: E402
+from ..chips import WRITE_TOOLS                                             # noqa: E402
 from .metrics import METRICS_FILE, RunMetrics, add_tokens, billed
 from .prompts import named_in, scrub_names
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
@@ -318,13 +319,12 @@ class TeamProgress(Progress):
 #: 13 reads, 0 writes — and the structural defect it was sent to fix was still there for QA to fail
 #: on. That is not a second attempt, it is the same seven minutes twice, so the loop now checks for
 #: it instead of hoping.
-MUTATING_TOOLS = frozenset({
-    "fs_write", "fs_edit", "fs_mv", "fs_cp", "fs_delete", "fs_mkdir", "fs_touch",
-    "docs_write", "docs_append", "docs_edit",
-    "godot_cli_scene", "godot_cli_project_setting", "godot_cli_environment", "godot_cli_import",
-    "godot_cli_new_project", "godot_cli_resource",
-    "blender_cli_generate", "asset_vendor", "asset_download", "asset_library_vendor",
-})
+#:
+#: The set itself lives in `gamebuilder/chips.py`, next to the rest of the tool vocabulary, because
+#: the terminal's role-closing line has to answer the same question (`_tally_locked` must never cut
+#: a session's writes out of existence) and `feed.py` cannot import this module. One list, two
+#: readers; this is the name the rest of this file and AGENTS.md use.
+MUTATING_TOOLS = WRITE_TOOLS
 
 
 #: The lanes whose job is to change the project. Only their call lists decide `mutated` for the
@@ -366,6 +366,14 @@ class RoleRun:
     captures: list = field(default_factory=list)        # core/evidence.py Records the engine produced
     acceptance: str = ""                                # the acceptance review's one-line tally
     calls: list[str] = field(default_factory=list)      # tool ids actually called, in order (cost ledger)
+    #: The session was cut off by its own wall clock rather than finishing. `ok` alone cannot say
+    #: this: an aborted session has no `error`, so `ok=not run.note` used to print `✓ engineer …
+    #: 7m00s` for a pass that was killed mid-sentence and had written nothing.
+    truncated: bool = False
+    #: The sentence that says so. A field of its own rather than more text in `note`, because
+    #: `reviewer.note` is reused as *the reviewer's diagnosis* (`_rework_brief`, the livelock
+    #: verdict detail) — "I ran out of time" must not reach the fixer dressed as a requested change.
+    truncation: str = ""
     #: How many times this session took the one GPU seat, and which tools did it. Measured by sampling
     #: `safety/gpu.py` around each call (`Agent._note_box_pass`). `None` means nobody measured — a
     #: doubled/fake session, or a lane that reports no seat activity at all — and the ledger then falls
@@ -2040,6 +2048,15 @@ class GameFactory:
         self.progress.feature(len(ap.outcomes) + 1, feature, roles)
         self._ran: list[str] = []
         self._writes: list[bool | None] = []
+        # How many sessions this feature will *actually* run. The feature's wall clock is shared by
+        # the sessions that exist, so this is the denominator — not `len(self.roles)`, the five-role
+        # roster. When the designer and the artist were both skipped (which is the normal shape: the
+        # designer is skipped whenever the spec is machine-complete, and the artist whenever the
+        # feature needs no art) the three sessions that did run were each handed 35/5 = 420s instead
+        # of 35/3 = 700s, and the two skipped roles' minutes simply evaporated. On the run that
+        # produced nothing, 18 engineer sessions died at exactly that 420s mark with their
+        # implementation still streaming. Skipping a role must give its time back, not burn it.
+        self._team = max(1, self._team_share(roles))
         self._last_metrics: dict[str, float] = {}
         self._last_capture: Any = None
         qa_runs: list[RoleRun] = []
@@ -2785,7 +2802,8 @@ class GameFactory:
                 # is what let it turn a fix into a reading session.
                 limit = float(minutes) * 60.0
             else:
-                limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(1, len(self.roles))
+                limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(
+                    1, getattr(self, "_team", 0) or len(self.roles))
             # The operator's only view of a minutes-long role session is this line and the beat that
             # keeps it moving: without it "running Blender" and "wedged" are the same terminal.
             self.progress.role_start(role.name, role.title, turns=budget, limit_s=limit,
@@ -2806,6 +2824,19 @@ class GameFactory:
             # project* from one that shipped something — the only measurement that says whether the
             # shared brief is earning its keep.
             run.calls = [str(e.get("tool") or "") for e in (getattr(res, "events", None) or [])]
+            # ------------------------------------------------- the wall clock running out is a failure
+            # A session killed by its own budget has no `error`, so it closed `✓` with a clean ledger
+            # row. Measured on the 2026-12-02 `snake` run (8 h, 15 features, 0 commits, 39M tokens):
+            # **25 of 34 engineer sessions were billed `ok: true` having made zero writes**, 18 of them
+            # cut off at exactly 7m00s while the model was still streaming its plan. The turn cap
+            # announces itself (`stop_reason` says "work is incomplete"); the time budget never did, so
+            # the loop re-convened a fresh amnesiac forty times, QA kept booting an empty scene, and the
+            # reviewer kept saying "the diff contains no implementation" — which was true.
+            #
+            # A person's stop is a different animal and keeps its old meaning: `ap.abort`/AUTOSTOP sets
+            # its own flags at the role seam, so only the timer counts as truncation here. The wording
+            # is composed further down, once the reviewer's/QA's own note has had its turn.
+            run.truncated = bool(getattr(res, "aborted", False)) and not self._operator_stopping(ap)
             # The turn cap is a *default*, not a law: the operator watching a session truncate at 18
             # turns can buy it more with `gamebuilder steer --extend 10`. Bounded twice over — per
             # note and per feature — because "build forever, I'll keep feeding it" is exactly how a
@@ -2861,8 +2892,40 @@ class GameFactory:
                 # moment the criteria can be answered against that capture. Asking later would be
                 # asking a stranger to confirm a story.
                 run.acceptance = self._acceptance_review(harness, feature, run, out)
+            if run.truncated:
+                # Named, counted, and said in the role's own numbers: `✓` for a pass that never got to
+                # type its code is the confident-green this repo has refused everywhere else.
+                writes = sum(1 for c in run.calls if c in MUTATING_TOOLS)
+                reads = sum(1 for c in run.calls if c not in MUTATING_TOOLS)
+                if role.name in AUTHOR_ROLES:
+                    tail = ("nothing was written, so this feature is NOT implemented" if not writes
+                            else "the work is incomplete")
+                else:
+                    # QA and the reviewer are *supposed* to leave the bytes alone (rule 3): telling a
+                    # measurement lane it "wrote nothing" is a false accusation, and the next session
+                    # reads that lesson as guidance. What a cut-off judge lost is the capture.
+                    tail = ("the measurement stopped before it was complete — there is no captured "
+                            "verdict to believe" if not run.captures
+                            else "the measurement stopped part-way through, with its capture taken")
+                run.truncation = (
+                    f"ran out of its {limit:.0f}s budget mid-session at {run.turns} turns / "
+                    f"{run.tool_calls} calls ({reads} reads, {writes} writes) — {tail}")
+                out.flags.append(f"{role.name} session truncated: {run.truncation}")
+                # The next session of this role is told, as data: the same model with the same brief
+                # will spend its next seven minutes reading too unless something says otherwise.
+                try:
+                    self.lessons.note(kind="session-truncated", role=role.name,
+                                      summary=(f"{feature.title}: {run.truncation}. " + (
+                                          "Write the files first with fs_write/fs_edit, then read only "
+                                          "what a failure names" if role.name in AUTHOR_ROLES else
+                                          "Run the cheapest decisive pass first so the capture exists "
+                                          "even if the clock runs out afterwards")),
+                                      feature=feature.id)
+                except Exception:                                # noqa: BLE001 - a memory, never a gate
+                    log.debug("could not record the truncated session", exc_info=True)
             self.progress.role_end(role.name, turns=run.turns, tool_calls=run.tool_calls,
-                                   ok=not (run.note or run.review == "changes"),
+                                   ok=not (run.note or run.truncation
+                                           or run.review == "changes"),
                                    note=self._role_note(run),
                                    verify=self._role_verdict(run))
             return run
@@ -2880,11 +2943,16 @@ class GameFactory:
             out.tool_calls += run.tool_calls
             out.tokens = add_tokens(out.tokens, run.tokens)
             self._ran.append(role.name)
-            self.metrics.role(feature=feature.id, role=role.name, ok=not run.note,
+            # `ok` and `note` see the truncation too: the ledger is the only record that survives the
+            # terminal, and a row saying `ok: true` for a session that wrote nothing is what let the
+            # eight-hour run look healthy to everything that reads this file (rule 15).
+            _note = "; ".join(x for x in (run.note, run.truncation) if x)
+            self.metrics.role(feature=feature.id, role=role.name,
+                              ok=not (run.note or run.truncation),
                               turns=run.turns, tool_calls=run.tool_calls, calls=list(run.calls),
                               tokens=run.tokens, engine_passes=run.engine_passes,
                               box_tools=run.box_tools,
-                              wall_s=round(self.clock() - t_role, 2), note=run.note)
+                              wall_s=round(self.clock() - t_role, 2), note=_note)
             if timer is not None:
                 timer.cancel()
             ap._current = None
@@ -2925,6 +2993,41 @@ class GameFactory:
         return billed(res)
 
     @staticmethod
+    def _operator_stopping(ap: Any) -> bool:
+        """Is a *person* (Ctrl-C, the AUTOSTOP file) ending this run?
+
+        Used to keep two endings apart. A person's stop is already reported at the role seam and means
+        what it always meant; the budget timer firing mid-session is a different fact and must not be
+        laundered into "the model finished" — nor reported as if the operator had walked away.
+        """
+        try:
+            fn = getattr(ap, "should_stop_soon", None)
+            if callable(fn):
+                return bool(fn())
+            ev = getattr(ap, "abort", None)
+            return bool(ev is not None and ev.is_set())
+        except Exception:                                        # noqa: BLE001 - reporting, never a gate
+            return False
+
+    def _team_share(self, roles: list[str]) -> int:
+        """How many role sessions this feature will really run — the denominator of its wall clock.
+
+        A role that will be refused at the seam for want of a capability (no Blender on this box) is
+        not going to consume any of the feature's minutes, so it does not get a share of them. This is
+        deliberately a count of *sessions*, not of roles in the roster: see the note in
+        `_run_feature_rounds` about where 420s came from.
+        """
+        n = 0
+        for name in roles:
+            role = self.roles.get(name)
+            if role is None:
+                continue
+            if getattr(role, "needs", ()) and not self._caps_present(role.needs):
+                continue
+            n += 1
+        return n
+
+    @staticmethod
     def _role_note(run: RoleRun) -> str:
         """One line on what went wrong, in the words the role itself used."""
         bits = []
@@ -2936,6 +3039,8 @@ class GameFactory:
             bits.append("asked for tools outside its scope: " + ", ".join(run.refused[:3]))
         if run.note:
             bits.append(run.note)
+        if run.truncation:
+            bits.append(run.truncation)
         return "; ".join(bits)
 
     @staticmethod

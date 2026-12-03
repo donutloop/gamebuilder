@@ -952,12 +952,24 @@ class FactoryFeed:
         return line
 
     def _tally_locked(self) -> str:
-        """`godot_cli_test×2 ✓ · fs_edit×4 ✓` — what the role actually spent its calls on."""
+        """`godot_cli_test×2 ✓ · fs_edit×4 ✓` — what the role actually spent its calls on.
+
+        The budget is six distinct tools, and the cut is **not** taken in first-seen order: the
+        tools that leave the project different are shown first, then the rest in the order they were
+        called. Measured on a live eight-hour run, `✓ engineer 13t 21c 7m00s` listed
+        `fs_read×10 · shell_run×3 · fs_edit` and no `fs_write×3` — the writes were seventh by
+        first-seen order and fell off the cut, so the one number the operator was reading ("what did
+        it change?") was the one number the renderer could not show. A session that read for seven
+        minutes and wrote nothing now looks different from one that wrote, which is the distinction
+        the whole line exists to make.
+        """
         if not self._tools:
             return ""
         t = self.t
+        order = list(self._tools.items())
+        order.sort(key=lambda kv: (0 if kv[0] in chips.WRITE_TOOLS else 1))   # stable: writes first
         parts = []
-        for name, (n, fails, secs) in list(self._tools.items())[:6]:
+        for name, (n, fails, secs) in order[:6]:
             mark = f"{t.red}✗{fails}{t.reset}" if fails else f"{t.green}✓{t.reset}"
             parts.append(f"{name}{f'×{n}' if n > 1 else ''} {mark}{t.muted} {secs:.0f}s{t.reset}")
         return " · ".join(parts)

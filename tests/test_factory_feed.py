@@ -496,6 +496,52 @@ class DefaultProgressTests(unittest.TestCase):
 
 
 # ------------------------------------------------ the Agent side of the fix ---
+class RoleCloseLineTallyTests(unittest.TestCase):
+    """The role's closing line may be short, but it may not hide whether anything was written.
+
+    Measured on the eight-hour `snake` run: `✓ engineer 13t 21c 7m00s` was followed by
+    `roadmap_status · fs_ls · fs_read×10 · docs_read×2 · shell_run×3 · fs_edit` — and the session had
+    called `fs_write` three times. The tally showed the first **six distinct tools in first-seen
+    order**, so a session that reads before it writes had its writes cut off the one line the
+    operator reads to answer "what did it change?". Six rows is a fair budget; being the wrong six is
+    not.
+    """
+
+    def _close(self, tools):
+        from tests.test_factory_feed import make_feed
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=False)
+        feed.role_start("engineer", "implements the feature", limit_s=420.0)
+        for name in tools:
+            feed.event(StreamEvent("tool_start", tool_name=name, args={}))
+            feed.event(StreamEvent("tool_end", tool_name=name, ok=True, dur=0.1,
+                                   reason="", text="ok", data={}))
+        feed.role_end("engineer", turns=13, tool_calls=len(tools))
+        return strip(stream.getvalue())
+
+    def test_writes_survive_the_six_tool_budget(self):
+        tools = (["roadmap_status", "fs_ls"] + ["fs_read"] * 10 + ["docs_read"] * 2
+                 + ["shell_run"] * 3 + ["fs_edit"] + ["fs_write"] * 3)
+        out = self._close(tools)
+        self.assertIn("fs_write×3", out,
+                      "the engineer wrote three files and the close line could not say so")
+        self.assertIn("fs_read×10", out, "the reads are still worth showing — reads are the cost")
+
+    def test_a_session_that_only_read_still_looks_like_one(self):
+        """The other direction: the line must not be edited into looking productive."""
+        out = self._close(["fs_read"] * 14 + ["fs_ls", "art_status", "roadmap_status", "docs_read"])
+        self.assertNotIn("fs_write", out)
+        self.assertIn("fs_read×14", out)
+
+    def test_the_display_and_the_supervisor_share_one_writing_vocabulary(self):
+        """`feed` decides what to show, `factory` decides what counts as a change: one list, not two."""
+        from gamebuilder import chips
+        from gamebuilder.core import factory as F
+        self.assertIs(F.MUTATING_TOOLS, chips.WRITE_TOOLS,
+                      "two lists named the same thing is how the screen and the ledger start "
+                      "disagreeing about whether a session wrote anything")
+
+
 class ToolEndEventTests(unittest.TestCase):
     """`tool_end` is the root cause of the silence.
 

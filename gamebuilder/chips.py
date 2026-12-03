@@ -33,6 +33,27 @@ _TALLY_FAILED = [re.compile(r"failed=(\d+)", re.I), re.compile(r"(\d+)\s+failed"
                  re.compile(r"failed[:\s=]+(\d+)", re.I)]
 _FPS = re.compile(r"\bfps[:=\s]+([0-9.]+)", re.I)
 
+#: The tool calls that leave the project **different**. One definition, read by two lanes that must
+#: never disagree: the supervisor's `run_made_change` (did this session repair anything?) and the
+#: role's closing line (what did this session spend its calls on?).
+#:
+#: It lives here rather than in `core/factory.py` because of the import direction — `feed.py` renders
+#: the closing line and may not import the factory — and a second copy in `feed.py` would be the
+#: two-voices-one-fact bug this repo has been bitten by three times. `MUTATING_TOOLS` in
+#: `core/factory.py` imports this one instead of restating it.
+#:
+#: Why the display needs to know: `✓ engineer 13t 21c 7m00s · fs_read×10 …` came out of a
+#: six-distinct-tool cut taken in *first-seen order*, so a session whose first six tools were reads
+#: hid its `fs_write` calls entirely. On the run that produced an empty game in eight hours, the one
+#: line saying "the engineer wrote files" was cut for being seventh.
+WRITE_TOOLS = frozenset({
+    "fs_write", "fs_edit", "fs_mv", "fs_cp", "fs_delete", "fs_mkdir", "fs_touch",
+    "docs_write", "docs_append", "docs_edit",
+    "godot_cli_scene", "godot_cli_project_setting", "godot_cli_environment", "godot_cli_import",
+    "godot_cli_new_project", "godot_cli_resource",
+    "blender_cli_generate", "asset_vendor", "asset_download", "asset_library_vendor",
+})
+
 
 def _first(rx: list[re.Pattern], text: str) -> int | None:
     for r in rx:

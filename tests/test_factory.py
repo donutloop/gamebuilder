@@ -68,6 +68,18 @@ class RoleAgent:
         if box is not None:
             self.stats["engine_passes"] = sum(box.values())
             self.stats["box_tools"] = dict(box)
+        # `writes: {relpath: body}` is how a test says *this session changed the project's bytes*
+        # without going through a tool. `{seq}` expands to a counter that moves every session, which
+        # is the shape of `tools/gb_eval_gen.gd`: `godot_cli_eval` rewrites its own scratch file with
+        # the snippet it is about to run, and a project digest that counts that file reports "the
+        # author made a change" for the harness taking notes.
+        for rel, body in (spec.get("writes") or {}).items():
+            _WRITE_SEQ[0] += 1
+            p = self.harness.workspace / str(rel)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(body).replace("{seq}", str(_WRITE_SEQ[0])), encoding="utf-8")
+        if spec.get("on_run"):
+            spec["on_run"]()                       # e.g. "the operator pressed Ctrl-C during this session"
         if spec.get("raise"):
             raise RuntimeError(spec["raise"])
         if spec.get("scope_try"):
@@ -90,8 +102,13 @@ class RoleAgent:
         # judges a repair pass by its calls (did it write anything?), and a double that records nothing
         # must read as *unknown*, not as "wrote nothing".
         named = [str(c) for c in (spec.get("tool_calls") or [])]
+        # `aborted: True` is the shape a wall-clock timer produces: `Agent.run` was mid-stream when its
+        # abort event fired, so it returns turns/calls but no error. Getting this right matters — a
+        # double that always returns `aborted=False` would let the loop keep billing cut-off sessions
+        # as successes, which is exactly the bug the eight-hour snake run shipped with.
         return TurnResult(turns=spec.get("turns", 3), tool_calls=spec.get("calls", len(named) or 4),
                           tokens_prompt=1200, tokens_completion=300, wall_s=2.0,
+                          aborted=bool(spec.get("aborted")),
                           events=[{"kind": "tool_end", "tool": c, "ok": True} for c in named])
 
     def _capture(self, tool: str, spec: dict):
@@ -191,6 +208,9 @@ class ReviewClient:
 
 
 _SESSION_SEQ = [0]
+#: Bumped by every fake `writes:` action, so a test can model a file whose bytes change every time it
+#: is touched (the eval scratch file) rather than a file that is merely written twice.
+_WRITE_SEQ = [0]
 
 
 class RoleHarness:
@@ -238,6 +258,52 @@ class RoleHarness:
 
     def shutdown(self):
         self.shutdown_called = True
+
+
+class _RecordingProgress:
+    """A `Progress` sink that remembers what the terminal was told.
+
+    The terminal line is the operator's only view of a minutes-long session, so these two tests need
+    to read it: `role_start` carries the wall-clock budget each session was handed, and `role_end`
+    carries the `✓/✗` the whole eight-hour snake run got wrong.
+    """
+
+    def __init__(self):
+        self.limits: dict[str, float] = {}
+        self.closes: dict[str, dict] = {}
+        self.skips: list[tuple[str, str]] = []
+        self.lines: list[str] = []
+
+    def role_start(self, role, title="", *, turns=0, limit_s=0.0, stats=None):
+        self.limits[role] = float(limit_s)
+
+    def role_end(self, role, *, turns=0, tool_calls=0, note="", ok=True, verify=""):
+        self.closes[role] = {"ok": bool(ok), "note": note, "verify": verify,
+                             "turns": int(turns), "tool_calls": int(tool_calls)}
+
+    def role_skipped(self, role, reason):
+        self.skips.append((role, reason))
+
+    def line(self, text):
+        self.lines.append(str(text))
+
+    def banner(self, text): pass
+    def feature(self, seq, feature, roles): pass
+    def event(self, ev): pass
+    def quality(self, score): pass
+    def result(self, out): pass
+    def waiting(self, reason): pass
+    def steered(self, kind, text, *, to="", author="", via=""): pass
+    def released(self, sha, pushed=""): pass
+    def refused(self, status, error): pass
+    def stopped(self, reason): pass
+    def stop_role(self): pass
+
+    def sink(self, outer=None):
+        def on_event(ev):
+            if outer is not None:
+                outer(ev)
+        return on_event
 
 
 class TeamFactory:
@@ -378,6 +444,233 @@ class _TeamCase(unittest.TestCase):
         _, ledger, gf = make(self.tmp)
         ledger.add(title, detail=detail, acceptance=acceptance, priority=priority)
         return ledger, gf
+
+
+class BudgetShareTests(_TeamCase):
+    """The feature's wall clock belongs to the sessions that **run**, not to the roster.
+
+    `_run_role` divided `minutes_per_feature` by `len(self.roles)` — the five-role roster — while the
+    designer and the artist were being *skipped* for the very same feature (the designer whenever the
+    spec is machine-complete, the artist whenever nothing visual is promised). The skipped roles'
+    minutes evaporated: three sessions ran on 35/5 = 420 s each instead of 35/3 = 700 s, and on the
+    eight-hour `snake` run 18 engineer sessions died at exactly that 420 s mark with their
+    implementation still streaming. Skipping a role is supposed to buy the others time, not burn it.
+    """
+
+    def _run_one(self, cfg_over=None, *, title="Make the snake move",
+                 detail="grid-locked movement over a 24x24 board, four directions, one cell per tick",
+                 acceptance="the snake advances one cell per tick without turning into itself"):
+        cfg, ledger, gf = make(self.tmp)
+        for k, v in (cfg_over or {}).items():
+            setattr(cfg.autopilot, k, v)
+        ledger.add(title, detail=detail, acceptance=acceptance, verify="godot_cli_test")
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=FakeGit({}), verdicts=["approve"])
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        gf.run("neon snake", max_features=1)
+        return gf, team, rec
+
+    def test_a_skipped_role_gives_its_minutes_back_to_the_sessions_that_run(self):
+        gf, team, rec = self._run_one({"minutes_per_feature": 35.0})
+        self.assertEqual(len(F.ROLES), 5, "the roster this used to divide by is five roles")
+        self.assertEqual([r for r in team.roles if r != "release"],
+                         ["engineer", "qa", "reviewer"],
+                         "the designer's spec is machine-complete and nothing here needs art")
+        self.assertEqual(rec.limits["engineer"], 35 * 60 / 3,
+                         "three sessions ran, so each gets a third of the feature's clock — the old "
+                         "answer was 420s, a fifth of it, and that is what killed the live run")
+        self.assertGreater(rec.limits["engineer"], 420.0)
+
+    def test_convening_more_roles_shrinks_each_share(self):
+        """The other direction: the share is the team, so a bigger team means smaller shares."""
+        gf, team, rec = self._run_one({"minutes_per_feature": 35.0},
+                                      title="Add a neon shader to the snake segments",
+                                      detail="emissive material on every segment mesh",
+                                      acceptance="")
+        convened = [r for r in team.roles if r != "release"]
+        self.assertIn("artist", convened, "this feature promises art, so the artist is convened")
+        self.assertLess(rec.limits["engineer"], 700.0,
+                        "a session's share is the feature clock divided by the sessions that run")
+        # `release` is the commit lane, not a team session, and is not part of anyone's share
+        self.assertEqual(rec.limits["engineer"], 35 * 60 / len(set(convened)))
+
+class TruncatedSessionTests(_TeamCase):
+    """A session cut off by its own wall clock is a **failure**, and may never be billed as a success.
+
+    The measurement is `Workspace/snake`, 2026-12-02: 8 hours, 15 features, 39M tokens, **zero
+    commits**, and a screenshot folder containing twenty copies of one 4332-byte grey PNG. The
+    ledger explains why, and nothing in the loop read it: of 34 engineer sessions, **25 made zero
+    tool calls that write a file** — all 25 were billed `ok: true` — and 18 of them ended at exactly
+    420 s, the timer, with the model still streaming its plan (the last thing in the session record
+    is a 4000-character plan to write `snake.gd`, `game.gd`, the collision system and the tests).
+
+    `Agent.run` returns `aborted=True` with no `error` in that case, so `ok = not run.note` was true:
+    the terminal printed `✓ engineer 10t 20c 7m00s`, the ledger said `ok: true`, QA booted an empty
+    scene, and the reviewer kept refusing a diff that genuinely contained no implementation. The turn
+    cap has always announced itself (`stop_reason` = "work is incomplete"); the time budget never did.
+    """
+
+    READS_ONLY = ["fs_read"] * 14 + ["fs_ls", "art_status", "roadmap_status", "docs_read"]
+
+    def _run(self, behaviour):
+        git = FakeGit({})
+        team = TeamFactory(behaviour=behaviour, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board, one cell "
+                                                 "per tick, four directions",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        rep = gf.run("neon snake", max_features=1)
+        return rep, gf, team, rec, git
+
+    def _rows(self):
+        p = self.tmp / ".gamebuilder" / "run_metrics.jsonl"
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def test_a_budget_truncation_is_a_red_line_not_a_green_one(self):
+        rep, gf, team, rec, git = self._run({
+            "qa": GOOD_QA,
+            "engineer": {"aborted": True, "turns": 10, "calls": 20,
+                         "tool_calls": self.READS_ONLY}})
+        self.assertFalse(rec.closes["engineer"]["ok"],
+                         "a session killed mid-sentence by its timer closed ✓")
+        note = rec.closes["engineer"]["note"]
+        self.assertIn("ran out of its", note)
+        self.assertIn("nothing was written", note)
+        self.assertIn("NOT implemented", note,
+                      "the line has to say the feature is not there, not merely that time ran out")
+        row = [r for r in self._rows() if r.get("role") == "engineer"][0]
+        self.assertFalse(row["ok"], "the cost ledger called a truncated session a success")
+        self.assertIn("ran out of its", row["note"])
+        self.assertEqual(git.commits, [], "a truncated authoring pass may not ship anything")
+
+    def test_the_truncation_reaches_the_features_flags_and_the_memory(self):
+        rep, gf, team, rec, git = self._run({
+            "qa": GOOD_QA,
+            "engineer": {"aborted": True, "turns": 10, "calls": 20,
+                         "tool_calls": self.READS_ONLY}})
+        flags = " ".join(rep.outcomes[0].flags)
+        self.assertIn("engineer session truncated", flags)
+        lessons = json.loads((self.tmp / ".gamebuilder" / "lessons.json"
+                              ).read_text(encoding="utf-8"))
+        kinds = [l.get("kind") for l in (lessons.get("lessons") or lessons.get("items") or [])]
+        self.assertIn("session-truncated", kinds,
+                      "the next session of this role must be told, or it reads for seven minutes too")
+
+    def test_a_session_that_wrote_something_is_not_reported_as_having_written_nothing(self):
+        """Absence is only an accusation when it was measured: an author that wrote gets a different
+        sentence, and the loop may not claim 'nothing was written' about files that exist."""
+        rep, gf, team, rec, git = self._run({
+            "qa": GOOD_QA,
+            "engineer": {"aborted": True, "turns": 12, "calls": 18,
+                         "tool_calls": ["fs_read"] * 12 + ["fs_write", "fs_write", "godot_cli_validate"]}})
+        note = rec.closes["engineer"]["note"]
+        self.assertIn("work is incomplete", note)
+        self.assertNotIn("nothing was written", note)
+        self.assertIn("2 writes", note, "the numbers are the point: 2 writes is not 0 writes")
+
+    def test_a_truncated_reviewer_does_not_make_its_clock_the_fixers_task(self):
+        """The reviewer's own note is reused as *the diagnosis the fixer is sent with*; my sentence is not.
+
+        `_rework_brief` reads `run.note`, so folding the truncation into `note` would tell the fixer
+        that the thing to repair is the reviewer's budget. The two facts get separate fields and the
+        brief only ever carries the reviewer's.
+        """
+        from tests.test_factory import ReworkHandoffTests
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA,
+                                      "reviewer": {"aborted": True, "turns": 8, "calls": 6,
+                                                   "tool_calls": ["git_diff"] * 6}},
+                           git=git, client=ReworkHandoffTests.Rev(["changes", "approve"],
+                                                                   reason="snake.gd is missing"))
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        gf.run("neon snake", max_features=1)
+        briefs = [h.agent.briefs[0] for h in team.built if h.role == "engineer"]
+        self.assertEqual(len(briefs), 2, "the reviewer asked for changes, so a fix pass was due")
+        self.assertIn("snake.gd is missing", briefs[1],
+                      "the reviewer's own sentence must reach the fixer")
+        rework = briefs[1].split("REWORK", 1)[-1]
+        self.assertNotIn("ran out of its", rework,
+                         "the reviewer's budget is not the engineer's work item — the handover "
+                         "block carries the diagnosis, not the judge's timetable")
+        self.assertIn("ran out of its", rec.closes["reviewer"]["note"],
+                      "and it is still said, on the reviewer's own closing line")
+
+    def test_a_cut_off_measurement_is_not_accused_of_writing_nothing(self):
+        """QA and the reviewer must leave the bytes alone (rule 3) — so 'you wrote nothing' is a lie.
+
+        The first version of this lane said `nothing was written, so this feature is NOT implemented`
+        for every role, and the reviewer test caught the sentence arriving in an engineer's brief via
+        the memory lane: a QA session repeatedly told it failed to write files is a QA session starting
+        to negotiate with that instruction. What a truncated judge loses is the **capture**, and the
+        sentence has to say which of the two cases happened.
+        """
+        # (a) cut off before it captured anything: the commit has nothing to believe
+        note_a = self._qa_truncated({"aborted": True, "turns": 9, "calls": 22,
+                                     "tool_calls": ["fs_read"] * 22})
+        self.assertIn("ran out of its", note_a)
+        self.assertIn("no captured verdict", note_a,
+                      "what a cut-off judge actually loses is the artefact the commit needs")
+        self.assertNotIn("nothing was written", note_a,
+                         "a measurement lane was accused of not writing files it must never touch")
+        # (b) cut off after its capture: the measurement exists, the narration did not survive
+        note_b = self._qa_truncated(dict(GOOD_QA, aborted=True, turns=9, calls=22,
+                                         tool_calls=["fs_read"] * 22))
+        self.assertIn("ran out of its", note_b)
+        self.assertIn("capture taken", note_b,
+                      "a judge that had already captured its pass must not be reported as one that "
+                      "captured nothing")
+        self.assertNotIn("nothing was written", note_b)
+
+    def _qa_truncated(self, qa_spec):
+        """Run one feature with a QA session the clock got the tail of; return its close-line note."""
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": qa_spec}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        gf.run("neon snake", max_features=1)
+        self.assertIn("qa", rec.closes, "QA was not convened, so this proves nothing")
+        self.assertFalse(rec.closes["qa"]["ok"], "a truncated measurement closed green")
+        return rec.closes["qa"]["note"]
+
+    def test_the_operators_stop_is_still_the_operators_stop(self):
+        """Ctrl-C means what it always meant: a person ending the run is not the budget running out.
+
+        Both arrive as `aborted=True` on the same event object, so telling them apart needs the
+        autopilot's own answer. Getting it wrong in either direction is a lie — blaming the timer for
+        a person's stop hides who ended the run, and calling a timer a person's stop hides that the
+        feature was never written.
+        """
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        behaviour = {"qa": GOOD_QA,
+                     "engineer": {"aborted": True, "turns": 6, "calls": 8,
+                                  "tool_calls": ["fs_read"] * 8}}
+        # the operator's stop reaches the same event the timer would have set
+        behaviour["engineer"]["on_run"] = lambda: gf.autopilot.stop("operator")
+        team = TeamFactory(behaviour=behaviour, git=FakeGit({}), verdicts=["approve"])
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        rep = gf.run("neon snake", max_features=1)
+        self.assertIsNotNone(rep)
+        self.assertFalse(gf.autopilot.abort.is_set() is False, "the stop really fired")
+        note = rec.closes.get("engineer", {}).get("note", "")
+        self.assertNotIn("ran out of its", note,
+                         "a person stopped this run; the line must not blame the clock")
 
 
 class ReviewerConsentTests(_TeamCase):

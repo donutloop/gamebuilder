@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 
 from gamebuilder.config import load_config                                     # noqa: E402
 from gamebuilder.core import factory as F                                      # noqa: E402
-from gamebuilder.core.livelock import (LivelockLedger, content_fingerprint,   # noqa: E402
+from gamebuilder.core.livelock import (LivelockLedger, SCRATCH_FILES, content_fingerprint,   # noqa: E402
                                        fingerprint)
 from gamebuilder.core.roadmap import PLANNED, Roadmap                          # noqa: E402
 from gamebuilder.tools.git_manager import is_bookkeeping                       # noqa: E402
@@ -136,6 +136,40 @@ class LedgerTests(unittest.TestCase):
         (self.tmp / "a.gd").write_text("extends Node\n", encoding="utf-8")
         self.assertEqual(content_fingerprint(self.tmp)["tree"], before,
                          "mtime is not a fact about the work; content is")
+
+    def test_the_harnesss_own_scratch_file_is_not_the_authors_work(self):
+        """The instrument that made the eight-hour run's stall counter decorative.
+
+        Measured on `Workspace/snake` (2026-12-02, 8 h, 15 features, 0 commits): the reviewer said
+        one sentence about one empty project six times, and the ledger recorded six *different*
+        input digests with `since_inputs` stuck at 1 — so `STALL_THRESHOLD` was unreachable and the
+        loop bought ~30 reviewer sessions to hear it. The reason is `tools/gb_eval_gen.gd`: every
+        `godot_cli_eval` call rewrites that file inside the project with the snippet it is about to
+        run, and QA calls it several times per feature. The scanner already refuses to treat it as
+        project source (`godot_project.SKIP_FILES`); the judge must agree with the scanner, or the
+        loop's own instrumentation reports "the author changed something" on the author's behalf.
+        """
+        from gamebuilder.tools import godot_project
+        tools = self.tmp / "GodotProject" / "tools"
+        tools.mkdir(parents=True)
+        (self.tmp / "GodotProject" / "main.gd").write_text("extends Node3D\n", encoding="utf-8")
+        gen = tools / "gb_eval_gen.gd"
+        gen.write_text("extends SceneTree\n", encoding="utf-8")
+        base = content_fingerprint(self.tmp)
+        for i in range(5):                       # five QA eval passes between two reviews
+            gen.write_text(f"extends SceneTree\nfunc _gb_user():\n\tvar x = {i}\n", encoding="utf-8")
+            self.assertEqual(content_fingerprint(self.tmp)["tree"], base["tree"],
+                             "the eval lane rewrote its own scratch file and the loop called that "
+                             "progress — the livelock guard can never reach its threshold")
+        # mutation guard the other way: excluding the scratch must not become excluding everything
+        (self.tmp / "GodotProject" / "main.gd").write_text(
+            "extends Node3D\nfunc go():\n\treturn 1\n", encoding="utf-8")
+        self.assertNotEqual(content_fingerprint(self.tmp)["tree"], base["tree"],
+                            "an author's real edit must still move the digest")
+        # and the two vocabularies may not drift apart: the scanner and the judge judge one project
+        self.assertEqual(set(SCRATCH_FILES), set(godot_project.SKIP_FILES),
+                         "livelock.SCRATCH_FILES and godot_project.SKIP_FILES name the same "
+                         "harness-written files; one drifting means the judge believes an instrument")
 
     def test_a_torn_ledger_is_kept_and_the_run_goes_on(self):
         self.led.note_verdict("reviewer", "review-changes", "f1", inputs={"tree": "a"})
@@ -280,6 +314,37 @@ class ReprintGuardTests(unittest.TestCase):
             self.assertTrue(only is None or "git_commit" not in (only or []),
                             "no lane in this file may hand a role the commit tool")
         self.assertEqual(g.git.commits, [])
+
+    def test_the_reprint_guard_survives_an_eval_pass_between_the_reviews(self):
+        """The eight-hour run, one level up: the guard must still fire when the harness writes bytes.
+
+        Without `SCRATCH_FILES` this fails — every review is booked against a fresh digest, the
+        counter resets, and the reviewer is convened again. That is what cost the box eight hours and
+        39M tokens for an empty scene: the reviewer said the same sentence six times.
+        """
+        g = _Guarded(behaviour={"qa": dict(GOOD_QA, writes={
+            "GodotProject/tools/gb_eval_gen.gd": "extends SceneTree\n# {seq}\n"})})
+        g.attempt(1)
+        self.assertGreater(g.role_count("reviewer", 0), 0,
+                           "the reviewer starts out being convened, scratch file or no scratch file")
+        g.attempt(3)
+        self.assertIn("refused these exact bytes", g.flags,
+                      "the reviewer kept being asked about bytes nobody moved, because the harness "
+                      "moved its own between the reviews")
+        self.assertEqual(g.git.commits, [])
+
+    def test_an_author_edit_between_reviews_still_buys_a_fresh_review(self):
+        """The other half of the same knife: excluding the harness's file may not exclude the work."""
+        g = _Guarded(behaviour={"qa": dict(GOOD_QA, writes={
+            "GodotProject/tools/gb_eval_gen.gd": "extends SceneTree\n# {seq}\n"})})
+        g.attempt(1)
+        (g.tmp / "GodotProject").mkdir(exist_ok=True)
+        (g.tmp / "GodotProject" / "snake.gd").write_text("extends Node2D\nclass_name Snake\n", encoding="utf-8")
+        before = len(g.team.built)
+        g.attempt(1)
+        self.assertEqual(sum(1 for h in g.team.built[before:] if h.role == "reviewer"), 2,
+                         "a real edit must be judged again — the guard counts repetitions about the "
+                         "same bytes, not repetitions of a sentence")
 
     def test_a_skipped_reviewer_leaves_its_refusal_in_place(self):
         """Mutation-checked: delete the `review withheld` branch in the commit gate and this fails.

@@ -44,7 +44,7 @@ LESSONS_FILE = "lessons.json"
 #: Who wrote the lesson and what kind of fact it is. Open-ended on purpose — a new lane may name a
 #: new kind — but these are the ones the factory itself produces, and `relevant()` weighs them.
 KINDS = ("verify-fail", "quality-breach", "acceptance-defect", "scope-refusal", "precheck",
-         "review-changes", "role-crash", "engine-refusal", "plan-rejected")
+         "review-changes", "role-crash", "engine-refusal", "plan-rejected", "session-truncated")
 
 _WS = re.compile(r"\s+")
 

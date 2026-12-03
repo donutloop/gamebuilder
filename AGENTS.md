@@ -31,11 +31,24 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    exercises the real failure mode, not the happy path. `make test`
    (`python3 scripts/parallel_tests.py`) is the fast lane and `make test-serial`
    (`python3 -m unittest discover -s tests -t .`) is what "green" means; both must pass
-   (1926 tests here — the ten in `tests/test_live_endpoint.py` run when the local
+   (1940 tests here — the ten in `tests/test_live_endpoint.py` run when the local
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
-   Measured on this box: **248s serial** and **213s wall / 265 worker-seconds** at that shape (62
+   Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1926 now — six offline tests from the design lane's asset-kind fix, five from
+   (1902 tests then, 1926 then, 1940 now — fourteen offline tests from the eight-hour `snake`
+   post-mortem (rule 9's truncation/team-share half and rule 19's digest half): eight in
+   `tests/test_factory.py` driving the real supervisor with fake sessions (six on the truncated
+   session — author vs measurement lane, operator stop vs timer, what may not reach the fixer's
+   brief — and two on who owns the feature's minutes), three in `tests/test_factory_feed.py` on
+   the operator's own close line — one of them pinning that `chips.WRITE_TOOLS` and
+   `factory.MUTATING_TOOLS` are the *same* frozenset, another that a reads-only session still renders
+   as one — and three in
+   `tests/test_livelock_lane.py` re-running the reviewer's repeated refusal against the **real**
+   project bytes. **None of the fourteen boots an engine, takes the GPU seat or holds a completion** —
+   the lanes they guard were already offline-readable, so `tests/lanes.json`
+   needed no re-measurement (a `light` module that starts touching the box would fail the run and say
+   the table is stale); 1902 tests then, 1926 after the design-billing fix below — six offline tests
+   from the design lane's asset-kind fix, five from
    the test lane's own scheduler/stub guards, and thirteen from the design-billing crash the operator
    found (design-phase rule 6): six in the cost-ledger module, two pinning the usage double to the
    real `Usage`, two for the unbound-name scan, two for the writer/logger split, and one more spawned
@@ -295,6 +308,16 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    a wedged run may not look the same. The feed is a sink: it never raises into the loop, it starts
    no thread past its role, and off a TTY it emits no escapes at all
    (`tests/test_factory_feed.py`, `tests/test_cli_lane.UnattendedLaneEndToEndTests`).
+   The role's closing tally (`✓ engineer 13t 21c 7m00s · fs_read×10 · fs_write×3`) is a six-tool
+   budget, and **the cut may never be taken in first-seen order**: `feed._tally_locked` shows the
+   tools that leave the project different first, then the rest. On the eight-hour `snake` run the
+   engineer called `fs_write` three times and the close line printed
+   `roadmap_status · fs_ls · fs_read×10 · docs_read×2 · shell_run×3 · fs_edit` — the writes were
+   seventh by arrival and fell off, so the one line the operator reads to answer "what did it
+   change?" could not say it (`RoleCloseLineTallyTests`, and the mutation pair that a reads-only
+   session still looks like one). The writing vocabulary is `chips.WRITE_TOOLS`, which
+   `factory.MUTATING_TOOLS` *imports* rather than restates: the screen and the supervisor must not
+   keep two answers to "did this session change the project?".
 8. **A run that builds forever must be steerable while it runs** (`core/steer.py`,
    the terminal input lane), and the lane has two rules that are not negotiable. Input is posted to
    `.gamebuilder/steer.jsonl` and taken by the **loop** at seams it already has — the feature
@@ -317,6 +340,38 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    (`turn cap reached after N turns — work is incomplete`) — silent truncation is what made an
    unfinished feature look finished. `steer --extend` therefore only means anything on a run that
    asked for a cap; do not reintroduce a default ceiling to make it look useful.
+   **The time budget truncating a session is the same failure and must be said the same way**
+   (`RoleRun.truncated`, `factory._run_role`, `TruncatedSessionTests`). `Agent.run` returns
+   `aborted=True` with **no** `error` when the per-role timer fires, so `ok = not run.note` was
+   true and the ledger billed a killed session a success: on `Workspace/snake` (2026-12-02, 8 h, 15
+   features, 39M tokens, **0 commits**, twenty byte-identical 4332-byte grey PNGs in
+   `.gamebuilder/frames/`), **25 of 34 engineer sessions were billed `ok: true` having made zero
+   tool calls that write a file, and 18 of them died at exactly 420 s** with the model still
+   streaming — the last thing in one session record is a 4000-character plan to write `snake.gd`,
+   `game.gd`, the collision system and the tests, and no `fs_write` was ever dispatched. A
+   truncation now names itself (`ran out of its 420s budget mid-session at 10 turns / 20 calls
+   (20 reads, 0 writes) — nothing was written, so this feature is NOT implemented`), closes the
+   role `✗`, bills `ok: false`, lands in `out.flags`, and is booked as a `session-truncated` lesson
+   so the next session of that role is told to write before it reads. Four halves the tests pin: the
+   clause may only be said when the calls say so (a truncated author that wrote two files gets
+   `the work is incomplete`, never `nothing was written` — absence is an accusation only when it was
+   measured); it belongs to an **authoring** role only — a cut-off QA/reviewer is told
+   `the measurement stopped before it was complete — there is no captured verdict to believe`,
+   because accusing a judge of not editing files it is forbidden to touch is a new lie wearing an
+   honesty fix's clothes (`AUTHOR_ROLES`, `test_a_cut_off_measurement_is_not_accused_of_writing_nothing`);
+   the sentence is a field of its own (`RoleRun.truncation`), never more text in `RoleRun.note`,
+   which `_rework_brief` and the livelock ledger reuse as *the reviewer's diagnosis* — the fixer's
+   brief must not acquire "the reviewer ran out of time" as a work item
+   (`test_a_truncated_reviewer_does_not_make_its_clock_the_fixers_task`); and **a person's stop is not
+   a truncation** — `ap.abort`/AUTOSTOP set the same event the timer sets, so `_operator_stopping(ap)`
+   decides whose ending is reported, in both directions.
+   **The feature's clock is divided by the sessions that run, not by the roster**
+   (`GameFactory._team_share`, `BudgetShareTests`). `_run_role` used to compute
+   `minutes_per_feature * 60 / len(self.roles)` — five — while `role_skips()` was *not convening* the
+   designer (spec already machine-complete) and the artist (no art promised): the two skipped roles'
+   minutes evaporated and the three sessions that worked each got 420 s instead of 700 s, which is
+   precisely the ceiling those engineer sessions died under. Skipping a role must buy the remaining
+   sessions time; it may not burn it. `release` is the commit lane and is in no one's share.
    Four more contracts came from watching the real thing rather than the fakes, and each is asserted:
    **one writer per line** (a `logging.warning` that lands midway through the volatile line is
    unreadable — the feed clears, commits, repaints); **one voice per fact** (the client logs the
@@ -714,6 +769,18 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
       breaker on every halt; counting it would report "new inputs" because of the loop's own note-taking and
       reset the one counter this lane keeps. An edit re-arms the review immediately, so a verdict about
       *different* bytes is history, not a forecast.
+      **The digest also excludes what the harness writes into the project** (`SCRATCH_FILES` =
+      `godot_project.SKIP_FILES`, parity-asserted): `godot_cli_eval` rewrites `tools/gb_eval_gen.gd`
+      with the snippet it is about to run, and QA calls it several times per feature. Measured on the
+      eight-hour `snake` run, that single file made this lane decorative — the reviewer said one
+      sentence about one empty project six times, and the ledger recorded six *different* digests with
+      `since_inputs` pinned at 1, so `STALL_THRESHOLD` was unreachable and the loop paid for ~30
+      reviewer sessions to hear it (`livelock.json`: `count: 1, seen_inputs: [6 digests]`). Re-running
+      the same three verdicts against the real project bytes, with a real scratch rewrite between each,
+      now reaches 3 and spares the team (`test_the_harnesss_own_scratch_file_is_not_the_authors_work`,
+      `test_the_reprint_guard_survives_an_eval_pass_between_the_reviews`, and the other direction
+      `test_an_author_edit_between_reviews_still_buys_a_fresh_review` — excluding the instrument may
+      never become excluding the work).
     * **Same refusal + same bytes ×N ⇒ stop buying the opinion** (`stall_after_verdicts`, default 3). A review
       is 10–19 turns, 20–30 calls, ~250k tokens and minutes on the one GPU seat; the second answer about frozen
       bytes is an invoice, not information.
