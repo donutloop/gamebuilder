@@ -104,6 +104,19 @@ WORK_EXTS = (".gd", ".gdshader", ".tscn", ".tres", ".godot", ".cfg", ".cs", ".py
 SKIP_DIRS = {".git", ".godot", ".gamebuilder", ".qabuilder", "__pycache__", ".import",
              "node_modules", ".vscode", ".idea", ".cache", "build", "dist", "docs"}
 
+#: Files the *harness* writes into the project as its own instruments. They are not the author's
+#: work, and they move on every pass: `godot_cli_eval` rewrites `tools/gb_eval_gen.gd` with the
+#: snippet it is running, and QA calls `godot_cli_eval` several times per feature.
+#:
+#: Measured on the 2026-12-02 `snake` run (8 h, 15 features, 0 commits): the reviewer said the same
+#: sentence about the same empty project six times, and `since_inputs` never left 1 — the recorded
+#: input digests were all different, because between two reviews a QA session had run an eval and
+#: rewritten its scratch file. `STALL_THRESHOLD = 3` therefore never fired and the loop bought ~30
+#: reviewer sessions saying one sentence. Excluding this is what makes the up-to-date check able to
+#: exist at all. Kept in step with `godot_project.SKIP_FILES` (which already refuses to treat the
+#: same file as project source) by an assertion in `tests/test_livelock_lane.py`.
+SCRATCH_FILES = frozenset({"gb_eval_gen.gd"})
+
 
 def content_fingerprint(root: Path | str, *, max_files: int = 900,
                         max_bytes: int = 8_000_000) -> dict[str, Any]:
@@ -131,6 +144,8 @@ def content_fingerprint(root: Path | str, *, max_files: int = 900,
         rel = p.relative_to(root)
         if any(part in SKIP_DIRS for part in rel.parts):
             continue
+        if p.name in SCRATCH_FILES:
+            continue                                        # the harness's own instrument, not the work
         if not any(p.name.endswith(e) for e in WORK_EXTS):
             continue
         if len(rows) >= max_files or total > max_bytes:
