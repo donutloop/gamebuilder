@@ -666,8 +666,14 @@ class ScaffoldHonestyTests(unittest.TestCase):
         res = cli.scaffold_project(name="Snake", actions=["up", "down", "left", "right", "restart"])
         text = (Path(res.data["project"]) / "project.godot").read_text(encoding="utf-8")
         for a in ("up", "down", "left", "right", "restart"):
-            self.assertIn(a + "={", text, "the design promised this control and the input map has not heard of it")
-        self.assertNotIn("move_left", text)
+            self.assertIn(f'"{a}"={{', text,
+                          "the design promised this control and the input map has not heard of it")
+        self.assertNotIn("move_left", text,
+                         "the old fixed six are not force-fed when the caller named its own")
+        # and the binding is real: an action whose events hold `physical_keycode: None` is a
+        # declaration nothing can press, which is the defect the scanner now catches.
+        self.assertNotIn('"physical_keycode":None', text)
+        self.assertIn('"physical_keycode":87', text)          # up → W
 
     def test_an_existing_project_is_left_alone(self):
         cli, ws = self._cli()
@@ -677,6 +683,32 @@ class ScaffoldHonestyTests(unittest.TestCase):
         again = cli.scaffold_project(name="Second")
         self.assertIn('config/name="Mine"', (proj / "project.godot").read_text(encoding="utf-8"),
                       "re-scaffolding overwrote a project that already existed")
+
+
+
+
+class BootLogParseTests(unittest.TestCase):
+    """A failure the model cannot read is not a failure — it is a guess.
+
+    Godot's CLI-fatal line (`Error: Can't run project: no main scene defined in the project.`) has
+    no `ERROR:` prefix, no file and no line number, so every project-error filter in `godot_log`
+    passed it by: the boot pass came back `FAIL exit=1` with zero errors, zero diagnostics and no
+    hint — a red verdict with no sentence in it, which the engineer answered by guessing.
+    """
+
+    def test_the_cli_fatal_no_main_scene_line_survives_the_parse(self):
+        from gamebuilder.tools.godot_log import parse
+        text = ("Godot Engine v4.7.2.stable\n"
+                "Error: Can't run project: no main scene defined in the project.\n")
+        v = parse(text, kind="validate", exit_code=1)
+        self.assertFalse(v.ok)
+        self.assertTrue(v.errors, "the pass was red and said nothing at all")
+        self.assertIn("no main scene", v.errors[0].message.lower())
+
+    def test_a_green_boot_is_not_accused_of_missing_a_scene(self):
+        from gamebuilder.tools.godot_log import parse
+        v = parse("Godot Engine v4.7.2.stable\n", kind="validate", exit_code=0)
+        self.assertEqual(v.errors, [])
 
 
 

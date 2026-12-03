@@ -102,6 +102,19 @@ def shipped_instruments() -> frozenset[str]:
         return frozenset()
 
 
+#: What the instruments *write* under the project's own `tools/`: the eval pass regenerates
+#: `gb_eval_gen.gd` with the snippet it is about to run, and the api pass writes its answer next to
+#: its request. None of these is template material (so `_check_instrument` leaves them alone), and
+#: none of them is the author's work either — the reviewer's diff filter and the livelock digest both
+#: need to know the difference.
+INSTRUMENT_OUTPUTS = frozenset({EVAL_GEN, API_REQ, API_OUT})
+
+
+def instrument_file_names() -> frozenset[str]:
+    """Every file name the harness owns inside a project: the install's templates and its outputs."""
+    return shipped_instruments() | INSTRUMENT_OUTPUTS
+
+
 @dataclass
 class _PassCache:
     """A green verify pass, replayable while the project's bytes are unchanged.
@@ -134,6 +147,19 @@ def _caps_version(caps: Any) -> str:
             except Exception:      # noqa: BLE001 - a blind probe is allowed, a wrong cache key is not
                 return "unprobed"
     return "unprobed"
+
+
+def boot_ok_seen(boot: GodotVerdict) -> bool:
+    """Did the boot pass fail *only* because the project has no main scene yet?
+
+    Split out so the rule is one thing in one place: `validate` downgrades that boot to
+    *not run* (an unborn project is not a broken one), and anything else — a script that will not
+    parse, a scene that will not load — stays the red pass it is.
+    """
+    blob = " ".join([m.message for m in boot.errors] + list(boot.diagnostics or [])).lower()
+    return ("no main scene defined" in blob
+            and not any("parse" in (m.message or "").lower() or
+                        "script error" in (m.message or "").lower() for m in boot.errors))
 
 
 class GodotCLI:
@@ -189,6 +215,18 @@ class GodotCLI:
     #: belong here (rule 1: an action the engine could not map is refused at design time, so the
     #: bootstrap should be able to make the ones it promised).
     DEFAULT_INPUT_ACTIONS = ("move_left", "move_right", "move_up", "move_down", "action_a", "pause")
+    #: ...and what those defaults are *bound to*. A declared action with an empty `events` list is
+    #: not a control: it parses, it counts, and `is_action_just_pressed` is false forever. The
+    #: scaffold used to write six of them and call the project ready, and the audit called it
+    #: `input actions: 6` — the same lie the scanner now catches (rule 30's control, one lane over).
+    DEFAULT_INPUT_KEYS = {
+        "move_left": ("left", "a"), "move_right": ("right", "d"),
+        "move_up": ("up", "w"), "move_down": ("down", "s"),
+        "action_a": ("space", "enter"), "pause": ("escape", "p"),
+        "jump": ("space",), "fire": ("space",), "restart": ("r",),
+        "left": ("left", "a"), "right": ("right", "d"), "up": ("up", "w"),
+        "down": ("down", "s"),
+    }
     #: The project's own icon. `config/icon` used to be written without the file, which put
     #: `missing-icon` into every audit of every run ever bootstrapped here.
     ICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" '
@@ -262,6 +300,24 @@ class GodotCLI:
                 + "\n".join(
                     f'{k}={{\n"deadzone": 0.5,\n"events": []\n}}' for k in want)
                 + "\n", encoding="utf-8")
+            # Bind what we can name, through the lane that writes input bindings (so the engine
+            # reads the same bytes `godot_cli_input_map` would have written). An action whose name
+            # says nothing stays unbound and is named in `todo` below — the scaffold may invent a
+            # starting point, not a control scheme nobody asked for.
+            for k in want:
+                keys = self.DEFAULT_INPUT_KEYS.get(k.lower())
+                if not keys:
+                    continue
+                try:
+                    events = [gp.input_event_key_text(code)
+                              for code in (gp.key_constant(key) for key in keys) if code is not None]
+                    if not events:
+                        continue
+                    pg.write_text(
+                        gp.bind_input_text(pg.read_text(encoding="utf-8"), k, events)[0],
+                        encoding="utf-8")
+                except Exception as exc:                            # noqa: BLE001 - a scaffold still
+                    log.debug("input bind failed for %s: %s", k, exc)  # works with unbound actions
             created.append("project.godot")
             if want:
                 todo.append(f"{len(want)} input action(s) are declared with no keys yet: bind them "
@@ -496,6 +552,15 @@ class GodotCLI:
             return None                                  # different binary / ICDs: not our answer
         if time.time() - float(raw.get("ts", 0) or 0) > GL_STAMP_MAX_AGE_S:
             return None                                  # a driver update may have fixed or broken it
+        # The answer is a *path*, and paths go away. A stamp naming a deleted ICD must not be
+        # replayed: the child then inherits `VK_DRIVER_FILES=/somewhere/gone.json`, the Vulkan
+        # loader finds no device at all, and every pass dies with `Couldn't create Vulkan device`
+        # while the stamp insists the box has GL. That is the confident-green shape again — and a
+        # test that handed this lane a temporary ICD found it, which is what tests are for.
+        for key, value in ((raw.get("env") or {}) if isinstance(raw.get("env"), dict) else {}).items():
+            if str(value).startswith("/") and not Path(str(value)).is_file():
+                log.debug("gl stamp names a vanished %s=%s — re-probing", key, value)
+                return None
         self._gl = raw
         return raw
 
@@ -691,7 +756,15 @@ class GodotCLI:
             argv.append("--verbose")
         boot = self._run(argv, self.cfg.godot.validate_timeout_s, "validate", "validate")
 
-        ok = lint.ok and boot.ok and scan.ok
+        # An unborn project is not a broken project. Godot exits 1 on `no main scene defined in the
+        # project`, and the scaffold deliberately no longer invents a `scenes/main.tscn` it has not
+        # written (rule 8) — so the boot pass used to answer "the game is broken" about a project
+        # whose first feature *is* building that scene. The lane that cannot boot anything yet reports
+        # the boot pass as not-run and says why; lint and the offline scan still decide, and the
+        # scan's own `no-main-scene` warning names the call that sets it once the scene exists.
+        not_built_yet = (not boot.ok and boot_ok_seen(boot))
+        boot_ok = None if not_built_yet else boot.ok
+        ok = lint.ok and (boot_ok is None or boot_ok) and scan.ok
         parts: list[str] = []
         if scan.problems:
             parts.append("[project scan]  (offline — no engine pass was needed to find these)")
@@ -704,7 +777,11 @@ class GodotCLI:
                          + " · ".join(f"{k}={v}" for k, v in scan.counts.items()) + ")")
         if lint_v is not None:
             parts.append("[script+scene coverage]  " + lint_v.brief(max_errors=15))
-        parts.append("[boot pass]  " + boot.brief(max_errors=15))
+        parts.append("[boot pass]  " + ("not run: no main scene yet — the game has nothing to boot "
+                                        "(build the scene, then "
+                                        "godot_cli_project_setting(key=\"application/run/main_scene\", "
+                                        "value=\"res://scenes/main.tscn\"))"
+                                        if not_built_yet else boot.brief(max_errors=15)))
         parts.extend(self._delta("validate", boot))
         if ok:
             parts.append("All three passes green: every .gd/.tscn/.tres loads and the project boots.")
@@ -712,7 +789,7 @@ class GodotCLI:
             parts.append("Fix the FIRST error, then re-validate — later errors are usually cascades.")
         content = "\n".join(parts)
         res = ToolResult(ok, content=content,
-                         data={"kind": "validate", "lint_ok": lint.ok, "boot_ok": boot.ok,
+                         data={"kind": "validate", "lint_ok": lint.ok, "boot_ok": boot_ok,
                                "scan_ok": scan.ok, "cached": False,
                                "errors": len(boot.errors) + (len(lint_v.errors) if lint_v else 0)
                                          + len(scan.errors()),
@@ -1351,8 +1428,23 @@ class GodotCLI:
          "this snippet runs inside a script that *extends SceneTree*: it IS the tree, so there is no "
          "`get_tree()` — use `Engine.get_main_loop() as SceneTree` and take nodes from its `root`"),
         ("nonexistent function",
-         "do not guess the API: `godot_cli_api` reports what this build really has (ClassDB of the exact binary), and "
-         "godot_cli_eval on `ClassDB.class_exists(...)` settles the rest"),
+         "do not guess the API: `godot_cli_api` reports what this build really has (ClassDB of the "
+         "exact binary), and godot_cli_eval on `ClassDB.class_exists(...)` settles the rest"),
+        # The recorder lane's own thrash, from `Workspace/snake_03122026`: six calls of
+        # `res = await GBHarness.run(...)  # res.ok`, each one red, each one the same sentence back.
+        # Two identical failures halt a session, so the three facts that were missing are the whole
+        # hint — and `godot_cli_api` answers the rest of the engine's surface.
+        ("gbharness",
+         "`await GBHarness.run(...)` returns an **exit code (int)** — there is no `.ok`, `.data` or "
+         "`.crashes` on it. Ask the int: `var code = await GBHarness.run(...) ; if code != 0: …`. "
+         "The structured facts come out of the run's stdout (`GB_RESULT {json}`), and "
+         "`godot_cli_api(class=[…])` reports the real signature of anything else you are about to call"),
+        ("gbresult",
+         "print exactly **one** `GB_RESULT {json}` line and nothing else on that channel — the lanes "
+         "parse the last one and ignore prose. Report the facts a rule needs with "
+         "`GBSpec.report(name, value)` / `report_state(name, state)` / `event(name)`, called every "
+         "frame from the game loop; a fact the game never reports is measured as *unevidenced*, "
+         "which is not a pass"),
     )
 
     def _eval_hint(self, code: str, v: Any) -> str:
@@ -1362,8 +1454,11 @@ class GodotCLI:
         for needle, how in self.EVAL_LESSONS:
             if needle in blob:
                 return how
+        # `godot_cli_inspect` reads the **project**, not the engine — it was the sentence that let a
+        # coder keep guessing signatures while the hint pointed at the wrong instrument (rule 38).
         return ("Fix the snippet or the code it exercises, then re-run; a guessed value is worse than "
-                "no value. If the question is what the engine has, ask it with godot_cli_inspect.")
+                "no value. If the question is what the engine has, ask the build itself with "
+                "godot_cli_api(class=[\u2026]); godot_cli_inspect reads the project, not the engine.")
 
     def scene_op(self, op: str, scene: str, parent: str = ".", name: str = "", type: str = "",
                  inst: str = "", node: str = "", props: str = "", script: str = "",

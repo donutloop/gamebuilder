@@ -248,6 +248,12 @@ def input_event_key_text(keycode: int, *, physical: bool = True, ctrl: bool = Fa
     action through `InputMap` in a real pass, so a wrong field name is a failure here rather
     than a silently unbindable action.
     """
+    if keycode is None:
+        # An unknown key name must not become an event with `"physical_keycode":None`: the action
+        # then *looks* bound in the input map while nothing can ever press it. Refuse, and let the
+        # caller say which name it got wrong.
+        raise ValueError("unknown key name (no such Key constant) — use a name like up, down, "
+                         "space, enter, r, or a numeric Key code")
     fields = [
         '"resource_local_to_scene":false', '"resource_name":""', '"device":-1', '"window_id":0',
         f'"alt_pressed":{"true" if alt else "false"}',
@@ -369,6 +375,12 @@ def key_constant(name: str) -> int | None:
         return ord(s.upper()) if s.isalpha() else ord(s)
     if len(s) == 2 and s[0] == "k" and s[1].isalpha():
         return ord(s[1].upper())
+    # The names people actually type. `keyup`/`keydown` are in the table above, but a design that
+    # says "up" must not come back as an unbound action — and `input_event_key_text(None)` used to
+    # write `"physical_keycode":None` into project.godot, an event nothing can ever press while the
+    # input map reports the action as bound. That is the exact defect the scanner now catches.
+    if s in ("up", "down", "left", "right"):
+        return {"up": 4194306, "down": 4194307, "right": 4194308, "left": 4194309}[s]
     if s.startswith("key_"):
         return key_constant(s[4:])
     if s.startswith("key") and len(s) > 3 and s[3].isalpha():
@@ -850,7 +862,14 @@ def scan_project(project: Path) -> ProjectScan:
     if unbound:
         shown = ", ".join(f"`{a}`" for a in sorted(unbound)[:8])
         more = f", +{len(unbound) - 8} more" if len(unbound) > 8 else ""
-        every = len(unbound) == len(scan.input_actions)
+        # An accusation needs a subject. A scaffold with no scripts yet has nobody claiming a
+        # control scheme, so every-unbound is a to-do; once the project has scripts, an input map
+        # that cannot be pressed is a game that does not answer to the player — and the invariant
+        # and causal harnesses press exactly those actions.
+        # `scan.scripts` is not populated yet at this point in the pass, so ask the filesystem —
+        # and asking is cheap: one directory walk of a project the scan is already reading.
+        has_code = bool(_iter_files(project, SCRIPT_EXTS))
+        every = len(unbound) == len(scan.input_actions) and has_code
         scan.add("project.godot", "input-actions-unbound",
                  f"{len(unbound)} of {len(scan.input_actions)} input action(s) have no key or "
                  f"controller binding ({shown}{more})"

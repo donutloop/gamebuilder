@@ -311,6 +311,36 @@ class ScaffoldTest(unittest.TestCase):
         v = cli.validate(verbose=False)
         self.assertTrue(v.ok, v.content)
 
+    def test_an_unborn_project_is_not_reported_as_a_broken_one(self):
+        """The scaffold no longer invents `scenes/main.tscn`, so the boot pass has nothing to boot.
+
+        Godot exits 1 on `no main scene defined`, and the pass used to answer "the game is broken"
+        about a project whose very first feature *is* writing that scene — a red gate the engineer
+        could only satisfy by guessing, on a loop that bills every guess. The boot is reported as
+        *not run*, lint and the offline scan still decide, and the sentence names the call that sets
+        the scene once it exists.
+        """
+        tmp = Path(tempfile.mkdtemp(prefix="gb-unborn-boot-"))
+        cli = make_cli(tmp, tmp / "MyGame")
+        cli.scaffold_project(name="MyGame")
+        v = cli.validate(verbose=False)
+        self.assertTrue(v.ok, v.content)
+        self.assertIsNone(v.data["boot_ok"], "nothing booted, so nothing was measured")
+        self.assertIn("not run: no main scene yet", v.content)
+        self.assertIn("application/run/main_scene", v.content,
+                      "the line has to name the door that would make it bootable")
+        # and the same pass with a *broken* script is still red — the downgrade is not an escape hatch
+        write = tmp / "MyGame" / "scripts" / "broken.gd"
+        write.parent.mkdir(exist_ok=True)
+        write.write_text("extends Node\nfunc _ready() -> void\n\tbroken(\n", encoding="utf-8")
+        (tmp / "MyGame" / "scenes").mkdir(exist_ok=True)
+        (tmp / "MyGame" / "scenes" / "main.tscn").write_text(
+            '[gd_scene format=3]\n[node name="Main" type="Node2D"]\n', encoding="utf-8")
+        r = cli.scaffold_project(name="MyGame")     # re-runs: project.godot exists, so nothing is overwritten
+        self.assertTrue(r.ok)
+        again = cli.validate(verbose=True, force=True)
+        self.assertFalse(again.ok, "a script that cannot parse is a red pass, unborn or not")
+
     def test_export_without_presets_is_actionable(self):
         tmp = Path(tempfile.mkdtemp(prefix="gb-exp-"))
         cli = make_cli(tmp, tmp / "MyGame")
@@ -936,8 +966,14 @@ class InstrumentIntegrityTests(unittest.TestCase):
         self.cli = self._cli()
 
     def tearDown(self):
-        for p in self._patches:
+        # **Reverse order, or the lane stays stubbed for the rest of the process.** This class
+        # patches `godot_cli.execute` twice in one test (the dead-device probe, then the retry that
+        # finds an ICD); stopping first-started-first means the second stop restores the *first*
+        # fake, and every later test in the module then "runs godot" against a Python function and
+        # dies with a Vulkan error it cannot explain. Patches are a stack: unwind them LIFO.
+        for p in reversed(self._patches):
             p.stop()
+        self._patches = []
         self._tmp.cleanup()
 
     def _cli(self) -> GodotCLI:

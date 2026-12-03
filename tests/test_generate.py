@@ -31,9 +31,14 @@ def make_project(root: Path, *, complete: bool = False) -> Path:
                                                   encoding="utf-8")
         (root / "scripts" / "orphan.gd").write_text("extends Node\n", encoding="utf-8")
         return root
+    # A *finished* game has controls a player can actually press. An action with an empty `events`
+    # list parses, counts in the InputMap, and can never be pressed — so leaving the binding out here
+    # would make the fixture genuinely incomplete, and the generator would be right to say so.
     (root / "project.godot").write_text(
         '[application]\n\nrun/main_scene="res://scenes/main.tscn"\n\n'
-        '[input]\n\nmove_left={\n"deadzone": 0.5\n}\n', encoding="utf-8")
+        '[input]\n\nmove_left={\n"deadzone": 0.5,\n'
+        '"events": [Object(InputEventKey,"resource_local_to_scene":false,"device":-1,'
+        '"physical_keycode":65)]\n}\n', encoding="utf-8")
     (root / "scenes").mkdir(exist_ok=True)
     (root / "scenes" / "main.tscn").write_text(
         '[gd_scene load_steps=2 format=3]\n\n'

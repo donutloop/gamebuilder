@@ -10,6 +10,7 @@ container, a power action, `sudo`, or a mass `pkill` never reaches the OS.
 
 from __future__ import annotations
 
+import re
 import shlex
 import time
 from pathlib import Path
@@ -26,6 +27,70 @@ HEAVY_HEADS = {"blender", "godot", "xvfb-run", "cmake",
                "make", "ninja", "dotnet", "mono", "msbuild", "gcc", "g++", "clang",
                "cargo", "rustc", "npm", "npx", "pip", "pip3", "uv", "ffmpeg", "convert",
                "magick", "assimp", "systemd-run"}
+
+
+#: Commands whose job is to read a whole tree. Inside the project they are the right tool; aimed at
+#: the operator's home directory they are a stall — `Workspace/snake_03122026` spent **123 seconds**
+#: of one engineer's budget on `grep -rl "GBSpec" /home/donutloop …` and died mid-search, in a
+#: session that had already run out of its 700 s without writing the scene. The narrow tools exist
+#: (`fs_grep`, `fs_find`, `roadmap_status`, and `godot_cli_api` for "what does this engine call
+#: look like"), and they all stay inside the jail.
+_SWEEP_HEADS = {"grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "du", "rsync"}
+#: An absolute path token, roughly: something starting at a word boundary with `/` and running to the
+#: next shell separator. Quoting is imperfect on purpose — this is a guard, not a parser, and a
+#: command that hides its target well enough to fool it was not going to be a runaway grep.
+_ABS_PATH = re.compile(r"(?<![\w=\"'])(/[A-Za-z0-9._\-/]+|/)")
+# Anything that lives directly under / is a system tree; /tmp and /var/tmp are scratch the lane owns.
+_ALWAYS_OUTSIDE = ("/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc",
+                   "/root", "/run", "/sbin", "/srv", "/sys", "/usr", "/home", "/mnt", "/media")
+
+
+def sweep_outside_jail(command: str, jail_root: Path) -> str:
+    """The first absolute path this command searches *outside* the workspace, or "" when it does not.
+
+    Deliberately narrow: only a recursive reader (`grep -r`, `find`) aimed at a directory the project
+    does not own, and only when that directory exists. `python3 /usr/bin/foo.py`, `--version` probes
+    and `/dev/null` redirections pass untouched — a guard that fires on ordinary commands is not a
+    guard, it is a reason for the model to find another way.
+    """
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return ""
+    if not parts or Path(parts[0]).name not in _SWEEP_HEADS:
+        return ""
+    lowered = [p.lower() for p in parts]
+    head = Path(parts[0]).name
+    # `find`, `du`, `rsync`, `rg`, `ag` and `ack` recurse by default; grep needs to be told.
+    recursive = head in {"find", "du", "rsync", "rg", "ag", "ack"} or any(
+        a in ("-r", "-R", "--recursive") or (a.startswith("-") and "--" not in a and "r" in a[1:])
+        for a in lowered)
+    if not recursive:
+        return ""
+    root = jail_root.resolve()
+    for token in parts[1:]:
+        if token.startswith("-"):
+            continue
+        for m in _ABS_PATH.finditer(token):
+            raw = m.group(1)
+            if raw in ("/dev/null", "/dev/stdout", "/dev/stderr") or raw.startswith("/dev/"):
+                continue
+            if raw in ("/tmp", "/var/tmp") or raw.startswith("/tmp/") or raw.startswith("/var/tmp/"):
+                continue
+            try:
+                p = Path(raw).expanduser().resolve()
+            except OSError:
+                continue
+            if not p.is_dir():
+                continue                                   # an executable is not a sweep
+            try:
+                p.relative_to(root)
+            except ValueError:
+                return str(p)
+            top = "/" + p.relative_to(root).parts[0] if p != root else ""
+            if top in _ALWAYS_OUTSIDE or p == Path("/"):
+                return str(p)
+    return ""
 
 
 class ShellTools:
@@ -51,6 +116,19 @@ class ShellTools:
                               hint="If this is genuinely needed, run it yourself outside the "
                                    "agent — the harness will not do it.",
                               data={"rule": d.matched})
+
+        swept = sweep_outside_jail(command, self.jail.root)
+        if swept:
+            return ToolResult(
+                False,
+                error=f"refused: this command searches the whole filesystem from {swept}, which is "
+                      f"outside the project and not this run's to read",
+                kind="guard-blocked",
+                data={"rule": "no-filesystem-sweep", "path": swept},
+                hint="stay inside the project: fs_grep / fs_find search the workspace, "
+                     "roadmap_status and docs_read(kind=…) answer \u201cwhat exists\u201d from the loop\u2019s "
+                     "own records, and godot_cli_api asks the engine what a call is called \u2014 a "
+                     "recursive grep over /home burns the session\u2019s whole budget and dies mid-search")
 
         try:
             workdir = self.jail.check_read(cwd)

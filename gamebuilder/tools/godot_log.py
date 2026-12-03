@@ -132,6 +132,12 @@ def is_project_path(path: str) -> bool:
     p = (path or "").replace("\\", "/")
     if p.startswith(("res://", "user://", "Assets/", "Packages/", "Editor/")):
         return True
+    # The settings file is a project file: the offline scanner already files its findings as errors
+    # (`missing-main-scene`, `autoload-missing`), and a boot-pass finding about it must reach the
+    # model as an error rather than sink into `notes` — `project.godot` has no directory and no
+    # suffix in `_PROJECT_SUFFIX`, so it used to be filtered out as "not a project path".
+    if p.rsplit("/", 1)[-1] in ("project.godot", "export_presets.cfg"):
+        return True
     if p.startswith(_ENGINE_PATHS) or p.startswith(("/usr/", "/tmp/.mount_", "/home/")):
         return False
     return p.endswith(_PROJECT_SUFFIX)
@@ -356,10 +362,24 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
                        message=re.sub(r"^Parse Error:\s*", "", msg),
                        context=(m.group("ctx") or "").strip()))
 
+    # Godot's CLI-fatal line — `Error: Can't run project: no main scene defined in the project.` —
+    # carried no path, no `ERROR:` prefix and no file:line, so every filter above passed it by and the
+    # pass came back `FAIL` with **nothing to read**: the model was handed a red boot and no sentence
+    # (AGENTS rule 5: a failure with no text is not a failure). It is also the answer the boot pass
+    # gives a project whose first feature has not been built yet — which `validate` reports as
+    # "not run", not "broken" — so the words have to survive the parse to be recognised at all.
+    if "no main scene defined" in text.lower() and not v.errors:
+        add(GodotError(file="project.godot", severity="error",
+                       message="Can't run project: no main scene defined in the project",
+                       context="application/run/main_scene"))
+        v.notes.append("the project has nothing to boot: author the scene and set "
+                       "application/run/main_scene (godot_cli_project_setting)")
+
     for line in text.splitlines():
         s = line.strip()
         if s.startswith(("GB_SCENE:", "GB_HARNESS:", "GB_EVAL:", "GB_ASSERT:", "GB_LINT:")) or \
-                (s.startswith(("ERROR:", "SCRIPT ERROR:", "WARNING:")) and len(v.diagnostics) < 24):
+                (s.startswith(("ERROR:", "SCRIPT ERROR:", "WARNING:", "Error:", "ERROR: "))
+                 and len(v.diagnostics) < 24):
             if any(n in s.lower() for n in _DISPLAY_NOISE):
                 continue                      # display-server chatter, not a project finding
             if s not in v.diagnostics:

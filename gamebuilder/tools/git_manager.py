@@ -70,10 +70,39 @@ def _porcelain_path(line: str) -> str:
     return p.strip('"').strip()
 
 
+#: The engine-side instruments the harness installs and rewrites under its own name:
+#: `godot_cli_eval` regenerates `tools/gb_eval_gen.gd` with the snippet it is about to run, the api
+#: pass writes `tools/gb_api_out.json`, and every imported asset grows a `.import` sidecar. Those are
+#: the box taking readings, not the author's work — the same parity rule rule 19 holds for
+#: `SCRATCH_FILES` in the livelock digest and rule 27 for `keep_names` in the capture pruner, applied
+#: here to the reviewer's evidence budget. In `Workspace/snake_03122026` the diff the reviewer was
+#: handed listed the harness scratch among the `.gd` files, and a reviewer that spends its budget on
+#: the instrument is a reviewer that refuses the feature for having changed nothing.
+_INSTRUMENT_DIRS = {"tools", "addons"}
+
+
+def _instrument_basenames() -> frozenset[str]:
+    try:
+        from .godot_cli import instrument_file_names
+        return frozenset(instrument_file_names())
+    except Exception:                                       # noqa: BLE001 - a filter, never a fault
+        return frozenset()
+
+
 def is_bookkeeping(path: str) -> bool:
     """Is this path the loop's own bookkeeping rather than anybody's feature work?"""
-    parts = (path or "").replace("\\", "/").split("/")
-    return bool(set(parts) & BOOKKEEPING_DIRS)
+    norm = (path or "").replace("\\", "/")
+    parts = norm.split("/")
+    if set(parts) & BOOKKEEPING_DIRS:
+        return True
+    if norm.endswith(".import"):                            # the engine's own import sidecars
+        return True
+    leaf = parts[-1]
+    if parts[-2:-1] == ["addons"] and leaf == "godot_unit_test.gd" or leaf == "godot_unit_test.gd":
+        return True
+    if parts[-2:-1] == ["tools"] and leaf in _instrument_basenames():
+        return True
+    return False
 
 
 def evidence_rank(path: str) -> int:

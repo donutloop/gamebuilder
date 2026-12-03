@@ -1146,6 +1146,65 @@ class BoxPassAccountingTests(unittest.TestCase):
         self.assertEqual(self.h.agent.stats["engine_passes"], 0)
 
 
+
+class FilesystemSweepTests(unittest.TestCase):
+    """A recursive search aimed outside the project is a stall, not a tool call.
+
+    `Workspace/snake_03122026`: one engineer session spent **123 s** of its budget on
+    `grep -rl "GBSpec" /home/donutloop …` and died mid-search — inside a session that had already run
+    out of its 700 s without writing the scene it was asked for. The narrow tools exist (`fs_grep`,
+    `fs_find`, `roadmap_status`, `godot_cli_api` for "what is this engine call actually called"), and
+    every one of them stays inside the jail; the refusal names them, because a hint is an instruction.
+    """
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="gb-sweep-"))
+        (self.ws / "scripts").mkdir(parents=True)
+
+    def _swept(self, cmd):
+        from gamebuilder.tools.shell import sweep_outside_jail
+        return sweep_outside_jail(cmd, self.ws)
+
+    def test_a_recursive_grep_over_the_home_tree_is_refused(self):
+        self.assertTrue(self._swept('grep -rl "GBSpec" /etc'),
+                        "the exact command that burned two minutes of a 700 s session")
+
+    def test_the_recursive_by_default_tools_are_held_to_the_same_rule(self):
+        self.assertTrue(self._swept("rg --files /usr"))
+        self.assertTrue(self._swept("find / -name gb_harness.gd"))
+
+    def test_the_same_search_inside_the_project_is_allowed(self):
+        self.assertEqual(self._swept(f"grep -rn class {self.ws}/scripts"), "")
+        self.assertEqual(self._swept(f"find {self.ws} -name '*.gd'"), "")
+
+    def test_ordinary_commands_are_not_accused_of_sweeping(self):
+        # A guard that fires on ordinary work is not a guard; it is a reason to find another way.
+        for cmd in ("python3 /usr/bin/foo.py", "godot --version", "ls -la /tmp",
+                    "echo hi > /dev/null", "cat /etc/hostname", "grep -l GBSpec /etc/hosts"):
+            self.assertEqual(self._swept(cmd), "", cmd)
+
+    def test_the_refusal_is_a_decision_that_names_the_narrow_door(self):
+        from gamebuilder.caps import Caps
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.tools.shell import ShellTools
+
+        cfg = load_config(workspace=self.ws)
+        # The shipped harness turns the shell lane on (`SafetyConfig.allow_shell`); the Guard class
+        # itself defaults it off, and this test is about the sweep rule, not that default.
+        st = ShellTools(cfg, Caps(cfg, spawn_probes=True), WorkspaceJail(self.ws, []),
+                        MemoryWatchdog.from_cfg(cfg.host), Guard(allow_shell=True))
+        res = st.run('grep -rl "GBSpec" /etc')
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "guard-blocked")
+        self.assertIn("outside the project", res.error)
+        self.assertIn("fs_grep", res.hint, "the refusal must teach the call that would have worked")
+        self.assertEqual(res.data["rule"], "no-filesystem-sweep")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
