@@ -2268,6 +2268,125 @@ no completion**, which is exactly why it can afford to run every time. These hol
 * **A paper over an unstarted project is fiction with a title page.** With no plan, no contract, no
   capture and no ledger line, `build()` returns `None` and writes nothing (rule 8, one level up).
 
+### 40. The run may not lie about itself: instruments are the install's, a red pass is a capture, and an unborn project is not a broken one
+
+Every one of these was read out of a run's own log (`Workspace/snake_03122026`, 2026-12-03) or
+reproduced against the 4.7.2 arm64 binary, and each is asserted. They share one shape: the loop
+reported a fact it had not measured, or measured the wrong thing confidently, and everything
+downstream — sessions, boots, tokens, the operator's conclusions — paid for it.
+
+* **A project's copy of an instrument is not editable by the loop, and drift is repaired, not
+  trusted.** `tools/gb_harness.gd` in that project had been rewritten into `async func
+  _run_screenshot()` — a keyword GDScript has never had — so `test`, `smoke` and `screenshot`
+  failed *on the gauge* while the lane, the chips, the bar and the ledger all blamed the game
+  (AGENTS rule 5's "verify tools are the honesty boundary" is worthless if the instrument inside the
+  project can rot). `shipped_instruments()` reads the names from the install's own template
+  directory (no second list to forget); `_ensure_script`/`_ensure_harness` compare the project's
+  bytes against the shipped bytes and restore unmarked drift, reporting every restore and every kept
+  patch through `data["instrument"]`, and `Agent._instrument_gate` refuses `fs_write`/`fs_edit` on
+  them (`kind="instrument-read-only"`, in `circuit.REFUSAL_KINDS`, so a refusal is a decision and not
+  a broken box). A person's edit is still possible — put `gamebuilder: patched instrument` in the
+  file's header comment and it is kept and *named* on every pass. There is no tool that writes these
+  files, and there must not be one: an agent that can edit the gauge can pass any test.
+* **A red verification pass is still a machine-captured fact.** `Agent.note_verification` used to
+  record only green passes, so a feature whose every verify call died red closed with
+  `QA produced no machine-captured verdict` — the same words as "QA never measured anything" — while
+  `docs/ERRORS.md` named the defect all night and nothing but the operator read it. Red passes are
+  captured now, `last_verify_verdict` stays green-only so a red pass can never head a commit message,
+  and the two cases say different things. `chips._chip_validate` keeps `? errors` honest off
+  `data["errors"]`.
+* **A capability must be probed and remembered, not paid for every feature.** Three screenshot boots,
+  three GPU-seat holds, three `Couldn't create Vulkan device (VkResult error -3)` on this box under
+  Xvfb — while `VK_DRIVER_FILES` pointed at the Mesa lavapipe ICD makes the *same command* write a
+  real PNG (measured: `Vulkan 1.4.318 - Forward+ - … llvmpipe`). `_gl_fallback` tries the software
+  ICDs once, `_gl_state` caches the answer in `.gamebuilder/caps/gl_context.json` keyed by the
+  binary's identity plus the ICD catalogue (the `caps._version_of` rule, and a stamp naming a
+  **deleted** ICD is discarded rather than replayed — that poisoned every later boot in the process
+  until a test found it), and a box that cannot make a context declines with `kind="no-gl"` naming
+  the remedy instead of paying for the dead boot. A software rasteriser is recorded in the perf
+  profile's own note: frame numbers off llvmpipe are not a frame-rate measurement.
+* **A feature the operator stopped still owes the ledger its costs.** `_feature_pipeline` built its
+  `FeatureOutcome` *before* the try and then replaced it with `_run_feature_rounds`' return value, so
+  an interrupt unwound the frame that had been filling it and the `finally` — written precisely so a
+  failed feature reports its costs — billed `{"turns": 0, "tool_calls": 0, "tokens": 0}` for four
+  sessions and ~430k tokens. The outcome is created once and **published** to the autopilot
+  (`Autopilot.publish_outcome`) as soon as the feature starts; `Autopilot.report` is the report the
+  cycle is building, so a `SystemExit` that unwinds `_run_cycle` cannot take it down with the frame;
+  and `run.json` gained `attempted` beside `done`/`failed`, because three zeros stood for three
+  different facts. `◆ feature {n}` counts from whether *this* outcome is already published — the
+  `len(outcomes) + 1` idiom broke the day the list gained an entry before the feature finished.
+* **The heartbeat is a pulse, not a transcript.** That run's log was 4761 lines and **4191 of them
+  were `stats`** — 88% of the file saying *still here*, burying the two hundred tool calls that
+  explain a feature. `feed._beat_stats` journals when something material moved (turns, tokens past a
+  coarse step, the queue, a wait, the tool holding the box) and otherwise at a rate. The volatile
+  line is still never recorded, exactly as rule 16 says.
+* **A declared input action that nothing can press is not an action.** `input_actions: 8` was the
+  audit's answer for a game with eight actions, every one carrying `"events": []` — they parse, they
+  count, `is_action_just_pressed` is false forever — and the `restart` action the design, the
+  architecture and the acceptance criteria all promised was not declared at all. The scanner now
+  files `input-actions-unbound` per name (a warning while some actions are bound or the project has
+  no scripts yet; an error when *nothing* is pressable and code is listening). `key_constant` knows
+  the bare direction words, and `input_event_key_text(None)` **refuses**: writing
+  `"physical_keycode":None` produced an action that looked bound forever. The harnesses press the
+  project's own mapped actions, so an unmapped action means the invariant and causal lanes press
+  nothing and the box reports a measurement it never made.
+* **The bootstrap may not manufacture the defect its own auditor reports** (rule 8, one level down).
+  `godot_cli_new_project` wrote `application/run/main_scene` pointing at a `scenes/main.tscn` it had
+  not written, and `config/icon` at an `icon.svg` it had not written: `missing-main-scene` then sat
+  on every audit of the run, unstaffed. The scaffold writes `run/main_scene` only when the scene
+  exists, names what is still missing in `data["todo"]`, binds the actions it can name through the
+  same `bind_input_text` lane `godot_cli_input_map` uses, and takes the design's own action names.
+  And because Godot exits 1 on `no main scene defined`, `validate` reports that boot as **not run**
+  (`data["boot_ok"] = None`, with the setting call in its sentence) — an unborn project is not a
+  broken one, while a script that cannot parse is still red. That CLI line carried no `ERROR:`
+  prefix, no file and no line, so every filter in `godot_log` passed it by and the pass came back
+  `FAIL exit=1` with *nothing to read* — rule 5's "a failure with no text is not a failure", in a
+  costume nobody had looked at.
+* **A hint may only name a door that exists.** `docs_read(kind=state)` told every role that
+  `docs_state(content=…)` writes STATE.md — a tool this registry has never shipped — and that the
+  loop writes it at compaction; nine calls across two features went into a file that could not
+  exist, because the **team** lane never called `ap._write_state` at all (only the single-role lane
+  did). The hints are per-kind now and name `docs_append(kind="state", …)`/`docs_write_gdd`; the
+  team lane writes the handover note in the pipeline's `finally`, beside the cost ledger and the
+  livelock record. The factory test double had been *dropping* `write_state` on the floor — a
+  swallow-and-pass double is how that bug hid, so `FakeJournal` mirrors both real write doors.
+* **A prohibition the observable could never satisfy is `unevidenced`, not `pass`** (rule 30's
+  positive control, in the rule lane): a `score` that only ever reported numbers against
+  `forbidden: ["__never__"]` survives any number of trials with the two sides never comparable, and
+  that `pass` buys a quality tick. Same argument for `validate`: an argument the instrument does not
+  read (`monotonic` with `direction: decreasing`) is refused rather than silently dropped, while the
+  flat strict-schema form is not executed for the fields it carries but never named.
+* **An empty project is not measured.** QA is an engine boot and the reviewer is 20-30 calls on the
+  same GB10; after an authoring session died on its clock having written **zero** files, both were
+  convened to look at empty `scenes/`, `scripts/` and `tests/` directories. The livelock rule needs
+  two identical attempts before it spares a lane, which is right for a reprint and wrong for the
+  first attempt when the fact is already on the table. `changed is None` (calls never recorded) is
+  unknown, and unknown never skips a measurement — a skip earned by absence is the fail-open this
+  repository has already shipped once.
+* **A repair is not handed a share of the clock and a red `✗`.** Instrument-queued work
+  (`Feature.origin` outside `INTENT_ORIGINS` — a field, never prose) gets at least
+  `autopilot.repair_minutes` for its authoring sessions; an ordinary feature keeps exactly the
+  operator's `minutes_per_feature`, and QA/reviewer stay bounded by their own pass.
+* **A recursive search outside the project is a stall, not a tool call.** One session spent **123 s**
+  on `grep -rl "GBSpec" /home/donutloop …` and died mid-search. `shell.sweep_outside_jail` refuses
+  it and names the doors that stay inside the jail (`fs_grep`, `fs_find`, `godot_cli_api`). Ordinary
+  commands are not accused — a guard that fires on `python3 /usr/bin/foo.py` is a reason to find
+  another way, and both directions are asserted.
+* **The reviewer's evidence budget is not for the harness's scratch.** `tools/gb_eval_gen.gd`,
+  `gb_api_out.json`/`gb_api_req.json` and `.import` sidecars are filtered from the unborn-HEAD diff by
+  `instrument_file_names()` — the same parity rule as rule 19's `SCRATCH_FILES` and rule 27's
+  `keep_names`. A reviewer that spends its budget on the instrument is a reviewer that refuses the
+  feature for having changed nothing (rule 19's 26-hour bug, one file over).
+
+**The test-hygiene lesson from the same week, kept because it cost a whole afternoon of
+confusion:** `mock.patch` is a stack. A class that started two patches over the *same* attribute
+(`godot_cli.execute`, for the dead-device probe and then the ICD retry) and stopped them in
+start-order left the *second* fake installed for the rest of the process — every later test in the
+module "ran Godot" against a Python function and died with a Vulkan error nothing had caused.
+`tearDown` unwinds `reversed(self._patches)` now. When a module passes test-by-test and fails as a
+whole, suspect state that outlives the test before suspecting the product.
+
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint

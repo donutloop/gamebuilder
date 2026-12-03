@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from gamebuilder.config import load_config
+from gamebuilder.core import agent as agent_mod
 from gamebuilder.config import SafetyConfig
 from gamebuilder.core.circuit import CircuitBreaker, Policy
 from gamebuilder.core.context import ContextManager
@@ -941,6 +942,140 @@ def _boot_with_capture(label: str) -> ToolResult:
     return ToolResult(True, content="booted once, captured inside")
 
 
+class RedVerifyCaptureTests(unittest.TestCase):
+    """A red engine pass must leave a record, or the loop cannot say what it measured.
+
+    The failure this holds (found in `Workspace/snake_03122026`, 2026-12-03): every verify call QA
+    made came back red — the test harness did not parse, `tests: total=0`, the boot pass could not
+    open the main scene — and `Agent` only captured a pass **under `res.ok`**. So the whole feature
+    reported `QA produced no machine-captured verdict` instead of the truth ("the captured pass
+    exited 3, 0 tests"), `_review_is_wasted` never fired so a reviewer session was bought to say
+    "cannot verify", the `verify-fail` lesson was never written, and rollback never saw a machine
+    fact. A capture is evidence; a green tick is an opinion. Only the second one may be gated on
+    `ok` (AGENTS.md rule 5).
+    """
+
+    class Verdict:
+        """The shape `godot_log.GodotVerdict` presents to the capture lane."""
+
+        def __init__(self, exit_code=3, log_path="", wall_s=0.21, tests=(0, 0)):
+            self.exit_code = exit_code
+            self.log_path = log_path
+            self.wall_s = wall_s
+            self.monitors = {}
+            self.crashes = []
+            self.tests = type("T", (), {"passed": tests[0], "failed": tests[1]})()
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.h = Harness.build(workspace=self.root, brief="test brief", mcp_enabled=False)
+        self.log = self.root / ".gamebuilder" / "godot" / "logs"
+        self.log.mkdir(parents=True, exist_ok=True)
+        (self.log / "test-1.out.log").write_text("SCRIPT ERROR: bad\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.h.shutdown()
+        self._tmp.cleanup()
+
+    def _tool(self, ok: bool, res: ToolResult) -> None:
+        self.h.registry.register(ToolSpec("fake_verify", "run the lane", {},
+                                          lambda **kw: res))
+
+    def _run(self, res):
+        self._tool(res.ok, res)
+        names = set(agent_mod.VERIFY_TOOLS) | {"fake_verify"}
+        with mock.patch.object(agent_mod, "VERIFY_TOOLS", names):
+            self.h.agent.execute_tool("fake_verify", {})
+
+    def test_a_red_pass_with_a_log_is_captured_and_becomes_the_verify_pass(self):
+        self._run(ToolResult(False, content="GODOT TEST: FAIL tests: total=0 RED",
+                             kind="godot-tests",
+                             meta={"verdict": self.Verdict(
+                                 exit_code=3, log_path=str(self.log / "test-1.out.log"),
+                                 tests=(0, 0))}))
+        self.assertEqual(self.h.agent.last_verify_tool, "fake_verify",
+                         "a red capture is still the machine fact the feature is judged on")
+        self.assertEqual(self.h.agent.last_verify_verdict, "",
+                         "the string a commit may quote stays empty for a red pass")
+        recs = self.h.agent.verifications
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[-1].exit_code, 3)
+        self.assertEqual([a.kind for a in recs[-1].artefacts], ["verify-log"])
+
+    def test_a_green_pass_still_offers_its_sentence_for_the_commit(self):
+        self._run(ToolResult(True, content="GODOT TEST: PASS tests: total=4 passed=4 GREEN",
+                             kind="ok",
+                             meta={"verdict": self.Verdict(
+                                 exit_code=0, log_path=str(self.log / "test-1.out.log"),
+                                 tests=(4, 0))}))
+        self.assertEqual(self.h.agent.last_verify_tool, "fake_verify")
+        self.assertIn("total=4", self.h.agent.last_verify_verdict)
+
+    def test_a_verify_tool_that_produced_no_machine_fact_is_not_promoted(self):
+        """An offline scan that merely *talks about* errors is not an engine pass."""
+        self._run(ToolResult(False, content="project.godot: [error] missing-main-scene",
+                             kind="godot-validate"))
+        self.assertEqual(self.h.agent.last_verify_tool, "",
+                         "naming a tool 'verify' is not the same as producing a capture")
+
+
+class InstrumentWriteGateTests(unittest.TestCase):
+    """An authoring session may not rewrite the gauge it is judged with (AGENTS rule 35's argument,
+    one level down: no `arch_author` tool exists for the same reason).
+
+    `Workspace/snake_03122026`: the engineer called `fs_edit` thirteen times, all on
+    `GodotProject/tools/gb_harness.gd`, applying a reviewer's invented `async` keyword. The engine's
+    answer — `Unexpected identifier "async" in class body` — broke the test, boot and screenshot
+    lanes for the rest of the run, and the loop spent 75 minutes blaming the game.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        (self.root / "tools").mkdir(exist_ok=True)
+        (self.root / "tools" / "gb_harness.gd").write_text("extends SceneTree\n", encoding="utf-8")
+        self.h = Harness.build(workspace=self.root, brief="test brief", mcp_enabled=False)
+        self.h.cfg.safety.adr_required = False      # another lane's door, armed where it is tested
+        self.h.cfg.safety.arch_required = False
+
+    def tearDown(self):
+        self.h.shutdown()
+        self._tmp.cleanup()
+
+    def _write(self, path: str, content: str):
+        return self.h.agent.execute_tool("fs_write", {"path": path, "content": content})
+
+    def test_overwriting_the_shipped_harness_is_refused_and_names_the_door(self):
+        r = self._write("tools/gb_harness.gd", "extends SceneTree\nfunc hack():\n\tpass\n")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "instrument-read-only")
+        self.assertIn("godot_cli_test", r.hint, "the hint must name what to do instead")
+        self.assertEqual((self.root / "tools" / "gb_harness.gd").read_text(),
+                         "extends SceneTree\n", "a refusal that wrote anyway is not a refusal")
+
+    def test_project_code_is_not_thrown_out_with_the_instrument(self):
+        r = self._write("scripts/snake.gd", "extends Node2D\n")
+        self.assertTrue(r.ok, r.error)
+
+    def test_a_marked_human_patch_is_allowed_through_the_same_door(self):
+        from gamebuilder.tools.godot_cli import INSTRUMENT_PATCH_MARK
+        r = self.h.agent.execute_tool("fs_write", {
+            "path": "tools/gb_harness.gd",
+            "content": f"# {INSTRUMENT_PATCH_MARK}\nextends SceneTree\n",
+            "overwrite": True})
+        self.assertTrue(r.ok, r.error)
+        self.assertNotEqual(r.kind, "instrument-read-only")
+
+    def test_being_refused_is_a_decision_not_a_broken_box(self):
+        """Same-error halt must not fire on a guard saying no (rule 3)."""
+        from gamebuilder.core.circuit import REFUSAL_KINDS
+        self.assertIn("instrument-read-only", REFUSAL_KINDS)
+        for _ in range(3):
+            self._write("tools/gb_harness.gd", "extends SceneTree\n")
+        self.assertIsNone(self.h.agent.breaker.halt.reason or None)
+
+
 class BoxPassAccountingTests(unittest.TestCase):
     """An engine pass is *what took the GPU seat*, not what the tool's name says it is.
 
@@ -1009,6 +1144,65 @@ class BoxPassAccountingTests(unittest.TestCase):
         res = self.h.agent.execute_tool("no_such_tool_at_all", {})
         self.assertFalse(res.ok)
         self.assertEqual(self.h.agent.stats["engine_passes"], 0)
+
+
+
+class FilesystemSweepTests(unittest.TestCase):
+    """A recursive search aimed outside the project is a stall, not a tool call.
+
+    `Workspace/snake_03122026`: one engineer session spent **123 s** of its budget on
+    `grep -rl "GBSpec" /home/donutloop …` and died mid-search — inside a session that had already run
+    out of its 700 s without writing the scene it was asked for. The narrow tools exist (`fs_grep`,
+    `fs_find`, `roadmap_status`, `godot_cli_api` for "what is this engine call actually called"), and
+    every one of them stays inside the jail; the refusal names them, because a hint is an instruction.
+    """
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="gb-sweep-"))
+        (self.ws / "scripts").mkdir(parents=True)
+
+    def _swept(self, cmd):
+        from gamebuilder.tools.shell import sweep_outside_jail
+        return sweep_outside_jail(cmd, self.ws)
+
+    def test_a_recursive_grep_over_the_home_tree_is_refused(self):
+        self.assertTrue(self._swept('grep -rl "GBSpec" /etc'),
+                        "the exact command that burned two minutes of a 700 s session")
+
+    def test_the_recursive_by_default_tools_are_held_to_the_same_rule(self):
+        self.assertTrue(self._swept("rg --files /usr"))
+        self.assertTrue(self._swept("find / -name gb_harness.gd"))
+
+    def test_the_same_search_inside_the_project_is_allowed(self):
+        self.assertEqual(self._swept(f"grep -rn class {self.ws}/scripts"), "")
+        self.assertEqual(self._swept(f"find {self.ws} -name '*.gd'"), "")
+
+    def test_ordinary_commands_are_not_accused_of_sweeping(self):
+        # A guard that fires on ordinary work is not a guard; it is a reason to find another way.
+        for cmd in ("python3 /usr/bin/foo.py", "godot --version", "ls -la /tmp",
+                    "echo hi > /dev/null", "cat /etc/hostname", "grep -l GBSpec /etc/hosts"):
+            self.assertEqual(self._swept(cmd), "", cmd)
+
+    def test_the_refusal_is_a_decision_that_names_the_narrow_door(self):
+        from gamebuilder.caps import Caps
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.tools.shell import ShellTools
+
+        cfg = load_config(workspace=self.ws)
+        # The shipped harness turns the shell lane on (`SafetyConfig.allow_shell`); the Guard class
+        # itself defaults it off, and this test is about the sweep rule, not that default.
+        st = ShellTools(cfg, Caps(cfg, spawn_probes=True), WorkspaceJail(self.ws, []),
+                        MemoryWatchdog.from_cfg(cfg.host), Guard(allow_shell=True))
+        res = st.run('grep -rl "GBSpec" /etc')
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "guard-blocked")
+        self.assertIn("outside the project", res.error)
+        self.assertIn("fs_grep", res.hint, "the refusal must teach the call that would have worked")
+        self.assertEqual(res.data["rule"], "no-filesystem-sweep")
+
 
 
 if __name__ == "__main__":

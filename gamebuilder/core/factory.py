@@ -442,6 +442,20 @@ class RoleRun:
     box_tools: dict[str, int] | None = None
 
 
+#: Who queued a feature. A session (`agent`/`seed`/`fallback`) or a person (`operator`) writes
+#: features as *intent*; every other origin — `scan`, `spec-lane`, `causal-lane`, `quality-bar`,
+#: `playtest`, `toolchain`, `robot`, `spine`, `counterexample` — is an instrument reporting that
+#: something it measured is broken and asking for the file that makes it stop reporting. That is the
+#: difference between a feature and a repair, and it is a field, not prose: reading the `detail`
+#: would let any session declare itself a repair job and claim the budget floor.
+INTENT_ORIGINS = frozenset({"", "agent", "seed", "fallback", "operator"})
+
+
+def _is_repair_feature(feature: Feature) -> bool:
+    """Did an instrument, rather than a designer, put this feature on the queue?"""
+    return str(getattr(feature, "origin", "") or "").strip().lower() not in INTENT_ORIGINS
+
+
 class GameFactory:
     """The team scheduler. Inject everything: it must be drivable with fake sessions in CI."""
 
@@ -560,6 +574,8 @@ class GameFactory:
         # checking things, so each skip costs a line on the feed and a field in the cost ledger.
         self._recent_commits: list[str] = []
         self._skips: dict[str, str] = {}
+        #: set by the round loop when an authoring session died on its clock having written nothing
+        self._author_cut_off_empty = False
         self._repairs = 0
         self._repair_was_hollow = False
         self._precheck_note: str = ""
@@ -2334,24 +2350,44 @@ class GameFactory:
         self._recent_commits = []
         self._ran = []
         self._writes = []
+        self._author_cut_off_empty = False   # per feature: an author the clock killed with no writes
         self._refusals = []
         self._precheck_note = ""
         self._last_metrics = {}
         self._last_capture = None
         self._shoot_note = ""
         out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
+        # Published before anything can go wrong, so a feature the operator stopped mid-flight is
+        # still in the report — with the costs its sessions already ran (see `Autopilot
+        # .publish_outcome`).
+        getattr(ap, "publish_outcome", lambda o: o)(out)
+        unwound: str = ""
         try:
             taken = self._checkpoint(f"before {feature.id}: {feature.title}")
-            out = self._run_feature_rounds(ap, feature, seed)
+            # The same object, filled in as the feature goes — see the billing note in `finally`.
+            out = self._run_feature_rounds(ap, feature, seed, out=out)
             out.checkpoint = taken            # the net the roles never saw being hung
             self._maybe_rollback(out, feature)
             return out
+        except BaseException as exc:                  # noqa: BLE001 - named, then re-raised
+            unwound = f"{type(exc).__name__}: {str(exc)[:120]}".strip() or type(exc).__name__
+            raise
         finally:
             # The row the operator reads says what this feature cost. Billing it only on the
             # success path meant a feature that burned four role sessions and then failed to
             # prove itself reported `0t 0c 0s` — a zero that was not true, on the screen whose
             # entire job is to be true.
             out.wall_s = round(self.clock() - t0, 1)
+            # A feature the operator stopped mid-flight has no verdict, and an empty `status` renders
+            # as a blank column in a row that otherwise looks like a measured answer. Say what it is:
+            # interrupted, by whom, and whether the tree was left alone.
+            if not out.status:
+                out.status = "interrupted"
+                out.error = out.error or ("the run was stopped before this feature reached a verdict"
+                                          + (f" ({unwound})" if unwound else ""))
+                if out.turns or out.tool_calls:
+                    out.flags.append("the sessions that did run are billed here; nothing was "
+                                     "committed, so the tree is where the last feature left it")
             # One lane for the whole feature — checkpoint, commit, rollback — closed exactly here.
             # The release block closes it too; this is the net for the paths that never get there
             # (a declined feature, a refusal), which is where a leaked watchdog thread used to live.
@@ -2363,6 +2399,18 @@ class GameFactory:
             # Same reason for the livelock ledger: the attempts that proved nothing are exactly the
             # ones the fixed-point rule needs in order to refuse a third reprint.
             self._note_attempt(feature, out)
+            # And the same reason for the handover note. The single-role lane has always written
+            # `docs/STATE.md`; the **team** lane never did, so across the whole of
+            # `Workspace/snake_03122026` it was never written at all: the blackboard's handover
+            # section was permanently absent, nine role calls across two features went into opening
+            # a file the loop was supposed to have written, and the only memory that survived a
+            # feature boundary was the lesson store.
+            try:
+                lane = getattr(self, "_last_harness", None)
+                if lane is not None and hasattr(ap, "_write_state"):
+                    ap._write_state(lane, feature, out)
+            except Exception as exc:                                # noqa: BLE001
+                log.debug("state handover failed", exc_info=True)   # docs never stop the loop
 
     def _checkpoint(self, label: str) -> str:
         """Freeze the project; return the checkpoint id, or "" when there is no lane to do it with."""
@@ -2486,8 +2534,14 @@ class GameFactory:
                              "asked for work the role does not hold", feature=feature.title)
         self._refusals = []
 
-    def _run_feature_rounds(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
-        out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
+    def _run_feature_rounds(self, ap: Autopilot, feature: Feature, seed: str,
+                            out: "FeatureOutcome | None" = None) -> FeatureOutcome:
+        # The caller owns the outcome object so that an interrupt half-way through still leaves the
+        # *costs* it accumulated (turns, calls, tokens) for the ledger to bill. Building a fresh one
+        # here meant the `finally` in `_feature_pipeline` billed a pristine zero-row whenever a
+        # feature was interrupted — the confident zero AGENTS.md rule 15 refuses twice already.
+        if out is None:
+            out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
         t_start = time.time()
         self.roadmap.mark_active(feature.id, session="factory")
         roles = self.roles_for(feature)
@@ -2497,7 +2551,15 @@ class GameFactory:
             out.flags.append(f"{name} not convened: {why}")
             self._skips[name] = why
             self.progress.role_skipped(name, f"not convened — {why}")
-        self.progress.feature(len(ap.outcomes) + 1, feature, roles)
+        # The number the operator reads means "how many features this run has swung at". This
+        # feature's outcome is published *before* any session is convened (Autopilot
+        # .publish_outcome, so an interrupted feature still appears in the report), so it is already
+        # in the list. `+ 1` was correct while the list only ever gained an entry after a feature
+        # finished — and printed `◆ feature 2` for the first feature of the run the moment that
+        # lifetime changed, in the terminal and in the journal alike.
+        swing = (len(ap.outcomes) if any(o is out for o in ap.outcomes)
+                 else len(ap.outcomes) + 1)
+        self.progress.feature(swing, feature, roles)
         # Order first, everywhere: **no contract, no code.** The module document is the thing the
         # engineer is told to build against, so it has to exist before a session is convened to write
         # against it — `Agent._arch_gate` refuses a code write while the project has none, and refusing
@@ -2548,6 +2610,19 @@ class GameFactory:
                     self.progress.role_skipped(
                         name, f"skipped — no {', '.join(role.needs)} on this box")
                     continue
+                if name in ("qa", "reviewer") and getattr(self, "_author_cut_off_empty", False):
+                    # Not the livelock rule (which needs two identical attempts to prove anything):
+                    # this is the first one, and the fact is cheaper than the boot. QA's session is an
+                    # engine pass and the reviewer's is 20-30 calls on the same box, and what they
+                    # would be measuring is bytes nobody wrote — `Workspace/snake_03122026` paid both
+                    # after an engineer session died at its 700 s budget with 19 reads and 1 write.
+                    reason = ("the authoring session ran out of its budget without writing a file — "
+                              "there is nothing new to measure, and QA's pass would be an engine boot "
+                              "looking at bytes nobody wrote")
+                    out.flags.append(f"{name} not convened: {reason}")
+                    self._skips[name] = reason
+                    self.progress.role_skipped(name, f"not convened — {reason}")
+                    continue
                 if name in ("qa", "reviewer") and self._author_wrote_nothing():
                     # The fixed-point rule (a build system's up-to-date check): these two lanes measure
                     # bytes, and the bytes have not moved since the last time they reported. Two
@@ -2596,7 +2671,14 @@ class GameFactory:
                 # measurement lane would poison the fixed-point rule, and a lane that was *meant* to
                 # write is the only one whose silence means anything.
                 if role.name in AUTHOR_ROLES:
-                    self._writes.append(run_made_change(run))
+                    changed = run_made_change(run)
+                    self._writes.append(changed)
+                    # A session the clock killed *before it wrote a file* has produced nothing to
+                    # measure. `changed is None` means the calls were never recorded — unknown, and
+                    # unknown never skips a measurement lane (a skip earned by absence is a fail-open
+                    # in a costume, and this box has been caught shipping that one).
+                    if run.truncated and changed is False:
+                        self._author_cut_off_empty = True
                 # What the phase just taught the loop: recorded, and turned into the next item when
                 # the machine facts support one (core/insights.py reads measurements, never prose).
                 try:
@@ -3234,6 +3316,10 @@ class GameFactory:
         t_role = self.clock()
         try:
             harness = ap._build_harness(feature, out, label=role.name)
+            # The journal behind it is the project's, not the role's: the feature's handover note
+            # (see `_feature_pipeline`) writes through the last one we built rather than opening a
+            # session just to get at a file handle.
+            self._last_harness = harness
             if harness is None:
                 run.note = out.error or "session could not start"
                 self.progress.role_end(role.name, ok=False, note=run.note)
@@ -3273,6 +3359,20 @@ class GameFactory:
             else:
                 limit = float(self.cfg.autopilot.minutes_per_feature) * 60.0 / max(
                     1, getattr(self, "_team", 0) or len(self.roles))
+                # A *repair* feature — "fix the thing the machine just measured" — is the shortest
+                # job in the loop and the first to starve: it is one named file and one named defect,
+                # and a session killed at 180 s has not finished opening them. `Workspace
+                # /snake_03122026` ran exactly this: the second engineer died at 180.01 s with
+                # 11 reads and 0 writes, so the blocker the whole run was built around was handed a
+                # three-minute session and a red `✗`. The floor is `repair_minutes` (the same knob
+                # the named repair pass already uses) and belongs to authoring roles only — a
+                # measurement lane is bounded by its own pass, not by the author's clock.
+                if role.name in AUTHOR_ROLES and _is_repair_feature(feature):
+                    floor = float(getattr(self.cfg.autopilot, "repair_minutes", 3.0) or 0.0) * 60.0
+                    if limit < floor:
+                        log.debug("repair feature %s: raising the %s budget %.0fs -> %.0fs",
+                                  feature.id, role.name, limit, floor)
+                        limit = floor
             # The operator's only view of a minutes-long role session is this line and the beat that
             # keeps it moving: without it "running Blender" and "wedged" are the same terminal.
             self.progress.role_start(role.name, role.title, turns=budget, limit_s=limit,

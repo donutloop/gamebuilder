@@ -159,6 +159,29 @@ def validate(raw: dict[str, Any], *, index: int = 0, source: str = "plan",
                              f"invariant #{index} ({kind}): `text` is required — a rule nobody can "
                              f"read is not a promise the team can implement")
 
+    # An argument the instrument does not read is a claim about something the instrument does not
+    # measure. The flat strict-schema form carries every field of the schema beside `kind` (empty
+    # ones are dropped above), so only what the author *named inside `args`* is held to this — a
+    # `direction: decreasing` silently ignored would leave a rule meaning the opposite of what the
+    # design promised, and a green tick on a rule nobody wrote is rule 21's whole objection.
+    named = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+    stray = [k for k in named if k not in required and k not in optional]
+    if stray:
+        raise InvariantError(
+            "invariant-invalid",
+            f"invariant #{index} ({kind}): {', '.join(f'`{k}`' for k in sorted(stray))} "
+            f"is not something this instrument reads — it takes "
+            f"{', '.join('`' + k + '`' for k in list(required) + list(optional)) or '(no arguments)'}. "
+            f"A dropped argument is a promise the harness cannot check: use a kind that measures it, "
+            f"or remove it")
+    if "min" in args_in and args_in["min"] is not None:
+        try:
+            float(str(args_in["min"]).strip())
+        except (TypeError, ValueError):
+            raise InvariantError("invariant-invalid",
+                                 f"invariant #{index} ({kind}): `min` must be a number, not "
+                                 f"{args_in['min']!r} — a floor that cannot be compared is not a floor")
+
     args: dict[str, Any] = {}
     for name in required:
         if name not in args_in or args_in[name] in (None, "", [], {}):
@@ -302,6 +325,16 @@ class Verdict:
         return {"id": self.id, "kind": self.kind, "state": self.state, "evidence": self.evidence,
                 "hint": self.hint, "counterexample": self.counterexample,
                 "measured_by": self.measured_by, "via": self.via}
+
+
+def _any_numeric(tokens) -> bool:
+    """Would any of these tokens ever match a numeric reading at all?
+
+    The positive control's question (rule 30, applied to the rule lane): a prohibition written in a
+    unit the observable never reports cannot be *satisfied*, only unfired — and `pass` would read as
+    the second thing.
+    """
+    return any(_num(t) is not None for t in (tokens or ()))
 
 
 def _num(value: Any) -> float | None:
@@ -553,6 +586,21 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
             # Judged on the node's own value whenever the sampler read it: a game may report a state it
             # never enters, and it may also report a state it *does* enter while swearing it never does.
             seen = [str(v) for v in _series_from(overrides, report, subject)]
+            # Rule 30's positive control, aimed at the rule lane: a prohibition the observable could
+            # never satisfy is not a rule that held, it is a rule that was never run. A `score` that
+            # only ever reported numbers against `forbidden: ["__never__"]` passes 10,000 samples
+            # without the pair ever being comparable — and a pass here buys a quality-gate tick, so
+            # the silence has to be named `unevidenced`, with the fix in its hand.
+            if seen and all(_num(v) is not None for v in seen) and not _any_numeric(forbidden):
+                out.append(Verdict(
+                    inv.id, kind, UNEVIDENCED, via=via,
+                    evidence=f"`{subject}` only ever reported numbers "
+                             f"({', '.join(sorted(set(seen))[:4])}…), and none of the forbidden "
+                             f"values ({', '.join(sorted(forbidden))}) is one — the two can never "
+                             f"meet, so this rule could not have fired",
+                    hint="forbid a value this observable can actually take (a number, or the string "
+                         "form the game reports), or state the rule as `monotonic`/`conservation`"))
+                continue
             hit = next((i for i, v in enumerate(seen) if v in forbidden), None)
             if hit is not None:
                 out.append(Verdict(inv.id, kind, FAIL, via=via,

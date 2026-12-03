@@ -253,7 +253,9 @@ class ContextPackTests(_Case):
         text = pack.render(role="engineer", allow=None)
         self.assertIn("ABSENT", text)
         self.assertIn("do not spend calls opening", text)
-        self.assertIn("docs_state", text, "the absent line names what would create it")
+        # `docs_state` used to be named here — a tool this registry has never shipped, so the
+        # "honest" line sent every role to a call that could not work. Name the one that exists.
+        self.assertIn('docs_append(kind="state"', text, "the absent line names what would create it")
         # and the honest half: something the supervisor genuinely could not read still sends the role
         self.assertTrue(any("commit" in m.lower() for m in pack.missing), pack.missing)
 

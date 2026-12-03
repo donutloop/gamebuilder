@@ -22,14 +22,33 @@ class DocTools:
         self.cfg = cfg
 
     # ------------------------------------------------------------------ GDD
+    #: What to tell a role when its document does not exist. The hint used to name
+    #: `docs_state(content=...)`, a tool this registry has never shipped — and a hint is an
+    #: instruction the model follows, so three roles in `Workspace/snake_03122026` spent nine calls
+    #: between them on `docs_read(kind=state)` for a file the loop only ever writes at compaction,
+    #: while the same facts sat in the shared brief they were handed for free (rule 18: `missing`
+    #: and `absent` are different instructions, and neither one may name a door that is not there).
+    _MISSING_HINT = {
+        "gdd": "nothing to read: docs/GDD.md is written by the design phase. "
+               "docs_write_gdd(content=…) or (section=…, body=…) creates or fills it",
+        "state": "nothing to read, and nobody has written it: do not spend another call opening it. "
+                 "What the loop knows about the project is already in your shared brief; write this "
+                 "file yourself at close-out with docs_append(kind=\"state\", text=…) — what changed, "
+                 "what is untested, what the next session needs to know",
+        "errors": "nothing to read: the error log is written by the lanes that hit failures. "
+                  "docs_append(kind=\"errors\", text=…) records one you just diagnosed",
+        "assets": "nothing to read: the asset log is written by the art and library lanes. "
+                  "docs_append(kind=\"assets\", text=…) records one you just brought in",
+    }
+
     def read(self, kind: str = "gdd") -> ToolResult:
         kind = (kind or "gdd").lower()
         text = self.journal.read(kind)
         if not text:
             return ToolResult(False, error=f"docs/{kind.upper()}.md is empty or missing",
                               kind="missing",
-                              hint="docs_write_gdd / docs_state set these; the loop writes "
-                                   "STATE.md automatically at compaction.")
+                              hint=self._MISSING_HINT.get(
+                                  kind, "docs_write_gdd or docs_append(kind=…, text=…) creates it"))
         return ToolResult(True, content=text)
 
     def write_gdd(self, content: str = "", section: str = "", body: str = "",

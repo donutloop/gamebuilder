@@ -567,5 +567,150 @@ class EvalLessonTests(unittest.TestCase):
         self.assertIn("re-run", hint)
 
 
+
+class InputBindingTests(unittest.TestCase):
+    """An action nothing can press is not an action.
+
+    `Workspace/snake_03122026`: the audit line read `input actions: 8` about a game with eight
+    declared actions, every one of them carrying an empty `events` list — so `Input.is_action_just_pressed`
+    was false for all of them forever — and the `restart` action the design, the architecture and the
+    acceptance criteria all promised was not declared at all. The invariant and causal harnesses press
+    the project's *own mapped* actions, so they pressed nothing and the box reported a measurement.
+    """
+
+    def _with_input(self, body: str):
+        proj = base_project()
+        write(proj, "project.godot", PROJECT_GODOT + "\n[input]\n\n" + body)
+        return proj
+
+    def test_an_action_with_no_events_is_reported_as_unbound(self):
+        proj = self._with_input('jump={\n"deadzone": 0.5,\n"events": []\n}\n'
+                                'restart={\n"deadzone": 0.5,\n'
+                                '"events": [Object(InputEventKey,"resource_local_to_scene":false)]\n}\n')
+        scan = gp.scan_project(proj)
+        row = [p for p in scan.problems if p.code == "input-actions-unbound"]
+        self.assertEqual(len(row), 1)
+        self.assertIn("jump", row[0].message)
+        self.assertNotIn("restart", row[0].message, "a bound action must not be accused")
+        self.assertEqual(row[0].severity, "warning",
+                         "half a control scheme unbound is a warning, not a blocked milestone")
+        self.assertIn("godot_cli_input_map", row[0].hint)
+        self.assertEqual(scan.counts["input_bound"], 1)
+
+    def test_a_game_nobody_can_play_is_an_error_not_a_warning(self):
+        proj = self._with_input('jump={\n"deadzone": 0.5,\n"events": []\n}\n'
+                                'fire={\n"deadzone": 0.5,\n"events": []\n}\n')
+        scan = gp.scan_project(proj)
+        row = [p for p in scan.errors() if p.code == "input-actions-unbound"]
+        self.assertEqual(len(row), 1, "every action unbound is the game having no controls at all")
+        self.assertIn("nothing in the game can ever be pressed", row[0].message)
+        self.assertFalse(scan.ok)
+
+    def test_a_fully_bound_control_scheme_is_never_accused(self):
+        proj = self._with_input('jump={\n"deadzone": 0.5,\n'
+                                '"events": [Object(InputEventKey,"resource_local_to_scene":false)]\n}\n')
+        self.assertNotIn("input-actions-unbound", {p.code for p in gp.scan_project(proj).problems})
+
+
+class ScaffoldHonestyTests(unittest.TestCase):
+    """The bootstrap may not manufacture the defect its own auditor then reports.
+
+    Both of these sat in `Workspace/snake_03122026`'s audit on all six passes: `project.godot`
+    pointed `application/run/main_scene` at a `scenes/main.tscn` nothing had ever written — the one
+    blocker the pre-QA gate named on every feature all night, never staffed because the run stopped
+    after two — and `config/icon` pointed at an `icon.svg` nothing had written either.
+    """
+
+    def _cli(self):
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.tools.godot_cli import GodotCLI
+
+        class Caps:
+            def have(self, k): return False
+            def path(self, *a, **k): return None
+            def get(self, k):
+                return type("B", (), {"path": None, "found": False, "version": "", "reason": "stub"})()
+
+        ws = Path(tempfile.mkdtemp(prefix="gb-scaffold-"))
+        cfg = load_config(workspace=ws)
+        return GodotCLI(cfg, Caps(), WorkspaceJail(ws, cfg.safety.deny_write_globs),
+                        MemoryWatchdog.from_cfg(cfg.host), Guard(), journal=None), ws
+
+    def test_a_fresh_project_does_not_point_at_a_scene_that_was_never_written(self):
+        cli, ws = self._cli()
+        res = cli.scaffold_project(name="Snake")
+        self.assertTrue(res.ok, res.error)
+        proj = Path(res.data["project"])
+        text = (proj / "project.godot").read_text(encoding="utf-8")
+        self.assertNotIn("run/main_scene", text,
+                         "the scaffold wrote a main_scene pointing at nothing it had created")
+        self.assertIn("main scene", res.content, "the missing piece has to be said, not hidden")
+        self.assertIn("godot_cli_scene", res.content)
+        scan = gp.scan_project(proj)
+        self.assertNotIn("missing-main-scene", {p.code for p in scan.problems},
+                         "the audit spent the whole run reporting a defect the tool invented")
+
+    def test_the_icon_the_settings_promise_is_a_file_that_exists(self):
+        cli, ws = self._cli()
+        res = cli.scaffold_project(name="Snake")
+        proj = Path(res.data["project"])
+        self.assertTrue((proj / "icon.svg").is_file(), "config/icon pointed at a file nobody wrote")
+        self.assertIn("<svg", (proj / "icon.svg").read_text(encoding="utf-8"))
+        self.assertNotIn("missing-icon", {p.code for p in gp.scan_project(proj).problems})
+
+    def test_the_designs_actions_survive_into_the_input_map(self):
+        cli, ws = self._cli()
+        res = cli.scaffold_project(name="Snake", actions=["up", "down", "left", "right", "restart"])
+        text = (Path(res.data["project"]) / "project.godot").read_text(encoding="utf-8")
+        for a in ("up", "down", "left", "right", "restart"):
+            self.assertIn(f'"{a}"={{', text,
+                          "the design promised this control and the input map has not heard of it")
+        self.assertNotIn("move_left", text,
+                         "the old fixed six are not force-fed when the caller named its own")
+        # and the binding is real: an action whose events hold `physical_keycode: None` is a
+        # declaration nothing can press, which is the defect the scanner now catches.
+        self.assertNotIn('"physical_keycode":None', text)
+        self.assertIn('"physical_keycode":87', text)          # up → W
+
+    def test_an_existing_project_is_left_alone(self):
+        cli, ws = self._cli()
+        first = cli.scaffold_project(name="First")
+        proj = Path(first.data["project"])
+        write(proj, "project.godot", 'config_version=5\n\n[application]\n\nconfig/name="Mine"\n')
+        again = cli.scaffold_project(name="Second")
+        self.assertIn('config/name="Mine"', (proj / "project.godot").read_text(encoding="utf-8"),
+                      "re-scaffolding overwrote a project that already existed")
+
+
+
+
+class BootLogParseTests(unittest.TestCase):
+    """A failure the model cannot read is not a failure — it is a guess.
+
+    Godot's CLI-fatal line (`Error: Can't run project: no main scene defined in the project.`) has
+    no `ERROR:` prefix, no file and no line number, so every project-error filter in `godot_log`
+    passed it by: the boot pass came back `FAIL exit=1` with zero errors, zero diagnostics and no
+    hint — a red verdict with no sentence in it, which the engineer answered by guessing.
+    """
+
+    def test_the_cli_fatal_no_main_scene_line_survives_the_parse(self):
+        from gamebuilder.tools.godot_log import parse
+        text = ("Godot Engine v4.7.2.stable\n"
+                "Error: Can't run project: no main scene defined in the project.\n")
+        v = parse(text, kind="validate", exit_code=1)
+        self.assertFalse(v.ok)
+        self.assertTrue(v.errors, "the pass was red and said nothing at all")
+        self.assertIn("no main scene", v.errors[0].message.lower())
+
+    def test_a_green_boot_is_not_accused_of_missing_a_scene(self):
+        from gamebuilder.tools.godot_log import parse
+        v = parse("Godot Engine v4.7.2.stable\n", kind="validate", exit_code=0)
+        self.assertEqual(v.errors, [])
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

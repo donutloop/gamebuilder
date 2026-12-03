@@ -628,6 +628,78 @@ class FactorySpecLaneTests(unittest.TestCase):
                          "believe it fixed")
 
 
+class UnfalsifiableRuleTests(unittest.TestCase):
+    """A rule that could not have fired is not a rule that held (rule 30, one lane over).
+
+    `godot_cli_spec` will happily run a thousand trials of "the score is never `__never__`" against a
+    score that only ever reports numbers, and hand back a `pass` that buys a quality-gate tick. The
+    two sides were never comparable; the honest answer is `unevidenced` with the fix in its hand, and
+    an argument the instrument does not read is refused before the boot rather than silently dropped
+    (a `direction: decreasing` ignored leaves a rule meaning the opposite of what was promised).
+    """
+
+    def _eval(self, raws, report):
+        rules, problems = I.validate_all(raws, source="test")
+        self.assertEqual(problems, [], "the fixture must be a set the validator accepts")
+        return {v.kind: v for v in I.evaluate(rules, report, sequence=[])}, rules
+
+    def test_a_prohibition_the_observable_could_never_satisfy_is_not_a_pass(self):
+        rows, _ = self._eval(
+            [{"kind": "forbidden_value", "subject": "score", "forbidden": ["__never__"],
+              "text": "the score is never __never__"}],
+            {"values": {"score": [float(i) for i in range(12)]}})
+        v = rows["forbidden_value"]
+        self.assertEqual(v.state, I.UNEVIDENCED,
+                         "an unfired prohibition was being credited as a kept promise")
+        self.assertIn("could not have fired", v.evidence)
+        self.assertIn("forbid a value", v.hint, "the refusal must name the fix")
+
+    def test_a_prohibition_that_could_have_fired_still_passes(self):
+        rows, _ = self._eval(
+            [{"kind": "forbidden_value", "subject": "score", "forbidden": ["-1"],
+              "text": "the score is never negative"},
+             {"kind": "forbidden_value", "subject": "state_name", "forbidden": ["dead"],
+              "text": "the player is never dead"}],
+            {"values": {"score": [0.0, 1.0, 2.0], "state_name": ["idle", "walk"]}})
+        self.assertEqual(rows["forbidden_value"].state, I.PASS,
+                         "a numeric observable forbidding a number is a real check")
+
+    def test_a_state_rule_over_strings_is_never_accused_of_being_unrunnable(self):
+        # The other direction, and the one that would be rule 19's unclimbable wall if it were wrong:
+        # a string-valued subject forbidding a word is the normal shape of this rule.
+        rules, problems = I.validate_all(
+            [{"kind": "forbidden_value", "subject": "phase", "forbidden": ["winning"],
+              "text": "the game never enters winning"}], source="test")
+        self.assertEqual(problems, [])
+        rows = {v.kind: v for v in I.evaluate(rules, {"values": {"phase": ["play", "play"]}},
+                                               sequence=[])}
+        self.assertEqual(rows["forbidden_value"].state, I.PASS)
+
+    def test_an_argument_the_instrument_does_not_read_is_refused_not_dropped(self):
+        _, problems = I.validate_all(
+            [{"kind": "monotonic", "subject": "score", "text": "score never falls",
+              "args": {"direction": "decreasing"}}], source="test")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("direction", problems[0])
+        self.assertIn("is not something this instrument reads", problems[0])
+
+    def test_the_flat_schema_form_is_not_executed_for_irrelevant_fields(self):
+        # The strict json_schema carries every field beside `kind`; empty ones are dropped, and a
+        # filled-but-unused one must not kill a good rule — only what the author *named in args* is
+        # held to the vocabulary.
+        _, problems = I.validate_all(
+            [{"kind": "monotonic", "subject": "score", "text": "score never falls",
+              "event": "", "lhs": "", "rhs": "", "forbidden": ""}], source="test")
+        self.assertEqual(problems, [])
+
+    def test_a_floor_that_is_not_a_number_is_refused(self):
+        _, problems = I.validate_all(
+            [{"kind": "monotonic", "subject": "score", "text": "score never falls",
+              "args": {"min": "deep"}}], source="test")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("min", problems[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

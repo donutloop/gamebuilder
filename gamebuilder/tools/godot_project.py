@@ -248,6 +248,12 @@ def input_event_key_text(keycode: int, *, physical: bool = True, ctrl: bool = Fa
     action through `InputMap` in a real pass, so a wrong field name is a failure here rather
     than a silently unbindable action.
     """
+    if keycode is None:
+        # An unknown key name must not become an event with `"physical_keycode":None`: the action
+        # then *looks* bound in the input map while nothing can ever press it. Refuse, and let the
+        # caller say which name it got wrong.
+        raise ValueError("unknown key name (no such Key constant) — use a name like up, down, "
+                         "space, enter, r, or a numeric Key code")
     fields = [
         '"resource_local_to_scene":false', '"resource_name":""', '"device":-1', '"window_id":0',
         f'"alt_pressed":{"true" if alt else "false"}',
@@ -369,6 +375,12 @@ def key_constant(name: str) -> int | None:
         return ord(s.upper()) if s.isalpha() else ord(s)
     if len(s) == 2 and s[0] == "k" and s[1].isalpha():
         return ord(s[1].upper())
+    # The names people actually type. `keyup`/`keydown` are in the table above, but a design that
+    # says "up" must not come back as an unbound action — and `input_event_key_text(None)` used to
+    # write `"physical_keycode":None` into project.godot, an event nothing can ever press while the
+    # input map reports the action as bound. That is the exact defect the scanner now catches.
+    if s in ("up", "down", "left", "right"):
+        return {"up": 4194306, "down": 4194307, "right": 4194308, "left": 4194309}[s]
     if s.startswith("key_"):
         return key_constant(s[4:])
     if s.startswith("key") and len(s) > 3 and s[3].isalpha():
@@ -839,6 +851,34 @@ def scan_project(project: Path) -> ProjectScan:
                          severity="warning",
                          hint='an action body is {"deadzone": 0.5, "events": […]}')
 
+    # A *count* of declared actions is not an answer. An action with an empty `events` list parses,
+    # is in the InputMap, and can never be pressed: `is_action_just_pressed` is false forever, so the
+    # controller reading it is dead code that every tool swears is fine. `Workspace/snake_03122026`
+    # had eight of them, every one empty, and the audit line read `input actions: 8`; the design, the
+    # architecture and the acceptance criteria all asked for a ninth (`restart`) nobody had declared.
+    # The invariant and causal harnesses press the project's own mapped actions, so with nothing
+    # mapped they press nothing and the box measures nothing while reporting a run.
+    unbound = [a for a, events in scan.input_actions.items() if not events]
+    if unbound:
+        shown = ", ".join(f"`{a}`" for a in sorted(unbound)[:8])
+        more = f", +{len(unbound) - 8} more" if len(unbound) > 8 else ""
+        # An accusation needs a subject. A scaffold with no scripts yet has nobody claiming a
+        # control scheme, so every-unbound is a to-do; once the project has scripts, an input map
+        # that cannot be pressed is a game that does not answer to the player — and the invariant
+        # and causal harnesses press exactly those actions.
+        # `scan.scripts` is not populated yet at this point in the pass, so ask the filesystem —
+        # and asking is cheap: one directory walk of a project the scan is already reading.
+        has_code = bool(_iter_files(project, SCRIPT_EXTS))
+        every = len(unbound) == len(scan.input_actions) and has_code
+        scan.add("project.godot", "input-actions-unbound",
+                 f"{len(unbound)} of {len(scan.input_actions)} input action(s) have no key or "
+                 f"controller binding ({shown}{more})"
+                 + (" — nothing in the game can ever be pressed" if every else ""),
+                 severity="error" if every else "warning",
+                 hint='bind them with godot_cli_input_map(action="…", keys=["up", "w"]) — '
+                      'an action body is {"deadzone": 0.5, "events": [Object(InputEventKey,…])}')
+
+
     # --- scenes / resources
     for f in _iter_files(project, SCENE_EXTS + RESOURCE_EXTS):
         rel, res = _rel(project, f), _res(project, f)
@@ -1018,9 +1058,12 @@ def scan_project(project: Path) -> ProjectScan:
             continue
         scan.unreachable.append(sc.rel)
 
+    # `input_actions` alone is the number that lied: eight declared actions with empty `events`
+    # lists count as eight and none of them can be pressed.
     counts = {"scenes": len(scan.scenes), "scripts": len(scan.scripts),
               "assets": len(scan.assets), "autoloads": len(scan.autoloads),
-              "input_actions": len(scan.input_actions)}
+              "input_actions": len(scan.input_actions),
+              "input_bound": sum(1 for ev in scan.input_actions.values() if ev)}
     counts["nodes"] = sum(len(s.nodes) for s in scan.scenes.values())
     counts["signals"] = sum(len(s.connections) for s in scan.scenes.values())
     scan.counts = counts

@@ -409,6 +409,30 @@ class UnbornDiffEvidenceTests(unittest.TestCase):
         self.assertTrue(is_bookkeeping(".gamebuilder/lessons.json"))
         self.assertFalse(is_bookkeeping("GodotProject/scripts/main.gd"))
 
+    def test_the_harnesss_own_scratch_is_not_the_authors_work_either(self):
+        """Same rule as the livelock digest (rule 19) and the capture pruner (rule 27), one level up.
+
+        `godot_cli_eval` rewrites `tools/gb_eval_gen.gd` with the snippet it is about to run and the
+        api pass leaves `tools/gb_api_out.json` beside it. In the observed run the reviewer was handed
+        those bytes among the `.gd` files — and a reviewer that spends its evidence budget on the
+        instrument is a reviewer that refuses the feature for having changed nothing.
+        """
+        proj = self._godot_tree()
+        (proj / "tools").mkdir()
+        (proj / "tools" / "gb_eval_gen.gd").write_text("extends SceneTree\n", encoding="utf-8")
+        (proj / "tools" / "gb_harness.gd").write_text("extends SceneTree\n", encoding="utf-8")
+        (proj / "tools" / "gb_api_out.json").write_text("{}\n", encoding="utf-8")
+        (proj / "tools" / "level_tool.gd").write_text("extends Node\nclass_name LevelTool\n",
+                                                      encoding="utf-8")
+        (proj / "assets").mkdir()
+        (proj / "assets" / "snake.glb.import").write_text("[remap]\n", encoding="utf-8")
+        res = self.gm.diff()
+        for scratch in ("gb_eval_gen.gd", "gb_harness.gd", "gb_api_out.json", "snake.glb.import"):
+            self.assertNotIn(scratch, res.content,
+                             f"{scratch} is the box taking a reading, not a change to review")
+        self.assertIn("LevelTool", res.content,
+                      "a project's own script under tools/ is the author's work and must be shown")
+
     def test_blobs_are_named_and_never_dumped(self):
         proj = self._godot_tree()
         (proj / "assets").mkdir()

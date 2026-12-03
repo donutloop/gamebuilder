@@ -46,6 +46,15 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(d.description, "a newsroom sim",
                          "continuing must keep the brief the plan was made from")
 
+    def test_a_closed_record_counts_attempts_as_well_as_verdicts(self):
+        """`done 0 failed 0` describes a run that shipped nothing *and* a run that attempted two
+        features and proved nothing about either — the second is the one that cost an hour.
+        `Workspace/snake_03122026` closed exactly that way after losing both features."""
+        self.store.begin("a neon snake", model="m")
+        self.store.close("finished", done=0, failed=1, attempted=2)
+        rec = self.store.load()
+        self.assertEqual((rec.done, rec.failed, rec.attempted), (0, 1, 2))
+
     def test_typing_a_different_idea_at_a_existing_session_is_refused_not_dropped(self):
         """The dangerous one: the human typed a sentence, and the worst answer is to ignore it."""
         self.store.begin("a newsroom sim", model="m")

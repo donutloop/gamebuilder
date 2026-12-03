@@ -70,6 +70,50 @@ API_CACHE_KEEP = 40
 SHOT_NAME = "gb_screenshot.gd"
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates" / "godot"
 
+#: A project may keep its own patched copy of one of these — by saying so, in the file itself, on
+#: its first lines. The mark is something a *person* writes: a session on a clock is not the
+#: authority on the instrument that judges it (the same argument that keeps `arch_author` out of the
+#: toolkit, AGENTS.md rule 35). What happened here instead: a reviewer's wrong advice ("add `async`")
+#: reached `tools/gb_harness.gd`, the engine's own answer became `Unexpected identifier "async"`, and
+#: for the rest of that run the test, boot and screenshot passes all failed on the loop's *own*
+#: instrument while every lane in the feed blamed the game.
+INSTRUMENT_PATCH_MARK = "gamebuilder: patched instrument"
+
+#: Where a software Vulkan ICD may live, and how to point the loader at it. Probed, never assumed:
+#: the box's own device is tried first, and the first candidate that yields a real device wins.
+ICD_DIRS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
+GL_CANDIDATES = ("lvp_icd.json", "vk_swiftshader_icd.json", "lvp_icd.aarch64.json")
+GL_ENV_KEYS = ("VK_DRIVER_FILES", "VK_ICD_FILENAMES")
+GL_STAMP = "gl_context.json"
+GL_STAMP_MAX_AGE_S = 6 * 3600.0     # a driver update changes the answer; a stale 'yes' must not lie
+GL_PROBES_MAX = 3                   # bounded: a probe that walks the whole catalogue is a boot storm
+
+
+def shipped_instruments() -> frozenset[str]:
+    """The file names the *install* owns inside a project.
+
+    Read from the shipped template directory rather than written out again by hand: a template added
+    to the install becomes instrument material in the same commit, and there is no second list to
+    forget to update (the one-vocabulary rule this repository keeps learning).
+    """
+    try:
+        return frozenset(p.name for p in TEMPLATES.glob("*.gd") if p.is_file())
+    except OSError:                                    # a broken install says so where it is used
+        return frozenset()
+
+
+#: What the instruments *write* under the project's own `tools/`: the eval pass regenerates
+#: `gb_eval_gen.gd` with the snippet it is about to run, and the api pass writes its answer next to
+#: its request. None of these is template material (so `_check_instrument` leaves them alone), and
+#: none of them is the author's work either — the reviewer's diff filter and the livelock digest both
+#: need to know the difference.
+INSTRUMENT_OUTPUTS = frozenset({EVAL_GEN, API_REQ, API_OUT})
+
+
+def instrument_file_names() -> frozenset[str]:
+    """Every file name the harness owns inside a project: the install's templates and its outputs."""
+    return shipped_instruments() | INSTRUMENT_OUTPUTS
+
 
 @dataclass
 class _PassCache:
@@ -105,6 +149,19 @@ def _caps_version(caps: Any) -> str:
     return "unprobed"
 
 
+def boot_ok_seen(boot: GodotVerdict) -> bool:
+    """Did the boot pass fail *only* because the project has no main scene yet?
+
+    Split out so the rule is one thing in one place: `validate` downgrades that boot to
+    *not run* (an unborn project is not a broken one), and anything else — a script that will not
+    parse, a scene that will not load — stays the red pass it is.
+    """
+    blob = " ".join([m.message for m in boot.errors] + list(boot.diagnostics or [])).lower()
+    return ("no main scene defined" in blob
+            and not any("parse" in (m.message or "").lower() or
+                        "script error" in (m.message or "").lower() for m in boot.errors))
+
+
 class GodotCLI:
     def __init__(self, cfg, caps: Caps, jail: WorkspaceJail, watchdog: MemoryWatchdog,
                  guard: Guard, journal=None):
@@ -123,6 +180,10 @@ class GodotCLI:
         # the answer must come from the engine's own words, not from the model's hope.
         self._last_errors: dict[str, set[tuple]] = {}
         self._cache: _PassCache | None = None
+        # Two things the lane must be able to say out loud rather than quietly fix: an instrument
+        # file that is not the one the install shipped, and a box that cannot make a GL context.
+        self._instrument_notes: list[str] = []
+        self._gl: dict[str, Any] | None = None
 
     # --------------------------------------------------------------- layout
     def project(self) -> Path:
@@ -150,9 +211,41 @@ class GodotCLI:
         return d
 
     # ---------------------------------------------------------------- new
+    #: The controls a project gets when nobody said what the game is. A design's own action names
+    #: belong here (rule 1: an action the engine could not map is refused at design time, so the
+    #: bootstrap should be able to make the ones it promised).
+    DEFAULT_INPUT_ACTIONS = ("move_left", "move_right", "move_up", "move_down", "action_a", "pause")
+    #: ...and what those defaults are *bound to*. A declared action with an empty `events` list is
+    #: not a control: it parses, it counts, and `is_action_just_pressed` is false forever. The
+    #: scaffold used to write six of them and call the project ready, and the audit called it
+    #: `input actions: 6` — the same lie the scanner now catches (rule 30's control, one lane over).
+    DEFAULT_INPUT_KEYS = {
+        "move_left": ("left", "a"), "move_right": ("right", "d"),
+        "move_up": ("up", "w"), "move_down": ("down", "s"),
+        "action_a": ("space", "enter"), "pause": ("escape", "p"),
+        "jump": ("space",), "fire": ("space",), "restart": ("r",),
+        "left": ("left", "a"), "right": ("right", "d"), "up": ("up", "w"),
+        "down": ("down", "s"),
+    }
+    #: The project's own icon. `config/icon` used to be written without the file, which put
+    #: `missing-icon` into every audit of every run ever bootstrapped here.
+    ICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" '
+                'viewBox="0 0 128 128"><rect width="128" height="128" fill="#101018"/>'
+                '<rect x="24" y="24" width="80" height="80" fill="#24e0a1"/></svg>\n')
+
     def scaffold_project(self, name: str = "Game", renderer: str = "mobile",
-                         main_scene: str = "res://scenes/main.tscn") -> ToolResult:
-        """Write a minimal Godot 4 project the validator accepts."""
+                         main_scene: str = "res://scenes/main.tscn",
+                         actions: "list[str] | None" = None) -> ToolResult:
+        """Write a minimal Godot 4 project the validator accepts — **and nothing it would fail on**.
+
+        Two defects used to be manufactured here and then reported by the auditor for the rest of
+        the run (`Workspace/snake_03122026`, present on all six audits): `application/run/main_scene`
+        pointing at a `scenes/main.tscn` nothing had ever written, and `config/icon` pointing at an
+        `icon.svg` nothing had written either. The first one is the blocker the pre-QA gate named on
+        every single feature all night and never staffed, and the feature that would have fixed it
+        was never run, because the run stopped after two. A bootstrap may not invent the defect its
+        own instrument then reports (AGENTS.md rule 8, one level down).
+        """
         from ..safety.sandbox import SafetyViolation
         try:
             proj = self.project()
@@ -172,17 +265,31 @@ class GodotCLI:
             if not d.is_dir():
                 d.mkdir(parents=True, exist_ok=True)
                 created.append(rel + "/")
+        #: what the caller has to do that this tool deliberately did not fake
+        todo: list[str] = []
+        want = [str(a).strip() for a in (actions if actions is not None
+                                         else self.DEFAULT_INPUT_ACTIONS)
+                if str(a).strip()]
         pg = proj / "project.godot"
         if not pg.is_file():
+            scene_rel = str(main_scene or "").replace("res://", "", 1).lstrip("/")
+            # The scene is written by `godot_cli_scene`, not here: a hand-written `.tscn` is where
+            # agents fail silently (AGENTS.md), and a `main_scene` pointing at nothing is a project
+            # that boots to black while every call reports success.
+            have_scene = bool(scene_rel) and (proj / scene_rel).is_file()
+            if not have_scene:
+                todo.append(f'no main scene yet: author {main_scene} with godot_cli_scene, then '
+                            f'godot_cli_project_setting(key="application/run/main_scene", '
+                            f'value="{main_scene}")')
             pg.write_text(
                 "; Engine configuration file.\n"
                 "; Generated by gamebuilder — edit via godot_cli or the Editor, not by hand.\n"
                 "config_version=5\n\n"
                 "[application]\n\n"
                 f'config/name="{name}"\n'
-                'run/main_scene="' + main_scene + '"\n'
-                'config/features=PackedStringArray("4.7", "GL Compatibility")\n'
-                'config/icon="res://icon.svg"\n\n'
+                + (f'run/main_scene="{main_scene}"\n' if have_scene else "")
+                + 'config/features=PackedStringArray("4.7", "GL Compatibility")\n'
+                  'config/icon="res://icon.svg"\n\n'
                 "[display]\n\n"
                 'window/size/viewport_width=1280\n'
                 'window/size/viewport_height=720\n\n'
@@ -191,15 +298,44 @@ class GodotCLI:
                 'renderer/rendering_method.mobile="gl_compatibility"\n\n'
                 "[input]\n\n"
                 + "\n".join(
-                    f'{k}={{\n"deadzone": 0.5,\n"events": []\n}}' for k in
-                    ("move_left", "move_right", "move_up", "move_down", "action_a", "pause"))
+                    f'{k}={{\n"deadzone": 0.5,\n"events": []\n}}' for k in want)
                 + "\n", encoding="utf-8")
+            # Bind what we can name, through the lane that writes input bindings (so the engine
+            # reads the same bytes `godot_cli_input_map` would have written). An action whose name
+            # says nothing stays unbound and is named in `todo` below — the scaffold may invent a
+            # starting point, not a control scheme nobody asked for.
+            for k in want:
+                keys = self.DEFAULT_INPUT_KEYS.get(k.lower())
+                if not keys:
+                    continue
+                try:
+                    events = [gp.input_event_key_text(code)
+                              for code in (gp.key_constant(key) for key in keys) if code is not None]
+                    if not events:
+                        continue
+                    pg.write_text(
+                        gp.bind_input_text(pg.read_text(encoding="utf-8"), k, events)[0],
+                        encoding="utf-8")
+                except Exception as exc:                            # noqa: BLE001 - a scaffold still
+                    log.debug("input bind failed for %s: %s", k, exc)  # works with unbound actions
             created.append("project.godot")
+            if want:
+                todo.append(f"{len(want)} input action(s) are declared with no keys yet: bind them "
+                            f'with godot_cli_input_map(action="…", keys=[…]) — an unmapped action '
+                            f"hears nothing, so `is_action_just_pressed` is a promise that cannot be "
+                            f"kept")
+        icon = proj / "icon.svg"
+        if not icon.is_file():
+            # Not a placeholder to be believed — a real file so the project is valid, and the
+            # artist lane replaces it when the look target asks for one.
+            icon.write_text(self.ICON_SVG, encoding="utf-8")
+            created.append("icon.svg")
         if self.journal:
             self.journal.note_file_op("write", f"{self.jail.rel(proj)}/project.godot")
         return ToolResult(True, content=f"godot project at {self.jail.rel(proj)}\n"
-                                        f"created: {', '.join(created) or '(all present)'}",
-                          data={"project": str(proj), "created": created})
+                                        f"created: {', '.join(created) or '(all present)'}"
+                                        + ("\n" + "\n".join(todo) if todo else ""),
+                          data={"project": str(proj), "created": created, "todo": todo})
 
     def _ensure_imported(self) -> None:
         """Make the engine able to see this project's `class_name`s before any pass that needs them.
@@ -238,10 +374,57 @@ class GodotCLI:
                     self.import_assets()
                     return
 
+    # ------------------------------------------------------------- instruments
+    def instrument_notes(self) -> list[str]:
+        """What the lane had to fix about its own instrument files, in the words it said."""
+        return list(self._instrument_notes)
+
+    def _note_instrument(self, text: str) -> None:
+        self._instrument_notes.append(text[:300])
+        if len(self._instrument_notes) > 8:
+            self._instrument_notes[:] = self._instrument_notes[-8:]
+
+    def _check_instrument(self, target: Path, src: Path) -> None:
+        """Believe the copy on disk only after comparing it with the bytes the install shipped.
+
+        A harness that is *valid but stale* is the nasty case (the same lesson the `.godot` class
+        cache taught): it looks like a broken project, not like a broken gauge. `_ensure_script` used
+        to copy "unless it is already there", so once a project had a `tools/gb_harness.gd` nothing
+        ever looked at it again. In `Workspace/snake_03122026` an authoring session applied a
+        reviewer's invented advice (`add async`) to that file; GDScript 4 has no `async` keyword, the
+        parse error killed the harness, and test/boot/screenshot stayed red for the rest of the run —
+        with the loop blaming the game, because the instrument was never re-read.
+        """
+        if target == src or not src.is_file() or not target.is_file():
+            return
+        try:
+            disk = target.read_bytes()
+            shipped = src.read_bytes()
+        except OSError:
+            return
+        if disk == shipped:
+            return
+        rel = self.jail.rel(target) if target.is_relative_to(self.jail.root) else str(target)
+        if INSTRUMENT_PATCH_MARK in disk[:600].decode("utf-8", "replace"):
+            self._note_instrument(f"{rel} keeps a marked local patch ({src.name} shipped bytes not "
+                                  f"applied) — a person wrote that mark, so it stays")
+            return
+        try:
+            shutil.copy2(src, target)
+        except OSError as exc:                        # a lane that cannot repair still runs
+            self._note_instrument(f"{rel} differs from the shipped {src.name} and could not be "
+                                  f"restored ({exc.__class__.__name__})")
+            return
+        self._note_instrument(f"{rel} was not the shipped {src.name}; restored from the install "
+                              f"before this pass — the loop may not patch the instrument it is "
+                              f"judged with (write `{INSTRUMENT_PATCH_MARK}` in the file to keep a "
+                              f"deliberate local patch)")
+
     def _ensure_script(self, filename: str) -> str:
-        """Drop one of our in-engine scripts into the project unless it is already there."""
+        """Drop one of our in-engine scripts into the project, believing it only after a compare."""
         target = self.project() / "tools" / filename
         if target.is_file():
+            self._check_instrument(target, TEMPLATES / filename)
             return str(target.relative_to(self.project()))
         src = TEMPLATES / filename
         if not src.is_file():
@@ -250,16 +433,15 @@ class GodotCLI:
         (self.project() / "tools").mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, target)
         assert_file = self.project() / "gb_assert.gd"
-        if not assert_file.is_file():
-            a = TEMPLATES / "gb_assert.gd"
-            if a.is_file():
-                shutil.copy2(a, assert_file)
+        if assert_file.is_file():
+            self._check_instrument(assert_file, TEMPLATES / "gb_assert.gd")
+        elif (TEMPLATES / "gb_assert.gd").is_file():
+            shutil.copy2(TEMPLATES / "gb_assert.gd", assert_file)
         return str(target.relative_to(self.project()))
 
     def _ensure_harness(self, proj: Path) -> str:
-        target = proj / "tools" / HARNESS_NAME
-        if target.is_file():
-            return str(target.relative_to(proj))
+        # Deliberately not "if it exists, done": the file existing is exactly the case that has to
+        # be compared. `_ensure_script` owns that decision for every instrument in the install.
         return self._ensure_script(HARNESS_NAME)
 
     # ------------------------------------------------------------- diagnostics
@@ -292,16 +474,181 @@ class GodotCLI:
              cwd: Path | None = None, need: float = GODOT_MEM_GIB,
              use_xvfb: bool = False, env: dict[str, str] | None = None) -> GodotVerdict:
         self.guard.require(self.guard.check_godot(argv))
+        gl = bool(use_xvfb and self.caps.have("xvfb"))
+        if gl:
+            # A box that cannot make a GL context does not learn anything new from being booted at
+            # it every feature. The probe is believed because it watched the engine's own banner.
+            dead = self._gl_dead_reason()
+            if dead:
+                return GodotVerdict(kind=kind, exit_code=-1, ok=False, render_problem=True,
+                                    crashes=[f"no GL context available: {dead}"],
+                                    notes=[f"cached in {GL_STAMP} per binary; delete that file to "
+                                           f"re-probe after changing the driver "
+                                           f"(GB_GODOT_BIN, or the driver itself)"])
+        full: list[str] = []
+        if gl:
+            full += [self.cfg.godot.xvfb_path or "xvfb-run", "-a",
+                     "--server-args=-screen 0 1280x720x24"]
+            cached = self._gl_env()
+            if cached:                    # the ICD that was measured to work on this box, if any
+                env = {**(env or {}), **cached}
+        full += argv
+        v = self._exec(full, timeout, cwd or self.jail.root, need, kind, stem, env)
+        if gl and v.render_problem:
+            v = self._gl_fallback(full, timeout, kind, stem, cwd, need, env, v)
+        for note in self._drain_instrument_notes():
+            if note not in v.notes:
+                v.notes.insert(0, note)
+        return v
+
+    def _drain_instrument_notes(self) -> list[str]:
+        out, self._instrument_notes = list(self._instrument_notes), []
+        return out
+
+    # ------------------------------------------------------------------ GL lane
+    def _binary_key(self) -> str:
+        try:
+            b = Path(self.binary()).resolve()
+            st = b.stat()
+            return f"{b}:{st.st_size}:{st.st_mtime_ns}"
+        except Exception:                                       # noqa: BLE001 - a blind probe is
+            return "unknown"                                    # allowed to be blind, not fatal
+
+    def _icd_candidates(self) -> list[str]:
+        out: list[str] = []
+        for d in ICD_DIRS:
+            for name in GL_CANDIDATES:
+                p = Path(d) / name
+                if p.is_file() and str(p) not in out:
+                    out.append(str(p))
+        return out[:GL_PROBES_MAX]
+
+    def _gl_key(self) -> str:
+        """Everything the answer depends on: the binary, the ICD files, and the operator's own env.
+
+        A capability memo keyed on less than this is the bug AGENTS.md already records twice — a
+        green answer replayed after the thing it actually depended on changed underneath it.
+        """
+        import os
+        parts = [self._binary_key()]
+        for p in self._icd_candidates():
+            try:
+                st = Path(p).stat()
+                parts.append(f"{p}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                parts.append(p)
+        parts.append("env:" + ",".join(f"{k}={os.environ.get(k, '')}" for k in GL_ENV_KEYS))
+        return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+    def _gl_state(self) -> dict[str, Any] | None:
+        if self._gl is not None:
+            return self._gl
+        p = self._gl_stamp_path()
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict) or raw.get("key") != self._gl_key():
+            return None                                  # different binary / ICDs: not our answer
+        if time.time() - float(raw.get("ts", 0) or 0) > GL_STAMP_MAX_AGE_S:
+            return None                                  # a driver update may have fixed or broken it
+        # The answer is a *path*, and paths go away. A stamp naming a deleted ICD must not be
+        # replayed: the child then inherits `VK_DRIVER_FILES=/somewhere/gone.json`, the Vulkan
+        # loader finds no device at all, and every pass dies with `Couldn't create Vulkan device`
+        # while the stamp insists the box has GL. That is the confident-green shape again — and a
+        # test that handed this lane a temporary ICD found it, which is what tests are for.
+        for key, value in ((raw.get("env") or {}) if isinstance(raw.get("env"), dict) else {}).items():
+            if str(value).startswith("/") and not Path(str(value)).is_file():
+                log.debug("gl stamp names a vanished %s=%s — re-probing", key, value)
+                return None
+        self._gl = raw
+        return raw
+
+    def _gl_stamp_path(self) -> Path:
+        return self.artifacts().parent / "caps" / GL_STAMP
+
+    def _gl_write(self, env: dict[str, str], device: str = "", dead: str = "") -> None:
+        state = {"key": self._gl_key(), "ts": time.time(), "env": env, "device": device,
+                 "dead": dead, "binary": self._binary_key()}
+        self._gl = state
+        p = self._gl_stamp_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+            tmp.replace(p)
+        except OSError as exc:                            # a stamp that cannot be written is a
+            log.debug("gl stamp not written: %s", exc)     # re-probe next time, never a failure
+
+    def _gl_dead_reason(self) -> str:
+        st = self._gl_state()
+        return str((st or {}).get("dead") or "")
+
+    def _gl_env(self) -> dict[str, str]:
+        st = self._gl_state()
+        return dict((st or {}).get("env") or {})
+
+    def _gl_fallback(self, full: list[str], timeout: float, kind: str, stem: str,
+                     cwd: Path | None, need: float, env: dict[str, str] | None,
+                     first: GodotVerdict) -> GodotVerdict:
+        """The box's own Vulkan device failed: try the software ICDs, once, and remember the answer.
+
+        Measured on this node: the NVIDIA ICD cannot create a device for a headless Xvfb session
+        (`Couldn't create Vulkan device (VkResult error -3)`, then every display driver fails), while
+        the Mesa lavapipe ICD comes up as `Vulkan 1.4.318 - Forward+ - Using Device #0: llvmpipe`
+        and the screenshot harness writes a real PNG. The lane used to pay that dead boot every
+        single feature and never learn.
+        """
+        base = self._gl_env()
+        for icd in self._icd_candidates():
+            if icd in base.values():
+                continue                                  # already the answer we are using
+            tried = dict(env or {})
+            tried.update({k: icd for k in GL_ENV_KEYS})
+            v = self._exec(full, timeout, cwd or self.jail.root, need, kind, f"{stem}-gl", tried)
+            if not v.render_problem:
+                device = self._banner_device(v)
+                self._gl_write({k: icd for k in GL_ENV_KEYS}, device=device)
+                v.notes.insert(0, f"GL context found with the software ICD {Path(icd).name} "
+                                  f"({Path(icd)}); cached for this binary")
+                return v
+        self._gl_write({}, dead="the box's own Vulkan device and "
+                               f"{len(self._icd_candidates())} software ICD(s) all failed to start a "
+                               f"rendering device")
+        first.notes.append("no GL context on this box: the vendor device and every software ICD "
+                           "failed. Frames cannot be captured until a driver works — this is a host "
+                           "gap (see TODO.md), not a bug in the scene")
+        return first
+
+    def _banner_device(self, v: GodotVerdict) -> str:
+        """The engine's own `Using Device #0: …` banner, for the stamp — the thing that proves the
+        pass really had a device rather than merely not complaining about missing one."""
+        try:
+            text = Path(v.log_path).read_text(encoding="utf-8", errors="replace")[-8000:]
+        except (OSError, TypeError, ValueError):
+            return ""
+        for line in text.splitlines():
+            if "Using Device" in line:
+                return line.strip()[:200]
+        return ""
+
+    def gl_status(self) -> dict[str, Any]:
+        """What this box can do about frames, as data — read by the camera lane and `status`."""
+        st = self._gl_state()
+        if st is None:
+            return {"probed": False, "usable": None,
+                    "note": "no GL pass has run yet this project, so the box is unprobed, not known-bad"}
+        return {"probed": True, "usable": not bool(st.get("dead")), "env": st.get("env") or {},
+                "device": st.get("device", ""), "reason": st.get("dead", ""),
+                "binary": st.get("binary", "")}
+
+    def _exec(self, full: list[str], timeout: float, cwd: Path, need: float,
+              kind: str, stem: str, env: dict[str, str] | None) -> GodotVerdict:
         verdict = self.wd.admission(need, tier="heavy")
         if not verdict.allowed:
             return GodotVerdict(kind=kind, exit_code=-1, ok=False,
                                 crashes=[f"refused by memory watchdog: {verdict.reason}"],
                                 notes=["AGENTS.md host-safety interlock — not an engine bug"])
-        full: list[str] = []
-        if use_xvfb and self.caps.have("xvfb"):
-            full += [self.cfg.godot.xvfb_path or "xvfb-run", "-a",
-                     "--server-args=-screen 0 1280x720x24"]
-        full += argv
         log_dir = self.artifacts() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         # M-GPU: a boot/screenshot pass is device work. Hold the seat for its duration and let
@@ -319,7 +666,7 @@ class GodotCLI:
                                     notes=["one GB10: heavy device passes serialise with inference "
                                            "(GB_HOST_GPU_WAIT_S widens the window)"])
             proc = execute(ExecSpec(
-                argv=full, cwd=cwd or self.jail.root, timeout_s=timeout,
+                argv=full, cwd=cwd, timeout_s=timeout,
                 mem_max_gib=GODOT_CAP_GIB, cpu_quota_pct=800, nice=10, idle_io=True,
                 strip_display=True, env=env, log_dir=log_dir, log_stem=stem))
         text = proc.stdout + "\n" + proc.stderr
@@ -409,7 +756,15 @@ class GodotCLI:
             argv.append("--verbose")
         boot = self._run(argv, self.cfg.godot.validate_timeout_s, "validate", "validate")
 
-        ok = lint.ok and boot.ok and scan.ok
+        # An unborn project is not a broken project. Godot exits 1 on `no main scene defined in the
+        # project`, and the scaffold deliberately no longer invents a `scenes/main.tscn` it has not
+        # written (rule 8) — so the boot pass used to answer "the game is broken" about a project
+        # whose first feature *is* building that scene. The lane that cannot boot anything yet reports
+        # the boot pass as not-run and says why; lint and the offline scan still decide, and the
+        # scan's own `no-main-scene` warning names the call that sets it once the scene exists.
+        not_built_yet = (not boot.ok and boot_ok_seen(boot))
+        boot_ok = None if not_built_yet else boot.ok
+        ok = lint.ok and (boot_ok is None or boot_ok) and scan.ok
         parts: list[str] = []
         if scan.problems:
             parts.append("[project scan]  (offline — no engine pass was needed to find these)")
@@ -422,7 +777,11 @@ class GodotCLI:
                          + " · ".join(f"{k}={v}" for k, v in scan.counts.items()) + ")")
         if lint_v is not None:
             parts.append("[script+scene coverage]  " + lint_v.brief(max_errors=15))
-        parts.append("[boot pass]  " + boot.brief(max_errors=15))
+        parts.append("[boot pass]  " + ("not run: no main scene yet — the game has nothing to boot "
+                                        "(build the scene, then "
+                                        "godot_cli_project_setting(key=\"application/run/main_scene\", "
+                                        "value=\"res://scenes/main.tscn\"))"
+                                        if not_built_yet else boot.brief(max_errors=15)))
         parts.extend(self._delta("validate", boot))
         if ok:
             parts.append("All three passes green: every .gd/.tscn/.tres loads and the project boots.")
@@ -430,7 +789,7 @@ class GodotCLI:
             parts.append("Fix the FIRST error, then re-validate — later errors are usually cascades.")
         content = "\n".join(parts)
         res = ToolResult(ok, content=content,
-                         data={"kind": "validate", "lint_ok": lint.ok, "boot_ok": boot.ok,
+                         data={"kind": "validate", "lint_ok": lint.ok, "boot_ok": boot_ok,
                                "scan_ok": scan.ok, "cached": False,
                                "errors": len(boot.errors) + (len(lint_v.errors) if lint_v else 0)
                                          + len(scan.errors()),
@@ -877,10 +1236,14 @@ class GodotCLI:
                       use_xvfb=gl)
         budget = dict(self.cfg.godot.perf_budget_max)
         breaches: list[str] = []
+        # A software rasteriser is a real GL context but not a real GB10: it produces numbers a
+        # headless pass cannot, and it produces them ~10x slower than the device. Believing its fps
+        # as *the game's* frame rate is the same mistake as believing a headless loop's.
+        soft = bool(gl and self._gl_env())
         fps = v.monitors.get("Fps")
         if fps is not None and fps < self.cfg.godot.min_fps:
             breaches.append(f"Fps={fps:.1f} < minimum {self.cfg.godot.min_fps:.0f} "
-                            f"({'real GL run' if gl else 'headless: not a frame-rate measurement'})")
+                            f"({'software rasteriser (llvmpipe): not the frame rate a player sees' if soft else 'real GL run' if gl else 'headless: not a frame-rate measurement'})")
         for k, cap in budget.items():
             val = v.monitors.get(k)
             if val is None and k in ("DrawCalls", "DrawCallsPrimitives"):
@@ -898,6 +1261,10 @@ class GodotCLI:
                 and v.frame_ms["max"] > max_cap:
             breaches.append(f"frame max={v.frame_ms['max']:.1f}ms > budget {max_cap:.0f}ms")
         content = v.brief()
+        if soft:
+            content += ("\n(software Vulkan ICD in use on this box — the frame exists and is "
+                        "renderable, but the fps/draw-call figures are the CPU rasteriser's, not "
+                        "the GB10's: treat them as a floor, not as the perf gate's answer)")
         if not gl:
             content += "\n(headless sampling: no vsync, no renderer — fps/draw-calls here are not " \
                        "a frame-rate measurement; pass gl=true for the real frame loop)"
@@ -920,6 +1287,18 @@ class GodotCLI:
         if not self.caps.have("xvfb"):
             return ToolResult(False, error="screenshot needs a display server but Xvfb is absent",
                               kind="unavailable", hint=self.caps.install_hint("xvfb"))
+        dead = self._gl_dead_reason()
+        if dead:
+            # Declining is not failing: a box that cannot make a device learns nothing new from a
+            # boot, and every feature used to pay one (three dead boots in `snake_03122026`, each
+            # holding the one GPU seat, each leaving `vision_inspect` nothing to review).
+            return ToolResult(False,
+                              error=f"this box cannot make a GL context: {dead}",
+                              kind="no-gl",
+                              hint="not a problem with the scene: the vendor Vulkan device and every "
+                                   "software ICD failed to start a rendering device. Install/repair a "
+                                   "working ICD, then delete .gamebuilder/caps/gl_context.json to "
+                                   "re-probe. Until then no visual claim can be certified")
         rel = self._ensure_harness(proj)
         self._ensure_imported()
         target = self.jail.check_write(out)
@@ -1049,8 +1428,23 @@ class GodotCLI:
          "this snippet runs inside a script that *extends SceneTree*: it IS the tree, so there is no "
          "`get_tree()` — use `Engine.get_main_loop() as SceneTree` and take nodes from its `root`"),
         ("nonexistent function",
-         "do not guess the API: `godot_cli_api` reports what this build really has (ClassDB of the exact binary), and "
-         "godot_cli_eval on `ClassDB.class_exists(...)` settles the rest"),
+         "do not guess the API: `godot_cli_api` reports what this build really has (ClassDB of the "
+         "exact binary), and godot_cli_eval on `ClassDB.class_exists(...)` settles the rest"),
+        # The recorder lane's own thrash, from `Workspace/snake_03122026`: six calls of
+        # `res = await GBHarness.run(...)  # res.ok`, each one red, each one the same sentence back.
+        # Two identical failures halt a session, so the three facts that were missing are the whole
+        # hint — and `godot_cli_api` answers the rest of the engine's surface.
+        ("gbharness",
+         "`await GBHarness.run(...)` returns an **exit code (int)** — there is no `.ok`, `.data` or "
+         "`.crashes` on it. Ask the int: `var code = await GBHarness.run(...) ; if code != 0: …`. "
+         "The structured facts come out of the run's stdout (`GB_RESULT {json}`), and "
+         "`godot_cli_api(class=[…])` reports the real signature of anything else you are about to call"),
+        ("gbresult",
+         "print exactly **one** `GB_RESULT {json}` line and nothing else on that channel — the lanes "
+         "parse the last one and ignore prose. Report the facts a rule needs with "
+         "`GBSpec.report(name, value)` / `report_state(name, state)` / `event(name)`, called every "
+         "frame from the game loop; a fact the game never reports is measured as *unevidenced*, "
+         "which is not a pass"),
     )
 
     def _eval_hint(self, code: str, v: Any) -> str:
@@ -1060,8 +1454,11 @@ class GodotCLI:
         for needle, how in self.EVAL_LESSONS:
             if needle in blob:
                 return how
+        # `godot_cli_inspect` reads the **project**, not the engine — it was the sentence that let a
+        # coder keep guessing signatures while the hint pointed at the wrong instrument (rule 38).
         return ("Fix the snippet or the code it exercises, then re-run; a guessed value is worse than "
-                "no value. If the question is what the engine has, ask it with godot_cli_inspect.")
+                "no value. If the question is what the engine has, ask the build itself with "
+                "godot_cli_api(class=[\u2026]); godot_cli_inspect reads the project, not the engine.")
 
     def scene_op(self, op: str, scene: str, parent: str = ".", name: str = "", type: str = "",
                  inst: str = "", node: str = "", props: str = "", script: str = "",
@@ -2514,12 +2911,20 @@ def specs(cli: GodotCLI) -> list[ToolSpec]:
                   "additionalProperties": False},
                  cli.export, tier=Tier.HEAVY, category="godot", requires=req),
         ToolSpec("godot_cli_new_project",
-                 "Scaffold a minimal Godot 4 project (project.godot, folders, input map) to start a new game.",
+                 "Scaffold a minimal Godot 4 project (project.godot, folders, input map) to start a "
+                 "new game. It does not invent a main scene or an icon it has not written: pass the "
+                 "design's action names, author the scene with godot_cli_scene, and the result names "
+                 "whatever is still missing.",
                  {"type": "object", "properties": {
                      "name": {"type": "string", "default": "Game"},
                      "renderer": {"type": "string", "enum": ["mobile", "forward"], "default": "mobile"},
                      "main_scene": {"type": "string",
-                                    "default": "res://scenes/main.tscn"}},
+                                    "default": "res://scenes/main.tscn"},
+                     "actions": {"type": "array", "items": {"type": "string"},
+                                 "description": "the input action names this game's design promises "
+                                                "(up/down/left/right/jump/restart/…); they are "
+                                                "declared with empty bindings until "
+                                                "godot_cli_input_map gives them keys"}},
                   "additionalProperties": False},
                  cli.scaffold_project, tier=Tier.WRITE, category="godot"),
         ToolSpec("godot_cli_status",

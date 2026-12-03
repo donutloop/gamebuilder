@@ -376,19 +376,27 @@ def run(args) -> int:                                            # noqa: ANN001 
                      push=True if getattr(args, "push", False) else None)
         code = rep.exit_code()
     except KeyboardInterrupt:                                        # pragma: no cover - racing Ctrl-C
-        rep = type("R", (), {"stop_reason": "interrupted", "done": 0, "failed": 0, "outcomes": [],
-                             "seed": decision.description, "wall_s": 0.0})()
+        # The hard stop (second Ctrl-C) unwinds the cycle from under its own report. Read the one
+        # the autopilot published as it went, or `run.json` closes saying `done 0 failed 0` about a
+        # run that shipped nothing *and* lost a feature — two different facts, both worth keeping.
+        live = getattr(getattr(gf, "autopilot", None), "report", None)
+        rep = live if live is not None else type("R", (), {
+            "stop_reason": "interrupted", "done": 0, "failed": 0, "outcomes": [],
+            "seed": decision.description, "wall_s": 0.0})()
+        if getattr(rep, "stop_reason", "") == "":
+            rep.stop_reason = "interrupted"
         code = 130
     finally:
         lane.stop()
         feed.detach()
         feed.stop_role()
         reason = str(getattr(rep, "stop_reason", "") or "the run ended")
+        attempted = len(getattr(rep, "outcomes", None) or [])
         store.close(_run_status(rep, code), reason=reason,
                     done=int(getattr(rep, "done", 0) or 0),
-                    failed=int(getattr(rep, "failed", 0) or 0))
+                    failed=int(getattr(rep, "failed", 0) or 0), attempted=attempted)
         runlog.close(reason=reason, done=int(getattr(rep, "done", 0) or 0),
-                     failed=int(getattr(rep, "failed", 0) or 0))
+                     failed=int(getattr(rep, "failed", 0) or 0), attempted=attempted)
         _live_run_closed(feed, rep, journal=journal)
 
     if getattr(feed, "machine", False):

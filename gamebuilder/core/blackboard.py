@@ -355,8 +355,10 @@ class Blackboard:
             add("handover", ["… docs/STATE.md (written by the last feature's close):",
                              _tail(state, 1100)])
         else:
-            absent.append("docs/STATE.md — it has never been written (the last feature's close or "
-                          "`docs_state` would create it); do not go looking for it")
+            absent.append("docs/STATE.md — it has never been written; the last feature's close "
+                          "would have written it, or you at yours with "
+                          "docs_append(kind=\"state\", text=…). What the loop knows is already in "
+                          "this brief — do not spend a call opening a file that does not exist")
 
         hist = [str(h).strip() for h in (history or ()) if str(h).strip()]
         if hist:

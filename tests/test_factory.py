@@ -213,6 +213,35 @@ _SESSION_SEQ = [0]
 _WRITE_SEQ = [0]
 
 
+class FakeJournal:
+    """Mirrors the two write doors of `core/journal.py`, because the old double had neither.
+
+    It used to be two lambdas that dropped the write on the floor. That is precisely how the team
+    lane got away with never writing a handover note: the single-role lane called `write_state`, the
+    double pretended it had worked, and no test could tell a written file from a swallowed call.
+    """
+
+    def __init__(self, workspace: Path):
+        self.workspace = Path(workspace)
+        self.states: list[str] = []
+        self.appended: list[tuple[str, str]] = []
+
+    def write_state(self, summary, meta=None) -> Path:
+        p = self.workspace / "docs" / "STATE.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(summary).rstrip() + "\n", encoding="utf-8")
+        self.states.append(str(summary))
+        return p
+
+    def append(self, kind, text) -> Path:
+        p = self.workspace / "docs" / f"{str(kind).upper()}.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text((p.read_text(encoding="utf-8") if p.is_file() else "") + str(text),
+                     encoding="utf-8")
+        self.appended.append((str(kind), str(text)))
+        return p
+
+
 class RoleHarness:
     def __init__(self, workspace, brief="", roadmap=None, behaviour=None, verdicts=None,
                  git=None, shared=None, client=None, qa_client=None, **kwargs):
@@ -221,8 +250,7 @@ class RoleHarness:
         self.role = brief.split(":", 1)[-1].split(":")[0].strip() if ":" in brief else "?"
         self.roadmap = roadmap
         self.factory_seen_roles: list[str] = []
-        self.journal = type("J", (), {"write_state": lambda s, summary, meta=None: None,
-                                      "append": lambda s, k, t: Path("x")})()
+        self.journal = FakeJournal(workspace)
         self.git = git if git is not None else FakeGit({})
         # Injectable so a test can put the *reviewer's* client on the table without touching the
         # role agents': the reviewer answers through it, and whether a silent reviewer can buy a
@@ -273,6 +301,7 @@ class _RecordingProgress:
         self.closes: dict[str, dict] = {}
         self.skips: list[tuple[str, str]] = []
         self.lines: list[str] = []
+        self.features: list[int] = []
 
     def role_start(self, role, title="", *, turns=0, limit_s=0.0, stats=None):
         self.limits[role] = float(limit_s)
@@ -288,7 +317,8 @@ class _RecordingProgress:
         self.lines.append(str(text))
 
     def banner(self, text): pass
-    def feature(self, seq, feature, roles): pass
+    def feature(self, seq, feature, roles):
+        self.features.append(int(seq))
     def event(self, ev): pass
     def quality(self, score): pass
     def result(self, out): pass
@@ -1715,6 +1745,219 @@ class BoxPassLedgerTests(_TeamCase):
                          "a measured zero must not be quietly replaced by a guessed figure")
 
 
+class HandoverNoteTests(_TeamCase):
+    """The team lane owes the next, amnesiac session a handover — and never wrote one.
+
+    The single-role lane has always closed a feature by writing `docs/STATE.md` (what shipped, what
+    the verify pass said, what the next session needs to know). The team lane — the one
+    `gamebuilder autodiscovery` actually runs — never called it, so across `Workspace/snake_03122026`
+    the file was never written: the blackboard's handover section was permanently absent, and roles
+    spent nine calls between them opening a file the loop was supposed to have filled.
+    """
+
+    def _state_doc(self):
+        p = self.tmp / "docs" / "STATE.md"
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+    def test_a_finished_feature_leaves_a_handover_note(self):
+        git = FakeGit({"diff": "+func _jump() -> void:\n\tpassed = true\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Player can jump", detail="a jump on press", acceptance="the player leaves the ground",
+                   verify="godot_cli_test")
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(len(rep.outcomes), 1)
+        text = self._state_doc()
+        self.assertTrue(text.strip(), "the team lane closed a feature and wrote no handover at all")
+        self.assertIn("Player can jump", text)
+        self.assertIn(rep.outcomes[0].status.upper(), text)
+        self.assertIn("backlog:", text, "the next session needs the queue shape, not just the verdict")
+
+    def test_a_failed_feature_leaves_one_too_because_that_is_the_one_that_matters(self):
+        git = FakeGit({"diff": "+func jump()\n"})
+        team = TeamFactory(behaviour={"qa": {**GOOD_QA, "verify_exit": 3}, "reviewer": "approve"},
+                          git=git)
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Player can jump", detail="a jump on press", acceptance="the player leaves the ground",
+                   verify="godot_cli_test")
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertEqual(rep.done, 0, "the fixture must actually be a feature that did not ship")
+        out = rep.outcomes[0]
+        self.assertNotIn(out.status, ("done", ""), "the fixture must not be a shipped feature")
+        text = self._state_doc()
+        self.assertIn("why:", text, "a feature that failed is the one worth handing over")
+        self.assertIn(out.status.upper(), text)
+        self.assertIn("verify: none captured", text,
+                      "the handover must say no machine verdict exists, not leave it unsaid")
+
+
+
+class MeasureNothingTests(_TeamCase):
+    """Do not buy a measurement of bytes nobody wrote.
+
+    The livelock rule needs two identical attempts before it will spare the measurement lanes, and
+    that is right for a *reprint*. It is not right for the first attempt when the fact is already on
+    the table: in `Workspace/snake_03122026` an engineer session died at its 700 s budget with 19
+    reads and one write, and the loop still convened QA — a real engine boot — and a reviewer of
+    20-30 calls to look at a project whose `scenes/`, `scripts/` and `tests/` were empty.
+    """
+
+    READS_ONLY = ["fs_read"] * 12 + ["docs_read", "godot_cli_audit", "art_status", "docs_read"]
+
+    def _run(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={
+            "engineer": {"aborted": True, "turns": 14, "calls": 16, "tool_calls": self.READS_ONLY}},
+            git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        rep = gf.run("neon snake", max_features=1)
+        return rep, rec, team
+
+    def test_qa_and_the_reviewer_are_not_convened_on_an_empty_project(self):
+        rep, rec, team = self._run()
+        roles = [h.role for h in team.built]
+        self.assertIn("engineer", roles)
+        self.assertNotIn("qa", roles, "an engine boot measured a project with no scripts in it")
+        self.assertNotIn("reviewer", roles, "a reviewer reviewed a diff that could not exist")
+        skipped = [r for (r, _why) in rec.skips]
+        self.assertIn("qa", skipped)
+        self.assertIn("reviewer", skipped)
+
+    def test_the_skip_is_announced_billed_and_never_makes_anything_pass(self):
+        rep, rec, team = self._run()
+        out = rep.outcomes[0]
+        self.assertNotEqual(out.status, "done", "a feature nobody implemented cannot ship")
+        joined = " ".join(out.flags).lower()
+        self.assertIn("ran out of its budget without writing a file", joined)
+        self.assertIn("nothing new to measure", joined)
+        self.assertTrue(rec.skips, "a quiet skip is the loop shrinking where nobody can see it")
+        rows = [json.loads(ln) for ln in (self.tmp / ".gamebuilder" / "run_metrics.jsonl")
+                .read_text(encoding="utf-8").splitlines() if ln.strip()]
+        feat = [r for r in rows if r.get("ev") == "feature"][0]
+        self.assertIn("qa", feat["skipped"], "the ledger must say who was not called in, and why")
+
+    def test_an_author_that_wrote_a_file_still_gets_measured(self):
+        """The other direction, and the one that would be a fail-open in a costume: a session that
+        was cut off *after* writing is a half-built feature, and half a feature still deserves QA."""
+        git = FakeGit({})
+        team = TeamFactory(behaviour={
+            "engineer": {"aborted": True, "turns": 9, "calls": 12,
+                         "tool_calls": ["fs_read"] * 10 + ["fs_write", "fs_write"],
+                         "writes": {"scripts/snake.gd": "extends Node\n"}},
+            "qa": GOOD_QA}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement",
+                   acceptance="the snake advances", verify="godot_cli_test")
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertIn("qa", [h.role for h in team.built],
+                      "a truncated author that wrote files is a half-built feature, not an empty one")
+
+
+
+
+class FeatureNumberingTests(_TeamCase):
+    """`◆ feature 1` must be the first feature, not the second.
+
+    The header counts how many features this run has swung at, and it used to compute that as
+    `len(ap.outcomes) + 1` — correct only while an outcome entered that list *after* the feature
+    finished. Publishing the outcome up front (so an interrupted feature is still in the report)
+    shifted every header by one: the terminal and the journal both said `feature 2` about the first
+    feature of the run, which is the number an operator quotes when they say what broke.
+    """
+
+    def _run(self, n=2):
+        git = FakeGit({"diff": "+func _jump() -> void:\n\tpassed = true\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        for i in range(n):
+            ledger.add(f"Feature {i}", detail="a detail long enough to be machine-complete here",
+                       acceptance="an acceptance criterion for it", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        gf.run("neon snake", max_features=n)
+        return rec
+
+    def test_the_headers_count_from_one(self):
+        rec = self._run(2)
+        self.assertEqual(rec.features[:2], [1, 2],
+                         "the operator reads this number to say which feature broke")
+
+    def test_an_interrupted_feature_does_not_shift_the_next_one(self):
+        def stop():
+            raise SystemExit(130)
+        git = FakeGit({"diff": "+x\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA, "reviewer": {"on_run": stop, "turns": 2,
+                                                                   "calls": 3}}, git=git)
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Feature one", detail="a detail long enough to be machine-complete here",
+                   acceptance="an acceptance criterion for it", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        with self.assertRaises(SystemExit):
+            gf.run("neon snake", max_features=1)
+        self.assertEqual(rec.features, [1],
+                         "a published outcome is not a second feature")
+
+
+
+
+class RepairBudgetFloorTests(_TeamCase):
+    """A repair is the shortest job in the loop and the first one to starve.
+
+    `Workspace/snake_03122026`, 18:10: the feature that existed to fix the one blocker the whole run
+    was built around (`application/run/main_scene` points at a scene that does not exist) was queued,
+    picked, and handed **180 s** — the feature's clock divided by the roster, with one feature in the
+    queue. The engineer died at 180.01 s having made 11 calls, all reads, no writes; the terminal
+    printed `✗ engineer 5t 11c 3m00s — nothing was written, so this feature is NOT implemented`, and
+    the run ended with the defect unfixed. A session that cannot finish opening the file it was told
+    to change is not a bounded budget, it is a guaranteed red.
+    """
+
+    def _limits(self, origin: str):
+        git = FakeGit({"diff": "+func _fix() -> void:\n"})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        cfg.autopilot.minutes_per_feature = 0.12           # 7.2 s to divide between the team
+        ledger.add("Fix the structural error: missing-main-scene",
+                   detail="the offline scan reports the defect", priority=0, origin=origin,
+                   acceptance="the scan reports zero errors for the project",
+                   verify="godot_cli_validate")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        gf.run("neon snake", max_features=1)
+        return rec.limits, cfg
+
+    def test_an_instrument_queued_repair_gets_at_least_the_repair_floor(self):
+        limits, cfg = self._limits("scan")
+        floor = float(cfg.autopilot.repair_minutes) * 60.0
+        self.assertGreaterEqual(limits["engineer"], floor,
+                                "the fixer was handed a share of the feature clock and died reading")
+
+    def test_an_ordinary_feature_keeps_the_operators_budget(self):
+        """The floor is for repairs. `minutes_per_feature` belongs to the operator, and a feature the
+        designer asked for must not quietly inherit a bigger budget than they set."""
+        limits, cfg = self._limits("agent")
+        self.assertLess(limits["engineer"], float(cfg.autopilot.repair_minutes) * 60.0)
+
+    def test_a_measurement_lane_does_not_claim_the_authors_floor(self):
+        limits, cfg = self._limits("scan")
+        self.assertLess(limits["qa"], float(cfg.autopilot.repair_minutes) * 60.0,
+                        "QA's pass is bounded by the pass, not by the author's clock")
+
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 class OverReachTests(_TeamCase):
@@ -1735,3 +1978,71 @@ class OverReachTests(_TeamCase):
                          "a refusal is a detour for one role, not a failed feature: "
                          + ", ".join(o.error or o.status for o in rep.outcomes))
 
+
+
+class InterruptedFeatureTests(_TeamCase):
+    """A feature the operator stopped still owes the ledger its costs, and says what it was.
+
+    `Workspace/snake_03122026`, 18:10: the second Ctrl-C landed mid-reviewer. `_feature_pipeline`
+    built its `FeatureOutcome` *before* the try and replaced it with the value `_run_feature_rounds`
+    returns, so the interrupt unwound that frame and the `finally` billed the pristine object:
+    `{"turns": 0, "tool_calls": 0, "tokens": 0, "wall_s": 1739.1, "status": ""}` — four role sessions,
+    ~430k tokens and 29 minutes reported as nothing, with a blank verdict column. The autopilot's own
+    report died the same way, so `run.json` closed saying `done 0 failed 0` about a run that had
+    already lost one feature.
+    """
+
+    def _rows(self):
+        p = self.tmp / ".gamebuilder" / "run_metrics.jsonl"
+        if not p.is_file():
+            return []
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def _run_stopped(self):
+        def stop():
+            raise SystemExit(130)                       # the second Ctrl-C, mid-reviewer
+        git = FakeGit({})
+        team = TeamFactory(behaviour={
+            "qa": GOOD_QA,
+            "reviewer": {"on_run": stop, "turns": 6, "calls": 14}}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        gf.harness_factory = team
+        with self.assertRaises(SystemExit):
+            gf.run("neon snake", max_features=1)
+        return gf, ledger
+
+    def test_the_feature_row_bills_the_sessions_that_ran(self):
+        self._run_stopped()
+        rows = [r for r in self._rows() if r.get("ev") == "feature"]
+        self.assertEqual(len(rows), 1, "the stopped feature still gets its one row")
+        row = rows[0]
+        self.assertGreater(row["tool_calls"], 0,
+                           "four sessions ran and the row says zero tool calls")
+        self.assertGreater(row["turns"], 0, "the same lie, one column over")
+        self.assertNotEqual(
+            row["tokens"], 0,
+            "a stopped feature may report unknown cost (None); it may not report a measured zero "
+            "for sessions that demonstrably ran")
+        self.assertIn("engineer", row["roles"], "the row says who ran, even for a stopped feature")
+        self.assertGreaterEqual(row["wall_s"], 0.0)
+
+    def test_the_stopped_feature_names_itself_instead_of_leaving_a_blank_verdict(self):
+        self._run_stopped()
+        row = [r for r in self._rows() if r.get("ev") == "feature"][0]
+        self.assertEqual(row["status"], "interrupted")
+
+    def test_the_autopilot_report_survives_the_interrupt(self):
+        gf, ledger = self._run_stopped()
+        rep = gf.autopilot.report
+        self.assertIsNotNone(rep, "the report died with the frame the interrupt unwound")
+        self.assertEqual(len(rep.outcomes), 1)
+        self.assertEqual(rep.outcomes[0].status, "interrupted")
+        self.assertTrue(rep.stop_reason, "a run stopped by a person says so")
+        # the ledger is written, and the ledger is the only record that outlives the terminal
+        self.assertEqual([r for r in self._rows() if r.get("ev") == "feature"].__len__(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

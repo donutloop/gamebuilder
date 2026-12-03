@@ -73,6 +73,11 @@ class RunRecord:
     done: int = 0
     failed: int = 0
     features: int = 0
+    #: Features the run actually took a swing at, verdict or no verdict. `done`/`failed` count
+    #: outcomes that reached one, so a run that attempted two features and proved nothing about
+    #: either used to close saying `done 0 failed 0` — three zeros where one is a measurement and two
+    #: are an absence (the confident-zero bug this repository has refused three times).
+    attempted: int = 0
     model: str = ""
     log_path: str = ""
     plan_fingerprint: str = ""
@@ -198,7 +203,8 @@ class RunStore:
         self._save(rec)
 
     def close(self, status: str, *, reason: str = "", done: int | None = None,
-              failed: int | None = None, pid_zero: bool = True) -> RunRecord | None:
+              failed: int | None = None, attempted: int | None = None,
+              pid_zero: bool = True) -> RunRecord | None:
         """End the run. Whatever happens afterwards, the record must describe the end, not the middle."""
         rec = self.load()
         if rec is None:
@@ -209,6 +215,8 @@ class RunStore:
             rec.done = int(done)
         if failed is not None:
             rec.failed = int(failed)
+        if attempted is not None:
+            rec.attempted = int(attempted)
         if pid_zero:
             rec.pid = 0
         return self._save(rec)

@@ -751,13 +751,7 @@ class FactoryFeed:
         # exactly the case where somebody is watching the cockpit instead of the terminal, and a
         # beat that only exists on a TTY would leave that panel claiming the loop went quiet.
         if role:
-            self._jr("stats",
-                     turns=int(stats.get("turns", 0) or 0),
-                     tokens=int(stats.get("prompt_tokens", 0) or 0)
-                     + int(stats.get("completion_tokens", 0) or 0),
-                     chars=int(chars), queued=self._queued_notes(),
-                     waiting=wait if (now - wait_at) <= self.wait_ttl_s else "",
-                     wait_at=wait_at)
+            self._beat_stats(now, stats, chars, wait, wait_at, role)
         with self._lock:
             if not self._live or self._broken:
                 return
@@ -859,6 +853,34 @@ class FactoryFeed:
         # this line — the next committed line would inherit it.
         self.stream.write("\r\x1b[2K" + text + self.t.reset)
         self.stream.flush()
+
+    #: How often the volatile beat may become a *record*. The heartbeat is a repaint, and the run
+    #: log has no use for one row every half second: `Workspace/snake_03122026`'s log was 4761 lines
+    #: of which 4191 were `stats` — 88% of the file saying *still here*, pushing the two hundred
+    #: tool calls that explain the feature off the page and writing to the disk on a box that has no
+    #: room for it. A row lands when something material moved (turns, tokens past a coarse step, the
+    #: queue, a wait), and otherwise at most once per `stats_min_gap_s` as proof of life.
+    stats_min_gap_s = 5.0
+    stats_token_step = 1000
+
+    def _beat_stats(self, now: float, stats: dict[str, Any], chars: int,
+                    wait: str, wait_at: float, role: str) -> None:
+        """Journal the beat — but only when it says something new, or slowly enough to be a pulse."""
+        row = {"turns": int(stats.get("turns", 0) or 0),
+               "tokens": int(stats.get("prompt_tokens", 0) or 0)
+               + int(stats.get("completion_tokens", 0) or 0),
+               "chars": int(chars), "queued": self._queued_notes(),
+               "waiting": wait if (now - wait_at) <= self.wait_ttl_s else "",
+               "wait_at": wait_at}
+        # Chars stream a few at a time and would move the fingerprint on every repaint; quantise the
+        # volatile half so "the model is still typing" is a pulse, not a new fact.
+        fingerprint = (row["turns"], row["tokens"] // max(1, int(self.stats_token_step)),
+                       row["queued"], row["waiting"], role, self._tool)
+        gap = now - float(getattr(self, "_stats_jr_at", 0.0) or 0.0)
+        if fingerprint == getattr(self, "_stats_jr_fp", None) and gap < self.stats_min_gap_s:
+            return
+        self._stats_jr_fp, self._stats_jr_at = fingerprint, now
+        self._jr("stats", **row)
 
     def _stats_now_locked(self) -> dict[str, Any]:
         """The running session's stats, read at paint time (a snapshot is not the present tense)."""
