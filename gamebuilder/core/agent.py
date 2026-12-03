@@ -278,6 +278,12 @@ class Agent:
                          "supplies its verdict as evidence automatically")
         # Read-before-edit: a decision, not a failure. The session that cannot see the file cannot
         # edit it intelligently, and the hint names the one call that unlocks it.
+        instrument_refusal = self._instrument_gate(name, args)
+        if instrument_refusal is not None:
+            kind, err, hint = instrument_refusal
+            self.stats["instrument_blocks"] = int(self.stats.get("instrument_blocks") or 0) + 1
+            return ToolResult(False, error=err, kind=kind, hint=hint)
+
         blind = self._blind_edit(name, args)
         if blind is not None:
             self.stats["blind_edits_blocked"] += 1
@@ -335,12 +341,21 @@ class Agent:
             self._note_read(name, args)
 
         if name in VERIFY_TOOLS:
+            # A red pass is a *capture*, not a verdict to believe, and the two halves are gated
+            # differently on purpose. `last_verify_verdict` is the string a commit message may quote,
+            # so it stays empty for a red pass (rule 5: a red — author's or QA's — never launders a
+            # commit). `verifications` is what the machine read off the engine's own log, and the loop
+            # needs it precisely when the answer is bad: capturing only under `res.ok` meant a
+            # failing suite left no record at all, so a feature could only ever be reported as
+            # "QA produced no machine-captured verdict" instead of the truth ("the captured pass
+            # exited 3 with 0 tests") — `_review_is_wasted` could not fire, the `verify-fail` lesson
+            # was never written, and rollback never saw a machine fact to act on.
             if res.ok:
                 self.last_verify_verdict = (res.content or "")[:1200]
-                self.last_verify_tool = name
-                self.note_verification(name, res)
             else:
                 self.last_verify_verdict = ""
+            if self.note_verification(name, res):
+                self.last_verify_tool = name
         if name in COMMIT_TOOLS and res.ok:
             self.stats["commits"] += 1
             self.session.add_milestone(str(args.get("title") or args.get("message") or "")[:160],
@@ -403,6 +418,50 @@ class Agent:
     #: engine merely serialised. Setting files and the engine's own caches are outside the lane — see
     #: `core.adr.is_code_path`, which is the single definition of "a path an ADR can be about".
     ADR_TOOLS = ("fs_write", "fs_edit", "godot_cli_scene", "godot_cli_resource")
+    #: The two doors through which a session could overwrite an instrument the *install* owns.
+    INSTRUMENT_TOOLS = ("fs_write", "fs_edit")
+
+    def _instrument_gate(self, name: str, args: dict[str, Any]) -> tuple[str, str, str] | None:
+        """Refuse to let a session rewrite the instrument it is judged with. `(kind, error, hint)`,
+        or None.
+
+        `tools/gb_harness.gd`, `gb_lint.gd`, `gb_spec.gd`, `gb_perturb.gd` … are not project code:
+        they are the gauges the quality bar, the invariant lane and QA read. An author that can edit
+        them can edit its own judge — the same hole rule 35 closes by refusing to ship an
+        `arch_author` tool, one level down. This is not hypothetical: in `Workspace/snake_03122026`
+        a reviewer invented a GDScript keyword (`async`), the engineer applied it to the shipped
+        harness in thirteen edits, and the test, boot and screenshot lanes stayed red on the
+        *gauge* while every feed line blamed the game.
+
+        It stays a gate and not a wall (rule 19): the refusal names the one door that works — a
+        deliberate, human-authored patch carries `INSTRUMENT_PATCH_MARK` in the file, and the lane
+        keeps it (and says so) instead of restoring over it. Repairing a genuinely missing template
+        is also still possible: the gate only fires for bytes that would overwrite a shipped file.
+        """
+        if name not in self.INSTRUMENT_TOOLS:
+            return None
+        raw = str((args or {}).get("path") or "").replace("\\", "/").strip()
+        if not raw:
+            return None
+        base = raw.rsplit("/", 1)[-1]
+        try:
+            from ..tools.godot_cli import INSTRUMENT_PATCH_MARK, shipped_instruments
+            instruments = shipped_instruments()
+        except Exception:                                       # noqa: BLE001 - a lane that cannot
+            return None                                         # name its instruments never blocks
+        if base not in instruments:
+            return None
+        body = "".join(str((args or {}).get(k) or "") for k in ("content", "new_text"))[:600]
+        if INSTRUMENT_PATCH_MARK in body:
+            return None
+        return ("instrument-read-only",
+                f"{name} refused: {raw} is the install's instrument, not project code — "
+                f"{base} is what the test lane, the lint pass and the invariant lane read",
+                f"do not edit it. Run the pass you need (godot_cli_test / godot_cli_validate / "
+                f"godot_cli_check_script) and fix **your** script or scene; if the gauge itself is "
+                f"wrong, write it up in .gamebuilder/NEEDS_OPERATOR.md for a human. A deliberate, "
+                f"human-authored patch must carry `{INSTRUMENT_PATCH_MARK}` on its first lines, and "
+                f"the lane will then keep it and say so")
 
 
     #: Who is expected to write the project. A judge's session has no inner loop to budget.
@@ -578,7 +637,7 @@ class Agent:
             self._read_paths.add(key)
 
     # -------------------------------------------------------------- evidence
-    def note_verification(self, name: str, res: ToolResult) -> None:
+    def note_verification(self, name: str, res: ToolResult) -> bool:
         """Freeze what the engine produced while it is still there to read.
 
         Captured here, at the only moment we know the file we are looking at is the file that pass
@@ -586,7 +645,9 @@ class Agent:
         then the log may be edited, deleted, or from an entirely different pass. Hashing now is what
         makes "tests pass" answerable after the fact (M-EVIDENCE). A pass that wrote no log is
         captured as an artefact-less record — it then fails its own `reasons()` check, which is the
-        point: an unsourced claim cannot be recorded as a source.
+        point: an unsourced claim cannot be recorded as a source. Returns whether the pass left a
+        machine fact to trust; that is what makes a tool "the verify pass" for this session, and it
+        is deliberately not the same question as whether the pass was green.
         """
         from .evidence import Artefact, Record
 
@@ -613,7 +674,10 @@ class Agent:
         self.verifications.append(rec)
         if len(self.verifications) > 20:
             self.verifications = self.verifications[-20:]
-        return None
+        # Did this pass leave a machine fact behind (a parsed verdict, a log, a frame)? A verify tool
+        # that answered from an offline scan alone produced none, and the caller must not promote it
+        # to "the verify pass" on the strength of its name.
+        return bool(arts) or v is not None
 
     def last_verification(self):
         """The newest captured verification, or None — the factory commits against this."""

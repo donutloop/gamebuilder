@@ -64,7 +64,10 @@ REFUSAL_KINDS = frozenset({"role-scope", "refused", "needs-approval", "declined"
                           # contract does not exist yet" has been refused by a guard whose own hint
                           # names the fix, not met a broken box.
                           "adr-missing",
-    "test-budget", "adr-unaccepted", "arch-missing"})
+    "test-budget", "adr-unaccepted", "arch-missing",
+    # Editing the gauge you are judged with is refused by a guard, not met by a broken box — the
+    # session's next move is named in the hint (run the pass, fix your own file, or escalate).
+    "instrument-read-only"})
 
 
 class CircuitBreaker:

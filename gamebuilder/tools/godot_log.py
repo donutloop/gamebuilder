@@ -47,7 +47,23 @@ STACK_RE = re.compile(r"^\s+at:\s+(?P<fn>[^\n(]+)\((?P<file>.+?):(?P<line>\d+)\)
 _CRASH_SIGNS = ("handle_crash:", "Fatal error:", "Segmentation fault", "SIGSEGV",
                 "SIGABRT", "Leaked instance", "Orphan", "ERROR: Failed to create")
 _GLSIGN = ("Failed to create Vulkan instance", "WGL: The driver does not appear to support",
-           "GLIBC", "Couldn't create the rendering device", "No supported renderer")
+           "GLIBC", "Couldn't create the rendering device", "No supported renderer",
+           # Measured on this box (Godot 4.7.2 arm64 under xvfb-run): these are the words a GL-less
+           # host actually prints, and none of them were in the list, so a screenshot pass that got
+           # no device at all reported `render_problem=False` and the tool answered with the generic
+           # "needs a working GL context" hint instead of naming the driver failure.
+           "Couldn't create Vulkan device", "Couldn't initialize Vulkan device",
+           "Failed to initialize driver for device", "Unable to create DisplayServer")
+
+#: Platform chatter that is true of the *display server*, not of the project. It used to crowd the
+#: diagnostic list and — because it arrives first and scores like an error — it was the one line the
+#: operator's screen chose to show, while the Vulkan failure that explained the whole screenshot
+#: lane sat below it (AGENTS.md rule 20: shortened, never silenced, and the line worth reading is the
+#: one that names the failure). Kept in the log; kept out of the summary list.
+_DISPLAY_NOISE = ("wd.xic", "xim server", "falling back to wayland",
+                  "Can't connect to a Wayland display", "Could not initialize the Wayland thread",
+                  "Can't create the Wayland display server",
+                  "ObjectDB instances were leaked")
 
 # message fragment -> actionable guidance (matched case-insensitively, substring)
 HINTS: list[tuple[str, str]] = [
@@ -344,6 +360,8 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
         s = line.strip()
         if s.startswith(("GB_SCENE:", "GB_HARNESS:", "GB_EVAL:", "GB_ASSERT:", "GB_LINT:")) or \
                 (s.startswith(("ERROR:", "SCRIPT ERROR:", "WARNING:")) and len(v.diagnostics) < 24):
+            if any(n in s.lower() for n in _DISPLAY_NOISE):
+                continue                      # display-server chatter, not a project finding
             if s not in v.diagnostics:
                 v.diagnostics.append(s[:300])
 

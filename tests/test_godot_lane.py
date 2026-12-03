@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -836,6 +837,205 @@ class ChipTests(unittest.TestCase):
 
 
 
+
+
+class _StubCaps:
+    """Capabilities without probing: these tests fake the engine process, so nothing here boots."""
+
+    def __init__(self, binary: str = "Godot_v4.7.2-stable_linux.arm64"):
+        self._b = binary
+
+    def have(self, name: str) -> bool:
+        return True
+
+    def get(self, name: str):
+        return type("Info", (), {"path": self._b, "name": name})()
+
+    def install_hint(self, name: str) -> str:
+        return f"install {name}"
+
+
+class _Permit:
+    allowed = True
+    reason = ""
+
+
+class _Seat:
+    """The GPU gate is `tests/test_gpu.py`'s subject, not these tests'."""
+
+    def heavy(self, name, timeout_s=0.0, need_quiescence=False):
+        class _Ctx:
+            def __enter__(self_inner): return _Permit()
+
+            def __exit__(self_inner, *a): return False
+        return _Ctx()
+
+
+_PROC_SEQ = [0]
+
+
+class _Proc:
+    """What `util.procs.execute` answers with — including the log file the caller is told about."""
+
+    def __init__(self, out: str = "", code: int = 0, log_dir: Path | None = None):
+        self.stdout, self.stderr = out, ""
+        self.exit_code, self.wall_s = code, 0.1
+        self.timed_out = self.oom_suspected = False
+        _PROC_SEQ[0] += 1
+        self.stdout_path = ""
+        if log_dir is not None:
+            f = Path(log_dir) / f"fake-{_PROC_SEQ[0]}.out.log"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(out, encoding="utf-8")
+            self.stdout_path = str(f)
+
+
+GL_BROKEN = ("Godot Engine v4.7.2.stable\n"
+             "WARNING: Failed to create wd.xic as the input method or its xim server may not have "
+             "started yet.\n"
+             "ERROR: Couldn't create Vulkan device (VkResult error -3).\n"
+             "ERROR: Couldn't initialize Vulkan device. This may be caused by an incompatible or "
+             "outdated graphics driver.\n"
+             "ERROR: Failed to initialize driver for device.\n"
+             "WARNING: Display driver x11 failed, falling back to wayland.\n"
+             "ERROR: Can't connect to a Wayland display.\n"
+             "ERROR: Unable to create DisplayServer, all display drivers failed.\n")
+GL_WOKING = ("Godot Engine v4.7.2.stable\n"
+             "Vulkan 1.4.318 - Forward+ - Using Device #0: Unknown - llvmpipe (LLVM 20.1.2, 128 "
+             "bits)\n")
+
+
+class InstrumentIntegrityTests(unittest.TestCase):
+    """The lane's own instruments, believed only after a compare — and a box with no GL says so.
+
+    Both halves come from `Workspace/snake_03122026` (2026-12-03), where 75 minutes and ~1.8M tokens
+    bought zero game files:
+
+    * a reviewer's invented advice ("add `async`") was applied to `tools/gb_harness.gd`, and because
+      `_ensure_script` copied "unless it is already there", the poisoned harness was never re-read:
+      test, boot and screenshot stayed red on the *instrument* while every lane blamed the game;
+    * every screenshot pass died on `Couldn't create Vulkan device`, three boots and three GPU-seat
+      holds, with no lane ever recording that this box has no working GL — while `VK_DRIVER_FILES`
+      pointing at the lavapipe ICD makes the very same command write a real PNG (measured).
+    """
+
+    def setUp(self):
+        import gamebuilder.tools.godot_cli as gc
+        self.gc = gc
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self._tmp.name)
+        (self.ws / "project").mkdir()
+        (self.ws / "project" / "project.godot").write_text("config_version=5\n", encoding="utf-8")
+        self._patches = []
+        self._patches.append(mock.patch.object(gc, "ICD_DIRS", (str(self.ws),)))
+        self._patches.append(mock.patch.object(gc.gpu, "GATE", _Seat()))
+        for p in self._patches:
+            p.start()
+        (self.ws / "lvp_icd.json").write_text('{"ICD": {"library_path": "libvulkan_lvp.so"}}',
+                                              encoding="utf-8")
+        self.cli = self._cli()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _cli(self) -> GodotCLI:
+        import gamebuilder.tools.godot_cli as gc
+        cfg = load_config(workspace=self.ws)
+        cfg.host.emergency_gib = 0.5
+        cfg.host.critical_gib = 1.0
+        return gc.GodotCLI(cfg, _StubCaps(), WorkspaceJail(self.ws, cfg.safety.deny_write_globs),
+                          MemoryWatchdog.from_cfg(cfg.host), Guard(), journal=None)
+
+    def _fake_execute(self, plan):
+        """`plan(spec)` -> _Proc. Records every spec it was asked to run."""
+        import gamebuilder.tools.godot_cli as gc
+        calls: list = []
+
+        def run(spec):
+            calls.append(spec)
+            return plan(spec)
+        self._patches.append(mock.patch.object(gc, "execute", run))
+        self._patches[-1].start()
+        return calls
+
+    # ------------------------------------------------------------------ instrument
+    def _harness(self) -> Path:
+        return self.cli.project() / "tools" / "gb_harness.gd"
+
+    def test_an_instrument_the_project_rewrote_is_restored_before_the_pass_and_says_so(self):
+        from gamebuilder.tools.godot_cli import TEMPLATES
+        self.cli._ensure_harness(self.cli.project())
+        good = self._harness().read_bytes()
+        self.assertEqual(good, (TEMPLATES / "gb_harness.gd").read_bytes())
+        self._harness().write_text(good.decode() + "\nasync func _run_screenshot() -> void:\n"
+                                                 "\tpass\n", encoding="utf-8")
+        calls = self._fake_execute(lambda spec: _Proc("GODOT TEST: PASS\nGB_RESULT {}\n",
+                                                      0, log_dir=self.ws))
+        self.cli._ensure_harness(self.cli.project())     # what every heavy pass does first
+        v = self.cli._run([self.cli.binary(), "--headless", "--script",
+                           "res://tools/gb_harness.gd"], 20.0, "test", "tests")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._harness().read_bytes(), good,
+                         "the instrument is the install's, not the author's to rewrite")
+        self.assertIn("was not the shipped gb_harness.gd", v.brief(),
+                      "a silent repair is a lie by omission — the pass must say it repaired")
+
+    def test_a_patch_a_person_marked_is_kept_and_named(self):
+        from gamebuilder.tools.godot_cli import INSTRUMENT_PATCH_MARK
+        self.cli._ensure_harness(self.cli.project())
+        self._harness().write_text(f"# {INSTRUMENT_PATCH_MARK}\n# kept because this project needs it\n",
+                                   encoding="utf-8")
+        kept = self._harness().read_text()
+        self.cli._ensure_harness(self.cli.project())
+        self.assertEqual(self._harness().read_text(), kept,
+                         "a person's marked patch is not overwritten by an unattended lane")
+        self.assertTrue(any("marked local patch" in n for n in self.cli.instrument_notes()),
+                        "keeping it is fine; not saying so is not")
+
+    # ------------------------------------------------------------------------- GL
+    def test_a_gl_pass_retries_once_with_a_working_icd_and_caches_the_answer(self):
+        def plan(spec):
+            good = (spec.env or {}).get("VK_DRIVER_FILES")
+            return _Proc(GL_WOKING if good else GL_BROKEN, 1 if not good else 0, log_dir=self.ws)
+        calls = self._fake_execute(plan)
+        v = self.cli._run([self.cli.binary(), "--screenshot"], 20.0, "screenshot", "screenshot",
+                          use_xvfb=True)
+        self.assertEqual(len(calls), 2, "one dead boot to learn, one good boot to measure")
+        self.assertFalse(v.render_problem)
+        self.assertIn("software ICD", "\n".join(v.notes))
+        st = self.cli.gl_status()
+        self.assertTrue(st["usable"])
+        self.assertIn("Using Device", st["device"],
+                      "the stamp quotes the engine's own banner, not our hope")
+        stamp = self.cli._gl_stamp_path()
+        self.assertTrue(stamp.is_file(), "the answer must survive the process, not just the session")
+        again = self._fake_execute(lambda spec: _Proc(GL_WOKING, 0, log_dir=self.ws))
+        self.cli._gl = None                                  # force a stamp re-read
+        self.cli._run([self.cli.binary(), "--screenshot"], 20.0, "screenshot", "screenshot",
+                      use_xvfb=True)
+        self.assertEqual(len(again), 1, "a probed box must not re-probe every feature")
+        self.assertIn("lvp_icd.json", (again[0].env or {}).get("VK_DRIVER_FILES", ""))
+
+    def test_a_box_with_no_gl_is_declined_before_the_boot_not_after_it(self):
+        calls = self._fake_execute(lambda spec: _Proc(GL_BROKEN))
+        self.cli._gl_write({}, dead="no device anywhere")
+        r = self.cli.screenshot()
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "no-gl")
+        self.assertEqual(calls, [], "a boot cannot teach a box anything it already said")
+        self.assertIn("gl_context.json", r.hint, "the hint must name the door")
+
+    def test_the_vulkan_failure_that_actually_prints_is_a_render_problem(self):
+        from gamebuilder.tools.godot_log import parse
+        v = parse(GL_BROKEN, kind="screenshot", exit_code=1)
+        self.assertTrue(v.render_problem,
+                        "the words this box really prints were not in the signature list")
+        self.assertNotIn("wd.xic", "\n".join(v.diagnostics),
+                         "input-method chatter was the line the operator was shown instead of the "
+                         "device failure")
+        self.assertIn("Couldn't create Vulkan device", "\n".join(v.diagnostics))
 
 
 if __name__ == "__main__":
