@@ -801,6 +801,128 @@ class CostLedgerTests(_Case):
         self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])
 
 
+class DesignBillingTests(_Case):
+    """The design phase bills itself (design-phase rule 6) — and for its whole life it did not.
+
+    `_design_phase` built its ledger with `RunMetrics(cfg)`, but that dataclass takes a *path*, so
+    the billing raised `TypeError` — and the handler that exists to make instrumentation harmless
+    called `log.debug` in a module that had no `log` at all (the *run log* was `log`, a local in
+    `run()`), so `NameError` escaped the except and `gamebuilder autodiscovery` died with a
+    traceback in front of the operator. Both halves sit behind `cost.calls == 1`: the branch only
+    runs when the design came **from the model**, which is the one shape no fixture ever handed it
+    while every real run fell back to the default plan (where `calls` is 0). It took the design lane
+    stopping refusing good answers to make the dead path run — and crash the command.
+    """
+    def _phase(self, client, *, metrics="same", opts=None):
+        from gamebuilder import autodiscovery as AD
+        cfg, ledger, gf = make(self.tmp)
+        ledger_owner = gf.metrics if metrics == "same" else metrics
+        decision = AD.SessionDecision("start", "make a 3D neon snake: 60fps, grid-locked food")
+        plan = AD._design_phase(cfg, self.tmp,
+                               {"client": client, "endpoint_ok": True}, decision,
+                               opts or type("A", (), {"dry_run": False, "new": False})(),
+                               metrics=ledger_owner)
+        return cfg, gf, plan
+
+    def _rows(self, role: str = "design") -> list[dict]:
+        return [r for r in RunMetrics(self.tmp / ".gamebuilder" / METRICS_FILE).events()
+                if r.get("ev") == "role" and r.get("role") == role]
+
+    def test_the_design_completion_is_billed_to_the_ledger_the_team_bills_into(self):
+        import time
+
+        from .test_production_lane import StubClient, good_raw
+
+        class Slow(StubClient):
+            def complete(self, prompt, **kw):                     # noqa: ANN001, D102
+                time.sleep(0.05)                                   # a real 37s call, smaller
+                return super().complete(prompt, **kw)
+
+        client = Slow(json.dumps(good_raw(title="Neon Grid Serpent")),
+                      usage={"prompt_tokens": 1800, "completion_tokens": 700})
+        cfg, gf, plan = self._phase(client)
+        self.assertEqual(plan.source, "model")
+        rows = self._rows()
+        self.assertEqual(len(rows), 1, "the design spent a completion; the ledger must say so")
+        row = rows[0]
+        self.assertEqual(row["tokens"], 2500)
+        self.assertGreater(row["wall_s"], 0.0, "a design that took 37s may not bill 0s")
+        self.assertIn("Neon Grid Serpent", row["note"])
+        self.assertIn("model", row["note"], "the line says who designed the game")
+        # One ledger, one answer to "what did this run cost". The design line and the role lines are
+        # written by the same object the factory uses; two paths is two totals.
+        self.assertEqual(str(gf.metrics.path),
+                         str(self.tmp / ".gamebuilder" / METRICS_FILE))
+
+    def test_an_endpoint_that_reported_no_usage_bills_unknown_never_zero(self):
+        """`metrics.billed`'s rule, applied to the phase that asks the design question."""
+        from .test_production_lane import StubClient, good_raw
+        self._phase(StubClient(json.dumps(good_raw()), usage=None))
+        self.assertIsNone(self._rows()[0]["tokens"],
+                          "no usage block is an unbilled session, not a free one")
+
+    def test_a_fallback_design_bills_nothing_because_it_spent_no_completion(self):
+        from .test_production_lane import StubClient
+        cfg, gf, plan = self._phase(StubClient("{}"))
+        self.assertEqual(plan.source, "default")
+        self.assertEqual(self._rows(), [], "nothing was asked, so nothing may be billed")
+
+    def test_a_stand_in_factory_without_a_ledger_still_bills_the_design(self):
+        """`getattr(gf, "metrics", None)` is not a shrug: the line still has to reach the disk.
+
+        The feed lane drives `autodiscovery.run` with a `FakeGameFactory` that carries no ledger (a
+        display input that does not exist is a missing row, not a traceback). When the design phase
+        has to build its own ledger it builds it where the team's lives — and this reads the bytes
+        back instead of trusting that the call happened.
+        """
+        from .test_production_lane import StubClient, good_raw
+        self._phase(StubClient(json.dumps(good_raw())), metrics=None)
+        led = self.tmp / ".gamebuilder" / METRICS_FILE
+        self.assertTrue(led.is_file(), "the fallback ledger path wrote nothing")
+        self.assertEqual(len(self._rows()), 1,
+                         "no ledger handed over is not the same thing as nothing billed")
+
+    def test_a_ledger_that_cannot_be_written_costs_the_design_nothing_and_says_why(self):
+        """Instrumentation never bites — but a reason nobody can read is what hid this for a year.
+
+        Mutation check for the crash the operator actually saw: neuter the module logger and this
+        fails with `NameError` out of the except, which is precisely the bug.
+        """
+        from .test_production_lane import StubClient, good_raw
+
+        class Broken:
+            def role(self, **kw):
+                raise OSError("disk is not cooperating")
+
+        with self.assertLogs("gamebuilder.autodiscovery", level="WARNING") as got:
+            cfg, gf, plan = self._phase(StubClient(json.dumps(good_raw())), metrics=Broken())
+        self.assertIsNotNone(plan, "the design still arrives")
+        self.assertTrue(any("not billed" in m for m in got.output),
+                        "the swallowed reason must reach a reader, not just a logger level")
+
+    def test_the_name_log_means_the_logger_anywhere_in_this_module(self):
+        """`log` is the logger; the run log is `runlog`. Mixing them killed a run twice.
+
+        A local called `log` in `run()` is what made both halves of the bug possible: a `log.debug`
+        pasted into `_design_phase` found no binding, and the one at the diversity handler called
+        `.debug` on a `RunLog`, which has no such method (see tests/test_runlog.py).
+        """
+        import logging as _logging
+        import symtable as st
+        from gamebuilder import autodiscovery as AD
+        self.assertIsInstance(AD.log, _logging.Logger)
+        src = (ROOT / "gamebuilder" / "autodiscovery.py").read_text(encoding="utf-8")
+        top = st.symtable(src, "autodiscovery.py", "exec")
+        stack, binders = list(top.get_children()), []
+        while stack:
+            scope = stack.pop()
+            if any(s.get_name() == "log" and s.is_local() for s in scope.get_symbols()):
+                binders.append(scope.get_name())
+            stack.extend(scope.get_children())
+        self.assertEqual(binders, [],
+                         f"these scopes rebind `log` (reserved for the logger): {binders}")
+
+
 class SharedBriefSwitchTests(_Case):
     """`--no-shared-brief` must give the old behaviour, not a broken one."""
 

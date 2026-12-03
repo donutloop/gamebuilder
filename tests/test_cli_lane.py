@@ -220,7 +220,15 @@ PAYLOADS: list[dict] = []
 
 
 class _StubVLM(BaseHTTPRequestHandler):
-    """Minimal OpenAI-compatible SSE server: streams a two-token answer, then stops."""
+    """Minimal OpenAI-compatible SSE server: streams a two-token answer, then stops.
+
+    `ANSWER` is the canned content, and it exists because the *shape* of the answer decides which
+    product paths run: the canned prose is refused by the design validator, so `plan.cost["calls"]`
+    is 0 and the design-billing branch never executes. A design that validates is the only way to
+    reach it from the command line — which is exactly where it used to crash.
+    """
+
+    ANSWER: str | None = None
 
     def log_message(self, *a) -> None:                # keep the test output clean
         pass
@@ -240,10 +248,11 @@ class _StubVLM(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        prose = ([self.ANSWER] if self.ANSWER is not None
+                 else ["Milestone 1: the snake mesh. ", "Core loop first."])
         self.wfile.write(sse([
             chunk({"reasoning": "planning m1"}),
-            chunk({"content": "Milestone 1: the snake mesh. "}),
-            chunk({"content": "Core loop first."}),
+            *[chunk({"content": c}) for c in prose],
             chunk({}, finish="stop"),
             chunk(usage={"prompt_tokens": 210, "completion_tokens": 12,
                          "total_tokens": 222}),
@@ -269,7 +278,7 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self._tmp.cleanup)
 
-    def _run(self, *argv: str) -> subprocess.CompletedProcess:
+    def _run(self, *argv: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
                     "GB_MODEL": "qwen3.8-flash-next",
@@ -287,6 +296,7 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
                     "GB_AUTOPILOT_FAILURE_BACKOFF_BASE_S": "0",
                     "GB_AUTOPILOT_FAILURE_BACKOFF_CAP_S": "0",
                     "NO_COLOR": "1", "COLUMNS": "140"})
+        env.update(extra_env or {})
         # Same two paths as the shell test: the checkout, or the *installed* console script, which
         # is a separate tree and must import from site-packages rather than here.
         forced = os.environ.get("GAMEBUILDER_BIN")
@@ -380,6 +390,45 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "a second run started beside a live one")
         self.assertIn("already building", (r.stdout + r.stderr).lower())
         self.assertNotIn("◆ feature", r.stdout, "it started building anyway")
+
+    def test_a_model_designed_plan_is_billed_and_the_shipped_command_survives_it(self):
+        """The design only bills itself when the **model** answered — and that path crashed the CLI.
+
+        `_design_phase` built its ledger with `RunMetrics(cfg)` (the dataclass takes a *path*), so
+        billing raised `TypeError`; the handler that exists to keep instrumentation harmless then
+        called `log.debug`, and `log` was a *local* in `run()` holding the run log, never a global.
+        So the except raised `NameError`, escaped, and `gamebuilder autodiscovery` printed a
+        traceback instead of building the game — on the operator's own command line, in the one
+        shape no fixture ever produced: a design the validator accepted. The in-process factory
+        tests never reach it, and this lane's canned prose was always refused (`calls` = 0), so
+        every suite stayed green while the design line went unbilled in every real run.
+        """
+        from .test_production_lane import good_raw
+
+        _StubVLM.ANSWER = json.dumps(good_raw(title="Neon Grid Serpent"))
+        self.addCleanup(setattr, _StubVLM, "ANSWER", None)
+        # The engine-buying probes are off for this test: the answer under test is the design and
+        # its billing, and this module stays in the light lane by measurement, not by luck.
+        r = self._run("autodiscovery", "make a 3D neon snake: 60fps, grid-locked food",
+                      "--dir", str(self.root), "--no-planner", "--features", "1",
+                      "--review-rounds", "0", "--turns", "2", "--no-input",
+                      extra_env={"GB_AUTOPILOT_CAUSAL_PROBE_PER_RUN": "0",
+                                 "GB_AUTOPILOT_ABDUCTION_PROBE_PER_RUN": "0",
+                                 "GB_AUTOPILOT_SCREENSHOTS_PER_RUN": "0"})
+        self.assertNotIn("Traceback", r.stdout + r.stderr,
+                         "a design phase that cannot bill itself may not take the command down")
+        self.assertIn("Neon Grid Serpent", r.stdout,
+                      "the plan the model chose is what the operator should see, not `Locked`")
+        led = self.root / ".gamebuilder" / "run_metrics.jsonl"
+        self.assertTrue(led.is_file(), f"the run left no cost ledger\n{r.stdout}\n{r.stderr}")
+        rows = [json.loads(l) for l in led.read_text(encoding="utf-8").splitlines() if l.strip()]
+        design = [row for row in rows
+                  if row.get("ev") == "role" and row.get("role") == "design"]
+        self.assertEqual(len(design), 1,
+                         f"the design spent a completion; the ledger must carry exactly one line "
+                         f"for it: {rows}")
+        self.assertEqual(design[0]["tokens"], 222, "the stub's own usage figure, billed")
+        self.assertIn("model", design[0]["note"], "the line says who designed the game")
 
 
 if __name__ == "__main__":

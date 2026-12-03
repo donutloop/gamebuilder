@@ -197,5 +197,35 @@ class BoundedTests(unittest.TestCase):
         self.assertEqual(off.status()["state"], "off")
 
 
+class LoggerOrWriterTests(unittest.TestCase):
+    """`RunLog` is a writer (`.event/.close/.status`); `logging` is the logger. Not interchangeable.
+
+    The bug this pins: `autodiscovery.run()` kept a local named `log` holding a **RunLog**, so a
+    `log.debug(...)` idiom pasted into a module function found no binding at all (`NameError`, raised
+    *inside* the except that was meant to keep instrumentation harmless, and it took the one shipped
+    command down with a traceback), while the one at the diversity handler was calling `.debug` on a
+    RunLog, which has no such method. If `RunLog` grew logging verbs, both mixups would be silently
+    legal and the run log would quietly absorb reasons the log bridge is supposed to route. So the
+    two roles stay distinguishable by their method names, and this test is the difference.
+    """
+
+    #: verbs that belong to `logging.Logger` and to nothing that writes a journal
+    VERBS = ("debug", "info", "warning", "warn", "error", "exception", "critical", "log",
+             "isEnabledFor", "addHandler", "setLevel")
+
+    def test_the_run_log_exposes_no_logging_verbs(self):
+        for verb in self.VERBS:
+            with self.subTest(verb=verb):
+                self.assertFalse(hasattr(RunLog, verb),
+                                 f"RunLog.{verb} would make the writer and the logger "
+                                 f"interchangeable, which is how `log.debug` came to be called on "
+                                 f"a RunLog and on nothing at all")
+
+    def test_the_run_log_still_has_its_own_words(self):
+        """The test above must not be satisfiable by deleting the class's API."""
+        for own in ("event", "close", "status", "record_drop", "exists"):
+            self.assertTrue(callable(getattr(RunLog, own, None)), f"RunLog.{own} went missing")
+
+
 if __name__ == "__main__":                                              # pragma: no cover
     unittest.main(verbosity=2)

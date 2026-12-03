@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gamebuilder.core import production as pr  # noqa: E402
 from gamebuilder.llm.client import LLMClient            # noqa: E402  (the signature is the contract)
+from gamebuilder.llm.models import Usage                 # noqa: E402  (the billing shape is a contract)
 
 
 _REAL_COMPLETE = inspect.signature(LLMClient.complete)
@@ -42,7 +43,20 @@ class StubClient:
         self.seen_prompt = ""
         self.seen_kwargs: dict = {}
         self.model = model
-        self.usage = usage
+        # The caller writes what the *server* sends (a dict); the product reads what the *client*
+        # answers with (`res.usage.prompt_tokens`, an attribute on `llm.models.Usage`, built by
+        # `Usage.from_raw`). Handing back the raw dict here is a dishonest double: `ask()`'s
+        # `getattr(usage, "prompt_tokens", 0)` reads 0 off a dict and bills a completion that was
+        # never free — the confident zero this ledger has been bitten by twice, smuggled in through
+        # the fake. Converting through the product's own door keeps the shape honest, and a field
+        # the real Usage cannot carry is an AssertionError rather than an unbilled token.
+        if usage is not None and not isinstance(usage, dict):
+            raise AssertionError("give the stub the server's dict, not an invented usage object")
+        unknown = set(usage or {}) - set(Usage.__dataclass_fields__)
+        if unknown:
+            raise AssertionError(f"the stub claims usage fields the client never reports: "
+                                 f"{sorted(unknown)}")
+        self.usage = None if usage is None else Usage.from_raw(usage)
 
     def complete(self, prompt, **kw):                     # noqa: ANN001, D102
         try:
@@ -191,6 +205,27 @@ class ValidateTests(unittest.TestCase):
 
 
 class AskTests(unittest.TestCase):
+    def test_the_stub_bills_in_the_shape_the_real_client_answers_with(self):
+        """The double may not be looser than the contract, or every billing assertion is fiction.
+
+        `ask()` reads usage by attribute. The stub used to hand back the server's dict, so
+        `plan.cost["tokens_in"]` was 0 for a completion that cost 2.2k tokens — and no test noticed,
+        because nothing used to assert the number.
+        """
+        client = StubClient(json.dumps(good_raw()), usage={"prompt_tokens": 1800,
+                                                           "completion_tokens": 420})
+        self.assertIsInstance(client.usage, Usage)
+        plan, problems = pr.ask(client, description="a neon snake")
+        self.assertEqual(problems, [])
+        self.assertEqual(plan.cost["tokens_in"], 1800)
+        self.assertEqual(plan.cost["tokens_out"], 420)
+        self.assertEqual(client.usage.total, 2220)
+
+    def test_a_usage_field_the_client_cannot_report_is_refused_by_the_stub(self):
+        for bad in ({"prompt_token": 10}, {"total_tokens": 10}):
+            with self.assertRaises(AssertionError):
+                StubClient("{}", usage=bad)
+
     def test_the_design_actually_reaches_the_model(self):
         """The one test that would have failed for the life of this feature: a plan whose `source`
         is "model" is only real if the completion call itself is legal."""

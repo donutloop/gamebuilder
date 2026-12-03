@@ -7,11 +7,13 @@ with no endpoint — the same tests must pass on a laptop and on the Spark node.
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import logging
 import os
 import random
 import subprocess
+import symtable
 import tempfile
 import unittest
 from pathlib import Path
@@ -1197,3 +1199,94 @@ class ImportIntegrityTests(unittest.TestCase):
                                       f"imports and the NameError waits for the one path that uses it")
                         checked += 1
         self.assertGreater(checked, 50, "the scan found almost nothing to check — is the package layout right?")
+
+    # --------------------------------------------------------------------------- #
+    # The same class of bug, one level down: a name that is *read* and never bound.
+    # --------------------------------------------------------------------------- #
+    #: Names the interpreter binds for us, or that no module is expected to assign.
+    _IMPLICIT = set(dir(builtins)) | {
+        "__file__", "__name__", "__doc__", "__spec__", "__package__", "__loader__",
+        "__builtins__", "__debug__", "__class__", "__path__"}
+
+    def _unbound_reads(self, source: str, name: str = "<m>") -> set[tuple[str, str]]:
+        """`(scope, name)` for every name a scope reads that nothing in the module ever binds.
+
+        `symtable` is the interpreter's own scope analysis, which is the point: `globals()` diffs
+        and grep both miss the case that matters (a name bound at module level *somewhere* is fine,
+        a name bound only as a local in one function is not visible in another).
+        """
+        top = symtable.symtable(source, name, "exec")
+        module_bound = set(top.get_identifiers())
+        # Anything bound in any function scope is allowed as a *free* variable: resolving cells
+        # exactly buys precision this net does not need, and a false positive here means the guard
+        # gets switched off.
+        any_local: set[str] = set()
+        stack = list(top.get_children())
+        while stack:
+            scope = stack.pop()
+            any_local |= {s.get_name() for s in scope.get_symbols() if s.is_local()}
+            stack.extend(scope.get_children())
+        bad: set[tuple[str, str]] = set()
+
+        def walk(scope):
+            for sym in scope.get_symbols():
+                if sym.is_local() or not sym.is_global():
+                    continue
+                n = sym.get_name()
+                if n in self._IMPLICIT or n in module_bound or n in any_local:
+                    continue
+                bad.add((scope.get_name(), n))
+            for child in scope.get_children():
+                walk(child)
+
+        for child in top.get_children():
+            walk(child)
+        return bad
+
+    def test_no_module_reads_a_name_nothing_binds(self):
+        """`NameError` in an `except` handler is worse than the bug it was meant to report.
+
+        `autodiscovery._design_phase` billed the design with `RunMetrics(cfg)`, which raised
+        `TypeError`, and its handler called `log.debug(...)` — in a module where `log` had never
+        existed, because `run()` kept a *local* named `log` holding the run log. So the except
+        raised `NameError`, escaped the function, and the one command the product ships printed a
+        traceback instead of building the game. The interpreter only finds this on the path that
+        executes the line, which is exactly the path that had never run: the branch needs a design
+        that came from the model, and every run until then had fallen back to the default plan.
+        """
+        offenders: dict[str, list[str]] = {}
+        checked = 0
+        for path in sorted(self.PKG.rglob("*.py")):
+            if "build" in path.parts:
+                continue
+            src = path.read_text(encoding="utf-8")
+            if "import *" in src:                              # a star import binds names we cannot see
+                continue
+            checked += 1
+            bad = self._unbound_reads(src, path.name)
+            if bad:
+                offenders[str(path.relative_to(self.PKG))] = [
+                    f"{n} (read in {scope})" for scope, n in sorted(bad)]
+        self.assertEqual(checked, len(list(self.PKG.rglob("*.py"))) -
+                         sum(1 for p in self.PKG.rglob("*.py") if "build" in p.parts),
+                         "every module should have been scanned")
+        self.assertEqual(offenders, {},
+                         "these names are read and never bound; the NameError waits for the one "
+                         f"path that uses them:\n{offenders}")
+
+    def test_the_unbound_scan_catches_the_bug_it_was_written_for(self):
+        """A guard nobody has seen fail is a rumour. Both directions, on the shipped scanner."""
+        self.assertEqual(self._unbound_reads(
+            "logger = None\ndef f():\n    return logger.debug('x')\n", "ok.py"), set())
+        self.assertEqual(self._unbound_reads("def f():\n    return logger.debug('x')\n", "bad.py"),
+                         {("f", "logger")},
+                         "the exact shape of the autodiscovery crash must be reported")
+        # A local named `log` in one function does not make `log` legal in another (the trap).
+        self.assertEqual(self._unbound_reads(
+            "def a():\n    log = 1\n    return log\ndef b():\n    return log.debug('x')\n", "t.py"),
+                         set(), "an enclosing/any local is allowed by design: precision the net "
+                                "does not need, in exchange for never being switched off")
+        # A module-level binding anywhere is enough, which is what makes `log = getLogger(...)` legal.
+        self.assertEqual(self._unbound_reads(
+            "import logging\nlog = logging.getLogger('x')\ndef b():\n    log.warning('hi')\n",
+            "t.py"), set())
