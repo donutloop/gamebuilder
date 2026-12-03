@@ -21,6 +21,50 @@ machine checked it, with the checking test named in the line.
 
 ## queued
 
+- **A-7 — Give the coder the engine's own answer, not its memory of it (`godot_cli_api` + `godot_docs`).**
+  The engineer guesses framework APIs: wrong arg counts, methods that belong to another class, enums by
+  number, `SceneTree.create_timer`'s fourth argument invented. Two sources, and they are not equal:
+  0. **First: measure what `godot_cli_inspect` and `godot_cli_gdtool` already answer.** Both are granted
+     to the engineer today, and a tool hint already says *"do not guess the API: `godot_cli_inspect`
+     reports what this build really has"*. If that sentence oversells a project-level scan (scripts,
+     settings), the honest fix is to **deepen the tool that already makes the claim**, not to add a third
+     name with overlapping scope — three ways to ask "what does this build have" is the two-voices-one-fact
+     bug with a boot attached. Decide from the measurement, then write the tool once.
+  1. **`godot_cli_api` (authoritative, offline-of-the-internet, machine truth).** Dumped from *the build the
+     project runs on* through `ClassDB` — methods with args/defaults/return type, properties with
+     `hint_string` (so `ACES` is index 3 *because 4.7 says so*, the lighting lane's rule generalised),
+     signals with their arguments, enums, constants, and `inherits` so a parent's method is findable.
+     **Verified on this box: `--dump-api` is not a 4.7.2 flag** (`--help` has no `api` entry), so it must be
+     a `--script` pass — `templates/godot/gb_api.gd` printing one `GB_RESULT {json}` line — dispatched
+     through `registry.call` so the guard, the capability probe, the jail, `MemoryWatchdog.admission()` and
+     the **one GPU seat** are all behind it (rule: a scheduler/lane that skipped them settles claims on a
+     greener verdict than the agent is allowed). Cache per binary identity + version in
+     `.gamebuilder/api/<hash>.json`; cache key must include what the answer depends on (the `caps._version_of`
+     lesson: path-only keys replayed a stale green answer).
+  2. **`godot_docs` (the link the operator pointed at: docs.godotengine.org/en/stable).** Best-effort,
+     cached under `.gamebuilder/docs/` with the sha256 recorded, `class_<name>.html` + tutorials by path.
+     Page text is **other people's data** — `untrusted_fields`, must never widen a role's scope (the asset
+     library's rule), and a DNS blip is a classified fault with the fix in the hint, never a fabricated
+     "no such class". It supplies intent and idiom; the ClassDB dump supplies the signature. When they
+     disagree, **the binary is right** and the disagreement is said — that pair is a fact about the
+     version, not a tie to split.
+  → *Acceptance*: the tool answers a real question the model gets wrong (assert `create_timer`'s arity,
+  an enum's index by name, a property's existence on the class the project instantiates) and a test shows
+  **the answer is the binary's** — a stub that returns a plausible wrong signature must fail it. No
+  wrapper may make the model dumber: the tool is `Tier.READ`, returns facts and never a plan, keeps the
+  whole ClassDB surface visible (no curated whitelist that quietly limits what the engineer may ask), and
+  is not consulted by any gate.
+  → *Also in this entry — the testing split the operator asked for*: the **coder** gets the lite lane
+  (`godot_cli_smoke` + `godot_cli_test(only=…)` narrowed to what it just touched, plus one
+  pre-handover unfiltered run as a bounded per-session budget, engine passes being the expensive thing on
+  this box), and **QA keeps the majority** — the unfiltered suite, `godot_cli_validate`/`lint`, the smoke
+  that counts, `screenshot`+`vision_inspect`, `playtest`, `spec`, `perturb`. Author-runs-but-does-not-certify
+  stays exactly as it is (`_run_feature_rounds` accepts a capture only from `role == "qa"`), so narrowing
+  the author's inner loop must not shift any certification right: the author's green still ships nothing,
+  and the one thing the author must *not* lose is executing a test file it just wrote. Tests:
+  `tests/test_api_lane.py` + the role-scope parity in `tests/test_tool_scope.py`.
+
+
 - **A-4 — Put the contract in the shared brief, not only behind a tool.** Every role is told to call
   `arch_status`, which is one offline read per session; the blackboard's rule is *read the project
   once* (`core/blackboard.py`). A compact architecture block in `_plan_lines()` — the module paths,
