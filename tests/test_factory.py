@@ -1792,6 +1792,75 @@ class HandoverNoteTests(_TeamCase):
 
 
 
+class MeasureNothingTests(_TeamCase):
+    """Do not buy a measurement of bytes nobody wrote.
+
+    The livelock rule needs two identical attempts before it will spare the measurement lanes, and
+    that is right for a *reprint*. It is not right for the first attempt when the fact is already on
+    the table: in `Workspace/snake_03122026` an engineer session died at its 700 s budget with 19
+    reads and one write, and the loop still convened QA — a real engine boot — and a reviewer of
+    20-30 calls to look at a project whose `scenes/`, `scripts/` and `tests/` were empty.
+    """
+
+    READS_ONLY = ["fs_read"] * 12 + ["docs_read", "godot_cli_audit", "art_status", "docs_read"]
+
+    def _run(self):
+        git = FakeGit({})
+        team = TeamFactory(behaviour={
+            "engineer": {"aborted": True, "turns": 14, "calls": 16, "tool_calls": self.READS_ONLY}},
+            git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        gf.harness_factory = team
+        rec = _RecordingProgress()
+        gf.progress = rec
+        rep = gf.run("neon snake", max_features=1)
+        return rep, rec, team
+
+    def test_qa_and_the_reviewer_are_not_convened_on_an_empty_project(self):
+        rep, rec, team = self._run()
+        roles = [h.role for h in team.built]
+        self.assertIn("engineer", roles)
+        self.assertNotIn("qa", roles, "an engine boot measured a project with no scripts in it")
+        self.assertNotIn("reviewer", roles, "a reviewer reviewed a diff that could not exist")
+        skipped = [r for (r, _why) in rec.skips]
+        self.assertIn("qa", skipped)
+        self.assertIn("reviewer", skipped)
+
+    def test_the_skip_is_announced_billed_and_never_makes_anything_pass(self):
+        rep, rec, team = self._run()
+        out = rep.outcomes[0]
+        self.assertNotEqual(out.status, "done", "a feature nobody implemented cannot ship")
+        joined = " ".join(out.flags).lower()
+        self.assertIn("ran out of its budget without writing a file", joined)
+        self.assertIn("nothing new to measure", joined)
+        self.assertTrue(rec.skips, "a quiet skip is the loop shrinking where nobody can see it")
+        rows = [json.loads(ln) for ln in (self.tmp / ".gamebuilder" / "run_metrics.jsonl")
+                .read_text(encoding="utf-8").splitlines() if ln.strip()]
+        feat = [r for r in rows if r.get("ev") == "feature"][0]
+        self.assertIn("qa", feat["skipped"], "the ledger must say who was not called in, and why")
+
+    def test_an_author_that_wrote_a_file_still_gets_measured(self):
+        """The other direction, and the one that would be a fail-open in a costume: a session that
+        was cut off *after* writing is a half-built feature, and half a feature still deserves QA."""
+        git = FakeGit({})
+        team = TeamFactory(behaviour={
+            "engineer": {"aborted": True, "turns": 9, "calls": 12,
+                         "tool_calls": ["fs_read"] * 10 + ["fs_write", "fs_write"],
+                         "writes": {"scripts/snake.gd": "extends Node\n"}},
+            "qa": GOOD_QA}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement",
+                   acceptance="the snake advances", verify="godot_cli_test")
+        gf.harness_factory = team
+        rep = gf.run("neon snake", max_features=1)
+        self.assertIn("qa", [h.role for h in team.built],
+                      "a truncated author that wrote files is a half-built feature, not an empty one")
+
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 class OverReachTests(_TeamCase):

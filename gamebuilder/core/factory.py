@@ -560,6 +560,8 @@ class GameFactory:
         # checking things, so each skip costs a line on the feed and a field in the cost ledger.
         self._recent_commits: list[str] = []
         self._skips: dict[str, str] = {}
+        #: set by the round loop when an authoring session died on its clock having written nothing
+        self._author_cut_off_empty = False
         self._repairs = 0
         self._repair_was_hollow = False
         self._precheck_note: str = ""
@@ -2334,6 +2336,7 @@ class GameFactory:
         self._recent_commits = []
         self._ran = []
         self._writes = []
+        self._author_cut_off_empty = False   # per feature: an author the clock killed with no writes
         self._refusals = []
         self._precheck_note = ""
         self._last_metrics = {}
@@ -2585,6 +2588,19 @@ class GameFactory:
                     self.progress.role_skipped(
                         name, f"skipped — no {', '.join(role.needs)} on this box")
                     continue
+                if name in ("qa", "reviewer") and getattr(self, "_author_cut_off_empty", False):
+                    # Not the livelock rule (which needs two identical attempts to prove anything):
+                    # this is the first one, and the fact is cheaper than the boot. QA's session is an
+                    # engine pass and the reviewer's is 20-30 calls on the same box, and what they
+                    # would be measuring is bytes nobody wrote — `Workspace/snake_03122026` paid both
+                    # after an engineer session died at its 700 s budget with 19 reads and 1 write.
+                    reason = ("the authoring session ran out of its budget without writing a file — "
+                              "there is nothing new to measure, and QA's pass would be an engine boot "
+                              "looking at bytes nobody wrote")
+                    out.flags.append(f"{name} not convened: {reason}")
+                    self._skips[name] = reason
+                    self.progress.role_skipped(name, f"not convened — {reason}")
+                    continue
                 if name in ("qa", "reviewer") and self._author_wrote_nothing():
                     # The fixed-point rule (a build system's up-to-date check): these two lanes measure
                     # bytes, and the bytes have not moved since the last time they reported. Two
@@ -2633,7 +2649,14 @@ class GameFactory:
                 # measurement lane would poison the fixed-point rule, and a lane that was *meant* to
                 # write is the only one whose silence means anything.
                 if role.name in AUTHOR_ROLES:
-                    self._writes.append(run_made_change(run))
+                    changed = run_made_change(run)
+                    self._writes.append(changed)
+                    # A session the clock killed *before it wrote a file* has produced nothing to
+                    # measure. `changed is None` means the calls were never recorded — unknown, and
+                    # unknown never skips a measurement lane (a skip earned by absence is a fail-open
+                    # in a costume, and this box has been caught shipping that one).
+                    if run.truncated and changed is False:
+                        self._author_cut_off_empty = True
                 # What the phase just taught the loop: recorded, and turned into the next item when
                 # the machine facts support one (core/insights.py reads measurements, never prose).
                 try:
