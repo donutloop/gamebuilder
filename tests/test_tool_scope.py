@@ -40,7 +40,7 @@ from gamebuilder.core.factory import ROLES, named_in                          # 
 from gamebuilder.core.prompts import named_tools, volatile_context            # noqa: E402
 from gamebuilder.core.session import Session                                  # noqa: E402
 from gamebuilder.safety.guard import Guard, Tier                              # noqa: E402
-from gamebuilder.tools import (art, blender_cli, docs, fs, git_manager,       # noqa: E402
+from gamebuilder.tools import (art, arch, blender_cli, docs, fs, git_manager,      # noqa: E402
                                godot_cli, library, roadmap, shell, vision)
 from gamebuilder.tools.base import ToolRegistry                                # noqa: E402
 
@@ -77,6 +77,7 @@ def universe() -> ToolRegistry:
     reg.extend(blender_cli.specs(_Lane()))
     reg.extend(vision.specs(_Lane()))
     reg.extend(art.specs(_Lane()))
+    reg.extend(arch.specs(_Lane()))
     reg.extend(library.specs(_Lane()))
     return reg
 
@@ -427,6 +428,45 @@ class PromptCacheShapeTests(unittest.TestCase):
             if hit:
                 self.fail(f"{role}: the cached prefix contains {hit.group(0)!r}, so every turn of "
                           "every session now pays a full prefill for it")
+
+
+class RoleShapeTests(unittest.TestCase):
+    """A `Role(...)` is built from positional arguments, so a misplaced comma is a type bug.
+
+    Found while wiring the architecture lane: one extra `",` in the middle of QA's brief made the rest
+    of the prose the **second positional argument**, which is `needs`. QA therefore "needed" a 900-
+    character sentence, the capability probe refused it, and QA was skipped for every feature of every
+    run — while the suite stayed green, because nothing read the flag. The types are the check: a role
+    is a dataclass, and prose is not a capability.
+    """
+
+    def test_every_field_holds_the_type_its_position_implies(self):
+        for name, role in ROLES.items():
+            with self.subTest(role=name):
+                self.assertIsInstance(role.name, str)
+                self.assertIsInstance(role.title, str)
+                self.assertIsInstance(role.brief, str)
+                for group in (role.allow, role.deny, role.needs):
+                    self.assertIsInstance(group, tuple, f"{name}: allow/deny/needs are tuples")
+                    for item in group:
+                        self.assertIsInstance(item, str)
+                        self.assertTrue(item and " " not in item and "," not in item,
+                                        f"{name}: {item!r} is prose sitting in a tool/capability field")
+
+    def test_every_granted_or_refused_tool_is_one_the_lanes_actually_ship(self):
+        names = set(universe().names(include_hidden=True))
+        for role, r in ROLES.items():
+            for tool in r.allow + r.deny:
+                self.assertIn(tool, names, f"{role} grants or refuses {tool!r}, which no lane declares")
+
+    def test_the_brief_is_one_string_and_asks_for_the_placeholders_the_factory_fills(self):
+        from string import Formatter
+
+        for name, role in ROLES.items():
+            fields = {f for _, f, _, _ in Formatter().parse(role.brief) if f}
+            self.assertEqual({"title"}, fields,
+                             f"{name}'s brief needs {sorted(fields)}; _run_role fills in `title` only")
+            self.assertTrue(len(role.brief) > 100, f"{name}'s brief is not a brief")
 
 
 if __name__ == "__main__":

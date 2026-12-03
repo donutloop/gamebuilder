@@ -552,6 +552,36 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       *Still open:* test-XML/artefact hashing beyond the single verify log (the Blender export-lane
       token is captured as a log, not yet as a parsed artefact), and a
       `git_note` so the ledger id survives a rewrite of history.
+- [x] **M-ARCH** **A module contract before the code, reviewed by four gates, revised against evidence (P0).**
+      → *verified*: `core/architecture.py` is the machine truth (`.gamebuilder/architecture.json` →
+      `docs/ARCHITECTURE.md` generated from the dataclass and asserted byte-equal to the render). Every
+      field must be something an instrument can fail — a `res://` module the offline scanner can find,
+      a function the file really defines, a state value exactly **one** module writes, an action the
+      engine can parse, a case with an oracle that ships — and anything else comes back
+      `architecture-invalid` naming the field. `review()` runs four gates (`coverage` against the
+      production plan, `enforceability`, `feasibility` including a dependency cycle named with both
+      files in it, `failure-paths` which requires an unhappy case for every read, every signal and
+      every owned value); `ready` is all four `pass`, and a gate that could not run reports
+      `gate-fault` instead of agreeing. `drift()` compares the document to the bytes in both directions
+      — a module the file does not define, a script nobody declared, an owner that never writes the
+      value it claims, a dependency the code never uses, a boundary it crossed — and answers **unknown**
+      from an unreadable project rather than "clean", with the loop's own scratch files excluded.
+      `refine()` is the operator's motto: drafts bounded by `autopilot.arch_review_rounds` per call,
+      the *outer* loop unbounded because every feature boundary asks again, and an unready document
+      escalates through the livelock ledger's single writer of `NEEDS_OPERATOR.md` while the build
+      carries on — the loop never stops for its own paperwork (rule 18). `apply_amendment()` lets the
+      implementation enhance the document only against a measurement, and deleting a module costs a
+      receipt. Tools: `arch_status` (read / gates / drift / amendments — offline, so in every role's
+      toolkit) and the engineer-only `arch_amend`. Asserted in `tests/test_architecture_lane.py`
+      (105 tests) and the role/tool parity plus role-shape gates in `tests/test_tool_scope.py`.
+- [ ] **M-ADR** **One decision record per code change, written before the code (P1).**
+      The contract already carries `decisions` — the ADR ids it says it rests on — and nothing writes
+      or checks them, so "why is it built this way" still lives in a commit message. Needs: an ADR
+      store with statuses, `affects` globs, `decided_at` and `supersedes`; a generated `docs/ADR/`;
+      a currency rule (an ADR is about the bytes it was written for, same as a frame review); and two
+      named gates charged to *untested work* — `adr-missing`, `adr-after-the-fact` — with the
+      fail-closed pair (no ADR ≠ approved ADR). See QUEUE.md **A-2**.
+
 - [ ] **M-PLAYTEST** **Deterministic bot playtests as the acceptance gate (P1).**
       Fixed seed + tick-stepped input injection + scripted playthrough + invariant assertions (score, deaths,
       collision, wave-gating), crash/ANR capture, and perf budgets expressed as tests (min fps, max frame
