@@ -117,6 +117,25 @@ machine checked it, with the checking test named in the line.
 
 ## done
 
+- **A-8 — The token cap must not be allowed to refuse an architecture, and the loop must write its own paper.**
+  Observed live (`snake_03122026`, 2026-12-03): the model answered a real `{"title": "Neon Grid Snake", …}`
+  three times, each cut mid-string by `ask()`'s 4000-token default; every draft was filed as
+  `came back as prose, not JSON`, the run shipped the *fallback* contract (`source: default`), and the
+  terminal printed `READY — 4/4 gates` over a document nobody reviewed — while the same four facts
+  printed twice under two wrong labels (`dropped:` for refusals, `refused:` for receipts).
+  *(done: `finish_reason=length` names itself and its remedy; `refine` doubles the ask, bounded
+  `ASK_TOKENS` → `MAX_ASK_TOKENS`; `ArchOutcome` separates `refusals`/`problems`/`notes` and
+  `headline()` is the single renderer — one fact, one voice, once; and the research paper
+  (`core/paper.py`, `docs/RESEARCH.md`) — concepts table, the contract rendered as numbered
+  definitions, decisions, method, cited-or-disowned results, unknown-never-zero, generated
+  byte-equal, gateless by import scan. AGENTS.md rule 35 + rule 39.)*
+  → *verified*: `tests/test_architecture_lane.py` (+4: a cut answer names its cap and is never
+  re-labelled prose — mutation-paired against genuine prose; a truncated draft buys a wider cap;
+  the headline says each refusal once under the right label) and `tests/test_paper_lane.py`
+  (20 tests, calibrated `light`, `seat=0, engine=0, live=0` — the document equals `render()`
+  byte-for-byte, an uncitable row is a Threat not a finding, the fallback is admitted, tokens are
+  `unknown` never 0, stdlib-only imports, no gate reads it). 2160 tests green both lanes.
+
 - **A-7 — Equip the coder with the framework itself, and split the testing lane.** The engineer guessed
   APIs while a hint sent it to a tool that reads the project, not the build.
   *(done: `godot_cli_api` dumps ClassDB of the exact binary through the audited engine lane — arity,

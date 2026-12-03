@@ -52,6 +52,7 @@ from .counterfactual import asked_questions, question_fp, repeatability as causa
 from .abduction import HypothesisLedger, observations as read_observations, propose as propose_hypotheses
 from .abduction import summarise as summarise_hypotheses
 from .model import ModelStore, summarise as summarise_model
+from .paper import PaperStore, summarise as summarise_paper
 from .evidence import Artefact, EvidenceLedger
 from .lessons import LESSONS_FILE, LessonStore
 from .livelock import LivelockLedger, content_fingerprint
@@ -535,6 +536,9 @@ class GameFactory:
         #: like every other lane's line: the same sentence twice per feature is wallpaper, and the
         #: operator stops reading the line that carries a finding.
         self._adr_said: set[str] = set()
+        #: The research paper prints one line per *content* change (the summary carries the
+        #: document fingerprint), so an unchanged reassembly is silent rather than a second voice.
+        self._paper_said: set[str] = set()
         self.architect = architect
         #: One attention report per feature, read once and shared by the lane that speaks it and the
         #: allocator that breaks ties with it (rule 15: the project is read once, not once per consumer).
@@ -1654,6 +1658,116 @@ class GameFactory:
                 "adr_missing": list(cov.missing), "adr_after_the_fact": list(cov.after_the_fact),
                 "adr_unknown": bool(cov.unknown), "adr_covered": len(cov.covered)}
 
+    def write_paper(self) -> str:
+        """Assemble `docs/RESEARCH.md` + `.gamebuilder/paper.json` from the artefacts already on disk.
+
+        The paper a researcher produces *from* the instruments of rules 21–34: the system model as
+        the four gates contracted it, the decisions as the register recorded them, the method as the
+        lanes actually run it, the results exactly as the captures recorded them — and a threats
+        section that the ledgers force open. Offline by construction: stdlib reads of the registers
+        plus the lane readers the factory already owns — **no engine, no GPU seat, no completion**,
+        which is why it can be regenerated at every feature boundary.
+
+        It reports verdicts and holds none (rule 16's shape, asserted by the import scans in
+        `tests/test_paper_lane.py`): the document's power is being readable. Returns its one-line
+        summary, or "" when switched off or there is nothing here to write about — an empty paper
+        over an unstarted project would be fiction with a title page (rule 8).
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "paper_lane", True):
+            return ""
+        plan = arch = card = caps = rep = None
+        decisions: list[Any] = []
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                        # noqa: BLE001 - absence is a section
+            log.debug("the paper could not read the plan", exc_info=True)
+        try:
+            arch = arch_store(self.workspace).load()
+        except Exception:                                        # noqa: BLE001 - unmeasured, not empty
+            log.debug("the paper could not read the contract", exc_info=True)
+        try:
+            decisions = ADRStore(self.workspace).all()
+        except Exception:                                        # noqa: BLE001 - an absent register says so
+            log.debug("the paper could not read the decision register", exc_info=True)
+        try:
+            card = ModelStore(self.workspace).load()
+        except Exception:                                        # noqa: BLE001
+            log.debug("the paper could not read the model card", exc_info=True)
+        try:
+            caps = causal_captures(self.workspace)
+        except Exception:                                        # noqa: BLE001 - the rows are cited or absent
+            log.debug("the paper could not read the causal captures", exc_info=True)
+        try:
+            rep = causal_repeatability(self.workspace)
+        except Exception:                                        # noqa: BLE001
+            log.debug("the paper could not read repeatability", exc_info=True)
+        rules: list[dict[str, Any]] = []
+        try:
+            # The spec captures, copied — `core/invariants.evaluate` judged them; this only reads
+            # the same keys the chip and the ledger read, so one verdict has one renderer per fact.
+            spec_dir = Path(self.workspace) / ".gamebuilder" / "spec"
+            if spec_dir.is_dir():
+                for art in sorted(spec_dir.glob("*.json"),
+                                  key=lambda p: p.stat().st_mtime)[-3:]:
+                    blob = json.loads(art.read_text(encoding="utf-8"))
+                    for v in (blob.get("verdicts") or []):
+                        if isinstance(v, dict):
+                            rules.append({"rule": f"{v.get('kind', '?')} ({v.get('id', '')})",
+                                          "verdict": str(v.get("state") or ""),
+                                          "artefact": f".gamebuilder/spec/{art.name}"})
+        except Exception:                                        # noqa: BLE001 - unmeasured rules are a Threat
+            log.debug("the spec captures could not be read for the paper", exc_info=True)
+        cex: list[dict[str, Any]] = []
+        try:
+            for c in self.counterexamples.open():
+                cex.append({"brief": c.brief(), "artefact": getattr(c, "artefact", "")})
+        except Exception:                                        # noqa: BLE001
+            log.debug("the counterexample ledger could not be read for the paper", exc_info=True)
+        try:
+            paper = PaperStore(self.workspace).build(
+                description=str(getattr(plan, "description", "") or ""),
+                plan=plan, arch=arch, decisions=decisions, card=card,
+                captures=caps, counterexamples=cex, rules=rules, repeatability=rep,
+                subject_fp=subject_fingerprint(self.workspace))
+        except Exception as exc:                                 # noqa: BLE001 - never a wedge
+            log.warning("the research paper could not be assembled: %s", exc, exc_info=True)
+            return f"paper not written ({type(exc).__name__}) — every capture is still on disk"
+        if paper is None:
+            return ""             # nothing produced yet: no document, no fiction
+        try:
+            PaperStore(self.workspace).save(paper)
+        except Exception as exc:                                 # noqa: BLE001 - a document, not a gate
+            log.warning("the research paper could not be saved: %s", exc, exc_info=True)
+            return f"paper not written ({type(exc).__name__}) — the artefacts are still on disk"
+        return summarise_paper(paper)
+
+    def _paper_lane(self, feature: Feature, out: FeatureOutcome) -> None:
+        """Regenerate the paper at the feature boundary; speak once per content change.
+
+        Outside `hard`, beside the attention, abductive and architecture lanes: a document the loop
+        failed to write up is the loop's own gap, and honesty machinery that blocks shipping over a
+        bug in its own stationery is rule 19's wall, not rule 5's gate.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "paper_lane", True):
+            return
+        line = self.write_paper()
+        if not line:
+            return
+        if line not in self._paper_said:
+            self._paper_said.add(line)
+            self.progress.line(f"  ✎ research: {diag.clip(line, 200)}")
+            out.flags.append("research: " + diag.clip(line, 200))
+            try:
+                # `note` is the append that no summary reads — safe for a lane that measures, and
+                # the record means the sentence survives the terminal (rule 29's reasoning, reused).
+                self.metrics.note(ev="paper", feature=feature.id, doc="docs/RESEARCH.md",
+                                  summary=diag.clip(line, 300))
+            except Exception:                                    # noqa: BLE001 - a ledger line
+                log.debug("the paper record could not be written", exc_info=True)
+
     def _adr_lane(self, feature: Feature, out: FeatureOutcome) -> None:
         """One feed line per finding, at the feature boundary, about the decision register.
 
@@ -2600,6 +2714,9 @@ class GameFactory:
             # finished writing, or has drifted away from, is the loop's own gap. It buys another draft at
             # this boundary ("redefine till it is ready") and never an exit.
             self._architecture_lane(feature, out)
+            # Also outside `hard`: the write-up regenerates itself from the artefacts the other
+            # lanes wrote. A paper the loop failed to assemble is its own gap, never a blocker.
+            self._paper_lane(feature, out)
             # Also outside `hard`, for the same reason: a decision nobody wrote down is the loop's own
             # paperwork gap, and the answer at this boundary is to say so and buy the record, never to
             # stop. The commit-time bar is what refuses to ship an undecided change.

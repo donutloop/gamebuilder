@@ -349,13 +349,21 @@ def run(args) -> int:                                            # noqa: ANN001 
         for _p in plan.problems[:3]:
             feed.line(f"design  refused: {_p[:140]}")
     if arch is not None:                                # the same transcript rule, one lane over
+        # One voice per fact (rule 20): `headline()` is the single renderer of this lane's verdict,
+        # refusals and receipts. This loop used to re-print `arch.problems` as `refused:` after the
+        # headline had already printed the same strings as `dropped:` — six lines for four facts,
+        # two of them lying about what they were.
         for _line in arch.headline():
             feed.line(f"arch    {_line}")
-        # A refusal the screen never shows is a refusal nobody fixes. The design prints its own
-        # `refused:` lines for exactly this reason; the contract had one line ("NOT ready") for a
-        # document that died on `scenes[1].path`, and the operator saw the outcome without the cause.
-        for _p in (arch.problems or [])[:4]:
-            feed.line(f"arch    refused: {str(_p)[:140]}")
+    # Seed the research paper before the first feature: the write-up is assembled from artefacts on
+    # disk (no engine, no seat, no completion), so it can exist from the first minute and then
+    # regenerate at every boundary. A failure here is a debug line, never a stopped run.
+    try:
+        _paper_line = gf.write_paper()
+        if _paper_line:
+            feed.line(f"paper   {_paper_line}")
+    except Exception:                                    # noqa: BLE001 - a document never costs a run
+        log.debug("the research paper could not be seeded", exc_info=True)
     journal = getattr(feed, "journal", None)
     _live_run_opened(feed, decision.description, ws, features=int(getattr(args, "features", 0) or 0))
     store.heartbeat(features=int(getattr(args, "features", 0) or 0))
@@ -559,7 +567,8 @@ def _architecture_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, a
                          tokens=tokens if tokens else None, reads=0,
                          note=(f"designed the module contract "
                                f"({'ready' if out.ready else 'not ready'} after {out.rounds} "
-                               f"draft(s), {len(out.problems)} refusal(s))"))
+                               f"draft(s), {len(out.refusals)} refusal(s), "
+                               f"{len(out.problems)} receipt(s))"))
         except Exception as exc:                            # noqa: BLE001 - ledger never bites
             log.warning("the architecture completion was not billed to the cost ledger: %s", exc,
                         exc_info=True)
