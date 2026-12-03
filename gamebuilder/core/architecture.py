@@ -1,0 +1,2087 @@
+"""The architecture: one document, four reviews, and a loop that re-drafts it until it passes.
+
+The design phase (`core/production.py`) already decides the look, the budgets and the milestone
+order — and it has always stopped one level short of the thing this document is about. Its `tech`
+section is four lists of strings: `scenes`, `systems`, `data`, `input_actions`. Nothing downstream
+can fail those lists. A run could therefore "have an architecture" while every script in the project
+was written by whichever session felt like writing one, ownership was whatever the last author
+assumed, and the reviewer approved the mismatch — the same failure the design phase was written
+against, one level down, in a document nobody could refuse.
+
+This module is that document, held to the same rule as every other artefact in this repository:
+**a claim no instrument can fail is refused, not believed.** It is not a wiki page the model fills
+with prose; it is a data structure whose every field is either checked by the offline scanner
+(`tools/godot_project.scan_project`), demanded by the production plan, or named by a verify command
+the shipped registry actually declares.
+
+| what the document claims              | who can say no to it
+| ------------------------------------- ----------------------------------------------
+| a module owns a state variable        | two owners is a contradiction (`arch-invalid`)
+| a module exposes an api/signal        | `scan_script`'s own `FUNC_RE`/`SIGNAL_RE` (drift)
+| a module depends on another           | its own `preload`/`load` text and class-name use (drift)
+| a module must NOT depend on one       | the same, read the other way — a boundary is an observation
+| an action has a handler               | `godot_project`'s parsed `[input]` section
+| a rule the game must obey             | some module promises to report its subject (`reports`)
+| a case the game must survive          | the `oracle:` — a shipped tool or a tests/*.gd file
+| a module is implementable here        | a dependency cycle is a cycle; a base class is either
+                                        | an engine class or a class this document declares
+
+## Two doors, one judge each
+
+* **`review()`** asks *is this document ready?* — four gates (§ below), offline: no engine, no GPU
+  seat, no tokens. It runs **before** any code exists, which is the whole point: the document is
+  written first and the code is written against it.
+* **`drift()`** asks *does the code still match the document?* — also offline. Kept separate from
+  `review()` because they decide different facts, and this repository has been bitten three times by
+  growing a second implementation of one question.
+
+## The four gates (`REVIEWERS`), and why these four
+
+A one-line "self-review" produces a document that reads well and enforces nothing, which is the
+failure this lane exists to remove. Four independent verdicts, each with its own named defects, so a
+re-draft fixes listed things rather than re-rolling a paragraph and hoping:
+
+1. **coverage** — nothing the game promises is unowned. Every system, input action, saved value and
+   falsifiable rule in the plan must have an owner here, and every milestone must be reachable
+   through a declared scene. This is the gate that catches "the design promised a score and no
+   script says it owns the score".
+2. **enforceability** — every line is something an instrument can fail. A contract with no api, no
+   signal and no state has no way to be wrong, so it is a paragraph; a case with no `oracle:` is a
+   wish; a `verify:` naming a command the registry does not declare is a mood.
+3. **feasibility** — it can be built on this box, headless, with the lanes that ship. Dependency
+   cycles are named as cycles (the same graph read `core/livelock.py` uses for a waiting cycle); a
+   base class must be an engine class or one this project declared; a single module owning the whole
+   game is a `god-contract`, which is how a loop ends up with one 2 000-line `game.gd` nobody can
+   test; a promise of scanned or mocap'd assets is refused here as it is in the plan.
+4. **failure-paths** — the unhappy path is designed, not discovered. Every contract states the cases
+   it must survive (`happy` / `edge` / `fault` / `race`) with what it does and the oracle that
+   proves it, and *what is demanded is derived from what the contract itself declared*: claim you
+   read a save file and you owe a missing/corrupt-file case; claim you own state and you owe a
+   same-frame case. A module that promised nothing unwell is not accused of being unprepared —
+   rule 30's "absence gates only what was promised".
+
+**The motto, said precisely: `ready` means all four gates `pass`, and the loop re-drafts until it
+gets there without ever ending the run.** `unevidenced` is never ready (rule 21: a game that goes
+quiet has not passed), and a gate that is not ready costs *another draft of the document*, not an
+exit — `core/stuck.py`'s "the loop does not stop itself", applied here. Rounds are bounded per
+attempt (`autopilot.arch_review_rounds`) and the escalation writes `.gamebuilder/NEEDS_OPERATOR.md`;
+what never happens is quitting, and what never happens either is falling back to a blank document
+and calling the gap a pass.
+
+Stored as `.gamebuilder/architecture.json` (machine truth, fingerprinted, with the review verdicts
+and the bytes they were earned against) and rendered to `docs/ARCHITECTURE.md` (human truth,
+generated from the dataclass — `docs/ART_BIBLE.md` and `docs/PRODUCTION.md` already learned that a
+hand-written second copy drifts). Amendments during implementation go through `AmendmentLedger` and
+re-enter all four gates: an amendment that leaves the document unready is recorded as **pending**,
+never believed, and named in the next role's brief.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from ..util import diag
+
+log = logging.getLogger("gamebuilder.architecture")
+
+PATH = ".gamebuilder/architecture.json"
+DOC = "docs/ARCHITECTURE.md"
+AMENDMENTS = "arch_amendments.jsonl"
+
+#: the four gates, in the order a reviewer should read them: is anything missing, is what is there
+#: checkable, can it be built here, and has anybody thought about the day it goes wrong.
+REVIEWERS: tuple[str, ...] = ("coverage", "enforceability", "feasibility", "failure-paths")
+
+PASS, FAIL, UNEVIDENCED = "pass", "fail", "unevidenced"
+
+#: the case kinds the failure-path gate demands, and what each one means to the author. Closed,
+#: because "consider edge cases" as free prose is a paragraph nobody can be shown to have skipped.
+CASE_KINDS: tuple[str, ...] = ("happy", "edge", "fault", "race")
+CASE_MEANING = {
+    "happy": "the sunny day: the thing works, and something proves it worked",
+    "edge": "empty, zero, one, maximum — never pressed, pressed twice, held, list empty, score at 0",
+    "fault": "something the module needs is missing, corrupt or unavailable — the save file is gone, "
+             "the asset will not load, the config arrived empty",
+    "race": "two writes in one frame, or a signal that arrives while another is in flight",
+}
+
+#: base classes `extends` may name that are not declared by this project. Deliberately small: the
+#: point is not to model Godot's class table (the engine is the oracle for that, and
+#: `godot_cli_check_script` will say), it is to refuse an `extends` that names neither an engine
+#: class nor a class this architecture declared — a typo'd base is a whole feature of guesswork.
+ENGINE_BASES = frozenset({
+    "Node", "Node2D", "Node3D", "Control", "CanvasItem", "CanvasLayer", "CharacterBody2D",
+    "CharacterBody3D", "RigidBody2D", "RigidBody3D", "StaticBody2D", "StaticBody3D",
+    "Area2D", "Area3D", "AnimatedSprite2D", "AnimatedSprite3D", "Sprite2D", "Sprite3D",
+    "Camera2D", "Camera3D", "Label", "Button", "Container", "HBoxContainer", "VBoxContainer",
+    "Panel", "TextureRect", "Timer", "AudioStreamPlayer", "AudioStreamPlayer2D", "Path2D",
+    "PathFollow2D", "TileMap", "TileMapLayer", "Resource", "RefCounted", "Object",
+    "Marker2D", "Marker3D", "CollisionShape2D", "CollisionShape3D", "GPUParticles2D",
+    "GPUParticles3D", "AnimationPlayer", "HttpRequest", "SubViewport", "HTTPRequest",
+})
+
+#: the commands a `verify:` may name, besides a `tests/*.gd` file. Parity with the shipped registry
+#: is asserted in tests/test_architecture_lane.py — the same discipline as `chips.TOOL_SAY` and
+#: `HARNESS_ARGS`, because a hint naming a tool that does not exist is an instruction the model
+#: cannot follow, and a document whose oracles are unrunnable is a document that cannot fail.
+VERIFY_COMMANDS = frozenset({
+    "godot_cli_validate", "godot_cli_test", "godot_cli_lint", "godot_cli_audit",
+    "godot_cli_check_script", "godot_cli_smoke", "godot_cli_inspect", "godot_cli_spec",
+    "godot_cli_perturb", "godot_cli_playtest", "godot_cli_environment", "godot_cli_import",
+    "assets_audit", "docs_read", "arch_status",
+})
+
+RES_PATH_RE = re.compile(r"^res://[A-Za-z0-9._/\-]+$")
+SCENE_RE = re.compile(r"^res://[A-Za-z0-9._/\-]+\.tscn$")
+IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+ACTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+AUTOLOAD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,30}$")
+
+#: the bounds a document may not exceed. Each is a smell an author can lift in one edit, and each is
+#: here because the alternative — an unbounded god-module — is what the loop ships when nobody says no.
+MAX_STATE = 12
+MAX_API = 24
+#: The hard ceilings `validate` refuses past, deliberately above the gate thresholds above. The
+#: split matters: `validate` decides *shape* (is this a document?), the review decides *judgement*
+#: (is this buildable). Truncating a claim at MAX_STATE made `god-contract` unreachable — the
+#: author could declare forty state values, sixteen would be believed silently, and the gate that
+#: exists to refuse a whole game in one file would never see the forty. A bound is a bound; a
+#: silent bound is a lie.
+SANITY_STATE = 64
+SANITY_API = 128
+MAX_CONTRACTS = 40
+MAX_SCENES = 24
+MAX_AUTOLOADS = 8
+MAX_PURPOSE_WORDS = 60
+UNREACHABLE = ("photogrammetry", "mocap", "motion capture", "4k scan", "scanned asset",
+               "ray tracing", "path tracing")
+
+
+class ArchError(ValueError):
+    """A document that cannot mean anything. Raise with the field named; never coerce."""
+
+    def __init__(self, kind: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.hint = hint
+
+
+# ----------------------------------------------------------------------- data
+@dataclass
+class Case:
+    """One thing the module must survive, and the artefact that proves it survived it."""
+
+    kind: str = "happy"
+    when: str = ""
+    then: str = ""
+    oracle: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "when": self.when, "then": self.then, "oracle": self.oracle}
+
+
+@dataclass
+class Contract:
+    """One module's contract with everybody else: what it exposes, what it needs, what it owns."""
+
+    path: str = ""                                 # res://scripts/player.gd
+    systems: list[str] = field(default_factory=list)
+    purpose: str = ""
+    extends: str = ""
+    class_name: str = ""
+    api: list[str] = field(default_factory=list)
+    signals: list[str] = field(default_factory=list)
+    depends_on: list[str] = field(default_factory=list)
+    forbidden_deps: list[str] = field(default_factory=list)
+    owns_state: list[str] = field(default_factory=list)
+    reports: list[str] = field(default_factory=list)     # observables it must GBSpec.report
+    reads: list[str] = field(default_factory=list)       # res:///user:// things it consumes
+    writes: list[str] = field(default_factory=list)      # things it persists
+    handles: list[str] = field(default_factory=list)     # input actions it is the handler for
+    cases: list[Case] = field(default_factory=list)
+    verify: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"path": self.path, "systems": list(self.systems), "purpose": self.purpose,
+                "extends": self.extends, "class_name": self.class_name,
+                "api": list(self.api), "signals": list(self.signals),
+                "depends_on": list(self.depends_on),
+                "forbidden_deps": list(self.forbidden_deps),
+                "owns_state": list(self.owns_state), "reports": list(self.reports),
+                "reads": list(self.reads), "writes": list(self.writes),
+                "handles": list(self.handles),
+                "cases": [c.as_dict() for c in self.cases], "verify": self.verify}
+
+
+@dataclass
+class SceneContract:
+    """One scene: what it roots, which script drives it, which milestones it serves."""
+
+    path: str = ""
+    root: str = ""
+    script: str = ""
+    purpose: str = ""
+    milestones: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"path": self.path, "root": self.root, "script": self.script,
+                "purpose": self.purpose, "milestones": list(self.milestones)}
+
+
+@dataclass
+class ReviewVerdict:
+    """One gate's answer about the document — with the defects that produced it."""
+
+    reviewer: str = ""
+    verdict: str = UNEVIDENCED
+    defects: list[str] = field(default_factory=list)
+    checked: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"reviewer": self.reviewer, "verdict": self.verdict,
+                "defects": list(self.defects), "checked": self.checked}
+
+
+@dataclass
+class ReviewReport:
+    """The four gates together. `ready` is all four `pass`; anything else is not ready."""
+
+    fingerprint: str = ""
+    plan_fingerprint: str = ""
+    subject_fp: str = ""
+    reviewer_role: str = ""
+    verdicts: list[ReviewVerdict] = field(default_factory=list)
+    ts: float = 0.0
+
+    def verdict_for(self, reviewer: str) -> str:
+        for v in self.verdicts:
+            if v.reviewer == reviewer:
+                return v.verdict
+        return UNEVIDENCED
+
+    @property
+    def ready(self) -> bool:
+        # Every gate must have spoken *and* passed. A missing verdict is not a pass: this is the
+        # same fail-closed rule the reviewer's consent runs on (`factory.ReviewerConsentTests`) —
+        # silence about the architecture must cost a re-draft, never ship a document unheard.
+        if len(self.verdicts) != len(REVIEWERS):
+            return False
+        if {v.reviewer for v in self.verdicts} != set(REVIEWERS):
+            return False
+        return all(v.verdict == PASS for v in self.verdicts)
+
+    @property
+    def defects(self) -> list[str]:
+        out: list[str] = []
+        for v in self.verdicts:
+            for d in v.defects:
+                if d not in out:
+                    out.append(d)
+        return out
+
+    def refusals(self) -> list[str]:
+        """What the next draft must answer, in the order the reviewers wrote it."""
+        return [f"[{v.reviewer}] {d}" for v in self.verdicts for d in v.defects]
+
+    def summary(self) -> str:
+        parts = [f"{v.reviewer}={v.verdict}" for v in self.verdicts] or ["(never reviewed)"]
+        return "arch review " + " ".join(parts)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"fingerprint": self.fingerprint, "plan_fingerprint": self.plan_fingerprint,
+                "subject_fp": self.subject_fp, "reviewer_role": self.reviewer_role,
+                "verdicts": [v.as_dict() for v in self.verdicts], "ts": self.ts}
+
+    @staticmethod
+    def from_dict(raw: dict[str, Any]) -> "ReviewReport":
+        vs = [ReviewVerdict(reviewer=str(v.get("reviewer") or ""),
+                            verdict=str(v.get("verdict") or UNEVIDENCED),
+                            defects=[str(d) for d in (v.get("defects") or [])],
+                            checked=int(v.get("checked") or 0))
+              for v in (raw.get("verdicts") or []) if isinstance(v, dict)]
+        return ReviewReport(fingerprint=str(raw.get("fingerprint") or ""),
+                            plan_fingerprint=str(raw.get("plan_fingerprint") or ""),
+                            subject_fp=str(raw.get("subject_fp") or ""),
+                            reviewer_role=str(raw.get("reviewer_role") or ""),
+                            verdicts=vs, ts=float(raw.get("ts") or 0.0))
+
+
+@dataclass
+class Architecture:
+    """The document. `source` says who wrote it; `review` says whether it was ever passed."""
+
+    title: str = ""
+    summary: str = ""
+    description: str = ""
+    contracts: list[Contract] = field(default_factory=list)
+    scenes: list[SceneContract] = field(default_factory=list)
+    autoloads: dict[str, str] = field(default_factory=dict)
+    input_map: dict[str, str] = field(default_factory=dict)      # action -> res://script
+    state_owners: dict[str, str] = field(default_factory=dict)   # state -> res://script
+    data_owners: dict[str, str] = field(default_factory=dict)    # saved thing -> res://script
+    decisions: list[str] = field(default_factory=list)            # ADR ids this rests on
+    retired: list[dict[str, Any]] = field(default_factory=list)   # lifted, with the reason — never deleted
+    source: str = "model"                                         # model | default | file | amended
+    problems: list[str] = field(default_factory=list)
+    cost: dict[str, Any] = field(default_factory=dict)
+    #: what the four reviews said about *this* fingerprint. Cleared by any edit: a review of other
+    # bytes is history, not a forecast (the currency rule every other capture in this repo obeys).
+    review: ReviewReport | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title, "summary": self.summary, "description": self.description,
+            "contracts": [c.as_dict() for c in self.contracts],
+            "scenes": [s.as_dict() for s in self.scenes],
+            "autoloads": dict(self.autoloads), "input_map": dict(self.input_map),
+            "state_owners": dict(self.state_owners), "data_owners": dict(self.data_owners),
+            "decisions": list(self.decisions), "retired": list(self.retired),
+        }
+
+    def fingerprint(self) -> str:
+        """Identity of the *document*, not of the file. `cost`/`source`/`problems` are excluded for
+        the same reason `Plan.fingerprint()` excludes cost: re-asking costs different tokens, and a
+        review must not go stale because of a meter reading."""
+        blob = json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":"))
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+    def contract(self, path: str) -> Contract | None:
+        want = str(path or "").strip().replace("\\", "/")
+        if not want:
+            return None
+        for c in self.contracts:
+            if c.path == want:
+                return c
+        # An author writes `scripts/player.gd` far more often than `res://scripts/player.gd`, and a
+        # refusal that turns on a missing prefix teaches nobody anything about the architecture.
+        for c in self.contracts:
+            if c.path == "res://" + want.lstrip("/") or c.path.endswith("/" + want):
+                return c
+        return None
+
+    @property
+    def paths(self) -> set[str]:
+        return {c.path for c in self.contracts}
+
+    def headline(self) -> list[str]:
+        """The document in the lines an operator should see before a GPU starts burning."""
+        ready = bool(self.review and self.review.ready)
+        return [
+            f"arch    {self.title or '(untitled)'} — {len(self.contracts)} module(s), "
+            f"{len(self.scenes)} scene(s), {len(self.input_map)} action(s) mapped"[:150],
+            f"who     {self._who()}"[:150],
+            f"owner   {len(self.state_owners)} state value(s), each with exactly one writer"[:140],
+            f"cases   {sum(len(c.cases) for c in self.contracts)} declared ("
+            + ", ".join(f"{sum(1 for c in self.contracts for k in c.cases if k.kind == kind)} {kind}"
+                       for kind in CASE_KINDS) + ")"[:150],
+            f"adr     {len(self.decisions)} decision record(s) cited"[:140],
+            f"status  {'READY — all four gates passed' if ready else 'NOT READY'} · "
+            + (self.review.summary() if self.review else "arch review (never reviewed)")[:160],
+        ]
+
+    def _who(self) -> str:
+        if self.source == "model":
+            return "the model's own answer, kept only where four reviews could fail it"
+        if self.source == "default":
+            return ("NOBODY — this is the enforceable FALLBACK architecture; the refusals below say "
+                    "why the model's answer was not used")
+        if self.source == "amended":
+            return "amended during implementation; the ledger names each change and its receipt"
+        return "reused from `.gamebuilder/architecture.json` (this session's document)"
+
+    def brief_block(self) -> list[str]:
+        """The compact form every role is handed. Bytes here are paid by every session in the
+        feature, so it is the contract that ships, not the prose (rule 15's shared-brief budget)."""
+        ready = bool(self.review and self.review.ready)
+        lines = [f"… the architecture this feature is written against (fingerprint "
+                 f"{self.fingerprint()}, "
+                 + ("reviewed and ready" if ready else
+                    "NOT reviewed/ready — a gap in it is not licence to improvise; "
+                    "`arch_status` lists the defects") + "):"]
+        if self.summary:
+            lines.append(f"«{self.summary}»")
+        for c in self.contracts[:18]:
+            bits = [c.path]
+            if c.extends:
+                bits.append(f"extends {c.extends}")
+            if c.class_name:
+                bits.append(f"class {c.class_name}")
+            if c.api:
+                bits.append("api " + ",".join(c.api[:6]))
+            if c.signals:
+                bits.append("signals " + ",".join(c.signals[:4]))
+            if c.owns_state:
+                bits.append("owns " + ",".join(c.owns_state[:6]))
+            if c.depends_on:
+                bits.append("needs " + ",".join(c.depends_on[:4]))
+            if c.forbidden_deps:
+                bits.append("MUST NOT use " + ",".join(c.forbidden_deps[:3]))
+            lines.append("- " + " · ".join(bits))
+            if c.verify:
+                lines.append(f"  verify: {c.verify}")
+            for case in c.cases[:3]:
+                lines.append(f"  {case.kind}: {case.when[:70]} -> {case.then[:70]}")
+        if len(self.contracts) > 18:
+            lines.append(f"- …{len(self.contracts) - 18} more module(s): read "
+                         "docs/ARCHITECTURE.md — do not guess an interface")
+        if self.input_map:
+            lines.append("- input handlers: " + ", ".join(
+                f"{a}→{str(s).split('/')[-1]}" for a, s in list(self.input_map.items())[:10]))
+        if self.retired:
+            lines.append("- retired by amendment (do not resurrect silently): "
+                         + " | ".join(f"{r.get('path')} because {str(r.get('why'))[:60]}"
+                                      for r in self.retired[:3]))
+        return lines[:70]
+
+
+# ------------------------------------------------------------- construction
+def _clean(text: Any, cap: int = 240) -> str:
+    return " ".join(str(text if text is not None else "").split())[:cap]
+
+
+def _strs(value: Any, cap: int, *, pattern: re.Pattern[str] | None = None,
+          lower: bool = False, field_: str = "field", refuse_past: int | None = None) -> list[str]:
+    """A list of names, or a refusal naming the field and the shape that would have worked.
+
+    A bare string where a list was meant is the single most common thing a model does with an array
+    field, so it is read as one entry rather than refused: the alternative is a whole document
+    dropped over a comma, which is the `assets.generate` lesson in `core/production.py`.
+
+    `refuse_past` is the difference between a bound and a censor: past it the document is refused
+    rather than quietly cut, because every caller of this function feeds something a gate later
+    measures, and a truncated claim makes that gate decorative.
+    """
+    items: list[Any]
+    if isinstance(value, list):
+        items = list(value)
+    elif value is None or isinstance(value, (dict, bool)):
+        items = []
+    else:
+        items = [value]
+    out: list[str] = []
+    for it in items:
+        s = _clean(it, 140)
+        if not s:
+            continue
+        s = s.lower() if lower else s
+        if pattern is not None and not pattern.match(s):
+            raise ArchError("arch-invalid", f"{field_}: {s!r} is not a valid name",
+                            "lowercase letters, digits and underscores, starting with a letter")
+        if s not in out:
+            out.append(s)
+            if refuse_past is not None and len(out) > refuse_past:
+                raise ArchError("arch-invalid",
+                                f"{field_}: {len(out)} entries is past any sane document",
+                                f"≤{refuse_past}; split the module rather than padding this one")
+            if len(out) >= cap:
+                break
+    return out
+
+
+def _path(value: Any, field_: str, *, scene: bool = False) -> str:
+    s = _clean(value, 160).replace("\\", "/")
+    if not s:
+        raise ArchError("arch-invalid", f"{field_}: no path given",
+                        "a project-relative engine path, e.g. res://scripts/player.gd")
+    if s.startswith("/") or ".." in s.split("/") or "\x00" in s:
+        raise ArchError("arch-invalid", f"{field_}: {s!r} traverses or escapes the project",
+                        "the document describes files inside the project, nothing else")
+    if not s.startswith("res://"):
+        s = "res://" + s.lstrip("/")
+    if scene:
+        if not SCENE_RE.match(s):
+            raise ArchError("arch-invalid", f"{field_}: {s!r} is not a res://….tscn path")
+        return s
+    if not RES_PATH_RE.match(s) or not s.endswith(".gd"):
+        raise ArchError("arch-invalid", f"{field_}: {s!r} is not a res://….gd script",
+                        "a module contract is about a script; scenes have their own section")
+    return s
+
+
+def _case(raw: Any, field_: str) -> Case:
+    if not isinstance(raw, dict):
+        raise ArchError("arch-invalid", f"{field_}: a case must be an object with "
+                                        "kind/when/then/oracle")
+    kind = _clean(raw.get("kind") or "happy", 12).lower()
+    if kind not in CASE_KINDS:
+        raise ArchError("arch-invalid", f"{field_}: case kind {kind!r} is not one of "
+                                        f"{', '.join(CASE_KINDS)}",
+                        "; ".join(f"{k} = {v}" for k, v in CASE_MEANING.items()))
+    when = _clean(raw.get("when"), 200)
+    then = _clean(raw.get("then"), 200)
+    if not when or not then:
+        raise ArchError("arch-invalid", f"{field_}: a case needs `when` (the situation) and "
+                                        "`then` (what the game must do)",
+                        "an undocumented recovery is a recovery nobody will ever check")
+    return Case(kind=kind, when=when, then=then, oracle=_clean(raw.get("oracle"), 160))
+
+
+def validate(raw: dict[str, Any], *, description: str = "", source: str = "model") -> Architecture:
+    """Accept a document or refuse it, naming the field. Nothing is coerced into something plausible.
+
+    `source` is stamped, not trusted: whoever wrote the document says who they were, and
+    `headline()` prints it, so a run built on the fallback does not look like a designed one.
+    """
+    if not isinstance(raw, dict):
+        raise ArchError("arch-invalid", "the architecture came back as something other than an "
+                                        "object")
+
+    def bad(field_: str, why: str, hint: str = "") -> ArchError:
+        return ArchError("arch-invalid", f"{field_}: {why}",
+                         hint or f"fix `{field_}` and ask again")
+
+    title = _clean(raw.get("title"), 80)
+    summary = _clean(raw.get("summary"), 300)
+    if not title:
+        raise bad("title", "the architecture has no title, so no role can tell which game these "
+                           "modules belong to")
+    if not summary:
+        raise bad("summary", "nothing states how the game is put together, which is the one thing "
+                             "this document is for")
+
+    craw = raw.get("contracts")
+    if not isinstance(craw, list) or not craw:
+        raise bad("contracts", "no modules were declared — a game with no modules is not an "
+                               "architecture, it is a hope")
+    contracts: list[Contract] = []
+    seen_paths: set[str] = set()
+    for i, item in enumerate(craw[:MAX_CONTRACTS], start=1):
+        if not isinstance(item, dict):
+            raise bad(f"contracts[{i}]", "must be an object")
+        path = _path(item.get("path"), f"contracts[{i}].path")
+        if path in seen_paths:
+            raise bad(f"contracts[{i}].path", f"{path} is declared twice",
+                      "one contract per module — two answers about one module is how a refactor "
+                      "leaves half of it dead")
+        seen_paths.add(path)
+        purpose = _clean(item.get("purpose"), 240)
+        words = purpose.split()
+        if len(words) < 3:
+            raise bad(f"contracts[{i}].purpose", f"{purpose!r} does not say what the module is for",
+                      "one sentence: what this module is responsible for, and who asks it")
+        if len(words) > MAX_PURPOSE_WORDS:
+            raise bad(f"contracts[{i}].purpose", "too long to be a purpose",
+                      f"≤{MAX_PURPOSE_WORDS} words; the detail belongs in `api` and `cases`")
+        c = Contract(
+            path=path,
+            systems=_strs(item.get("systems"), 8, field_=f"contracts[{i}].systems"),
+            purpose=purpose,
+            extends=_clean(item.get("extends"), 60),
+            class_name=_clean(item.get("class_name"), 60),
+            api=_strs(item.get("api"), SANITY_API, pattern=IDENT_RE,
+                      field_=f"contracts[{i}].api", refuse_past=SANITY_API),
+            signals=_strs(item.get("signals"), 12, pattern=IDENT_RE,
+                          field_=f"contracts[{i}].signals"),
+            depends_on=_strs(item.get("depends_on"), 12, field_=f"contracts[{i}].depends_on"),
+            forbidden_deps=_strs(item.get("forbidden_deps"), 8,
+                                 field_=f"contracts[{i}].forbidden_deps"),
+            owns_state=_strs(item.get("owns_state"), SANITY_STATE, pattern=IDENT_RE,
+                             field_=f"contracts[{i}].owns_state", refuse_past=SANITY_STATE),
+            reports=_strs(item.get("reports"), 12, pattern=IDENT_RE,
+                          field_=f"contracts[{i}].reports"),
+            reads=_strs(item.get("reads"), 8, field_=f"contracts[{i}].reads"),
+            writes=_strs(item.get("writes"), 8, field_=f"contracts[{i}].writes"),
+            handles=_strs(item.get("handles"), 12, pattern=ACTION_RE, lower=True,
+                          field_=f"contracts[{i}].handles"),
+            verify=_clean(item.get("verify"), 160),
+        )
+        cases = item.get("cases")
+        if not isinstance(cases, list) or not cases:
+            raise bad(f"contracts[{i}].cases",
+                      "no cases were declared — a module with no stated behaviour has nothing that "
+                      "can be wrong, which makes it a paragraph rather than a contract",
+                      "at least the happy path, plus the edge/fault/race cases its own "
+                      "reads/writes/state/handles imply")
+        c.cases = [_case(cv, f"contracts[{i}].cases[{j}]")
+                   for j, cv in enumerate(cases[:12]) if cv is not None]
+        if not any(cv.kind == "happy" for cv in c.cases):
+            raise bad(f"contracts[{i}].cases", "the sunny-day case is missing",
+                      "say what happens when this module works, and what proves it")
+        contracts.append(c)
+
+    sraw = raw.get("scenes")
+    if not isinstance(sraw, list) or not sraw:
+        raise bad("scenes", "the game has no scene the player can be in",
+                  "declare at least the scene the main loop runs in")
+    scenes: list[SceneContract] = []
+    for i, item in enumerate(sraw[:MAX_SCENES], start=1):
+        if not isinstance(item, dict):
+            raise bad(f"scenes[{i}]", "must be an object")
+        scenes.append(SceneContract(
+            path=_path(item.get("path"), f"scenes[{i}].path", scene=True),
+            root=_clean(item.get("root"), 60),
+            script=_clean(item.get("script"), 160).replace("\\", "/"),
+            purpose=_clean(item.get("purpose"), 160),
+            milestones=_strs(item.get("milestones"), 8, field_=f"scenes[{i}].milestones")))
+
+    declared = {c.path for c in contracts}
+
+    def resolved(values: Iterable[str], where: str) -> list[str]:
+        return [_path(v, where) for v in values]
+
+    araw = raw.get("autoloads") or {}
+    if not isinstance(araw, dict):
+        raise bad("autoloads", "must be an object of name → res:// script")
+    autoloads: dict[str, str] = {}
+    for name, target in list(araw.items())[:MAX_AUTOLOADS]:
+        key = _clean(name, 40)
+        if not AUTOLOAD_RE.match(key):
+            raise bad(f"autoloads.{key or '?'}", "not an autoload name",
+                      "letters, digits and underscore, starting with a letter")
+        autoloads[key] = _path(target, f"autoloads.{key}")
+
+    iraw = raw.get("input_map") or {}
+    if not isinstance(iraw, dict):
+        raise bad("input_map", "must be an object of action → the res:// script that handles it")
+    imap: dict[str, str] = {}
+    for action, script in list(iraw.items())[:24]:
+        a = _clean(action, 40).lower()
+        if not ACTION_RE.match(a):
+            raise bad(f"input_map.{action}", "not an input action name the engine could parse",
+                      "lowercase letters, digits and underscores, starting with a letter")
+        imap[a] = _path(script, f"input_map.{action}")
+
+    oraw = raw.get("state_owners") or {}
+    if not isinstance(oraw, dict):
+        raise bad("state_owners", "must be an object of state name → the one script that writes it")
+    owners: dict[str, str] = {}
+    for state, script in list(oraw.items())[:64]:
+        key = _clean(state, 40).lower()
+        if not IDENT_RE.match(key):
+            raise bad(f"state_owners.{state}", "not a state name",
+                      "lowercase letters, digits and underscores, starting with a letter")
+        owners[key] = _path(script, f"state_owners.{state}")
+
+    draw = raw.get("data_owners") or {}
+    if not isinstance(draw, dict):
+        raise bad("data_owners", "must be an object of saved-thing → the script responsible for it")
+    downers: dict[str, str] = {}
+    for thing, script in list(draw.items())[:32]:
+        key = _clean(thing, 60)
+        if not key:
+            raise bad("data_owners", "an empty saved-thing name")
+        downers[key] = _path(script, f"data_owners.{thing}")
+
+    arch = Architecture(title=title, summary=summary,
+                        description=_clean(description, 300),
+                        contracts=contracts, scenes=scenes, autoloads=autoloads,
+                        input_map=imap, state_owners=owners, data_owners=downers,
+                        decisions=_strs(raw.get("decisions"), 16, field_="decisions"),
+                        retired=[r for r in (raw.get("retired") or []) if isinstance(r, dict)],
+                        source=source)
+
+    # ------------------------------------------------ the cross-field refusals
+    # These are the checks that make it a *document* rather than a list: each is a pair of claims
+    # that cannot both be true, caught when it is written instead of in a crash six sessions later.
+    # Every message names the field and the fix, because the model reads a hint as an instruction
+    # and will obey the first one it can actually act on.
+    for c in contracts:
+        for dep in c.depends_on + c.forbidden_deps:
+            if dep not in declared:
+                raise ArchError("arch-invalid",
+                                f"{c.path}: depends on {dep}, which is not a declared module",
+                                "declare it under `contracts`, or drop the edge — a dependency on "
+                                "an undeclared module cannot be checked by anything")
+        clash = sorted(set(c.depends_on) & set(c.forbidden_deps))
+        if clash:
+            raise ArchError("arch-invalid",
+                            f"{c.path}: {', '.join(clash)} is both required and forbidden",
+                            "a boundary that contradicts itself cannot fail, so it enforces nothing")
+        if c.extends and c.extends not in ENGINE_BASES and \
+                not any(k.class_name == c.extends for k in contracts):
+            raise ArchError("arch-invalid",
+                            f"{c.path}: extends {c.extends!r}, which is neither an engine class nor "
+                            "a class_name this document declares",
+                            "name the engine class, or declare the base module with that class_name")
+    for state, script in owners.items():
+        holder = next((c for c in contracts if c.path == script), None)
+        if holder is None:
+            raise ArchError("arch-invalid",
+                            f"state_owners.{state} points at {script}, which is not a declared "
+                            "module")
+        if state not in holder.owns_state:
+            raise ArchError("arch-invalid",
+                            f"state_owners.{state} says {script} writes it and that module's own "
+                            "contract does not",
+                            "list it in `owns_state` — two answers about who writes a variable is "
+                            "how a score gets clobbered")
+    for action, script in imap.items():
+        holder = next((c for c in contracts if c.path == script), None)
+        if holder is None:
+            raise ArchError("arch-invalid",
+                            f"input_map.{action} points at {script}, which is not a declared module")
+        if action not in holder.handles:
+            raise ArchError("arch-invalid",
+                            f"input_map.{action} says {script} handles it and that module does not "
+                            "claim to",
+                            "list the action in that module's `handles`")
+    # Two owners of one variable is the contradiction every other rule here exists to prevent, and
+    # it is refused rather than warned about: the whole value of the document is that "who writes
+    # score" has one answer.
+    owners_per_state: dict[str, list[str]] = {}
+    for c in contracts:
+        for state in c.owns_state:
+            owners_per_state.setdefault(state, []).append(c.path)
+    dupes = {k: v for k, v in owners_per_state.items() if len(v) > 1}
+    if dupes:
+        state, scripts = next(iter(dupes.items()))
+        raise ArchError("arch-invalid",
+                        f"state_owners: {state} is owned by {', '.join(scripts)}",
+                        "exactly one module writes a state value; the other must ask for it")
+    for s in scenes:
+        if s.script and s.script not in declared:
+            raise ArchError("arch-invalid",
+                            f"scene {s.path} is driven by {s.script}, which has no contract")
+    for name, target in autoloads.items():
+        if target not in declared:
+            raise ArchError("arch-invalid",
+                            f"autoload {name} → {target}, which has no contract")
+    return arch
+
+
+# ---------------------------------------------------------------------- review
+@dataclass
+class ReviewContext:
+    """What the gates are allowed to look at. Everything here is an offline read."""
+
+    scan: Any = None                                   # tools.godot_project.ProjectScan | None
+    plan: Any = None                                   # core.production.Plan | None
+    verify_tools: frozenset[str] = VERIFY_COMMANDS
+    adr_titles: dict[str, str] = field(default_factory=dict)
+
+
+def _oracle_ok(oracle: str, ctx: ReviewContext) -> bool:
+    """Is this `oracle:` something a machine could actually run?
+
+    Accepted shapes: a shipped tool name (with or without arguments), a `tests/*.gd` file, optionally
+    `::test_name`, and a bare `godot …`/`make …` command. Anything else — "visually inspect", "the
+    player will notice" — is not an oracle. A case with no oracle makes its gate `unevidenced`, which
+    is not a pass (rule 21), and a case naming a *fake* tool is a defect, because it can never be
+    run at all.
+    """
+    text = str(oracle or "").strip()
+    if not text:
+        return False
+    head = text.split("(")[0].split()[0].strip("`").strip(",")
+    if head in ctx.verify_tools or head in VERIFY_COMMANDS:
+        return True
+    if text.startswith("godot ") or text.startswith("make "):
+        return True
+    if ".gd::" in text or (text.startswith("tests/") and text.endswith(".gd")):
+        return True
+    return False
+
+
+def _verdict(v: ReviewVerdict, unevidenced: bool = False) -> ReviewVerdict:
+    """One place a verdict is decided. `fail` means something is wrong with the document;
+    `unevidenced` means nobody could tell — neither is ready, and they are not the same message."""
+    if v.defects:
+        v.verdict = FAIL
+    elif unevidenced or not v.checked:
+        v.verdict = UNEVIDENCED
+    else:
+        v.verdict = PASS
+    return v
+
+
+def _r_coverage(arch: Architecture, ctx: ReviewContext) -> ReviewVerdict:
+    """Gate 1 — nothing the plan promised is unowned."""
+    v = ReviewVerdict(reviewer="coverage")
+    defects: list[str] = []
+    checks = 0
+    plan, declared = ctx.plan, arch.paths
+
+    owned = {s for c in arch.contracts for s in c.systems}
+    if plan is not None:
+        tech = getattr(plan, "tech", None)
+        for system in list(getattr(tech, "systems", []) or []):
+            checks += 1
+            key = " ".join(str(system).lower().split())
+            if not any(key == o.lower() or key in o.lower() or o.lower() in key for o in owned):
+                defects.append(f"system-unowned: the design's {str(system)!r} is implemented by no "
+                               "module — name it in some module's `systems`, or the promise has no "
+                               "owner and no gate can ever find somebody to blame for it")
+        for action in list(getattr(tech, "input_actions", []) or []):
+            checks += 1
+            if str(action).lower() not in arch.input_map:
+                defects.append(f"action-unhandled: {str(action)!r} is promised in the design and "
+                               "mapped by no module in `input_map` — the player can do something "
+                               "nobody is responsible for")
+        for thing in list(getattr(tech, "data", []) or []):
+            checks += 1
+            low = str(thing).lower()
+            if not any(low in k.lower() or k.lower() in low for k in arch.data_owners):
+                defects.append(f"data-unowned: {str(thing)!r} is saved or loaded by the design and "
+                               "nobody is responsible for it in `data_owners`")
+        reporters = {r for c in arch.contracts for r in c.reports}
+        for rule in list(getattr(plan, "invariants", []) or []):
+            args = dict((rule or {}).get("args") or {})
+            kind = str((rule or {}).get("kind") or "")
+            subject = _clean(args.get("subject") or (rule or {}).get("subject"), 60).lower()
+            # A rule whose subject is a node list, an action or "no errors" needs no reporting
+            # module; demanding one would be a defect the author cannot lift.
+            if kind in ("input_mapped", "nodes_exist", "no_project_errors", "reachable",
+                        "distinct_members"):
+                continue
+            checks += 1
+            if not subject:
+                defects.append(f"rule-subjectless: the rule {kind} names no subject, so nothing can "
+                               "report it and `rules-measured` cannot pass")
+            elif subject not in reporters:
+                defects.append(f"rule-unreported: the rule {kind}({subject}) will never be measured "
+                               f"— no module lists {subject!r} in `reports`, so nothing calls "
+                               "GBSpec.report for it")
+        served = {m.lower() for s in arch.scenes for m in s.milestones}
+        for milestone in list(getattr(plan, "milestones", []) or []):
+            checks += 1
+            name = " ".join(str(getattr(milestone, "name", "") or "").lower().split())
+            if not name:
+                continue
+            if not any(name == m or name in m or m in name for m in served):
+                defects.append(f"milestone-unreachable: {getattr(milestone, 'name', '')!r} is served "
+                               "by no declared scene — the plan's order and the module map have "
+                               "diverged, and whichever one the roles obey, the other is fiction")
+    else:
+        # Not a defect the author can lift, and not a pass either: reviewed against nothing.
+        v.checked = 1
+        return _verdict(v, unevidenced=True)
+
+    for s in arch.scenes:
+        checks += 1
+        if s.script and s.script not in declared:
+            defects.append(f"scene-orphan: {s.path} is driven by {s.script}, which has no contract")
+    for action, script in arch.input_map.items():
+        checks += 1
+        if script not in declared:
+            defects.append(f"handler-undeclared: {action} → {script}, which has no contract")
+    if ctx.scan is not None and getattr(ctx.scan, "ok", False):
+        reachable = {s.script for s in arch.scenes} | set(arch.autoloads.values()) \
+            | {dep for c in arch.contracts for dep in c.depends_on} | set(arch.input_map.values())
+        for c in arch.contracts:
+            checks += 1
+            if c.path in ctx.scan.scripts and c.path not in reachable \
+                    and not any(c.path in (o.depends_on or []) for o in arch.contracts):
+                defects.append(f"module-unreachable: {c.path} is declared and no scene, autoload, "
+                               "handler or dependency reaches it — dead code with a contract on it "
+                               "is still dead code")
+    v.defects, v.checked = defects, checks
+    return _verdict(v)
+
+
+def _r_enforceability(arch: Architecture, ctx: ReviewContext) -> ReviewVerdict:
+    """Gate 2 — every line is something an instrument can fail."""
+    v = ReviewVerdict(reviewer="enforceability")
+    defects: list[str] = []
+    checks = 0
+    unevidenced = False
+    for c in arch.contracts:
+        checks += 1
+        if not (c.api or c.signals or c.owns_state or c.reports):
+            defects.append(f"contract-unenforceable: {c.path} exposes no api, no signal, no state "
+                           "and no reported fact — nothing can ever be wrong about it, so it is a "
+                           "paragraph; give it an interface or fold it into the module that owns the "
+                           "behaviour")
+        if not c.verify:
+            defects.append(f"verify-missing: {c.path} names no command that decides whether it is "
+                           "right — `godot_cli_validate`, `godot_cli_test`, one oracle per module")
+        elif not _oracle_ok(c.verify, ctx):
+            defects.append(f"verify-unknown: {c.path} says {c.verify!r}, which is neither a shipped "
+                           "tool nor a tests/*.gd file — name an instrument that exists on this box")
+        for case in c.cases:
+            checks += 1
+            if not case.oracle:
+                unevidenced = True
+            elif not _oracle_ok(case.oracle, ctx):
+                defects.append(f"oracle-unknown: {c.path} · {case.kind} "
+                               f"({case.when[:60]}) names {case.oracle!r}, which cannot be run — a "
+                               "case with an unrunnable oracle is a wish with a citation")
+    for s in arch.scenes:
+        checks += 1
+        if not s.root:
+            defects.append(f"scene-root-unknown: {s.path} does not state its root node type, so no "
+                           "gate can tell whether the scene on disk is the one claimed")
+    v.defects, v.checked = defects, checks
+    return _verdict(v, unevidenced=unevidenced)
+
+
+def _cycle(contracts: list[Contract]) -> list[str] | None:
+    """The first dependency cycle, by name — the same graph read `core/livelock.py` uses for a
+    waiting cycle. Here the deadlock is in the module graph, and it is found before the build."""
+    edges = {c.path: [d for d in c.depends_on if d != c.path] for c in contracts}
+    state: dict[str, int] = {}                       # 0 = new, 1 = on the stack, 2 = done
+    stack: list[str] = []
+
+    def walk(node: str) -> list[str] | None:
+        mark = state.get(node, 0)
+        if mark == 1:
+            return stack[stack.index(node):] + [node]
+        if mark == 2:
+            return None
+        state[node] = 1
+        stack.append(node)
+        for nxt in edges.get(node, []):
+            found = walk(nxt)
+            if found:
+                return found
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for node in sorted(edges):
+        found = walk(node)
+        if found:
+            return found
+    return None
+
+
+def _r_feasibility(arch: Architecture, ctx: ReviewContext) -> ReviewVerdict:
+    """Gate 3 — buildable on this box, headless, with the lanes that ship."""
+    v = ReviewVerdict(reviewer="feasibility")
+    defects: list[str] = []
+    checks = 0
+    checks += 1
+    cycle = _cycle(arch.contracts)
+    if cycle:
+        defects.append("dependency-cycle: " + " → ".join(p.split("/")[-1] for p in cycle)
+                       + " — nobody can build, test or reason about this ring; break one edge, "
+                         "usually by moving the shared state to the module that owns it")
+    for c in arch.contracts:
+        checks += 1
+        if len(c.owns_state) > MAX_STATE or len(c.api) > MAX_API:
+            defects.append(f"god-contract: {c.path} owns {len(c.owns_state)} state value(s) and "
+                           f"exposes {len(c.api)} function(s) — that is not a module, it is the "
+                           "whole game in one file; split it along the state it owns")
+        low = (c.purpose + " " + arch.summary).lower()
+        for word in UNREACHABLE:
+            if word in low:
+                defects.append(f"unreachable-promise: {c.path} promises {word!r}, which one GB10 "
+                               "cannot produce (TODO.md) — design around it, do not plan on it")
+        for dep in c.depends_on:
+            checks += 1
+            provider = arch.contract(dep)
+            if provider is not None and c.path in provider.depends_on:
+                defects.append(f"mutual-dependency: {c.path} and {dep} each need the other — the "
+                               "engine loads one of them half-built; extract the shared piece into "
+                               "the module that owns it")
+    checks += 1
+    if len(arch.autoloads) > MAX_AUTOLOADS:
+        defects.append(f"autoload-inflation: {len(arch.autoloads)} autoloads is global-state "
+                       f"spaghetti in another font; ≤{MAX_AUTOLOADS}, each one a service with a "
+                       "documented interface")
+    if ctx.scan is not None and getattr(ctx.scan, "ok", False) and getattr(ctx.scan, "has_project",
+                                                                            False):
+        for name, target in arch.autoloads.items():
+            checks += 1
+            if ctx.scan.autoloads.get(name) != target:
+                defects.append(f"autoload-not-registered: {name} is in the document and "
+                               "project.godot does not register it that way — write it with "
+                               "godot_cli_project_setting and believe the read-back over the "
+                               "intention")
+    v.defects, v.checked = defects, checks
+    return _verdict(v)
+
+
+def _demands(c: Contract) -> list[tuple[str, str]]:
+    """The cases this contract owes, derived from what *it* declared.
+
+    This is the whole trick of gate 4, and the reason it is not rule 19's unclimbable wall: nobody
+    is asked to have thought of everything, only to have covered what they themselves claimed to
+    touch. `core/quality.py`'s `causal_claims_expected` gate obeys the same rule — an absence gates
+    a promise, never a silence.
+    """
+    owed: list[tuple[str, str]] = []
+    if c.reads or c.writes:
+        owed.append(("fault", "the file/save/resource it reads is missing, empty or corrupt"))
+    elif c.depends_on:
+        owed.append(("fault", "a module it depends on returns nothing, or is not ready yet"))
+    if c.handles:
+        owed.append(("edge", "the action it handles is never pressed, is pressed twice, or is held"))
+    if c.owns_state:
+        owed.append(("race", "two writes to the same state in one frame, or a write while a signal "
+                            "is in flight"))
+    return owed
+
+
+def _r_failure_paths(arch: Architecture, ctx: ReviewContext) -> ReviewVerdict:
+    """Gate 4 — the unhappy path is designed too, and every case has a runnable oracle."""
+    v = ReviewVerdict(reviewer="failure-paths")
+    defects: list[str] = []
+    checks = 0
+    unevidenced = False
+    for c in arch.contracts:
+        checks += 1
+        kinds = {case.kind for case in c.cases}
+        for kind, why in _demands(c):
+            checks += 1
+            if kind not in kinds:
+                defects.append(f"uncovered-{kind}: {c.path} declares "
+                               + ("it reads or writes files" if kind == "fault" and (c.reads or c.writes)
+                                  else "it depends on another module" if kind == "fault"
+                                  else "it handles input" if kind == "edge"
+                                  else "it owns state")
+                               + f" and therefore owes a {kind!r} case: {why}")
+        for case in c.cases:
+            checks += 1
+            if not case.oracle:
+                unevidenced = True
+    if not any(c.cases for c in arch.contracts):
+        defects.append("no-cases: not one module states what it does when things go wrong")
+    v.defects, v.checked = defects, checks
+    return _verdict(v, unevidenced=unevidenced)
+
+
+GATES: dict[str, Callable[[Architecture, ReviewContext], ReviewVerdict]] = {
+    "coverage": _r_coverage,
+    "enforceability": _r_enforceability,
+    "feasibility": _r_feasibility,
+    "failure-paths": _r_failure_paths,
+}
+
+
+def review(arch: Architecture, *, scan: Any = None, plan: Any = None,
+           verify_tools: frozenset[str] | None = None,
+           adr_titles: dict[str, str] | None = None, reviewer_role: str = "reviewer",
+           subject_fp: str = "", clock: Callable[[], float] = time.time) -> ReviewReport:
+    """The four gates, all of them, every time. Never raises; a gate that cannot tell says so.
+
+    The report is stamped with the fingerprint of the document it was about **and** the bytes it was
+    read against (`subject_fp`): a review of a different document or a different project is not a
+    verdict with an asterisk, it is no verdict — which is why `ArchStore.save` clears a review whose
+    fingerprint no longer matches rather than rendering it as a green tick.
+    """
+    ctx = ReviewContext(scan=scan, plan=plan,
+                        verify_tools=verify_tools or VERIFY_COMMANDS,
+                        adr_titles=adr_titles or {})
+    verdicts: list[ReviewVerdict] = []
+    for name in REVIEWERS:
+        try:
+            verdicts.append(GATES[name](arch, ctx))
+        except Exception as exc:                                    # noqa: BLE001 - a gate may not crash the run
+            # Instrumentation that cannot speak reports itself; a reviewer that dies must not be
+            # read as a reviewer that agreed, and must not take the build down either.
+            log.warning("architecture gate %s could not run: %s", name, exc, exc_info=True)
+            verdicts.append(ReviewVerdict(reviewer=name, verdict=UNEVIDENCED,
+                                          defects=[f"gate-fault: {name} could not run ({exc})"],
+                                          checked=0))
+    plan_fp = ""
+    if plan is not None:
+        try:
+            plan_fp = str(plan.fingerprint())
+        except Exception:                                           # noqa: BLE001
+            plan_fp = ""
+    return ReviewReport(fingerprint=arch.fingerprint(), plan_fingerprint=plan_fp,
+                        subject_fp=subject_fp, reviewer_role=reviewer_role,
+                        verdicts=verdicts, ts=clock())
+
+
+# ---------------------------------------------------------------- amendments
+@dataclass
+class Amendment:
+    """A proposed change to the document, made while the code was being written.
+
+    The honest half of "the architecture may be enhanced during implementation" is that the loop
+    must not be able to rewrite the document to match whatever it happened to type. So an amendment
+    is data, it must be **triggered by a measurement**, and taking something away costs a named
+    receipt — `Protocol`'s "may widen, may not weaken" rule applied to the module map.
+    """
+
+    why: str = ""
+    actor: str = ""                                          # role name, or "supervisor"
+    adds: list[dict[str, Any]] = field(default_factory=list)
+    changes: list[dict[str, Any]] = field(default_factory=list)
+    removes: list[str] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)        # drift rows / capture paths / captured errors
+    feature: str = ""
+    ts: float = 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"why": self.why, "actor": self.actor, "adds": list(self.adds),
+                "changes": list(self.changes), "removes": list(self.removes),
+                "evidence": list(self.evidence), "feature": self.feature, "ts": self.ts}
+
+
+class AmendmentLedger:
+    """`.gamebuilder/arch_amendments.jsonl` — bounded, one line per proposed amendment.
+
+    Powers: record, refuse, count and notify. Non-powers: nothing here decides whether a feature
+    ships, and no gate, bar, ledger or role scope reads this file (asserted by an import scan in
+    tests/test_architecture_lane.py). Kubernetes' CrashLoopBackOff is the borrowed shape again:
+    bounded repetition **plus** a persisted reason a person can read without a transcript.
+    """
+
+    def __init__(self, workspace: Path | str, *, clock: Callable[[], float] | None = None,
+                 max_records: int = 200) -> None:
+        self.ws = Path(workspace)
+        self.path = self.ws / ".gamebuilder" / AMENDMENTS
+        self._clock = clock or time.time
+        self.max_records = max_records
+
+    def append(self, amendment: Amendment, *, arch_fp: str, ready: bool,
+               refusal: str = "") -> dict[str, Any]:
+        row = amendment.as_dict()
+        row["arch"] = arch_fp
+        row["ready"] = bool(ready)
+        row["refusal"] = refusal
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+            self._trim()
+        except OSError as exc:                                 # noqa: BLE001 - a ledger never costs a feature
+            log.warning("the amendment ledger could not be written: %s", exc)
+        return row
+
+    def _trim(self) -> None:
+        try:
+            lines = [l for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        except OSError:
+            return
+        if len(lines) <= self.max_records:
+            return
+        dropped = len(lines) - self.max_records
+        self.path.write_text("\n".join(lines[-self.max_records:]) + "\n", encoding="utf-8")
+        # A silent deletion is a lie by omission (rule 27): say what the bound forgot.
+        log.info("arch amendments: kept the newest %d record(s), dropped %d stale one(s)",
+                 self.max_records, dropped)
+
+    def for_feature(self, feature: str) -> list[dict[str, Any]]:
+        if not feature or not self.path.is_file():
+            return []
+        out: list[dict[str, Any]] = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue                                        # a torn line is dropped, and counted
+            if isinstance(row, dict) and str(row.get("feature") or "") == feature:
+                out.append(row)
+        return out
+
+
+def drift(arch: Architecture, scan: Any) -> list[str]:
+    """Where the code and the document disagree, as rows an author can act on. Offline, always.
+
+    Kept apart from `review()` on purpose: this is a fact about bytes, that is a judgement about a
+    document, and this repository has been bitten three times by growing a second implementation of
+    one question. Each row doubles as an amendment's **receipt** — an amendment has to name one of
+    these (or a captured artefact) before it may take something away.
+    """
+    rows: list[str] = []
+    if scan is None:
+        return rows
+    if not getattr(scan, "has_project", False):
+        # An instrument that could not read the project answers *unknown*, never "no drift": an
+        # empty list read as "clean" is the confident zero this repository has been bitten by three
+        # times, and this one would let an amendment cite nothing as if it were a measurement.
+        return ["scan-unreadable: no project.godot could be read, so the drift between the document "
+                "and the code is unknown — run godot_cli_new_project / check the project path; an "
+                "unreadable project is not a clean one"]
+    scripts = getattr(scan, "scripts", {}) or {}
+    scenes = getattr(scan, "scenes", {}) or {}
+    declared = arch.paths
+
+    for c in arch.contracts:
+        info = scripts.get(c.path)
+        if info is None:
+            rows.append(f"missing-script: {c.path} is in the document and not on disk")
+            continue
+        if c.class_name and str(getattr(info, "class_name", "")) != c.class_name:
+            rows.append(f"class-name-drift: {c.path} declares class_name {c.class_name!r}, the file "
+                        f"says {str(getattr(info, 'class_name', '') or '(nothing)')!r}")
+        if c.extends and str(getattr(info, "extends", "")) != c.extends:
+            rows.append(f"extends-drift: {c.path} declares extends {c.extends!r}, the file says "
+                        f"{str(getattr(info, 'extends', '') or '(nothing)')!r}")
+        have_funcs = set(getattr(info, "funcs", []) or [])
+        gone = [f for f in c.api if f not in have_funcs]
+        if gone:
+            rows.append(f"api-drift: {c.path} promises {', '.join(gone[:6])}"
+                        + (" …" if len(gone) > 6 else "")
+                        + ", which the file does not define")
+        have_signals = set(getattr(info, "signals", []) or [])
+        lost = [s for s in c.signals if s not in have_signals]
+        if lost:
+            rows.append(f"signal-drift: {c.path} declares {', '.join(lost[:6])}, which the file "
+                        "never emits")
+        text = _script_text(scan, c.path)
+        refs = set(getattr(info, "refs", []) or [])
+        for dep in c.depends_on:
+            if dep in refs or _mentions(text, dep):
+                continue
+            rows.append(f"dependency-absent: {c.path} declares it needs {dep}, and neither preloads, "
+                        "loads nor names it")
+        for dep in c.forbidden_deps:
+            if dep in refs or _mentions(text, dep):
+                rows.append(f"boundary-violated: {c.path} must not use {dep}, and "
+                            + ("preloads/loads it" if dep in refs else "names it"))
+    for c in arch.contracts:
+        for state in c.owns_state:
+            text = _script_text(scan, c.path)
+            if c.path in scripts and text and not _writes(text, state):
+                rows.append(f"state-unimplemented: {c.path} claims to own {state}, and the file "
+                            "never declares it nor writes to it — an unowned value is a value two "
+                            "modules will each write")
+    for c in arch.contracts:
+        for action in c.handles:
+            text = _script_text(scan, c.path)
+            if c.path in scripts and text and f'is_action_{action}' not in text \
+                    and f'"{action}"' not in text and f"'{action}'" not in text:
+                rows.append(f"handler-unimplemented: {c.path} claims to handle {action!r}, and the "
+                            "file never asks the engine for it")
+    # Undeclared files: the document is incomplete, which is its own kind of drift.
+    for path in sorted(scripts):
+        if path in declared:
+            continue
+        if _is_harness_file(path):
+            continue
+        rows.append(f"undeclared-script: {path} exists and no contract describes it — add it, or "
+                    "delete it")
+    for path in sorted(scenes):
+        if path not in {s.path for s in arch.scenes}:
+            rows.append(f"undeclared-scene: {path} exists and the document does not list it")
+    for action in sorted(getattr(scan, "input_actions", {}) or {}):
+        if action.lower() not in arch.input_map:
+            rows.append(f"undeclared-action: [input] maps {action!r} and `input_map` says nobody "
+                        "handles it")
+    return rows
+
+
+def _script_text(scan: Any, res_path: str) -> str:
+    """The file's own text, for the two checks the scan does not precompute (action use, state use).
+
+    Resolved through the **scan's own root** with the engine lane's own `res_to_path`, never through
+    a caller-supplied path: this module must not be able to read outside the project it is
+    describing, and an unreadable file returns \"\" — which every caller reads as *unknown*, never
+    as evidence of absence. A gauge that cannot see must not accuse.
+    """
+    root = getattr(scan, "root", None)
+    if root is None:
+        return ""
+    try:
+        from ..tools.godot_project import res_to_path
+        path = res_to_path(Path(root), res_path)
+        if not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8", errors="replace")
+    except Exception:                                              # noqa: BLE001 - unreadable is unknown
+        return ""
+
+
+def _writes(text: str, state: str) -> bool:
+    """Does this file actually own the value — declared, assigned, or assigned through self?
+
+    A bare mention is not ownership: a script that only *reads* `score` in a label is not the
+    module the document says writes it, and the whole value of the ownership table is that "who
+    writes score" has one answer that the bytes corroborate.
+    """
+    name = re.escape(state)
+    return bool(re.search(r"\b(?:var|@export)\s+" + name + r"\b", text)
+                or re.search(r"\b(?:self\.)?" + name + r"\s*(?:=[^=]|\+=|-=|\*=)", text))
+
+
+def _mentions(text: str, dep_res: str) -> bool:
+    """Does this source name that module — by path, by file stem, or by its declared class?"""
+    if not text or not dep_res:
+        return False
+    stem = dep_res.rsplit("/", 1)[-1]
+    base = stem[:-3] if stem.endswith(".gd") else stem
+    return bool(re.search(r"\b" + re.escape(base) + r"\b", text))
+
+
+def _is_harness_file(res_path: str) -> bool:
+    """The loop's own scratch, which is never the author's work (rule 19's `SCRATCH_FILES`)."""
+    name = res_path.rsplit("/", 1)[-1]
+    try:
+        from ..tools.godot_project import SKIP_FILES
+        return name in SKIP_FILES or res_path.startswith("res://tools/")
+    except Exception:                                              # noqa: BLE001
+        return name.startswith("gb_") and name.endswith("_gen.gd")
+
+
+# ------------------------------------------------------------------ generation
+#: strict json_schema for the design completion. Flat-scalar leaves everywhere, as in
+#: `core/production.py`'s: the server needs a closed shape and a `null` union reads as an option to
+#: omit the truth.
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["title", "summary", "contracts", "scenes", "autoloads", "input_map",
+                 "state_owners", "data_owners"],
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "contracts": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["path", "purpose", "cases"],
+            "properties": {
+                "path": {"type": "string"}, "purpose": {"type": "string"},
+                "systems": {"type": "array", "items": {"type": "string"}},
+                "extends": {"type": "string"}, "class_name": {"type": "string"},
+                "api": {"type": "array", "items": {"type": "string"}},
+                "signals": {"type": "array", "items": {"type": "string"}},
+                "depends_on": {"type": "array", "items": {"type": "string"}},
+                "forbidden_deps": {"type": "array", "items": {"type": "string"}},
+                "owns_state": {"type": "array", "items": {"type": "string"}},
+                "reports": {"type": "array", "items": {"type": "string"}},
+                "reads": {"type": "array", "items": {"type": "string"}},
+                "writes": {"type": "array", "items": {"type": "string"}},
+                "handles": {"type": "array", "items": {"type": "string"}},
+                "verify": {"type": "string"},
+                "cases": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["kind", "when", "then", "oracle"],
+                    "properties": {"kind": {"type": "string", "enum": list(CASE_KINDS)},
+                                   "when": {"type": "string"}, "then": {"type": "string"},
+                                   "oracle": {"type": "string"}}}}}}},
+        "scenes": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["path", "root", "script", "purpose", "milestones"],
+            "properties": {"path": {"type": "string"}, "root": {"type": "string"},
+                           "script": {"type": "string"}, "purpose": {"type": "string"},
+                           "milestones": {"type": "array", "items": {"type": "string"}}}}},
+        "autoloads": {"type": "object", "additionalProperties": {"type": "string"}},
+        "input_map": {"type": "object", "additionalProperties": {"type": "string"}},
+        "state_owners": {"type": "object", "additionalProperties": {"type": "string"}},
+        "data_owners": {"type": "object", "additionalProperties": {"type": "string"}}}}
+
+ASK_SYSTEM = (
+    "You are the software architect of a one-node game studio, writing the architecture document "
+    "the whole team will be held to before anybody writes a line of code.\n"
+    "You are not writing an essay. Every line must be something a machine can fail: a module that "
+    "exists at a res:// path, a function the file does define, a state value exactly one module "
+    "writes, an input action the engine can parse, a case with an oracle that can be run. Anything "
+    "you cannot picture an instrument checking must not be in the answer.\n"
+    "Two modules writing one variable is a refusal, not a style choice. A module with no api, no "
+    "signal and no state is a paragraph, not a contract. For each module you must state the "
+    '"happy" case AND the unhappy ones: "edge" for empty/zero/never-pressed/held, "fault" for the '
+    'thing it reads being missing, empty or corrupt, "race" for two writes in one frame — and every '
+    'case names the oracle that proves it, because a design that only describes the sunny day has '
+    'not designed the part that breaks. Answer with the requested JSON object and nothing else.'
+)
+
+
+def ask(client: Any, *, description: str, plan: Any = None,
+        prior_defects: list[str] | None = None, max_tokens: int = 4000,
+        allowed: list[str] | None = None) -> tuple[Architecture | None, list[str], dict[str, Any]]:
+    """One strict-schema completion that writes the document. `(arch, problems, cost)`.
+
+    `prior_defects` is the whole of the re-draft loop: the reviewers' named defects, quoted back at
+    the model so attempt two answers the four gates instead of re-rolling a paragraph and hoping.
+    `arch` is None when there is nothing to believe — no client, a transport fault, prose. It is
+    **never** a half-validated document: the loop believes whichever file it finds, so a document
+    that cannot be enforced is worse than the default one.
+    """
+    if client is None or not hasattr(client, "complete"):
+        return None, ["no model available to design the architecture with"], {}
+    lines = ["Write the architecture for this game before any code exists.",
+             f"\nWhat the operator asked for: {description!r}"]
+    if plan is not None:
+        tech = getattr(plan, "tech", None)
+        lines += [f"\nThe production plan (already agreed — your document must own every line of "
+                  f"it): title {getattr(plan, 'title', '')!r}",
+                  "systems: " + ", ".join(list(getattr(tech, "systems", []) or [])),
+                  "scenes: " + ", ".join(list(getattr(tech, "scenes", []) or [])),
+                  "data: " + (", ".join(list(getattr(tech, "data", []) or [])) or "(none named)"),
+                  "input actions: " + ", ".join(list(getattr(tech, "input_actions", []) or []))]
+        rules = list(getattr(plan, "invariants", []) or [])
+        if rules:
+            lines.append("rules the game must obey — the module that reports each rule's subject "
+                         "must list it in `reports`: "
+                         + "; ".join(f"{r.get('kind')}({(r.get('args') or {}).get('subject', '?')})"
+                                     for r in rules[:12]))
+        for i, m in enumerate(list(getattr(plan, "milestones", []) or [])[:8], 1):
+            lines.append(f"milestone {i}: {getattr(m, 'name', '')} — "
+                         f"{getattr(m, 'playable_claim', '')}")
+    if prior_defects:
+        lines.append("\nThe last draft was REFUSED by the four reviewers. Your answer must fix "
+                     "these, and only these — do not re-litigate what they did not object to:")
+        lines += [f"- {d}" for d in prior_defects[:30]]
+    if allowed:
+        lines.append("\nThe project's asset licences (borrow nothing outside this list): "
+                     + ", ".join(allowed))
+    lines += [
+        "\nRules, each of which the reviewers will refuse a draft over:",
+        "- `contracts[].path` is a res://….gd script; `systems` names which design systems it "
+        "implements; `api`/`signals`/`owns_state` are lowercase identifiers the file will really "
+        "define.",
+        "- one owner per state value. If two modules want the same variable, one of them owns it "
+        "and the other asks.",
+        "- `depends_on` may only name other modules in this document, and `forbidden_deps` is a "
+        "boundary you can point at — name the module that must not reach across a layer.",
+        "- every module has `cases`: the `happy` one, plus `edge` for empty/never-pressed/max, "
+        "`fault` for a missing or corrupt thing it reads, `race` for two writes in one frame — and "
+        "every case names its `oracle`: a shipped tool (godot_cli_validate, godot_cli_test, "
+        "godot_cli_spec, assets_audit…) or tests/something.gd::test_something.",
+        "- `input_map` maps every action the design promises to the one script that asks the engine "
+        "for it; `state_owners` and `data_owners` name one responsible script each.",
+        "- `extends` must be a Godot class or a `class_name` you declared here.",
+    ]
+    prompt = "\n".join(lines)
+    t0 = time.time()
+    try:
+        # NOTE the `model=` that is *not* here, and the `thinking=False` that is: this is the exact
+        # call shape `core/production.py::ask` paid for — `LLMClient.complete` has never taken a
+        # model argument (one resident set of weights on this box), and a wrong kwarg becomes a
+        # tidy "refused" line while every run silently builds on the fallback.
+        res = client.complete(prompt, system=ASK_SYSTEM, thinking=False,
+                              max_tokens=max_tokens,
+                              extra={"response_format": {
+                                  "type": "json_schema",
+                                  "json_schema": {"name": "architecture",
+                                                  "schema": SCHEMA, "strict": True}}})
+    except Exception as exc:                                     # noqa: BLE001 - no answer is one answer
+        return None, [f"the architecture call failed: {exc}"], {}
+    usage = getattr(res, "usage", None)
+    cost = {"calls": 1, "model": str(getattr(res, "model", "") or ""),
+            "tokens_in": int(getattr(usage, "prompt_tokens", 0) or 0),
+            "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
+            "wall_s": round(time.time() - t0, 2)}
+    text = getattr(res, "text", "") or ""
+    data = _extract(text)
+    if not data:
+        return None, [f"the architecture came back as prose, not JSON: {text[:120]!r}"], cost
+    try:
+        arch = validate(data, description=description, source="model")
+        return arch, [], cost
+    except ArchError as exc:
+        # Refused, not repaired: the problems go to the artefact so the operator can see *why* the
+        # loop is building to the fallback document rather than the one the model proposed.
+        return None, [f"{exc.kind}: {exc}" + (f" — hint: {exc.hint}" if exc.hint else "")], cost
+
+
+def _extract(text: str) -> dict[str, Any] | None:
+    """Pull the object out of a fenced, prefixed or trailed answer."""
+    if not text:
+        return None
+    for chunk in reversed(text.split("```")):
+        c = chunk.strip()
+        if c.startswith("{"):
+            try:
+                got = json.loads(c)
+                if isinstance(got, dict):
+                    return got
+            except Exception:                                     # noqa: BLE001
+                continue
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        try:
+            got = json.loads(text[start:end + 1])
+            return got if isinstance(got, dict) else None
+        except Exception:                                         # noqa: BLE001
+            return None
+    return None
+
+
+def defaults(description: str, plan: Any = None) -> dict[str, Any]:
+    """An enforceable first pass for when nobody designed the game's structure.
+
+    Not a stand-in for taste and not presented as one: it is stamped `source="default"`, its
+    `problems` say nobody designed it, and it still has to pass the same four gates — a fallback
+    that dodged the review would be the confident gap this repository refuses everywhere else.
+    """
+    words = [w for w in re.findall(r"[a-zA-Z]{4,}", (description or "").lower())]
+    hook = (max(set(words), key=words.count) if words else "the game")
+    systems = [s for s in (getattr(getattr(plan, "tech", None), "systems", None) or [])] \
+        or ["player controller", "game state", "score/HUD"]
+    actions = [a for a in (getattr(getattr(plan, "tech", None), "input_actions", None) or [])] \
+        or ["left", "right", "action1"]
+    scenes = [s for s in (getattr(getattr(plan, "tech", None), "scenes", None) or [])] \
+        or ["res://scenes/main.tscn"]
+    contracts: list[dict[str, Any]] = []
+    owners: dict[str, str] = {}
+    owners_data: dict[str, str] = {}
+    imap: dict[str, str] = {}
+    for i, system in enumerate(systems[:10], start=1):
+        slug = re.sub(r"[^a-z0-9]+", "_", system.lower()).strip("_") or f"system{i}"
+        path = f"res://scripts/{slug}.gd"
+        owns = [slug] if not owners.get(slug) else []
+        contracts.append({
+            "path": path,
+            "systems": [system],
+            "purpose": f"Implements {system}: holds its state and answers to the scene that owns "
+                       f"it, so nobody else writes those values.",
+            "extends": "Node",
+            "class_name": "".join(p.capitalize() for p in slug.split("_")) + "Module",
+            "api": ["setup", "reset", "process"],
+            "signals": [f"{slug}_changed"],
+            "depends_on": [],
+            "forbidden_deps": [],
+            "owns_state": owns,
+            "reports": [],
+            "reads": [], "writes": [], "handles": [],
+            "cases": [
+                {"kind": "happy", "when": f"{system} is set up and driven for 60 frames",
+                 "then": "it reports its own values and no error is printed",
+                 "oracle": "godot_cli_test"},
+                {"kind": "edge", "when": f"{system} is asked to act on empty state (zero, one, max)",
+                 "then": "it does nothing harmful and reports the same value back",
+                 "oracle": "godot_cli_test"},
+                {"kind": "race", "when": f"{system} receives two writes in the same frame",
+                 "then": "the last write wins and the value is never read mid-update",
+                 "oracle": "godot_cli_test"},
+            ],
+            "verify": "godot_cli_test",
+        })
+        for s in owns:
+            owners[s] = path
+    # The input side: every promised action gets exactly one handler, in the controller.
+    controller = next((c for c in contracts if "controller" in c["path"] or "player" in c["path"]),
+                      contracts[0] if contracts else None)
+    if controller is not None:
+        controller["handles"] = list(actions[:12])
+        controller["cases"].append(
+            {"kind": "edge", "when": "an action is never pressed, is pressed twice, or is held down",
+             "then": "the game waits, ignores the repeat, and does not double-fire",
+             "oracle": "godot_cli_playtest"})
+        for a in actions:
+            imap[a] = controller["path"]
+    # Every rule the design can falsify needs exactly one module that says it will report the fact.
+    # Wiring that here — rather than leaving the fallback to fail `rule-unreported` forever — is what
+    # makes an undesigned game *checkable*; a rule nothing reports is the `rules-measured` breach the
+    # invariant lane already refuses, and a fallback that could never pass review would be a wall.
+    reporters = {r for c in contracts for r in c["reports"]}
+    subjects = []
+    for rule in list(getattr(plan, "invariants", []) or []):
+        args = dict((rule or {}).get("args") or {})
+        subject = " ".join(str(args.get("subject") or (rule or {}).get("subject") or "").split())
+        subject = subject.lower()
+        if subject and subject not in reporters and subject not in subjects:
+            subjects.append(subject)
+    by_state = {s: c for c in contracts for s in c["owns_state"]}
+    sink = contracts[-1] if contracts else None
+    for subject in subjects[:12]:
+        home = by_state.get(subject) or sink
+        if home is None:
+            break
+        if subject not in home["reports"]:
+            home["reports"].append(subject)
+        reporters.add(subject)
+        for case in home["cases"]:
+            if case["kind"] == "happy" and "reports" not in case["then"]:
+                case["then"] = f"it reports {subject} from the game loop and no error is printed"
+                break
+    # The saved things the design promises: each one gets exactly one responsible module, or the
+    # coverage gate will (rightly) say nobody is in charge of the save file.
+    persistence = next((c for c in contracts if any(
+        w in c["path"] for w in ("save", "persist", "storage", "data"))), contracts[-1] if contracts else None)
+    for thing in list(getattr(getattr(plan, "tech", None), "data", None) or [])[:12]:
+        if persistence is not None:
+            owners_data[str(thing)] = persistence["path"]
+            if str(thing) not in persistence["reads"] and str(thing).startswith(("res://", "user://")):
+                persistence["reads"].append(str(thing))
+    if persistence is not None and persistence["reads"] and not any(
+            c["kind"] == "fault" for c in persistence["cases"]):
+        persistence["cases"].append(
+            {"kind": "fault",
+             "when": "a file it reads is missing, empty or corrupt (first run, torn write)",
+             "then": "it starts from defaults, says so once, and never crashes the scene",
+             "oracle": "godot_cli_test"})
+    if not scenes:
+        scenes = ["res://scenes/main.tscn"]
+    milestone_names = [str(getattr(m, "name", "")) for m in
+                       list(getattr(plan, "milestones", []) or [])][:8]
+    scene_contracts = [{"path": s if s.startswith("res://") else "res://" + s.lstrip("/"),
+                        "root": "Node2D" if i == 0 else "Node",
+                        "script": (contracts[i]["path"] if i < len(contracts) else
+                                   (controller["path"] if controller else "")),
+                        "purpose": "the playable scene" if i == 0 else f"scene {i}",
+                        # Every milestone must be reachable through a declared scene, so one scene
+                        # carries them all rather than stranding the second and third.
+                        "milestones": (milestone_names if len(scenes) == 1 else
+                                       milestone_names[i * 2:i * 2 + 2])}
+                       for i, s in enumerate(scenes[:8])]
+    if len(scenes) > 1:                            # anything the split left unserved goes to the first
+        served = {m for sc in scene_contracts for m in sc["milestones"]}
+        scene_contracts[0]["milestones"] += [m for m in milestone_names if m not in served]
+    return {"title": f"{hook.title()} — module map", "summary":
+            f"How {hook.title()} is put together: one module per design system, one owner per "
+            f"state value, one handler per input action.",
+            "contracts": contracts, "scenes": scene_contracts, "autoloads": {},
+            "input_map": imap, "state_owners": owners, "data_owners": owners_data,
+            "decisions": []}
+
+
+# ---------------------------------------------------------------------- store
+class ArchStore:
+    """`.gamebuilder/architecture.json` plus the generated `docs/ARCHITECTURE.md`.
+
+    The document on disk carries the four review verdicts that justified it *and* the two
+    fingerprints they were earned against. A save that would leave a stale review looking green
+    drops the review instead — the currency rule every other capture in this repo obeys (frame
+    reviews, lighting read-backs, acceptance reports).
+    """
+
+    def __init__(self, workspace: Path | str, *, clock: Callable[[], float] | None = None) -> None:
+        self.ws = Path(workspace)
+        self.path = self.ws / PATH
+        self.doc = self.ws / DOC
+        self._clock = clock or time.time
+
+    def load(self) -> Architecture | None:
+        """The document, or None. A corrupt or unparseable file is *absent*, and kept where a
+        maintainer can read it — never overwritten in place."""
+        if not self.path.is_file():
+            return None
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            try:
+                bad = self.path.with_name(self.path.name + ".corrupt")
+                self.path.replace(bad)
+                log.warning("the architecture file was unreadable; kept as %s and restarted",
+                            bad.name)
+            except OSError:
+                pass
+            return None
+        if not isinstance(raw, dict):
+            return None
+        try:
+            arch = validate(raw.get("data") or {}, description=str(raw.get("description") or ""),
+                            source=str(raw.get("source") or "file"))
+        except ArchError:
+            # Written by an older build and no longer enforceable: keeping it quietly would hold
+            # the team to a contract nothing can check any more.
+            log.info("the stored architecture no longer validates; it is not the truth")
+            return None
+        rdata = raw.get("review")
+        if isinstance(rdata, dict):
+            report = ReviewReport.from_dict(rdata)
+            # Trust it only while it is about these exact bytes.
+            arch.review = report if report.fingerprint == arch.fingerprint() else None
+        arch.problems = [str(p) for p in (raw.get("problems") or [])]
+        return arch
+
+    def save(self, arch: Architecture) -> Path:
+        """Write the machine truth and re-render the human truth from the same data."""
+        payload = {"version": 1, "description": arch.description, "source": arch.source,
+                   "problems": list(arch.problems)[:40], "updated": self._clock(),
+                   "data": arch.to_dict(),
+                   "review": arch.review.as_dict() if arch.review else None}
+        # A review of different bytes may not survive the write looking like a green tick.
+        if payload["review"] and payload["review"].get("fingerprint") != arch.fingerprint():
+            log.info("dropping a stale architecture review: it was about %s, the document is %s",
+                     payload["review"].get("fingerprint"), arch.fingerprint())
+            payload["review"] = None
+        blob = json.dumps(payload, indent=2, ensure_ascii=False, separators=(",", ": ")) + "\n"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(blob, encoding="utf-8")
+        tmp.replace(self.path)                                    # atomic: a reader never sees half
+        self.write_doc(arch)
+        return self.path
+
+    def write_doc(self, arch: Architecture) -> Path:
+        """Rendered from the dataclass — a hand-written ARCHITECTURE.md drifts from the machine
+        truth, which is the bug `docs/ART_BIBLE.md` and `docs/PRODUCTION.md` already had and fixed."""
+        self.doc.parent.mkdir(parents=True, exist_ok=True)
+        self.doc.write_text(render(arch), encoding="utf-8")
+        return self.doc
+
+
+def render(arch: Architecture) -> str:
+    """`docs/ARCHITECTURE.md`, generated. Asserted equal to the file on disk in tests."""
+    ready = bool(arch.review and arch.review.ready)
+    lines = [f"# Architecture — {arch.title or '(untitled)'}", "",
+             "> Generated from `.gamebuilder/architecture.json` (fingerprint "
+             f"`{arch.fingerprint()}`, source `{arch.source}`). Do not edit this file: change the "
+             "document and re-render, or this becomes a second, contradicting truth.", "",
+             f"*{arch.summary}*", ""]
+    if arch.description:
+        lines += [f"Asked for: “{arch.description}”", ""]
+    lines += ["## Review status", "",
+              ("**READY** — all four gates passed. Code written against this document is written "
+               "against something a machine was able to refuse." if ready else
+               "**NOT READY** — the run keeps working, but nothing here has been believed. Every "
+               "defect below is a thing the next draft must answer; a gap in an unready document is "
+               "not licence to improvise."), "",
+              "| gate | verdict | checked | defects", "| --- | --- | --- | --- |"]
+    verdicts = arch.review.verdicts if arch.review else []
+    for v in verdicts or [ReviewVerdict(reviewer=g, verdict=UNEVIDENCED, checked=0)
+                          for g in REVIEWERS]:
+        lines.append(f"| {v.reviewer} | {v.verdict} | {v.checked} | {len(v.defects)} |")
+    if verdicts:
+        lines += [""] + [f"- `{d}`" for d in arch.review.defects[:40]] if arch.review.defects else []
+        lines += ["", f"_Reviewed {arch.review.summary()}, against plan "
+                      f"`{arch.review.plan_fingerprint or 'nothing'}` and project bytes "
+                      f"`{arch.review.subject_fp or 'unknown'}`._", ""]
+    lines += ["## Modules", ""]
+    if not arch.contracts:
+        lines += ["_Nobody declared a module. That is not a simple project, it is an undesigned "
+                  "one._", ""]
+    for c in arch.contracts:
+        head = f"### `{c.path}`"
+        if c.class_name:
+            head += f" · `class {c.class_name}`"
+        if c.extends:
+            head += f" · extends `{c.extends}`"
+        lines += [head, "", c.purpose, ""]
+        if c.systems:
+            lines += [f"- implements: {', '.join(c.systems)}"]
+        if c.api:
+            lines += [f"- api: {', '.join(f'`{a}()`' for a in c.api)}"]
+        if c.signals:
+            lines += [f"- signals: {', '.join(f'`{s}`' for s in c.signals)}"]
+        if c.owns_state:
+            lines += [f"- owns state (only writer): {', '.join(f'`{s}`' for s in c.owns_state)}"]
+        if c.reports:
+            lines += [f"- reports for the rule lane: {', '.join(f'`{r}`' for r in c.reports)}"]
+        if c.depends_on:
+            lines += [f"- depends on: {', '.join(c.depends_on)}"]
+        if c.forbidden_deps:
+            lines += [f"- **must not** depend on: {', '.join(c.forbidden_deps)}"]
+        if c.reads:
+            lines += [f"- reads: {', '.join(c.reads)}"]
+        if c.writes:
+            lines += [f"- writes: {', '.join(c.writes)}"]
+        if c.verify:
+            lines += [f"- verify: `{c.verify}`"]
+        lines += ["", "| case | when | then | oracle |", "| --- | --- | --- | --- |"]
+        for case in c.cases:
+            lines.append(f"| {case.kind} | {case.when} | {case.then} | "
+                         + (f"`{case.oracle}`" if case.oracle else "**none — unproved**") + " |")
+        lines += [""]
+    lines += ["## Scenes", "", "| scene | root | script | serves |", "| --- | --- | --- | --- |"]
+    for s in arch.scenes:
+        lines.append(f"| `{s.path}` | {s.root or '?'} | `{s.script or '—'}` | "
+                     f"{', '.join(s.milestones) or '—'} |")
+    lines += ["", "## Ownership — one writer per fact", ""]
+    if arch.state_owners:
+        lines += ["| state | owner |", "| --- | --- |"]
+        lines += [f"| `{k}` | `{v}` |" for k, v in sorted(arch.state_owners.items())]
+    else:
+        lines += ["_No state is claimed by anybody, which means nothing here says who writes the "
+                  "score. An unowned variable is a variable two modules will each write._"]
+    if arch.data_owners:
+        lines += ["", "| saved thing | owner |", "| --- | --- |"]
+        lines += [f"| {k} | `{v}` |" for k, v in sorted(arch.data_owners.items())]
+    if arch.input_map:
+        lines += ["", "## Input", "", "| action | handler |", "| --- | --- |"]
+        lines += [f"| `{k}` | `{v}` |" for k, v in sorted(arch.input_map.items())]
+    if arch.autoloads:
+        lines += ["", "## Autoloads", ""]
+        lines += [f"- `{k}` → `{v}`" for k, v in sorted(arch.autoloads.items())]
+    if arch.decisions:
+        lines += ["", "## Decisions this rests on", "",
+                  "Each id is an Architecture Decision Record under `docs/adr/` — the reason the "
+                  "code is shaped this way, written down **before** the code.", ""]
+        lines += [f"- `{d}`" for d in arch.decisions]
+    if arch.retired:
+        lines += ["", "## Retired by amendment", "",
+                  "Lifted while the code was being written. Kept visible on purpose: deleting a "
+                  "decision loses the knowledge that it was ever considered.", ""]
+        lines += [f"- `{r.get('path')}` — {r.get('why', 'no reason given')}"
+                  f"{' (evidence: ' + str(r.get('evidence'))[:120] + ')' if r.get('evidence') else ''}"
+                  for r in arch.retired]
+    if arch.problems:
+        lines += ["", "## Refused while designing", "",
+                  "Asked for and rejected; the loop builds to what remains.", ""]
+        lines += [f"- {p}" for p in arch.problems]
+    lines += ["", "---", "",
+              "`core/architecture.py` renders this from `.gamebuilder/architecture.json`. It is "
+              "instrumentation, never a gate: no quality bar, evidence ledger or role scope reads it "
+              "to decide whether a feature ships.", ""]
+    return "\n".join(lines)
+
+
+def summarise(report: ReviewReport | None) -> str:
+    """One feed line. Rendered in one place so the terminal and the run log cannot disagree.
+
+    It names *which* gates refused, not merely how many: the operator reading one line has to be
+    able to tell a coverage gap from an unrunnable oracle, because those two have different fixes
+    and the line is the only thing they will see before the run carries on.
+    """
+    if report is None:
+        return "arch review never run — the document is unmeasured, not approved"
+    passed = [v.reviewer for v in report.verdicts if v.verdict == PASS]
+    refused = [v.reviewer for v in report.verdicts if v.verdict == FAIL]
+    unmeasured = [v.reviewer for v in report.verdicts if v.verdict == UNEVIDENCED]
+    state = "READY" if report.ready else "not ready"
+    out = (f"arch {state} — {len(passed)}/{len(REVIEWERS)} gates passed"
+           + (f" ({', '.join(refused)} refused" if refused else "")
+           + (f"{', ' if refused else ' ('}{', '.join(unmeasured)} unmeasured" if unmeasured else "")
+           + (")" if (refused or unmeasured) else ""))
+    if report.defects:
+        out += f": {report.defects[0][:110]}" + ("" if len(report.defects) == 1
+                                                 else f" (+{len(report.defects) - 1} more)")
+    return out
+
+
+@dataclass
+class ArchOutcome:
+    """What the design phase ended up with, and what it cost to get there."""
+
+    arch: Architecture | None = None
+    ready: bool = False
+    rounds: int = 0
+    report: ReviewReport | None = None
+    problems: list[str] = field(default_factory=list)
+    escalated: bool = False
+    cost: dict[str, Any] = field(default_factory=dict)
+    reused: bool = False
+
+    def line(self) -> str:
+        if self.arch is None:
+            return "architecture: nothing was produced — the team is improvising"
+        return (f"{summarise(self.report)} after {self.rounds} draft(s)"
+                + (" (reused from this session)" if self.reused else "")
+                + (" — escalated to NEEDS_OPERATOR.md" if self.escalated else ""))
+
+    def headline(self) -> list[str]:
+        """What the terminal gets before any role is convened: the verdict, whose document it is, and
+        what the gates refused.
+
+        The design is on the transcript rather than only on disk for the same reason the plan is — an
+        operator watching a five-minute feature should be able to scroll up and see whether the team is
+        building to a reviewed contract or inventing one five times per feature.
+        """
+        if self.arch is None:
+            return [self.line()]
+        lines = [self.line(),
+                 f"{len(self.arch.contracts)} module contract(s), "
+                 f"{sum(len(c.cases) for c in self.arch.contracts)} case(s), "
+                 f"{len(self.arch.state_owners)} owned state value(s) — source {self.arch.source}"]
+        for d in (self.report.defects[:3] if self.report is not None else []):
+            lines.append("refused: " + diag.clip(d, 160))
+        for p in self.problems[:2]:
+            lines.append("dropped: " + diag.clip(p, 160))
+        return lines
+
+
+# ------------------------------------------------------------ re-draft / amend
+def _score(report: ReviewReport) -> tuple[int, int]:
+    """What to keep when no draft passed: ready first, then the fewest defects. Total order, so two
+    runs of the same input keep the same document rather than whichever finished last."""
+    return (sum(1 for v in report.verdicts if v.verdict == PASS), -len(report.defects))
+
+
+def refine(workspace: Path | str, description: str, *, plan: Any = None, client: Any = None,
+           scan: Any = None, store: ArchStore | None = None, rounds: int = 3,
+           force: bool = False, livelock: Any = None, allowed_licences: list[str] | None = None,
+           subject_fp: str = "", clock: Callable[[], float] = time.time) -> ArchOutcome:
+    """Design the document, review it four ways, and **re-draft until it is ready** — without ever
+    ending the run.
+
+    This is the operator's motto implemented: *redefine till arch is ready, without stopping*. Two
+    failure modes were available and both are refused by the shape of this function:
+
+    * **stopping** — the loop does not quit on an unready document (rule 18: a human stops the run).
+      When the rounds run out it escalates to a person through the livelock ledger's single writer,
+      keeps the best draft on disk with its defects attached, and the build goes on with the gap
+      named in every role's brief.
+    * **shrugging** — an unready document is never recorded as ready, and `unevidenced` is never
+      `pass`. A gate that could not run says `gate-fault`, which costs another draft.
+
+    Re-drafts are bounded per call (`rounds`, 0 = never ask the model) because an unbounded inner
+    loop on one GB10 is the same bug as a hang; the *outer* loop is not bounded, because the next
+    feature boundary calls this again and keeps trying until the document passes.
+    """
+    store = store or ArchStore(workspace, clock=clock)
+    rounds = max(0, int(rounds or 0))
+    out = ArchOutcome()
+    existing = None if force else store.load()
+    if existing is not None:
+        # A stored document is only trusted after being read again — re-reviewing is free (offline,
+        # no engine, no tokens), so re-checking the gates before spending a completion is always the
+        # right trade. If it still passes, this session reuses the design it is mid-way through
+        # building, exactly as `production.design()` reuses the plan.
+        report = review(existing, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
+        existing.review = report
+        out.arch, out.report, out.ready, out.reused = existing, report, report.ready, True
+        if report.ready:
+            store.save(existing)
+            return out
+    best: tuple[int, int] | None = None
+    best_arch: Architecture | None = existing
+    best_report: ReviewReport | None = out.report
+    problems: list[str] = list(existing.problems) if existing is not None else []
+    cost_total = {"calls": 0, "tokens_in": 0, "tokens_out": 0, "wall_s": 0.0}
+
+    prior = best_report.refusals() if best_report else []
+    for attempt in range(1, rounds + 1):
+        candidate, problems_now, cost = ask(client, description=description, plan=plan,
+                                            prior_defects=prior, allowed=allowed_licences)
+        out.rounds = attempt
+        if cost:
+            cost_total["calls"] += int(cost.get("calls") or 0)
+            for k in ("tokens_in", "tokens_out"):
+                cost_total[k] += int(cost.get(k) or 0)
+            cost_total["wall_s"] = round(cost_total["wall_s"] + float(cost.get("wall_s") or 0.0), 2)
+        if candidate is None:
+            problems.extend(problems_now)
+            # The endpoint refused, died, or wrote prose. Keep what we have and stop asking this
+            # call — an outage must not be burned through every round and every re-draft.
+            break
+        report = review(candidate, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
+        candidate.review = report
+        candidate.problems = list(problems_now)
+        if best is None or _score(report) > best:
+            best, best_arch, best_report = _score(report), candidate, report
+            candidate.cost = dict(cost_total)
+        if report.ready:
+            out.arch, out.report, out.ready, out.cost = candidate, report, True, candidate.cost
+            out.problems = candidate.problems
+            store.save(candidate)
+            return out
+        # Not ready: the four gates' own words are the brief for the next draft. This is the
+        # difference between a review and a decorator — a verdict that cannot change the next
+        # attempt is a stamp.
+        prior = report.refusals()
+
+    if best_arch is None:
+        # Nobody produced anything: neither the model nor a previous session. The fallback is still
+        # an enforceable document that must pass the same four gates — a fallback that dodged the
+        # review would be the confident gap this repository refuses everywhere else.
+        try:
+            fallback = validate(defaults(description, plan), description=description,
+                                source="default")
+        except ArchError as exc:
+            out.problems = problems + [f"{exc.kind}: {exc}"]
+            out.cost = cost_total
+            _escalate(livelock, description, out.problems)
+            out.escalated = True
+            return out
+        report = review(fallback, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
+        fallback.review = report
+        fallback.problems = problems + ["nobody designed this architecture: the model produced "
+                                        "nothing this session could keep, so the enforceable "
+                                        "fallback is in force and it has not passed review"]
+        best_arch, best_report = fallback, report
+        out.rounds = max(out.rounds, 0)
+    out.arch, out.report, out.ready, out.cost = best_arch, best_report, bool(
+        best_report and best_report.ready), dict(cost_total)
+    out.problems = problems + list(best_arch.problems or [])
+    store.save(best_arch)
+    if not out.ready:
+        # A person's decision, not the loop's. Routed through the livelock ledger so there is still
+        # exactly ONE writer of NEEDS_OPERATOR.md.
+        _escalate(livelock, description, best_report.refusals() if best_report else out.problems)
+        out.escalated = True
+    return out
+
+
+def escalate_to_operator(livelock: Any, description: str, defects: list[str]) -> None:
+    """Public door onto the single writer of `.gamebuilder/NEEDS_OPERATOR.md` (rule 15).
+
+    The architecture lane does not own that file and must not grow its own writer: the livelock
+    ledger is the one place that speaks it, precisely so two lanes cannot produce two answers to
+    "what is the loop stuck on?". Exposed so the tool lane can escalate a spent amendment budget
+    through the same mouth rather than inventing a second one.
+    """
+    _escalate(livelock, description, defects)
+
+
+def _escalate(livelock: Any, description: str, defects: list[str]) -> None:
+    """Ask for the decision the loop is not allowed to make. Never raises, never halts."""
+    if livelock is None:
+        return
+    try:
+        note = ("; ".join(d[:140] for d in defects[:4])
+                or "the four gates could not reach a verdict")
+        livelock.note_operator(
+            lane="architecture", target=(description or "the game")[:80],
+            reason=f"the architecture has not passed its four reviews: {note} — the loop keeps "
+                   "building and keeps re-drafting at each feature boundary; it has stopped asking "
+                   "the model for new drafts until somebody reads this")
+        livelock.write_escalation()
+    except Exception as exc:                                       # noqa: BLE001 - escalation never costs a feature
+        log.warning("architecture escalation could not be written: %s", exc)
+
+
+def apply_amendment(arch: Architecture, amendment: Amendment, *, scan: Any = None,
+                    plan: Any = None) -> tuple[Architecture | None, str, ReviewReport | None]:
+    """Put a proposed change to the document, or refuse it with the reason. `(arch, refusal, report)`.
+
+    The three refusals are the whole safety argument for letting an in-flight session edit the
+    architecture at all:
+
+    * `amendment-unexplained` — "I made it better" is not a reason;
+    * `amendment-untriggered` — nothing was measured. An amendment must cite a `drift()` row, a
+      captured artefact or a captured error, because a document that can be edited to match whatever
+      the loop typed is not a constraint, it is a transcript;
+    * `arch-weakening` — removing a module needs the receipt that named it. This is `core/protocol.py`'s
+      "may widen, may not weaken" rule moved next door: adding contracts is free, deleting them is
+      what loses the knowledge that somebody considered it.
+
+    On success the candidate carries a **fresh** four-gate review; it is the caller's job to decide
+    whether an unready candidate takes force (it must not) or waits as pending.
+    """
+    why = _clean(amendment.why, 400)
+    if len(why) < 20:
+        return None, ("amendment-unexplained: an amendment must say why in a sentence a reviewer "
+                      "can disagree with (≥20 characters) — 'I made it better' is not a reason"), None
+    evidence = [str(e) for e in (amendment.evidence or []) if str(e).strip()]
+    if not evidence:
+        return None, ("amendment-untriggered: nothing was measured. Name a `drift()` row, a captured "
+                      "artefact path or a captured error — the architecture changes when the box "
+                      "says it must, not when the author feels like it"), None
+    raw = arch.to_dict()
+    declared = arch.paths
+    for path in amendment.removes:
+        want = _clean(path, 160).replace("\\", "/")
+        if want not in declared:
+            return None, f"arch-unknown: {want} is not in the document", None
+        # Two ways the box itself can have asked for this: the evidence the author cites names the
+        # file, or the drift table (computed from the real scan) says the file is already gone.
+        receipted = any(want in e for e in evidence)
+        if not receipted:
+            receipted = any(row.startswith(f"missing-script: {want}") for row in drift(arch, scan))
+        if not receipted:
+            return None, (f"arch-weakening: {want} is being deleted and nothing measured asked for "
+                          "it. Name the drift row, the failing capture or the error that proves this "
+                          "module should go — or keep it and change it instead"), None
+        # A module that is still load-bearing cannot be lifted by an amendment: the document would
+        # go silently uncheckable (a scene driven by nothing, a dependency on a nameless module).
+        # Refusing names the dependent, so the author lifts the edge first and the deletion second.
+        drivers = [s.path for s in arch.scenes if s.script == want]
+        if drivers:
+            return None, (f"arch-load-bearing: {want} still drives {', '.join(drivers)} — move the "
+                          "scene's script (or amend that scene) before deleting the module"), None
+        users = [c.path for c in arch.contracts
+                 if c.path != want and want in (c.depends_on or [])]
+        if users:
+            return None, (f"arch-load-bearing: {', '.join(users)} still depends on {want} — drop "
+                          "that edge first, then delete the module it no longer needs"), None
+        raw["contracts"] = [c for c in raw["contracts"] if c.get("path") != want]
+        raw.setdefault("retired", []).append({"path": want, "why": why,
+                                              "evidence": evidence[:3],
+                                              "actor": amendment.actor, "ts": amendment.ts})
+        for table in ("state_owners", "data_owners", "input_map", "autoloads"):
+            raw[table] = {k: v for k, v in (raw.get(table) or {}).items() if v != want}
+        for c in raw["contracts"]:
+            c["depends_on"] = [d for d in (c.get("depends_on") or []) if d != want]
+            c["forbidden_deps"] = [d for d in (c.get("forbidden_deps") or []) if d != want]
+    for change in amendment.changes:
+        target = _clean(change.get("path"), 160)
+        for c in raw["contracts"]:
+            if c.get("path") == target:
+                for k, val in change.items():
+                    if k == "path" or k not in c:
+                        continue
+                    c[k] = val
+                break
+        else:
+            return None, f"arch-unknown: nothing to change at {target}", None
+    for add in amendment.adds:
+        if not isinstance(add, dict):
+            return None, "arch-invalid: an added contract must be an object", None
+        raw["contracts"] = [c for c in raw["contracts"]
+                            if c.get("path") != _clean(add.get("path"), 160)] + [add]
+    try:
+        candidate = validate(raw, description=arch.description, source="amended")
+    except ArchError as exc:
+        hint = f" — hint: {exc.hint}" if exc.hint else ""
+        return None, f"{exc.kind}: {exc}{hint}", None
+    report = review(candidate, scan=scan, plan=plan,
+                    clock=((lambda: amendment.ts) if amendment.ts else time.time))
+    candidate.review = report
+    candidate.problems = list(arch.problems)
+    return candidate, "", report

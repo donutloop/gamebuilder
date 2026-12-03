@@ -157,6 +157,14 @@ class Harness:
         at = art_tools.ArtTools(cfg, jail, wd)
         registry.extend(art_tools.specs(at))
 
+        # The architecture lane: the module contract, its four-gate review, and the drift between
+        # the document and the bytes. Registered unconditionally like the art lane — it is an
+        # offline read over `.gamebuilder/architecture.json` plus `godot_project.scan_project`, so
+        # it costs no engine, no GPU seat and no completion, which is exactly why a role will use it.
+        from .tools import arch as arch_tools
+        arch_lane = arch_tools.ArchTools(cfg, jail, wd)
+        registry.extend(arch_tools.specs(arch_lane))
+
         # The open asset toolbox (50k+ open-licence models/sprites/materials/audio). Registered
         # unconditionally like the vision lane: reachability is not a toolchain install, so a DNS blip
         # must reach the model as a classified fault with the fix in the hint, not as

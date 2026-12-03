@@ -312,6 +312,14 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
         fp = str(d.get("fingerprint") or d.get("fps_target") or "")
         return f"look target ✓ {fp[:12]}" if fp else "look target ✓"
 
+    if name == "arch_status":
+        # The count lives in the tool's own `data`, but chips only carry whitelisted keys, so this
+        # says the one thing that never needs a number to be honest: was the contract readable.
+        return "contract ✓" if ok else f"contract ✗ {kind or 'unreadable'}"
+
+    if name == "arch_amend":
+        return "amend ✓" if ok else f"amend ✗ {kind or 'refused'}"
+
     if name == "vision_inspect" and (d.get("polish") is not None or d.get("palette_ok") is not None):
         # the AAA dimensions ride on the same artefact as the blank/readable check
         bits = [("pal", d.get("palette_ok")), ("lit", d.get("lighting_ok")),

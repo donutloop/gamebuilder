@@ -1996,6 +1996,86 @@ One limit is printed rather than hidden: a session's wall time is attributed who
 because the run log does not record where *inside* a session the minutes went. Only its boots are split
 per tool. Inventing the intra-session split would be inventing a measurement.
 
+### 35. The architecture lane: a module contract before the code, four gates, and a loop that re-drafts instead of stopping
+
+The loop designed a *game* (`core/production.py`) and then let five amnesiac roles invent their own
+architecture: which script owns the score, who handles each action, what may call what. The operator's
+requirement is the motto of this lane — *a full architecture document before implementing, the
+architecture reviewed before it passes, enhanced while implementing, "redefine till arch is ready
+without stopping"*. `core/architecture.py` is the lane, `tools/arch.py` its two agent doors. These hold,
+and each is asserted in `tests/test_architecture_lane.py`:
+
+* **Enforceability or refusal.** `validate()` accepts a field only when an existing instrument can fail
+  it: `godot_project.scan_project` for a `res://` module, its parsed `[input]` for an action, the file's
+  own text for an `api` function or a signal, `state_owners` for "exactly one module writes this", the
+  shipped registry for a `verify` command, and the plan for a milestone/scene. An empty contract list, a
+  second owner for one state value, a purpose that is not a sentence, a base class nobody declared, a
+  case kind outside `VOCAB` (`happy|edge|fault|race|security`) all come back `architecture-invalid`
+  naming the field — never coerced into something plausible (the `art_direction` discipline, one level up).
+* **One judge of *ready*.** `ReviewReport.ready` is *all four* verdicts `pass`; a missing verdict, a
+  duplicated reviewer, or a gate whose own code raised comes back `unevidenced`/`gate-fault` and costs
+  another draft. Silence about the architecture must never ship a document unheard — the same
+  fail-closed rule as `factory.ReviewerConsentTests`. The four gates each say something different and
+  each is asserted **both ways** (the defect caught, and the healthy document not accused):
+  `coverage` (every promised system/scene/action/saved-thing has an owner, every rule the design states
+  is reported by some module), `enforceability` (a module with no api, no signal, no owned state and no
+  runnable oracle is a paragraph), `feasibility` (dependency cycles named with both files, a god-module
+  that owns everything, a promise this one-GB10 box cannot keep), and `failure-paths` — the unhappy half
+  the operator asked for: a module that reads a file owes the day it is missing, one that handles input
+  owes never-pressed and held, one that owns state owes the same-frame race.
+* **Drift is two-directional, and unknown is an answer.** `drift()` reports a module the document names
+  that the disk does not have **and** a script on disk nobody declared; an `api` function the file no
+  longer defines; a dependency the file never mentions; a `forbidden` boundary the code crossed; a
+  handler that never asks the engine for its action; and — the case the whole table exists for — a
+  module that claims to own a value but neither declares nor writes it (a bare *mention* is not
+  ownership). `tools/gb_eval_gen.gd` and the rest of `godot_project.SKIP_FILES` are excluded by the same
+  parity assertion as rule 19's `SCRATCH_FILES`: an eval pass between two reviews must not read as the
+  author having rewritten the game. An unreadable project returns a `scan-unreadable:` row, **not** an
+  empty list — "no drift" from an instrument that could not read the project is the confident zero, and
+  here it would also have been a citable amendment receipt.
+* **Enhancing the document mid-feature is allowed only against a measurement.** `apply_amendment()`
+  refuses `amendment-unexplained` (a 20-character sentence a reviewer could disagree with),
+  `amendment-untriggered` (no `drift()` row, captured artefact or captured error cited), and
+  `arch-weakening` (deleting a module needs the receipt that named it; a module still driving a scene or
+  carrying a dependency edge is `arch-load-bearing` and cannot be lifted until the edge goes first).
+  Accepted amendments get a **fresh** four-gate review — never the old one; a removed contract is
+  `retired` with its reason and is never silently deleted. `.gamebuilder/arch_amendments.jsonl` is
+  bounded, drops torn lines, and is read by no gate, bar, ledger or scope (import-scanned).
+* **It may refuse, review, drift, amend, bill and speak; it may never pass, veto or widen.** The bar
+  receives `arch_ready`/`arch_drift` as **fields**, and `quality.py` never opens the document (asserted:
+  a bar that re-reads the JSON is a second judge of a verdict the four gates already rendered). The two
+  gates — `architecture-documented`, `architecture-drift` — are AAA-only and live *outside* the commit
+  veto list beside the diversity and abductive lanes: a document the loop failed to write or keep current
+  is the loop's own gap, and rule 30's lesson applies — honesty machinery that blocks shipping over a bug
+  in its own paperwork is just a new way to stop completing features. There is deliberately **no**
+  `arch_author` tool: the design phase owns the document, and a role that could rewrite the contract it
+  is judged against puts the author back in the judge's seat (rule 3's hole, one level up). The designer
+  may read it and *propose in prose*; `arch_amend` is engineer-only and is in the designer's `deny`.
+  Amendment prose is data: `scrub_names` on the way into any brief, `Agent.allow_only` untouched.
+* **"Redefine till ready, without stopping" is a tested property, not a mood.** `refine()` re-reviews a
+  stored document before spending a completion (a stored verdict is a claim, re-checking is free), keeps
+  the best draft by a total order (`pass` count, then fewest defects — so two runs keep the same
+  document), hands the four gates' own words to the next draft as its brief, and when the rounds run out
+  **escalates and carries on**: the reason goes to `NEEDS_OPERATOR.md` through the livelock ledger (the
+  single writer, rule 15), never an exit (rule 18). The inner loop is bounded by
+  `autopilot.arch_review_rounds`; the outer loop is *not* — every feature boundary calls
+  `factory._architecture_lane`, which speaks one line per finding per run, writes one `run_metrics.jsonl`
+  record, and spends `arch_redraft_per_feature` drafts. `--dry-run` designs with `client=None`.
+* **It bills itself.** The session-level design is `role=architecture` in **the team's own ledger**
+  (tokens unknown, never 0, when the endpoint sent no usage block); a per-feature re-draft is
+  `supervisor:architecture` with the same rule. A cost block that printed `0c` for a phase that spent
+  completions is the confident zero this repository has refused three times.
+* **Tests**: `tests/test_architecture_lane.py` (105 tests — validation refusals, one pair of assertions
+  per gate, `unevidenced` ≠ ready both ways, drift both directions plus scratch parity, the amendment
+  receipts and the spent budget, the never-stops loop and its escalation, the lane's power, the two bar
+  gates, the supervisor lane's one-line-per-finding and its draft budget, and the two tools called
+  through the real registry). `tests/test_tool_scope.py::RoleShapeTests` came out of this lane's own
+  bug: one extra `",` in the middle of QA's brief made the rest of that prose the *second positional
+  argument* — `needs` — so QA "needed" a 900-character sentence, the capability probe refused it, and QA
+  was skipped for every feature of every run while the suite stayed green. The types of
+  `allow`/`deny`/`needs`/`brief` are now a gate, as is "every granted or refused tool is one the lanes
+  actually ship".
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint

@@ -254,11 +254,27 @@ def run(args) -> int:                                            # noqa: ANN001 
         elif lane.reason:
             print(f"  {t.muted}{lane.reason}{t.reset}")
 
+    # The architecture lane's one way to buy a draft after the session starts: a driver with no client
+    # (offline, `--dry-run`, a unit-test stub) gets `None`, and the lane then reads, reviews and speaks
+    # without spending a completion. It is a *draft*, not a verdict: whatever it returns is re-reviewed
+    # by the four gates before anything believes it.
+    arch_client = (None if (getattr(args, "dry_run", False) or not parts.get("endpoint_ok"))
+                   else parts.get("client"))
+    design_holder: dict[str, Any] = {"plan": None}
+
+    def _architect(defects: list[str]) -> Any:                                  # noqa: ANN001
+        from .core import architecture as arch_lane
+        allowed = [str(x) for x in (getattr(getattr(cfg, "library", None), "licenses", []) or [])]
+        return arch_lane.refine(ws, decision.description, plan=design_holder["plan"],
+                                client=arch_client, rounds=1, allowed_licences=allowed,
+                                livelock=None)
+
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=ws,
                      reporter=lambda m: feed.line(m),
                      review_rounds=int(getattr(args, "review_rounds", 1) or 1),
                      bar=getattr(args, "bar", "") or None, progress=feed, steer=inbox,
-                     rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)))
+                     rollback_on_fail=bool(getattr(args, "rollback_on_fail", False)),
+                     architect=None if arch_client is None else _architect)
 
     # The design happens once per session, before any role is convened: five amnesiac roles each
     # inventing their own look is what this lane replaces. A dry run may not spend a completion to
@@ -268,6 +284,13 @@ def run(args) -> int:                                            # noqa: ANN001 
     # no ledger to hand over, and a display input that does not exist is a missing row, not a stack
     # trace: `_design_phase` then writes the line itself at `<project>/.gamebuilder/`.
     plan = _design_phase(cfg, ws, parts, decision, args, metrics=getattr(gf, "metrics", None))
+    design_holder["plan"] = plan
+    # The architecture is designed *after* the plan and *before* any role is convened: the module
+    # contract has to exist before the engineer is told to build to it, and it is the plan's own
+    # claims (scenes, systems, actions, milestones) that the coverage gate is checked against.
+    arch = _architecture_phase(cfg, ws, parts, decision, args, plan,
+                               metrics=getattr(gf, "metrics", None),
+                               board=getattr(gf, "board", None))
 
     if getattr(args, "dry_run", False):
         return _dry_run(gf, ledger, decision, t, plan=plan)
@@ -286,6 +309,9 @@ def run(args) -> int:                                            # noqa: ANN001 
             feed.line(f"design  {_line}")
         for _p in plan.problems[:3]:
             feed.line(f"design  refused: {_p[:140]}")
+    if arch is not None:                                # the same transcript rule, one lane over
+        for _line in arch.headline():
+            feed.line(f"arch    {_line}")
     journal = getattr(feed, "journal", None)
     _live_run_opened(feed, decision.description, ws, features=int(getattr(args, "features", 0) or 0))
     store.heartbeat(features=int(getattr(args, "features", 0) or 0))
@@ -409,6 +435,69 @@ def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
             log.warning("the design completion was not billed to the cost ledger: %s", exc,
                         exc_info=True)
     return plan
+
+
+def _architecture_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
+                        plan: Any = None, *, metrics: Any = None,
+                        board: Any = None) -> Any:                  # noqa: ANN001 - ArchOutcome
+    """Design the module contract, review it four ways, and re-draft until it is ready.
+
+    Runs once per session, after the plan and before any role is convened: the engineer is told to
+    build to this document, so it has to exist before the first `fs_write` rather than describe the
+    code afterwards. The four gates (`coverage`, `enforceability`, `feasibility`, `failure-paths`) are
+    the review; the re-draft loop is the operator's motto, and "without stopping" is literal — an
+    unready document costs another draft and a line to a person, never an exit (rule 18).
+
+    Like the plan, this bills itself into **the team's own ledger** as `role=architecture`: a cost
+    block that prints `0c` for a phase that spent completions is the confident zero this project has
+    refused three times, and a second `RunMetrics` built on a second path would be a second answer to
+    "what did this run cost".
+    """
+    from .core import architecture as arch_lane
+
+    ap = getattr(cfg, "autopilot", None)
+    if not getattr(ap, "architecture_lane", True):
+        return None                                     # switched off is off, not silently defaulted
+    dry = bool(getattr(args, "dry_run", False))
+    client = None if (dry or not parts.get("endpoint_ok")) else parts.get("client")
+    # A dry run may not spend what it is describing: it re-reviews what is on disk, or derives the
+    # enforceable fallback, and asks the model for nothing (design-phase rule 7, applied here).
+    rounds = 0 if client is None else max(0, int(getattr(ap, "arch_review_rounds", 3) or 0))
+    scan = None
+    try:                                                    # the offline structural read, shared object
+        scan = board.scan() if board is not None else None
+    except Exception:                                       # noqa: BLE001 - absence is reported downstream
+        log.debug("the offline scan could not be read for the architecture review", exc_info=True)
+    allowed = [str(x) for x in (getattr(getattr(cfg, "library", None), "licenses", []) or [])]
+    try:
+        out = arch_lane.refine(ws, decision.description, plan=plan, client=client, scan=scan,
+                               rounds=rounds, allowed_licences=allowed,
+                               force=bool(getattr(args, "new", False)))
+    except Exception as exc:                                # noqa: BLE001 - no contract, but never no run
+        # A missing contract is a named absence the bar scores as unmeasured; a crash here would be an
+        # exit, and exits belong to people. The reason is warned, not debugged into silence.
+        log.warning("the architecture phase failed; the team builds without a contract: %s", exc,
+                    exc_info=True)
+        return None
+    cost = out.cost or {}
+    if cost.get("calls"):
+        try:
+            if metrics is None:
+                from .core.metrics import METRICS_FILE, RunMetrics
+                metrics = RunMetrics(Path(ws) / ".gamebuilder" / METRICS_FILE)
+            tokens = int(cost.get("tokens_in") or 0) + int(cost.get("tokens_out") or 0)
+            # The rule `metrics.billed` owns: an endpoint that sent no usage block did not make this
+            # phase free, it left the figure unmeasured.
+            metrics.role(role="architecture", ok=bool(out.ready), turns=int(cost.get("calls") or 1),
+                         tool_calls=0, wall_s=float(cost.get("wall_s") or 0.0),
+                         tokens=tokens if tokens else None, reads=0,
+                         note=(f"designed the module contract "
+                               f"({'ready' if out.ready else 'not ready'} after {out.rounds} "
+                               f"draft(s), {len(out.problems)} refusal(s))"))
+        except Exception as exc:                            # noqa: BLE001 - ledger never bites
+            log.warning("the architecture completion was not billed to the cost ledger: %s", exc,
+                        exc_info=True)
+    return out
 
 
 def _dry_run(gf, ledger, decision: SessionDecision, t, plan: Any = None) -> int:      # noqa: ANN001

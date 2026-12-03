@@ -145,6 +145,23 @@ class Evidence:
     causal_protocol_registered: str = ""
     causal_agreed: bool = False
     causal_seed: int = 0
+    # ---- the architecture lane (`core/architecture.py`, `tools/arch.py`). The module contract the
+    # code was supposed to be written against, and whether it still describes the code. Both gates are
+    # charged to **untested work, never to the veto**: a document the loop itself failed to write, or
+    # failed to review, is the loop's failure, and honesty machinery that blocks shipping over a gap in
+    # its own paperwork is just a new way to stop completing features (rule 30's argument, applied).
+    #: Did the lane read a document at all? `False` is an absence, and absence is never a pass.
+    arch_ran: bool = False
+    #: All four review gates (`coverage`, `enforceability`, `feasibility`, `failure-paths`) passed on
+    #: the document currently on disk. `False` also covers "never reviewed" — that is said, not shaded.
+    arch_ready: bool = False
+    #: Did this session's design promise an architecture at all? A production plan exists ⇒ it did;
+    #: with none the absence is a gap in the design, said by the plan, not a breach here (rule 19).
+    arch_expected: bool = False
+    #: Where the bytes and the document disagree (`drift()` rows): a module the file does not define,
+    #: a state value its owner never writes, a dependency the code never uses, a boundary it crossed.
+    arch_drift: list[str] = field(default_factory=list)
+    arch_summary: str = ""
     env_report_ran: bool = False
     env_report_path: str = ""
     env_ok: bool = False
@@ -491,6 +508,28 @@ class QualityBar:
                        "untextured — flat colour is placeholder art, not a look (regenerate with "
                        "blender_cli_generate(textured=true, material_kind=…))"),
               aaa=aaa_only, applies=bool(ev.asset_audit_ran and ev.materials))
+        # ---- the architecture lane. Two gates, both charged to *untested work*: neither is in the
+        # commit veto, because a document the loop failed to write or failed to keep current is the
+        # loop's own gap, and rule 30's lesson applies — honesty machinery that stops shipping over a
+        # bug in the loop's own paperwork is just a new way to stop completing features.
+        check("architecture-documented",
+              bool(ev.arch_ran and ev.arch_ready),
+              (lambda: "the module contract has not passed its four reviews — "
+                       + (ev.arch_summary or "nobody has reviewed it")
+                       + ' — run arch_status(action="gates") for the defects; the loop re-drafts at '
+                         "each feature boundary and keeps building meanwhile (an unready document "
+                         "is not a licence to improvise an interface)"),
+              aaa=aaa_only,
+              # Only a promise can be unkept: with no production plan there was no architecture
+              # promised, and refusing here would be rule 19's wall with nobody on the other side.
+              applies=bool(ev.arch_expected))
+        check("architecture-drift", not ev.arch_drift,
+              (lambda: f"the code and the module contract disagree ({len(ev.arch_drift)} row(s)): "
+                       + "; ".join(ev.arch_drift[:4])
+                       + " — fix the code, or `arch_amend` with these rows as `evidence`; a state "
+                         "value two scripts can each write is how a score gets clobbered, and a "
+                         "module the scan cannot find is a feature that was never implemented"),
+              aaa=aaa_only, applies=bool(ev.arch_ran))
         if ev.target_expected:
             check("look-target-reviewed", ev.target_stamp == ev.target_expected,
                   "the frame was judged against a different look target — re-run `vision_inspect` "
@@ -622,6 +661,12 @@ class QualityBar:
                          spec_passed=1 if self.require_rules else 0,
                          spec_passed_engine=1 if self.require_rules else 0,
                          causal_flaky=[], causal_instrument_faults=[],
+                         # The architecture gates are published only for a run that could have read a
+                         # document: a probe claiming `arch_ran` while nothing on disk had been read
+                         # would publish a contract the real bar never scores, and the author would
+                         # write code for a gate that does not exist.
+                         arch_ran=True, arch_ready=True,
+                         arch_expected=True, arch_drift=[],
                          causal_ran=bool(self.require_causal),
                          causal_claims=1 if self.require_causal else 0,
                          causal_claims_expected=1 if self.require_causal else 0,

@@ -17,9 +17,45 @@ machine checked it, with the checking test named in the line.
 
 ## doing
 
-_(nothing in flight)_
+- **A-2 — One ADR per code change, written before the code.** An accepted Architecture Decision
+  Record must exist for every script a feature adds or edits, and it must be *accepted before* the
+  first write to that path — an ADR dated after the code is the fiction this entry exists to refuse.
+  Closes the same honesty gap as the evidence ledger (rule 5): a claim about why the code is shaped
+  this way, believed only if a machine captured it first.
+  → *Acceptance*: `core/adr.py` (store, statuses, `affects` globs, `decided_at`, `supersedes`,
+  generated `docs/adr/`), the `adr-missing` and `adr-after-the-fact` commit vetoes named, and the
+  fail-closed pair (no ADR ≠ approved ADR). Tests: `tests/test_adr_lane.py`.
+  Starts from what A-1 already left in place: `Architecture.decisions` is a list of ADR ids the
+  document says it rests on, and nothing writes it or checks it yet.
 
 ## queued
+
+- **A-4 — Put the contract in the shared brief, not only behind a tool.** Every role is told to call
+  `arch_status`, which is one offline read per session; the blackboard's rule is *read the project
+  once* (`core/blackboard.py`). A compact architecture block in `_plan_lines()` — the module paths,
+  the owner of each state value, the action handlers, and the four-gate verdict — removes those calls
+  the same way the shared brief removed five `docs/STATE.md` reads per feature. It must obey the same
+  two rules: `prompts.scrub_names` for tools the reading role does not hold, and a byte-stable prefix
+  per role (`tests/test_tool_scope.py::PromptCacheShapeTests`).
+  → *Acceptance*: a role session that never calls `arch_status` still knows who owns the score,
+  asserted against the rendered brief.
+
+- **A-5 — Say which gate a re-draft is stuck on, in the terminal, not only in the file.**
+  `.gamebuilder/NEEDS_OPERATOR.md` accumulates the architecture lane's escalations through the
+  livelock ledger's single writer; the closing cost block does not yet read them, so "it asked for a
+  human four times" is only visible if the operator opens the file. Display line only — a stop is a
+  person's (rule 18).
+  → *Acceptance*: the cost block names the escalation count and the last reason, and a run with no
+  escalation prints nothing at all (no flattering zero).
+
+- **A-3 — `autodiscovery` must say what it is doing the instant it starts.** Observed: typing
+  `gamebuilder autodiscovery "…"` hangs with **no output** for a visible stretch before the first
+  log line, so the operator cannot tell a booting run from a wedged one — the same class of failure
+  AGENTS.md rule 7 names for a minutes-long engine pass. Whatever is slow (`load_config`, the
+  `Caps` probes, `LLMClient.health()`, `Roadmap` load, the design completion) must announce itself
+  before it runs and close with its own measured line.
+  → *Acceptance*: every boot step emits a stamped feed/runlog line before it starts, and a test
+  asserts the first line lands before any probe or completion is attempted (`tests/test_cli_lane.py`).
 
 1. **Wire the session-class oracles** (`author`, `judge`, `vendor-decide`, `frame-review`,
    `lighting-readback`, `playtest`, `library-pull`). The four *instrument* oracles are wired
@@ -52,6 +88,39 @@ _(nothing in flight)_
    project switcher — and keep the token-per-launch rule either way.
 
 ## done
+
+- **A-1 — The architecture lane: a full architecture document, designed before any code, reviewed by
+  four gates, and re-drafted until it is ready without the run ever stopping.** The operator's
+  requirement, in their words: a *full* arch doc before implementing; the arch may be **enhanced**
+  while implementing; the arch itself must be **reviewed before it passes**; "create proper 4 review
+  process with consider edge cases for happy and unhappy path; redefine till arch is ready without
+  stopping should be the motto".
+  *(done: `core/architecture.py` — `Contract`/`Case`/`SceneContract` as the machine truth at
+  `.gamebuilder/architecture.json`, `docs/ARCHITECTURE.md` generated from the dataclass and asserted
+  byte-equal to the render; `validate()` refuses an uncheckable field naming itself; `review()` runs
+  `coverage`, `enforceability`, `feasibility`, `failure-paths` and `ready` is all four `pass`, with a
+  gate that could not run saying `gate-fault` rather than agreeing; `drift()` compares document to
+  bytes in both directions and answers **unknown** from an unreadable project instead of "clean";
+  `apply_amendment()` may add freely but deleting a module costs a receipt, and a load-bearing module
+  cannot be lifted by an amendment; `refine()` is the motto — drafts bounded by
+  `arch_review_rounds`, the *outer* loop unbounded at the feature boundary, an unready document
+  escalating through the livelock ledger's single writer and the build carrying on.
+  Wired: the design phase (`autodiscovery._architecture_phase`, billed `role=architecture` into the
+  team's own ledger, `client=None` on `--dry-run`), the feature boundary
+  (`factory._architecture_lane`, outside `hard`, one line per finding per run, one `run_metrics.jsonl`
+  record, and a bounded re-draft budget `arch_redraft_per_feature`), two AAA-only bar gates
+  (`architecture-documented`, `architecture-drift`) published by `demands()` and charged to untested
+  work rather than to the veto, the role briefs, `chips` chips, and two registry tools — `arch_status`
+  in every role's `OBSERVE`, `arch_amend` engineer-only.)*
+  → *verified*: `tests/test_architecture_lane.py` (105 tests — validation refusals, one assertion per
+  gate in both directions, `unevidenced` ≠ ready both ways, drift both directions plus the harness's
+  own scratch-file parity, amendment receipts and the spent budget, the never-stops loop, the lane's
+  power, the two bar gates, the supervisor lane's one-line-per-finding and its draft budget, the tool
+  lane through the real registry); role/tool parity and the **role-shape** gate that would have caught
+  this task's own bug (a stray comma made QA's brief its `needs` tuple, which silently skipped QA for
+  every feature: `tests/test_tool_scope.py::RoleShapeTests`). Both lanes green on `spark-453b`:
+  2048 tests, `make test` 212 s wall / 266 worker-seconds / box peak concurrency 1, `make test-serial`
+  251 s.
 
 - **v2.0 — the harness is driven from a UI as well as from the CLI** *(epic, operator-requested)*.
   Today every control surface was a command line (`shell`, `factory`, `autopilot`, `steer`, `gaps`,

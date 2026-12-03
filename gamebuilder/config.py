@@ -349,6 +349,23 @@ class AutopilotConfig:
     #: Regenerate `docs/MODEL.md` + `.gamebuilder/model.json` at each feature boundary. A render of files
     #: already on disk: no engine, no GPU seat, no completion.
     model_card: bool = True
+    # ---- the architecture lane (core/architecture.py + tools/arch.py). A full module contract —
+    # every script, its api/signals, the one module that writes each state value, the boundaries, and
+    # the happy *and* unhappy case with the oracle that proves each — designed once per session before
+    # any role is convened, reviewed by **four gates**, and re-drafted until it passes. The motto is
+    # "re-draft until the architecture is ready", and "without stopping" is literal: an unready
+    # document costs another draft and a note to a person, never an exit (rule 18).
+    architecture_lane: bool = True          # design, review, drift, report; never vetoes a commit
+    #: Drafts the design phase will ask the model for in one call before it keeps the best it has.
+    #: Bounded because an unbounded inner loop on one GB10 is a hang by another name; the *outer*
+    #: loop is unbounded — every feature boundary asks again until the four gates pass. 0 = never ask,
+    #: and the enforceable fallback is still reviewed rather than waved through.
+    arch_review_rounds: int = 3
+    #: Completions a feature may buy re-drafting an unready document (0 = the lane only reads).
+    arch_redraft_per_feature: int = 1
+    #: Amendments one feature may propose before the lane stops paying for opinions and calls a person
+    #: (`NEEDS_OPERATOR.md`). A bound on spending, not on working: the loop keeps building.
+    arch_amend_per_feature: int = 3
     # ---- the experiment allocator (§3.3): which measurement to pay for next, by gain per cost tier.
     # These are *spending* knobs only: no gate, bar, ledger or role scope reads the agenda to decide
     # anything, and every one of them refuses with a sentence naming the number that ran out.

@@ -77,7 +77,11 @@ OBSERVE = ("fs_ls", "fs_read", "fs_find", "fs_grep", "docs_read", "docs_status",
            "git_status", "git_diff", "git_log", "memory_status", "roadmap_status",
            # cheap and offline, so everyone may ask: the art budget is read out of the files, and the
            # look target is a read of one small JSON. Neither takes the GPU seat nor a completion.
-           "assets_audit", "art_status")
+           "assets_audit", "art_status",
+           # …and so is the module contract: one small JSON plus the offline scan. Every role reads
+           # it, because "which script owns this state" must have one answer that is not guessed at
+           # five times per feature (the reason the shared brief exists at all).
+           "arch_status")
 
 #: What a reviewer may read beyond the plain-text basics. `godot_cli_audit`/`godot_cli_inspect` are
 #: `Tier.READ`, offline — no engine boot, no GPU seat, no completion — and a review that cannot read
@@ -114,8 +118,14 @@ ROLES: dict[str, Role] = {
         "`art_status` says there is no look target yet, author one with `art_bible` before "
         "designing: palette in hex, key-to-fill ratio ≥2, a post stack, camera FOV, and the feel "
         "contract (hit-stop, screenshake budget, coyote time, one SFX per player action) — the "
-        "visual gates are shut without it, and vague words are refused by the tool itself.",
-        deny=("fs_write", "fs_edit", "godot_cli_scene", "git_add"),
+        "visual gates are shut without it, and vague words are refused by the tool itself. Read "
+        "`arch_status` before you scope the feature: the module contract says who owns the score, "
+        "who handles each action and which scene serves each milestone, so your spec lands on a "
+        "module that exists instead of on an imaginary one. Where the contract is wrong, say what "
+        "should change in your GDD section — `arch_amend` is deliberately not in your toolkit, "
+        "because the role that writes the spec does not get to rewrite the contract it will be "
+        "judged against.",
+        deny=("fs_write", "fs_edit", "godot_cli_scene", "git_add", "arch_amend"),
         ),
     # The engineer may **run** the suite it just wrote; it may not **certify** anything.
     # `godot_cli_test` belongs here for the cheapest reason on this box: the tests are
@@ -140,8 +150,15 @@ ROLES: dict[str, Role] = {
                    "godot_cli_spec", "godot_cli_perturb",
                    "godot_cli_validate", "godot_cli_test", "godot_cli_import", "godot_cli_smoke",
                    "godot_cli_status",
-                                      "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run"),
-        "You are the **gameplay engineer**. Implement {title!r} exactly as designed: read the "
+                   "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run",
+                   # the one write the architecture lane gives anybody: propose a change, with the
+                   # measurement attached. Authoring the document is the design phase's job — a role
+                   # that could rewrite the contract it is judged against is the hole, not the fix.
+                   "arch_amend"),
+        "You are the **gameplay engineer**. Implement {title!r} exactly as designed: read "
+        "`arch_status` first — the module contract names which script owns which state, which "
+        "actions it handles and what verifies it, and inventing a second owner for a state value is "
+        "the exact bug the document exists to prevent. Read the "
         "files you are about to change with `godot_cli_inspect` first, then batch all your edits "
         "(`fs_write`/`fs_edit`) and run ONE `godot_cli_validate` (plus `godot_cli_import` first if "
         "you added assets or a `class_name`). Use `godot_cli_eval` instead of guessing what a "
@@ -160,7 +177,12 @@ ROLES: dict[str, Role] = {
         "loop and never a suite green, and never a licence to report that the feature passes. Do NOT "
         "commit — QA and the reviewer go "
         "next, and the loop commits. If the design is not implementable as written, `roadmap_skip` "
-        "with the reason instead of improvising scope.",
+        "with the reason instead of improvising scope. When the implementation proves the document "
+        "wrong — you found a better split, a module turned out not to exist, an owner was mistaken — "
+        "propose `arch_amend` with the `arch_status(action=\"drift\")` rows as `evidence`; the four "
+        "gates re-run on the change, and until they pass the contract on disk is the one you write "
+        "to. Amending the document to match code you already wrote, with no measurement, is refused "
+        "on purpose.",
         deny=("git_commit", "git_milestone", "git_push", "blender_cli_generate", "vision_inspect"),
         ),
     "artist": Role(
@@ -239,6 +261,10 @@ ROLES: dict[str, Role] = {
         "with a repro sequence attached — hand that sequence to the fixer instead of describing the "
         "bug; `unevidenced` means the game never reported the fact, which is a missing measurement "
         "to name, not a pass. "
+        "`arch_status(action=\"drift\")` is a free read and part of your verdict: a script the "
+        "document does not describe, a module that no longer writes the state it claims to own, or a "
+        "boundary it crosses is a defect you name with the row that proves it — that is how a "
+        "project grows a second owner of the score, and no unit test can see it. "
         "Run `godot_cli_perturb` when the build rests on an *explanation*: it runs the same seeded "
         "play twice and changes exactly one thing between the arms (a node property, a project "
         "setting, one extra button press), so 'raising speed raises the score' is measured rather "
@@ -261,7 +287,10 @@ ROLES: dict[str, Role] = {
         "`fragment()`, overlays without `mouse_filter`), and whether the acceptance test is real. "
         "Do not edit anything. `godot_cli_inspect(target=\"scene\")` shows whether a scene claim "
         "is real; `godot_cli_inspect(target=\"refs\")` shows whether a deleted file was still "
-        "needed. Say APPROVE or CHANGES with the single most important fix.",
+        "needed. `arch_status` is the contract this diff was supposed to be written against: a new "
+        "script nobody declared, or a module that quietly took over writing a state value another "
+        "one owns, is CHANGES with the row that says so. "
+        "Say APPROVE or CHANGES with the single most important fix.",
         deny=("fs_write", "fs_edit", "fs_mkdir", "git_add", "git_commit", "git_milestone",
               "roadmap_add", "roadmap_skip", "godot_cli_scene"),
         ),
@@ -404,7 +433,13 @@ class GameFactory:
                  blackboard: Any = None,
                  lessons: Any = None,
                  metrics: Any = None,
-                 shots: Any = None):
+                 shots: Any = None,
+                 # The one door the architecture lane has to *ask* somebody: a driver with a client
+                 # (autodiscovery) hands over a callable that re-drafts the document and returns a
+                 # `core.architecture.ArchOutcome`. None means the lane reads, reviews and speaks but
+                 # buys no completion — which is what a stubbed or offline driver should get, and what
+                 # `--dry-run` deliberately does not get.
+                 architect: Callable[[list[str]], Any] | None = None):
         self.cfg = cfg
         self.roadmap = roadmap
         self.harness_factory = harness_factory
@@ -462,6 +497,12 @@ class GameFactory:
         #: One feed line per measured narrowing habit, ever (§3.5). A repeated warning is the feed's
         #: "same red line eight times" bug, and a habit does not change between features.
         self._diversity_said: set[str] = set()
+        #: One architecture line per finding, ever, and the per-feature budget for buying another draft
+        #: (`arch_redraft_per_feature`). The re-draft is the loop obeying its own motto — an unready
+        #: document is re-drafted, not escalated into an exit.
+        self._arch_said: set[str] = set()
+        self._arch_redrafts = 0
+        self.architect = architect
         #: One attention report per feature, read once and shared by the lane that speaks it and the
         #: allocator that breaks ties with it (rule 15: the project is read once, not once per consumer).
         self._attention_cache: Any = None
@@ -1302,6 +1343,122 @@ class GameFactory:
                 self._attention_cache = False
         return self._attention_cache or None
 
+    def _architecture_state(self) -> dict[str, Any]:
+        """The module contract this feature was supposed to be written against, judged again.
+
+        An offline read of one small JSON plus the scan the blackboard already took — no engine, no GPU
+        seat, no completion — which is why it may run on every feature and why every role may ask the
+        same question through `arch_status`. The gates are *re-run* rather than believed from the file:
+        a stored verdict is a claim, and re-checking costs microseconds (the same rule the cached
+        validate verdict obeys, inverted — a fingerprint the bytes can falsify, not a promise).
+
+        Absence is `arch_ran: False`, which the bar scores as a missing measurement, never as a pass.
+        """
+        empty = {"arch_ran": False, "arch_ready": False, "arch_expected": False,
+                 "arch_drift": [], "arch_summary": ""}
+        try:
+            from . import architecture as arch_lane
+            from .production import PlanStore
+            arch = arch_lane.ArchStore(self.workspace).load()
+            if arch is None:
+                return empty
+            plan = PlanStore(self.workspace).load()
+            scan = self.board.scan()
+            report = arch_lane.review(arch, scan=scan, plan=plan)
+            rows = arch_lane.drift(arch, scan)
+            return {"arch_ran": True,
+                    "arch_ready": bool(report.ready),
+                    # Only a promise can be unkept: with no production plan nobody designed an
+                    # architecture, and refusing for its absence is rule 19's unclimbable wall.
+                    "arch_expected": plan is not None,
+                    "arch_drift": rows,
+                    "arch_summary": "; ".join(report.defects[:3]) or report.summary()}
+        except Exception as exc:                                    # noqa: BLE001 - the bar still scores
+            log.debug("the architecture lane could not be read for the bar", exc_info=True)
+            return {**empty, "arch_summary": f"the document could not be read ({type(exc).__name__})"}
+
+    def _architecture_lane(self, feature: Feature, out: FeatureOutcome) -> None:
+        """Say, at the feature boundary, whether the contract exists, is reviewed, and still fits.
+
+        Outside `hard`, on purpose. A document the loop failed to write, or failed to keep current, is
+        the loop's own gap: charging it to the commit would be honesty machinery blocking shipping over
+        a bug in its own paperwork (rule 30's argument, and rule 19's wall). Its powers are speaking,
+        recording, and — where a driver injected one — buying another draft.
+
+        "Redefine till the architecture is ready, without stopping" is this method: an unready document
+        buys another re-draft at the next boundary instead of an exit, and the run only ever ends when a
+        person (or a budget a person set) ends it.
+        """
+        ap = getattr(self.cfg, "autopilot", None)
+        if not getattr(ap, "architecture_lane", True):
+            return
+        st = self._architecture_state()
+        drift = list(st.get("arch_drift") or [])
+        if not st["arch_ran"]:
+            # The absence is the finding, and it is also the reason to ask for a draft: "re-draft until
+            # ready" has to apply to the document that does not exist yet, not only to a bad one.
+            line = ("no module contract could be read — every role is improvising the interface, and "
+                    "nobody has reviewed one; the design phase authors it and the four gates decide it")
+        elif st["arch_ready"] and not drift:
+            return                              # nothing to say when nothing is wrong
+        elif not st["arch_ready"]:
+            line = f"the module contract has not passed its four gates — {st['arch_summary']}"
+        else:
+            line = (f"the code and the module contract disagree ({len(drift)} row(s)): "
+                    + "; ".join(drift[:3]))
+        if line not in self._arch_said:
+            self._arch_said.add(line)
+            self.progress.line(f"  {getattr(self, 'glyph_arch', '◇')} architecture: {diag.clip(line, 200)}")
+            out.flags.append(f"architecture: {diag.clip(line, 200)}")
+            try:
+                self.metrics.note(ev="architecture", feature=feature.id, text=diag.clip(line, 300),
+                                  ready=bool(st["arch_ready"]), drift_rows=len(drift),
+                                  read=bool(st["arch_ran"]))
+            except Exception:                                      # noqa: BLE001 - a ledger line
+                log.debug("the architecture record could not be written", exc_info=True)
+        # …and then the part that makes it a loop rather than a complaint: ask again, bounded per
+        # feature, only when a driver handed over somebody who can answer. No client, no silence about
+        # the silence — the line above already said the document is not ready.
+        rounds = int(getattr(ap, "arch_redraft_per_feature", 1) or 0)
+        if not rounds or self.architect is None or st["arch_ready"]:
+            return
+        if self._arch_redrafts >= rounds:
+            return
+        self._arch_redrafts += 1
+        try:
+            bought = self.architect(list(drift))
+        except Exception as exc:                                    # noqa: BLE001 - a draft never wedges
+            log.debug("the architecture re-draft failed", exc_info=True)
+            self.progress.line(f"  {getattr(self, 'glyph_arch', '◇')} architecture: the re-draft failed "
+                               f"({type(exc).__name__}) — the document on disk still stands")
+            return
+        if bought is None:
+            return
+        self._arch_lines(bought, feature)
+
+    def _arch_lines(self, outcome: Any, feature: Feature) -> None:
+        """Print and bill one re-draft, in the one wording the design phase also uses."""
+        report = getattr(outcome, "report", None)
+        ready = bool(getattr(outcome, "ready", False))
+        cost = getattr(outcome, "cost", None) or {}
+        summary = report.summary() if report is not None else "(never reviewed)"
+        line = ("re-drafted: " if not getattr(outcome, "reused", False) else "re-checked: ") + summary
+        if line not in self._arch_said:
+            self._arch_said.add(line)
+            self.progress.line(f"  {getattr(self, 'glyph_arch', '◇')} architecture: {diag.clip(line, 200)}")
+        if cost.get("calls"):
+            tokens = int(cost.get("tokens_in") or 0) + int(cost.get("tokens_out") or 0)
+            try:
+                # An endpoint that reported no usage leaves the figure **unknown**, never 0 — the one
+                # rule `metrics.billed` owns, borrowed rather than restated here.
+                self.metrics.role(feature=feature.id, role="supervisor:architecture", ok=ready,
+                                  turns=int(cost.get("calls") or 1), tool_calls=0,
+                                  wall_s=float(cost.get("wall_s") or 0.0),
+                                  tokens=tokens if tokens else None, reads=0,
+                                  note=f"architecture re-draft ({'ready' if ready else 'not ready'})")
+            except Exception:                                      # noqa: BLE001 - instrumentation
+                log.debug("the architecture re-draft was not billed", exc_info=True)
+
     def _diversity_lane(self, feature: Feature, out: FeatureOutcome) -> None:
         """One feed line per measured narrowing habit. Refuses, staffs and gates nothing.
 
@@ -1801,6 +1958,10 @@ class GameFactory:
             self.camera.reset()                             # a second run gets a fresh budget
         except Exception:                                   # noqa: BLE001 - scenery never stops a run
             log.debug("camera could not reset", exc_info=True)
+        # A second run in one process is a second run: the architecture lane's "one line per finding,
+        # ever" and its draft budget are per run, like the camera's.
+        self._arch_said = set()
+        self._arch_redrafts = 0
         return ap.run(seed, max_features=max_features, max_minutes=max_minutes, push=push)
 
     def roles_for(self, feature: Feature) -> list[str]:
@@ -2252,6 +2413,10 @@ class GameFactory:
             # run's own habits. §3.5's self-narrowing is invisible from inside the loop, so the one place
             # it can be caught is a line the operator reads while the box is still busy.
             self._diversity_lane(feature, out)
+            # Also outside `hard`, and for the reason rule 30 states: a module contract the loop has not
+            # finished writing, or has drifted away from, is the loop's own gap. It buys another draft at
+            # this boundary ("redefine till it is ready") and never an exit.
+            self._architecture_lane(feature, out)
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)
@@ -3313,6 +3478,7 @@ class GameFactory:
                         **self._playtest_state(t_start),
                         **self._spec_state(t_start),
                         **self._causal_state(t_start),
+                        **self._architecture_state(),
                         **self._asset_state(),
                         **self._library_state(t_start),
                         **self._acceptance_state(feature))
