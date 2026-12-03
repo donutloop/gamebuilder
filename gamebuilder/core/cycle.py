@@ -77,6 +77,8 @@ ROLE_PHASE = {
 TOOL_PHASE = {
     # observation: read the world, change nothing
     "godot_cli_screenshot": "observe",
+    # A ClassDB read costs a boot and tells the author what the build has: an observation, not a build.
+    "godot_cli_api": "observe",
     "godot_cli_playtest": "observe",
     "godot_cli_profile": "observe",
     "godot_cli_inspect": "observe",

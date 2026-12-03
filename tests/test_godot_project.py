@@ -558,7 +558,9 @@ class EvalLessonTests(unittest.TestCase):
 
     def test_an_unknown_api_question_points_at_the_instrument(self):
         hint = self._hint("return Score.new().x", "Invalid call. Nonexistent function 'boom'")
-        self.assertIn("godot_cli_inspect", hint)
+        # The instrument for "what does this build have" is ClassDB, not the project scan:
+        # pointing an API question at godot_cli_inspect was a rumour (AGENTS rule 38).
+        self.assertIn("godot_cli_api", hint)
 
     def test_an_ordinary_failure_still_gets_the_honest_answer(self):
         hint = self._hint("return 1/0", "Attempt to divide by zero")

@@ -144,7 +144,7 @@ class Agent:
                       # because "the engineer never wrote anything" has two very different causes — it
                       # had nothing to say, or it never found the door — and only the count tells them
                       # apart.
-                      "adr_blocks": 0, "arch_blocks": 0}
+                      "adr_blocks": 0, "arch_blocks": 0, "test_budget_blocks": 0, "unfiltered_test_runs": 0}
 
     # ------------------------------------------------------------------ prep
     def _render_system_prompt(self) -> str:
@@ -297,6 +297,16 @@ class Agent:
         # two gates below has the same shape for the same reason — it binds only a session that holds
         # the door that unlocks it, it refuses with the fix in the hint, and it is a decision
         # (`circuit.REFUSAL_KINDS`), not the box breaking.
+        test_refusal = self._test_budget_gate(name, args)
+        if test_refusal is not None:
+            kind, err, hint = test_refusal
+            self.stats["test_budget_blocks"] = int(self.stats.get("test_budget_blocks") or 0) + 1
+            return ToolResult(False, error=err, kind=kind, hint=hint)
+        if name == "godot_cli_test" and not str(args.get("only", "") or "").strip():
+            # Counted here, at the dispatch that was actually allowed, not in the tool: the budget is a
+            # property of this session's inner loop, and the tool has no idea who is calling it.
+            self.stats["unfiltered_test_runs"] = int(self.stats.get("unfiltered_test_runs") or 0) + 1
+
         adr_refusal = self._adr_gate(name, args)
         if adr_refusal is not None:
             kind, err, hint = adr_refusal
@@ -393,6 +403,38 @@ class Agent:
     #: engine merely serialised. Setting files and the engine's own caches are outside the lane — see
     #: `core.adr.is_code_path`, which is the single definition of "a path an ADR can be about".
     ADR_TOOLS = ("fs_write", "fs_edit", "godot_cli_scene", "godot_cli_resource")
+
+
+    #: Who is expected to write the project. A judge's session has no inner loop to budget.
+    _TEST_BUDGET_ROLES = ("engineer", "artist")
+
+    def _test_budget_gate(self, name: str, args: dict[str, Any]) -> tuple[str, str, str] | None:
+        """The coder gets the lite lane; QA runs the majority of the testing.
+
+        Measured on this box, an unfiltered `godot_cli_test` is an engine boot that runs *every*
+        `tests/test_*.gd` in the project — the most expensive thing the inner loop can buy, and the
+        author used to buy it after each small edit. Narrow (`only=`) re-checks are the author's lane;
+        the full suite is QA's, and QA's capture is the only one that reaches the bar, the evidence
+        ledger or a sha (`factory._run_feature_rounds` takes a capture from `role == "qa"` alone). So
+        this budget narrows the author's loop without moving a single certification.
+
+        One unfiltered run per authoring session survives, because an author that never executed the
+        test file it just wrote ships a guess — that rule is paid for in AGENTS rule 2 and stays.
+        """
+        if name != "godot_cli_test":
+            return None
+        role = str(getattr(self, "role", "") or getattr(self, "role_name", "") or "").lower()
+        if role not in self._TEST_BUDGET_ROLES:
+            return None                                   # QA/reviewer: the suite is theirs to run
+        if str(args.get("only", "") or "").strip():
+            return None                                   # a narrowed re-check is exactly the lite lane
+        if int(self.stats.get("unfiltered_test_runs") or 0) < 1:
+            return None                                   # the one pre-handover run is still owed
+        return ("test-budget",
+                "this session already spent its one unfiltered test run",
+                "narrow it: godot_cli_test(only='test_<what_you_changed>') for what you just touched, "
+                "or godot_cli_smoke for 'does it still boot' — QA runs the full suite and its capture "
+                "is the verdict, not yours")
 
     def _adr_gate(self, name: str, args: dict[str, Any]) -> tuple[str, str, str] | None:
         """Refuse a code write that no accepted decision covers. `(kind, error, hint)` or None.

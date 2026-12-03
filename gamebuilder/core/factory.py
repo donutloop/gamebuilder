@@ -166,7 +166,7 @@ ROLES: dict[str, Role] = {
         "engineer", "implements the feature",
         OBSERVE + ("fs_write", "fs_edit", "fs_mkdir",
                    "godot_cli_new_project", "godot_cli_check_script", "godot_cli_lint",
-                   "godot_cli_audit", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
+                   "godot_cli_audit", "godot_cli_api", "godot_cli_inspect", "godot_cli_scene", "godot_cli_eval",
                    "godot_cli_project_setting", "godot_cli_environment", "godot_cli_playtest",
                    "godot_cli_spec", "godot_cli_perturb",
                    "godot_cli_validate", "godot_cli_test", "godot_cli_import", "godot_cli_smoke",
@@ -250,7 +250,7 @@ ROLES: dict[str, Role] = {
     "qa": Role(
         "qa", "runs the engine's own checks and reports the verdict",
         tuple(t for t in OBSERVE if t != "fs_write") + (
-            "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_inspect",
+            "godot_cli_validate", "godot_cli_lint", "godot_cli_audit", "godot_cli_api", "godot_cli_inspect",
             "godot_cli_eval", "godot_cli_test", "godot_cli_smoke",
             "godot_cli_profile", "godot_cli_screenshot", "godot_cli_status",
             "godot_cli_environment", "godot_cli_playtest", "godot_cli_spec", "godot_cli_perturb",

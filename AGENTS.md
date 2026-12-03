@@ -2169,6 +2169,41 @@ that is down is asked once), and the cycle lane could not attribute its own arch
 unattributed … architecture`) while asserting `boots taken by  are attributed to no phase` — an
 accusation with an empty subject, now printed only when there are names to print.
 
+### 38. The engine answers for its own API, and the coder runs the lite test lane
+
+The engineer was guessing framework signatures — arg counts invented, enum indices by taste, methods
+borrowed from another class — while a tool hint had spent the whole life of the repo telling it
+"`godot_cli_inspect` reports what this build really has". It does not: that tool reads the **project**.
+Nothing answered `create_timer`'s arity, so the coder guessed and the box paid in red tests and rework
+rounds. Also measured here before designing: **4.7.2 has no `--dump-api` flag** (`--help` has no `api`
+entry), so the API table can only come out of `ClassDB` through a `--script` pass. Three rules, asserted
+in `tests/test_api_lane.py` (a `box` module by measurement: `engine=4, seat=4`):
+
+* **`godot_cli_api` is the build talking**, through `templates/godot/gb_api.gd` → one `GB_RESULT` line +
+  the same bytes in `tools/gb_api_out.json`, dispatched through `GodotCLI._run` so the guard, the
+  capability probe, the jail, watchdog admission and the **one GPU seat** are all behind it. Facts, not
+  prose: arguments with names/types, **how many trailing arguments are optional**, return type,
+  `hint_string` (so an enum's indices are arithmetic on the build's own table, the lighting lane's rule
+  generalised), signals, integer constants, parent class. Inherited members included (`deep=True`) — a
+  curated whitelist is the "wrapper makes it dumber" failure this tool exists to avoid, and the
+  ToolSpec is `Tier.READ`, granted to engineer + QA only.
+* **A class the model invented is refused with the names near it**, never answered as if real; a request
+  that is empty, a path, or too many classes is refused **before any boot** (asserted with `_run`
+  stubbed to record entry — a refusal must never cost a boot it could not learn from).
+* **The cache key is the identity of what the answer depends on**: the binary's resolved path + size +
+  `st_mtime_ns`, and the question. The version *probe* is deliberately not in the key — a lazily-warming
+  probe re-keys the same question, and a blind probe makes two builds look like one. The previous run's
+  `gb_api_out.json` is unlinked before the pass: a stale answer read as this call's is worse than none.
+
+The same commit splits the testing lane the way the operator asked: **`Agent._test_budget_gate`** gives an
+authoring session (`engineer`, `artist`) the lite lane — narrowed `godot_cli_test(only=…)` and
+`godot_cli_smoke` unlimited, **one** unfiltered suite run per session (`kind=test-budget`, hint naming
+`only=` and the smoke call, and `test-budget` in `circuit.REFUSAL_KINDS` so a refusal is a decision, not a
+broken box). **QA keeps the majority and every certification**: its runs are unbounded, and
+`factory._run_feature_rounds` still takes a capture only from `role == "qa"` — narrowing the author's
+inner loop moved no verdict, no gate and no sha. An unfiltered run is an engine boot; the budget is
+box economics, and the author still cannot ship a test file it never executed.
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
