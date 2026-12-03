@@ -17,16 +17,7 @@ machine checked it, with the checking test named in the line.
 
 ## doing
 
-- **A-2 — One ADR per code change, written before the code.** An accepted Architecture Decision
-  Record must exist for every script a feature adds or edits, and it must be *accepted before* the
-  first write to that path — an ADR dated after the code is the fiction this entry exists to refuse.
-  Closes the same honesty gap as the evidence ledger (rule 5): a claim about why the code is shaped
-  this way, believed only if a machine captured it first.
-  → *Acceptance*: `core/adr.py` (store, statuses, `affects` globs, `decided_at`, `supersedes`,
-  generated `docs/adr/`), the `adr-missing` and `adr-after-the-fact` commit vetoes named, and the
-  fail-closed pair (no ADR ≠ approved ADR). Tests: `tests/test_adr_lane.py`.
-  Starts from what A-1 already left in place: `Architecture.decisions` is a list of ADR ids the
-  document says it rests on, and nothing writes it or checks it yet.
+*nobody is holding anything — take the top of* queued *and move it here.*
 
 ## queued
 
@@ -48,14 +39,7 @@ machine checked it, with the checking test named in the line.
   → *Acceptance*: the cost block names the escalation count and the last reason, and a run with no
   escalation prints nothing at all (no flattering zero).
 
-- **A-3 — `autodiscovery` must say what it is doing the instant it starts.** Observed: typing
-  `gamebuilder autodiscovery "…"` hangs with **no output** for a visible stretch before the first
-  log line, so the operator cannot tell a booting run from a wedged one — the same class of failure
-  AGENTS.md rule 7 names for a minutes-long engine pass. Whatever is slow (`load_config`, the
-  `Caps` probes, `LLMClient.health()`, `Roadmap` load, the design completion) must announce itself
-  before it runs and close with its own measured line.
-  → *Acceptance*: every boot step emits a stamped feed/runlog line before it starts, and a test
-  asserts the first line lands before any probe or completion is attempted (`tests/test_cli_lane.py`).
+- **A-3 — `autodiscovery` must say what it is doing the instant it starts.** *(moved to* done *below.)*
 
 1. **Wire the session-class oracles** (`author`, `judge`, `vendor-decide`, `frame-review`,
    `lighting-readback`, `playtest`, `library-pull`). The four *instrument* oracles are wired
@@ -88,6 +72,49 @@ machine checked it, with the checking test named in the line.
    project switcher — and keep the token-per-launch rule either way.
 
 ## done
+
+- **A-2 — One ADR per code change, written before the code.** *(done — `core/adr.py`, *
+  `tools/adr.py`, `Agent._adr_gate`, two bar gates, AGENTS.md rule 36.)* An accepted decision must exist
+  for a code path before anything writes to it, and the commit is scored on whether that decision
+  predates the bytes.
+  → *verified*: `tests/test_adr_lane.py` (50 tests — validation refusals; `covers()` reach over `res://`,
+  exact, glob and subtree; the **fail-closed pair** in both directions; `proposed` gates but does not
+  license; a torn record answers `unknown` naming the file; coverage vs mtime, including the new-file
+  case where "no mtime" is being-created rather than 0-seconds-old; generated `docs/adr/` byte-equal to
+  `render()` and re-rendered from disk after the write; supersede retires without deleting; both bar
+  gates; and the import scan that keeps `quality.py` from opening the register itself). The gate itself
+  is driven against the real tool in `tests/test_factory.py::RoleScopeTests
+  ::test_the_engineer_may_edit_but_may_not_commit`: refused with `adr-missing` and a hint naming
+  `adr_write`, then the record written for real, then the same write accepted, with `git_commit` still
+  refused throughout — and `tests/test_core.py::ReadBeforeEditTests` now states which of the two
+  independent gates it is arming.
+  Two decisions departed from the entry's wording, both on purpose: the gates are **not both commit
+  vetoes** (`adr-missing` blocks at both bars, `adr-after-the-fact` breaches at AAA only — a late but
+  honest record must not strand working code, rule 19), and the register is **never pruned**, because a
+  commit cites these records for the life of the project.
+
+- **A-3 — `autodiscovery` says what it is doing the instant it starts.** The operator's report: typing
+  `gamebuilder autodiscovery "…"` produced **no output** for a visible stretch, so a booting run and a
+  wedged one were indistinguishable — the same class of failure AGENTS.md rule 7 names for a
+  minutes-long engine pass. What ran in that silence: the config merge, the roadmap load, one
+  `/v1/models` round trip (which blocks for the whole request timeout against an up-but-wedged server),
+  `godot --headless --version` — a real engine pass of up to 30 s — and the design completion, with the
+  banner printed after all of it.
+  *(done: the run log and the feed are built at the top of `autodiscovery.run` — they need a workspace,
+  argv and a theme, nothing from config — and `boot()` is an ordinary `feed.line`, so the boot steps
+  reach the terminal, the live journal and the run log in one voice, in order (rule 16).
+  `report.autopilot_setup(..., say=…)` announces each slow step **before** attempting it and closes it
+  with the answer: config · backlog · endpoint · host. The engine version pass is now explicit and is
+  skipped by `--dry-run` (`Caps(..., spawn_probes=False)` plus a line saying so): a dry run may not boot
+  what it is only describing. The banner moved above the design completion.)*
+  → *verified*: `tests/test_cli_lane.py::BootNarrationTests` holds the child **inside** the `/v1/models`
+  request with the stub while the test reads the child's own stdout file — boot lines that are already
+  there could only have been written first — plus "the first stamped line is a `boot` line" and "the
+  boot steps reached the run log too"; it also depends on the feed's per-line `flush()`, so a feed that
+  stopped flushing fails here rather than shipping a screen that updates in 4 KB bursts.
+  Mutation-checked: silencing the announcer fails both tests in 0.25 s. And
+  `tests/test_factory_feed.py::CliNarrationTests::test_the_command_says_what_it_is_doing_before_it_asks
+  _anybody_anything` pins that the setup seam announces into the run's own feed, not a second voice.
 
 - **A-1 — The architecture lane: a full architecture document, designed before any code, reviewed by
   four gates, and re-drafted until it is ready without the run ever stopping.** The operator's

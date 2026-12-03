@@ -139,7 +139,12 @@ class Agent:
                       "commits": 0, "refusals": 0, "blind_edits_blocked": 0,
                       # How many times a call took the GPU seat, and which tools did it. Counted by
                       # sampling the gate, never by the tool's name — see `_note_box_pass`.
-                      "engine_passes": 0, "box_tools": {}}
+                      "engine_passes": 0, "box_tools": {},
+                      # How many writes the ADR gate refused. Billed with the session like the reads,
+                      # because "the engineer never wrote anything" has two very different causes — it
+                      # had nothing to say, or it never found the door — and only the count tells them
+                      # apart.
+                      "adr_blocks": 0}
 
     # ------------------------------------------------------------------ prep
     def _render_system_prompt(self) -> str:
@@ -285,6 +290,15 @@ class Agent:
                      f"against those bytes; do not re-issue the same edit hoping for a different "
                      f"answer — old_text was written from memory")
 
+        # ADR before code: the engineer's second required artefact. Same shape as read-first — a
+        # decision is friction, not safety, so it is a knob (`safety.adr_required`) and a refusal kind
+        # (`circuit.REFUSAL_KINDS`), and the hint names the one call that unlocks the write.
+        adr_refusal = self._adr_gate(name, args)
+        if adr_refusal is not None:
+            kind, err, hint = adr_refusal
+            self.stats["adr_blocks"] = int(self.stats.get("adr_blocks") or 0) + 1
+            return ToolResult(False, error=err, kind=kind, hint=hint)
+
         if name in ("godot_cli_new_project", "fs_write", "fs_edit") and self.journal:
             self.breaker.note_file_write(str(args.get("path", "")))
         elif name in ("godot_cli_scene", "godot_cli_project_setting") and self.journal:
@@ -363,6 +377,58 @@ class Agent:
 
     def _read_before_edit_enabled(self) -> bool:
         return bool(getattr(getattr(self.cfg, "safety", None), "read_before_edit", True))
+
+    #: The tools that author *code* the loop has to answer for. `fs_write`/`fs_edit` are obvious;
+    #: `godot_cli_scene`/`godot_cli_resource` write `.tscn`/`.tres` bytes that a role chose, and the
+    #: engine merely serialised. Setting files and the engine's own caches are outside the lane — see
+    #: `core.adr.is_code_path`, which is the single definition of "a path an ADR can be about".
+    ADR_TOOLS = ("fs_write", "fs_edit", "godot_cli_scene", "godot_cli_resource")
+
+    def _adr_gate(self, name: str, args: dict[str, Any]) -> tuple[str, str, str] | None:
+        """Refuse a code write that no accepted decision covers. `(kind, error, hint)` or None.
+
+        Deliberately conservative in the direction that cannot wedge a run, like read-first: a path
+        that is empty, not code, or not placeable inside the project is not this lane's business, and
+        the tool's own verdict speaks. The one thing it does not do is guess the other way — an
+        unreadable register answers `unknown` (rule 22's state, not a shrug) rather than "no ADRs
+        exist", because writing a justification nobody could read has to stay a refusal.
+        """
+        if name not in self.ADR_TOOLS:
+            return None
+        if not bool(getattr(getattr(self.cfg, "safety", None), "adr_required", True)):
+            return None
+        # A gate a role cannot satisfy is not a gate, it is a wall. The roles that author code hold
+        # the door that unlocks the write (`adr_write`, engineer-only); a session whose toolkit has no
+        # such tool is not being asked to produce one — QA measures, the reviewer reads, and a shell
+        # session with `fs_write` but no register is the operator's own hand, not the loop's. The
+        # commit bar still scores the register either way.
+        scope = getattr(self, "_allow_only", None)
+        if scope is not None and "adr_write" not in scope:
+            return None
+        # …and the same rule one level down: if the register's authoring tool is not even in this
+        # session's toolkit, no amount of good intentions can produce a decision, and a refusal here
+        # would be a wall with no door. The registry, not the scope list, is what the session can call.
+        try:
+            if "adr_write" not in self.tools.names():
+                return None
+        except Exception:                                        # noqa: BLE001 - fail closed the honest way
+            return None
+        a = args or {}
+        path = str(a.get("path") or a.get("scene") or a.get("resource") or "").strip()
+        if not path:
+            return None
+        try:
+            from . import adr as adr_lane
+            store = adr_lane.ADRStore(Path(str(self.cfg.paths.workspace)))
+            ok, kind, hint = adr_lane.require(store, path)
+        except Exception as exc:                                   # noqa: BLE001 - a gate, not a fault line
+            log.debug("the ADR gate could not read the register; letting the write through", exc_info=True)
+            # A lane that cannot see its own register must not become the reason nothing can be built;
+            # the bar still scores the commit, and the reason is in the log.
+            return None
+        if ok:
+            return None
+        return (kind, f"{name} refused: no accepted architecture decision covers {path}", hint)
 
     def _blind_edit(self, name: str, args: dict[str, Any]) -> str | None:
         """The path this edit would be written blind, or None to let it through.

@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .acceptance import Report as AcceptanceReport
+from .adr import coverage as adr_coverage                                                   # noqa: E402
+from .adr import ADRStore as ADRStore, is_code_path as adr_is_code_path                   # noqa: E402
 from .acceptance import (
     ask as ask_acceptance, criteria_from, fingerprint as criteria_fingerprint, is_current,
     load_report, path_for, summarise as summarise_acceptance, write_report)
@@ -67,6 +69,23 @@ CODE_EXTS = (".gd", ".cs", ".py", ".glsl", ".gdshader", ".tscn", ".tres", ".c", 
 ASSET_EXTS = (".glb", ".gltf", ".fbx", ".png", ".jpg", ".jpeg", ".tga", ".ktx", ".ktx2",
               ".exr", ".hdr", ".ogg", ".wav", ".mp3", ".blend")
 
+
+def _diff_touched(diff_text: str) -> list[str]:
+    """Every path the diff *touches*, added or modified — the `+++ b/` side of it.
+
+    `_diff_added_files` answers "what is new", which is not the question the ADR lane asks: an edit to
+    `scripts/score.gd` changes the design of the score whether or not the file is new, and a gate that
+    only looked at new files would be a gate with a hole exactly the width of every modification.
+    """
+    out: list[str] = []
+    for line in (diff_text or "").splitlines():
+        if not line.startswith("+++ b/"):
+            continue
+        p = line[6:].strip()
+        if p and p != "/dev/null" and p not in out:
+            out.append(p)
+    return out
+
 log = logging.getLogger("gamebuilder.factory")
 
 #: Which tool ids a piece of prose names is answered by `core/prompts.named_in` — one vocabulary,
@@ -81,7 +100,7 @@ OBSERVE = ("fs_ls", "fs_read", "fs_find", "fs_grep", "docs_read", "docs_status",
            # …and so is the module contract: one small JSON plus the offline scan. Every role reads
            # it, because "which script owns this state" must have one answer that is not guessed at
            # five times per feature (the reason the shared brief exists at all).
-           "arch_status")
+           "arch_status", "adr_status")
 
 #: What a reviewer may read beyond the plain-text basics. `godot_cli_audit`/`godot_cli_inspect` are
 #: `Tier.READ`, offline — no engine boot, no GPU seat, no completion — and a review that cannot read
@@ -125,7 +144,7 @@ ROLES: dict[str, Role] = {
         "should change in your GDD section — `arch_amend` is deliberately not in your toolkit, "
         "because the role that writes the spec does not get to rewrite the contract it will be "
         "judged against.",
-        deny=("fs_write", "fs_edit", "godot_cli_scene", "git_add", "arch_amend"),
+        deny=("fs_write", "fs_edit", "godot_cli_scene", "git_add", "arch_amend", "adr_write"),
         ),
     # The engineer may **run** the suite it just wrote; it may not **certify** anything.
     # `godot_cli_test` belongs here for the cheapest reason on this box: the tests are
@@ -150,7 +169,7 @@ ROLES: dict[str, Role] = {
                    "godot_cli_spec", "godot_cli_perturb",
                    "godot_cli_validate", "godot_cli_test", "godot_cli_import", "godot_cli_smoke",
                    "godot_cli_status",
-                   "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run",
+                   "git_add", "docs_append", "roadmap_add", "roadmap_skip", "shell_run", "adr_write",
                    # the one write the architecture lane gives anybody: propose a change, with the
                    # measurement attached. Authoring the document is the design phase's job — a role
                    # that could rewrite the contract it is judged against is the hole, not the fix.
@@ -182,7 +201,15 @@ ROLES: dict[str, Role] = {
         "propose `arch_amend` with the `arch_status(action=\"drift\")` rows as `evidence`; the four "
         "gates re-run on the change, and until they pass the contract on disk is the one you write "
         "to. Amending the document to match code you already wrote, with no measurement, is refused "
-        "on purpose.",
+        "on purpose.\n"
+        "And write the decision before the code: `adr_write(title, decision, affects=[…])`, once per "
+        "design choice, **before** the first `fs_write`/`fs_edit`/`godot_cli_scene` to the files it "
+        "governs — what you chose, what you rejected and why, which files it covers (one record may "
+        "govern a subtree like `scripts/**/*.gd`; do not write one per file of boilerplate). "
+        "`fs_write` to an undecided code path is refused with kind `adr-missing` and the hint names "
+        "that one call; `adr_status(action=\"coverage\", paths=[…])` says which of your files still "
+        "need a decision, so you never find out mid-change. An ADR typed after the bytes is a caption, "
+        "not a decision: the bar names it `adr-after-the-fact`, and at the AAA bar that is a breach.",
         deny=("git_commit", "git_milestone", "git_push", "blender_cli_generate", "vision_inspect"),
         ),
     "artist": Role(
@@ -276,7 +303,7 @@ ROLES: dict[str, Role] = {
         "if the project has no tests for it, say that too. Your final message must state PASS or "
         "FAIL and the command that decided it.",
         deny=("fs_write", "fs_edit", "fs_mkdir", "git_add", "git_commit", "git_milestone",
-              "roadmap_add", "assets_vendor", "blender_cli_generate"),
+              "roadmap_add", "assets_vendor", "blender_cli_generate", "adr_write"),
         ),
     "reviewer": Role(
         "reviewer", "reviews the diff as someone who did not write it",
@@ -292,7 +319,7 @@ ROLES: dict[str, Role] = {
         "one owns, is CHANGES with the row that says so. "
         "Say APPROVE or CHANGES with the single most important fix.",
         deny=("fs_write", "fs_edit", "fs_mkdir", "git_add", "git_commit", "git_milestone",
-              "roadmap_add", "roadmap_skip", "godot_cli_scene"),
+              "roadmap_add", "roadmap_skip", "godot_cli_scene", "adr_write"),
         ),
 }
 
@@ -502,6 +529,10 @@ class GameFactory:
         #: document is re-drafted, not escalated into an exit.
         self._arch_said: set[str] = set()
         self._arch_redrafts = 0
+        #: What the decision register said about the files this run changed. Spoken once per finding,
+        #: like every other lane's line: the same sentence twice per feature is wallpaper, and the
+        #: operator stops reading the line that carries a finding.
+        self._adr_said: set[str] = set()
         self.architect = architect
         #: One attention report per feature, read once and shared by the lane that speaks it and the
         #: allocator that breaks ties with it (rule 15: the project is read once, not once per consumer).
@@ -1533,6 +1564,85 @@ class GameFactory:
             return f"model card not written ({type(exc).__name__}) — the captures are still on disk"
         return summarise_model(card)
 
+    def _adr_state(self, paths: list[str]) -> dict[str, Any]:
+        """Which of these code paths have an accepted decision behind them, and whether the decision
+        predates the bytes. Offline: one folder of small JSON and some `stat()`s — no engine, no seat.
+
+        The bar receives these as data (rule 5's boundary): `quality.py` must not open
+        `.gamebuilder/adr/` itself, or two readers grow two answers to "is this change decided?".
+        """
+        code = [p for p in (paths or []) if adr_is_code_path(p)]
+        if not code:
+            return {}                       # nothing owed: no code, no decision expected
+        if not bool(getattr(self.cfg.safety, "adr_required", True)):
+            # The gate is off by an operator's hand, so the bar may not enforce what the lane was told
+            # not to require — a gate whose instrument cannot run is a wall with no door. The facts are
+            # still read and spoken by the lane; they just do not refuse.
+            return {"adr_ran": False, "adr_expected": False}
+        try:
+            cov = adr_coverage(ADRStore(self.workspace), code, workspace=self.workspace)
+        except Exception:                                       # noqa: BLE001 - the gate stays closed
+            log.debug("the decision register could not be read", exc_info=True)
+            return {"adr_ran": False, "adr_expected": True, "adr_unknown": True}
+        return {"adr_ran": True, "adr_expected": True,
+                "adr_missing": list(cov.missing), "adr_after_the_fact": list(cov.after_the_fact),
+                "adr_unknown": bool(cov.unknown), "adr_covered": len(cov.covered)}
+
+    def _adr_lane(self, feature: Feature, out: FeatureOutcome) -> None:
+        """One feed line per finding, at the feature boundary, about the decision register.
+
+        The commit bar refuses an undecided change; this line is what makes the state *visible while the
+        box is still busy*, which is the same argument the attention lane makes (rule 29). It spends no
+        completion, boots no engine, and can only ever spend a sentence: the feature's status does not
+        depend on paper. Unknown is said as unknown — a project the scan could not read gets "not
+        measured", never "no decisions needed".
+        """
+        scan = None
+        try:
+            scan = self.board.scan()
+        except Exception:                                        # noqa: BLE001 - an absent read is a fact
+            scan = None
+        if scan is None:
+            out.flags.append("adr-register-unmeasured")
+            if "adr:unmeasured" not in self._adr_said:
+                self._adr_said.add("adr:unmeasured")
+                self.progress.line("  ⌀ adr: the project could not be scanned, so the decision register "
+                                   "is unmeasured for this feature — not 'complete', and not 'clean'")
+            return
+        paths = [getattr(s, "path", "") for s in list(getattr(scan, "scripts", []) or [])]
+        paths += [getattr(s, "path", "") for s in list(getattr(scan, "scenes", []) or [])]
+        paths = [p for p in paths if adr_is_code_path(p)]
+        try:
+            cov = adr_coverage(ADRStore(self.workspace), paths, workspace=self.workspace)
+        except Exception:                                        # noqa: BLE001 - a display line, not a gate
+            log.debug("the decision register could not be read for the feed", exc_info=True)
+            return
+        try:
+            self.metrics.note(ev="adr", feature=feature.id, checked=cov.checked,
+                              covered=len(cov.covered), missing=len(cov.missing),
+                              after_the_fact=len(cov.after_the_fact), unknown=bool(cov.unknown))
+        except Exception:                                        # noqa: BLE001 - a ledger line
+            log.debug("the ADR record could not be billed", exc_info=True)
+        bits: list[str] = []
+        if cov.missing:
+            bits.append(f"{len(cov.missing)} file(s) with no accepted decision "
+                        f"({', '.join(cov.missing[:3])})")
+        if cov.after_the_fact:
+            bits.append(f"{len(cov.after_the_fact)} decided after the bytes existed "
+                        f"({', '.join(cov.after_the_fact[:3])})")
+        if cov.unknown:
+            bits.append(f"{len(cov.unreadable)} unreadable record(s) — coverage is unknown")
+        if not bits:
+            return
+        finding = "; ".join(bits)
+        if finding in self._adr_said:
+            return                                               # one line per finding per run (rule 16)
+        self._adr_said.add(finding)
+        out.flags.append(f"adr: {finding}")
+        clipped = diag.clip(finding + " — the engineer writes the decision before the code; "
+                           'adr_status(action="coverage", paths=[…]) names what is left', 220)
+        self.progress.line(f"  ⌀ adr: {clipped}")
+
     def _causal_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
         """Explanations the design relies on that a controlled perturbation broke.
 
@@ -1962,6 +2072,7 @@ class GameFactory:
         # ever" and its draft budget are per run, like the camera's.
         self._arch_said = set()
         self._arch_redrafts = 0
+        self._adr_said = set()
         return ap.run(seed, max_features=max_features, max_minutes=max_minutes, push=push)
 
     def roles_for(self, feature: Feature) -> list[str]:
@@ -2417,6 +2528,10 @@ class GameFactory:
             # finished writing, or has drifted away from, is the loop's own gap. It buys another draft at
             # this boundary ("redefine till it is ready") and never an exit.
             self._architecture_lane(feature, out)
+            # Also outside `hard`, for the same reason: a decision nobody wrote down is the loop's own
+            # paperwork gap, and the answer at this boundary is to say so and buy the record, never to
+            # stop. The commit-time bar is what refuses to ship an undecided change.
+            self._adr_lane(feature, out)
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)
@@ -3465,6 +3580,11 @@ class GameFactory:
         assets = [p for p in added if p.lower().endswith(ASSET_EXTS)]
         code = [p for p in added if p.lower().endswith(CODE_EXTS)]
         prov = self._provenance_count()
+        # The code this feature touched — added *or* modified. `added` misses an edit to an existing
+        # script, and "we changed score.gd and nobody decided anything about score.gd" is exactly the
+        # case the lane is for, so the `+++ b/` side of the diff is read too.
+        adr_state = self._adr_state(added + [p for p in _diff_touched(diff_text)
+                                             if p.lower().endswith(CODE_EXTS)])
         return Evidence(verify_tool=qa.verify_tool, verdict=qa.verdict,
                         tests_passed=passed, tests_failed=failed,
                         fps=metrics.get("fps"), frame_ms=metrics.get("frame_ms"),
@@ -3473,6 +3593,7 @@ class GameFactory:
                         changed_code=len(code), assets_added=len(assets),
                         assets_with_provenance=(min(len(assets), prov) if prov is not None else 0),
                         **self._frame_review_state(frame),
+                        **adr_state,
                         **self._art_state(frame),
                         **self._lighting_state(t_start),
                         **self._playtest_state(t_start),

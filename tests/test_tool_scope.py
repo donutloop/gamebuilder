@@ -40,7 +40,7 @@ from gamebuilder.core.factory import ROLES, named_in                          # 
 from gamebuilder.core.prompts import named_tools, volatile_context            # noqa: E402
 from gamebuilder.core.session import Session                                  # noqa: E402
 from gamebuilder.safety.guard import Guard, Tier                              # noqa: E402
-from gamebuilder.tools import (art, arch, blender_cli, docs, fs, git_manager,      # noqa: E402
+from gamebuilder.tools import (adr, art, arch, blender_cli, docs, fs, git_manager,      # noqa: E402
                                godot_cli, library, roadmap, shell, vision)
 from gamebuilder.tools.base import ToolRegistry                                # noqa: E402
 
@@ -78,6 +78,7 @@ def universe() -> ToolRegistry:
     reg.extend(vision.specs(_Lane()))
     reg.extend(art.specs(_Lane()))
     reg.extend(arch.specs(_Lane()))
+    reg.extend(adr.specs(_Lane()))
     reg.extend(library.specs(_Lane()))
     return reg
 

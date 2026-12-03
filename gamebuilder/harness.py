@@ -165,6 +165,14 @@ class Harness:
         arch_lane = arch_tools.ArchTools(cfg, jail, wd)
         registry.extend(arch_tools.specs(arch_lane))
 
+        # The decision register: one accepted ADR before the code it decides about. Registered with
+        # the contract it belongs to — `adr_status` is an offline read of a folder of small JSON, and
+        # `adr_write` is the engineer's own door. The *gate* is not a tool: it is enforced by the
+        # agent before the write is dispatched, so nobody can author their way past it.
+        from .tools import adr as adr_tools
+        adr_lane = adr_tools.AdrTools(cfg, jail, wd, workspace=workspace)
+        registry.extend(adr_tools.specs(adr_lane))
+
         # The open asset toolbox (50k+ open-licence models/sprites/materials/audio). Registered
         # unconditionally like the vision lane: reachability is not a toolchain install, so a DNS blip
         # must reach the model as a classified fault with the fix in the hint, not as

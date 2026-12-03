@@ -574,13 +574,35 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       receipt. Tools: `arch_status` (read / gates / drift / amendments — offline, so in every role's
       toolkit) and the engineer-only `arch_amend`. Asserted in `tests/test_architecture_lane.py`
       (105 tests) and the role/tool parity plus role-shape gates in `tests/test_tool_scope.py`.
-- [ ] **M-ADR** **One decision record per code change, written before the code (P1).**
-      The contract already carries `decisions` — the ADR ids it says it rests on — and nothing writes
-      or checks them, so "why is it built this way" still lives in a commit message. Needs: an ADR
-      store with statuses, `affects` globs, `decided_at` and `supersedes`; a generated `docs/ADR/`;
-      a currency rule (an ADR is about the bytes it was written for, same as a frame review); and two
-      named gates charged to *untested work* — `adr-missing`, `adr-after-the-fact` — with the
-      fail-closed pair (no ADR ≠ approved ADR). See QUEUE.md **A-2**.
+- [x] **M-ADR** **One decision record per code change, written before the code (P1).**
+      → *verified*: `core/adr.py` is the machine truth (`.gamebuilder/adr/<id>.json`) and `docs/adr/`
+      is generated from the dataclass — asserted byte-equal to `render()`, and re-rendered **after** the
+      write from what is on disk, so the human page can never describe a record that failed to land.
+      A record is `title` + `decision` + `affects` (globs, `res://` and subtree both accepted) with
+      `created`/`decided_at`, `status` (`proposed|accepted|rejected|superseded`) and `supersedes`;
+      `validate` refuses a `decision` that is a label, an empty/absolute/traversing `affects`, an
+      unknown status, a `supersedes` naming nothing, and a decision agreed in the future — it never
+      coerces. **The gate is the write, not a prompt**: `Agent._adr_gate` refuses `fs_write`/`fs_edit`/
+      `godot_cli_scene`/`godot_cli_resource` on a code path no *accepted* record covers (`kind
+      =adr-missing`, hint naming the one call) before the tool is dispatched — so the human shell meets
+      it too, and an author argues the design where it is still arguable. A `proposed` record gates a
+      write without licensing one (`adr-unaccepted`), a non-code path is silent, and a record the store
+      could not parse answers `unknown` rather than "no ADRs exist" (rule 22's state, not a shrug).
+      **A gate with no door is a wall**: a session whose toolkit lacks `adr_write` is not gated — the
+      engineer holds the unlock, QA and the reviewer deny it, and the commit bar still scores the
+      register either way (`safety.adr_required` is the one knob, and is a real off).
+      Currency is read off the filesystem rather than a second ledger of our own write times: a decision
+      dated after the file it covers is `adr-after-the-fact`, which breaches at the **AAA bar** while
+      `adr-missing` blocks at **both** — the ladder is "say why", then "say it before you build", and a
+      late-but-honest record is not a reason to strand working code (rule 19's unclimbable wall).
+      The register is never pruned: a commit cites these records forever.
+      → *tests*: `tests/test_adr_lane.py` (validation refusals, `covers()` reach, the fail-closed pair
+      both directions, torn-record → unknown, coverage vs mtime, generated docs, supersede-retires,
+      the agent gate incl. knob and no-door roles, both bar gates, and the import scan that keeps
+      `quality.py` from opening the register itself); `tests/test_factory.py::RoleScopeTests
+      ::test_the_engineer_may_edit_but_may_not_commit` drives the real flow through the real tool —
+      refused, recorded, written, and `git_commit` still refused throughout. See QUEUE.md **A-2**,
+      AGENTS.md rule 36.
 
 - [ ] **M-PLAYTEST** **Deterministic bot playtests as the acceptance gate (P1).**
       Fixed seed + tick-stepped input injection + scripted playthrough + invariant assertions (score, deaths,
