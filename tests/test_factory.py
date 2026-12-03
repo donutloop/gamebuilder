@@ -1735,3 +1735,71 @@ class OverReachTests(_TeamCase):
                          "a refusal is a detour for one role, not a failed feature: "
                          + ", ".join(o.error or o.status for o in rep.outcomes))
 
+
+
+class InterruptedFeatureTests(_TeamCase):
+    """A feature the operator stopped still owes the ledger its costs, and says what it was.
+
+    `Workspace/snake_03122026`, 18:10: the second Ctrl-C landed mid-reviewer. `_feature_pipeline`
+    built its `FeatureOutcome` *before* the try and replaced it with the value `_run_feature_rounds`
+    returns, so the interrupt unwound that frame and the `finally` billed the pristine object:
+    `{"turns": 0, "tool_calls": 0, "tokens": 0, "wall_s": 1739.1, "status": ""}` — four role sessions,
+    ~430k tokens and 29 minutes reported as nothing, with a blank verdict column. The autopilot's own
+    report died the same way, so `run.json` closed saying `done 0 failed 0` about a run that had
+    already lost one feature.
+    """
+
+    def _rows(self):
+        p = self.tmp / ".gamebuilder" / "run_metrics.jsonl"
+        if not p.is_file():
+            return []
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def _run_stopped(self):
+        def stop():
+            raise SystemExit(130)                       # the second Ctrl-C, mid-reviewer
+        git = FakeGit({})
+        team = TeamFactory(behaviour={
+            "qa": GOOD_QA,
+            "reviewer": {"on_run": stop, "turns": 6, "calls": 14}}, git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+        gf.harness_factory = team
+        with self.assertRaises(SystemExit):
+            gf.run("neon snake", max_features=1)
+        return gf, ledger
+
+    def test_the_feature_row_bills_the_sessions_that_ran(self):
+        self._run_stopped()
+        rows = [r for r in self._rows() if r.get("ev") == "feature"]
+        self.assertEqual(len(rows), 1, "the stopped feature still gets its one row")
+        row = rows[0]
+        self.assertGreater(row["tool_calls"], 0,
+                           "four sessions ran and the row says zero tool calls")
+        self.assertGreater(row["turns"], 0, "the same lie, one column over")
+        self.assertNotEqual(
+            row["tokens"], 0,
+            "a stopped feature may report unknown cost (None); it may not report a measured zero "
+            "for sessions that demonstrably ran")
+        self.assertIn("engineer", row["roles"], "the row says who ran, even for a stopped feature")
+        self.assertGreaterEqual(row["wall_s"], 0.0)
+
+    def test_the_stopped_feature_names_itself_instead_of_leaving_a_blank_verdict(self):
+        self._run_stopped()
+        row = [r for r in self._rows() if r.get("ev") == "feature"][0]
+        self.assertEqual(row["status"], "interrupted")
+
+    def test_the_autopilot_report_survives_the_interrupt(self):
+        gf, ledger = self._run_stopped()
+        rep = gf.autopilot.report
+        self.assertIsNotNone(rep, "the report died with the frame the interrupt unwound")
+        self.assertEqual(len(rep.outcomes), 1)
+        self.assertEqual(rep.outcomes[0].status, "interrupted")
+        self.assertTrue(rep.stop_reason, "a run stopped by a person says so")
+        # the ledger is written, and the ledger is the only record that outlives the terminal
+        self.assertEqual([r for r in self._rows() if r.get("ev") == "feature"].__len__(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

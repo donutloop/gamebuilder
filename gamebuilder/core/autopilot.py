@@ -240,6 +240,11 @@ class Autopilot:
         self.pipeline = pipeline
         self._current: threading.Event | None = None
         self.outcomes: list[FeatureOutcome] = []
+        #: The report the *current* cycle is building, published as it goes.
+        #: A second Ctrl-C unwinds `_run_cycle` and with it the local `rep` — which left the
+        #: operator's `run.json` reading `done 0 failed 0` after two features had actually run and
+        #: one of them had failed. The report must outlive the frame that made it.
+        self.report: "AutopilotReport | None" = None
         # ---- live input lane. Built lazily-by-default so library callers and tests that never
         # steer pay nothing but an object; injected in CI so a test can post without a filesystem.
         self.steer = steer if steer is not None else SteerInbox(
@@ -442,6 +447,10 @@ class Autopilot:
             try:
                 return self._run_cycle(seed, max_features=max_features, max_minutes=max_minutes, push=push)
             except (KeyboardInterrupt, SystemExit):                       # a person, not an incident
+                # Stop is a person's decision; the *record* of what the cycle did is still a fact,
+                # and the caller reads it from `self.report` after this raise.
+                if self.report is not None:
+                    self.report.stop_reason = self.stop_reason or "stopped by the operator"
                 raise
             except BaseException as exc:                            # noqa: BLE001 - the process outranks the bug
                 attempts += 1
@@ -481,7 +490,9 @@ class Autopilot:
     def _run_cycle(self, seed: str, max_features: int = 0, max_minutes: float = 0.0,
              push: bool | None = None) -> AutopilotReport:
         seed = (seed or "").strip()
-        rep = AutopilotReport(seed=seed)
+        # One durable list, not two: the outcomes are appended as each feature finishes, so an
+        # interrupt anywhere in the cycle still leaves a report that says what happened.
+        rep = self.report = AutopilotReport(seed=seed, outcomes=self.outcomes)
         if not seed:
             rep.stop_reason = "no-workspace: autopilot needs a seed idea"
             return rep
@@ -561,8 +572,7 @@ class Autopilot:
                 outcome = self._run_pipeline(seq, seed, feature, push_enabled)
             else:
                 outcome = self._run_feature(seq, seed, feature, push_enabled)
-            self.outcomes.append(outcome)
-            rep.outcomes.append(outcome)
+            self.publish_outcome(outcome)
             self._line(outcome)
             # An honest skip is not a failure: blocked features are never re-picked, so the loop
             # drains on its own. Counting declines as failures would train sessions to fake a
@@ -860,6 +870,20 @@ class Autopilot:
         return len(set(self._recent_errors[-n:])) == 1
 
     # -------------------------------------------------------------- internals
+    def publish_outcome(self, outcome: "FeatureOutcome") -> "FeatureOutcome":
+        """Put a feature in the report **while it is running**, by identity, once.
+
+        A feature interrupted mid-flight (the second Ctrl-C, a wall-clock kill) never returns an
+        outcome, so an append-after-the-fact design loses it: `Workspace/snake_03122026` closed with
+        `done 0 failed 0` and an empty outcome list although two features had run and one had failed.
+        The pipeline calls this the moment it has an object, and everything it measures during the
+        feature lands in the report the operator reads afterwards.
+        """
+        if not any(o is outcome for o in self.outcomes):
+            self.outcomes.append(outcome)
+        self._published_outcome = outcome
+        return outcome
+
     def _run_pipeline(self, seq: int, seed: str, feature: Feature, push_enabled: bool) -> FeatureOutcome:
         """Hand the feature to a team pipeline (see :mod:`gamebuilder.core.factory`).
 
@@ -868,6 +892,7 @@ class Autopilot:
         mid-feature is still accounted for.
         """
         out = FeatureOutcome(seq=seq, feature_id=feature.id, title=feature.title)
+        self._published_outcome = None           # the pipeline's own object, if it makes one
         ev = threading.Event()
         self._current = ev
         timer = None

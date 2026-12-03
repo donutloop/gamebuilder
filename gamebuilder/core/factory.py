@@ -2340,18 +2340,37 @@ class GameFactory:
         self._last_capture = None
         self._shoot_note = ""
         out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
+        # Published before anything can go wrong, so a feature the operator stopped mid-flight is
+        # still in the report — with the costs its sessions already ran (see `Autopilot
+        # .publish_outcome`).
+        getattr(ap, "publish_outcome", lambda o: o)(out)
+        unwound: str = ""
         try:
             taken = self._checkpoint(f"before {feature.id}: {feature.title}")
-            out = self._run_feature_rounds(ap, feature, seed)
+            # The same object, filled in as the feature goes — see the billing note in `finally`.
+            out = self._run_feature_rounds(ap, feature, seed, out=out)
             out.checkpoint = taken            # the net the roles never saw being hung
             self._maybe_rollback(out, feature)
             return out
+        except BaseException as exc:                  # noqa: BLE001 - named, then re-raised
+            unwound = f"{type(exc).__name__}: {str(exc)[:120]}".strip() or type(exc).__name__
+            raise
         finally:
             # The row the operator reads says what this feature cost. Billing it only on the
             # success path meant a feature that burned four role sessions and then failed to
             # prove itself reported `0t 0c 0s` — a zero that was not true, on the screen whose
             # entire job is to be true.
             out.wall_s = round(self.clock() - t0, 1)
+            # A feature the operator stopped mid-flight has no verdict, and an empty `status` renders
+            # as a blank column in a row that otherwise looks like a measured answer. Say what it is:
+            # interrupted, by whom, and whether the tree was left alone.
+            if not out.status:
+                out.status = "interrupted"
+                out.error = out.error or ("the run was stopped before this feature reached a verdict"
+                                          + (f" ({unwound})" if unwound else ""))
+                if out.turns or out.tool_calls:
+                    out.flags.append("the sessions that did run are billed here; nothing was "
+                                     "committed, so the tree is where the last feature left it")
             # One lane for the whole feature — checkpoint, commit, rollback — closed exactly here.
             # The release block closes it too; this is the net for the paths that never get there
             # (a declined feature, a refusal), which is where a leaked watchdog thread used to live.
@@ -2486,8 +2505,14 @@ class GameFactory:
                              "asked for work the role does not hold", feature=feature.title)
         self._refusals = []
 
-    def _run_feature_rounds(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
-        out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
+    def _run_feature_rounds(self, ap: Autopilot, feature: Feature, seed: str,
+                            out: "FeatureOutcome | None" = None) -> FeatureOutcome:
+        # The caller owns the outcome object so that an interrupt half-way through still leaves the
+        # *costs* it accumulated (turns, calls, tokens) for the ledger to bill. Building a fresh one
+        # here meant the `finally` in `_feature_pipeline` billed a pristine zero-row whenever a
+        # feature was interrupted — the confident zero AGENTS.md rule 15 refuses twice already.
+        if out is None:
+            out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
         t_start = time.time()
         self.roadmap.mark_active(feature.id, session="factory")
         roles = self.roles_for(feature)
