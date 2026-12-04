@@ -67,7 +67,12 @@ REFUSAL_KINDS = frozenset({"role-scope", "refused", "needs-approval", "declined"
     "test-budget", "adr-unaccepted", "arch-missing",
     # Editing the gauge you are judged with is refused by a guard, not met by a broken box — the
     # session's next move is named in the hint (run the pass, fix your own file, or escalate).
-    "instrument-read-only"})
+    "instrument-read-only",
+    # The engine lane declining a pass that cannot run: `godot_cli_smoke` on a project with no main
+    # scene, `godot_cli_screenshot` on a scene that was never written. The harness said no, the hint
+    # names the file to write, and no boot was taken — which is the opposite of the box breaking
+    # (`Workspace/snake_03122026`: three such passes each cost a seat before the check existed).
+    "no-main-scene", "scene-missing"})
 
 
 class CircuitBreaker:

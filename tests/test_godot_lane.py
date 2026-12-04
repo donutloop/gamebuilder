@@ -1092,7 +1092,12 @@ class InstrumentIntegrityTests(unittest.TestCase):
     def test_a_box_with_no_gl_is_declined_before_the_boot_not_after_it(self):
         calls = self._fake_execute(lambda spec: _Proc(GL_BROKEN))
         self.cli._gl_write({}, dead="no device anywhere")
-        r = self.cli.screenshot()
+        # A scene that exists: the scene pre-flight (rule 40) refuses a screenshot of nothing *before*
+        # the GL question is asked, and this test is about the GL answer, not about the scene.
+        (self.ws / "project" / "scenes").mkdir(exist_ok=True)
+        (self.ws / "project" / "scenes" / "main.tscn").write_text(
+            '[gd_scene load_steps=1 format=3]\n\n[node name="Main" type="Node2D"]\n', encoding="utf-8")
+        r = self.cli.screenshot(scene="res://scenes/main.tscn")
         self.assertFalse(r.ok)
         self.assertEqual(r.kind, "no-gl")
         self.assertEqual(calls, [], "a boot cannot teach a box anything it already said")

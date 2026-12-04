@@ -165,7 +165,7 @@ class ToolRefusalTests(unittest.TestCase):
         # had been.
         for attempt, expected in (("res://../../etc/passwd", "sandbox"),
                                   ("res://./../../etc/passwd", "sandbox"),
-                                  ("res://a/b/../../../etc/passwd", "not-found")):
+                                  ("res://a/b/../../../etc/passwd", "scene-missing")):
             r = self.cli.environment(apply=True, scene=attempt)
             self.assertFalse(r.ok, attempt)
             self.assertEqual(expected, r.kind, attempt)
@@ -179,7 +179,11 @@ class ToolRefusalTests(unittest.TestCase):
     def test_a_scene_that_does_not_exist_says_so(self):
         r = self.cli.environment(apply=False, scene="res://scenes/ghost.tscn")
         self.assertFalse(r.ok)
-        self.assertEqual("not-found", r.kind)
+        # `scene-missing`, not a generic `not-found`: the refusal names the file, names the tool that
+        # writes it, and is in `circuit.REFUSAL_KINDS` so a role repeating it is treated as spinning
+        # rather than as meeting a broken box — and it costs no boot to learn.
+        self.assertEqual("scene-missing", r.kind)
+        self.assertIn("godot_cli_scene", r.hint)
 
     def test_the_lane_is_registered_as_a_write_tier_godot_tool(self):
         """A tool the model can light a scene with must be guarded as a write, or the whole

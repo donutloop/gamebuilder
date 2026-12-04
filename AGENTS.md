@@ -35,10 +35,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, **2277 now** at
-   **254s serial / 218s wall /
-   273 worker-seconds**, box peak 1 — the newest twenty-two are rules 42–44 and the paper lane's:
-   five in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render three
+   (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, **2282 now** at
+   **248s serial / 213s wall /
+   256 worker-seconds**, box peak 1 — the newest twenty-seven are rules 42–44, the paper lane and the
+   pre-flight: five in `tests/test_godot_project.py` (`ScenePreflightTests`: six heavy passes refusing
+   a sceneless project with **zero boots recorded**, a traversal refused as `sandbox` before its bytes
+   are asked about, a project with a real scene still reaching the engine, an unreadable scan never
+   refusing, and the four main-scene regexes gone), five in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render three
    cells, a planted `a | b\nc` in a results row may not grow a column or a line, and §1's research
    questions must carry the design's own sentence plus the mapped actions and the transition's
    states/guard — every one mutation-checked), four in
@@ -2440,6 +2443,28 @@ downstream — sessions, boots, tokens, the operator's conclusions — paid for 
   (`Feature.origin` outside `INTENT_ORIGINS` — a field, never prose) gets at least
   `autopilot.repair_minutes` for its authoring sessions; an ordinary feature keeps exactly the
   operator's `minutes_per_feature`, and QA/reviewer stay bounded by their own pass.
+* **A pass that cannot run is refused before the seat is taken, and the project's scene is read in one
+  place.** Three boots on the same first feature of `Workspace/snake_03122026`: `godot_cli_smoke`
+  exited 1 with *`Can't run project: no main scene defined in the project`*, `godot_cli_screenshot`
+  exited 2 with *`Cannot open file 'res://scenes/main.tscn'`*, and the lighting read-back answered
+  *"no scene to look at"* — each holding the one GPU seat to hear the engine say what an offline read of
+  `project.godot` already knew, and each filed as a red **game** verdict when the missing thing was a
+  file the loop had never written. `GodotCLI._preflight_scene()` answers first (free: the scanner plus
+  one `stat()`), the hint names `godot_cli_scene` / `godot_cli_project_setting`, and the kinds
+  (`no-main-scene`, `scene-missing`) joined `circuit.REFUSAL_KINDS`, because the harness saying "there
+  is nothing to run" is a decision with a named fix, not a broken box. Four properties, all asserted in
+  `tests/test_godot_project.py::ScenePreflightTests` with `_run` stubbed to **record entry**:
+  six scene-dependent passes (`smoke`, `screenshot`, `environment`, `playtest`, `spec_check`,
+  `perturb_check`) refuse with *zero boots recorded* — a refusal that costs a boot is the bug, not the
+  fix; a traversal path is refused as `sandbox` **before** any `is_file()` of it, because a
+  file-does-not-exist message about `/etc/passwd` is an existence oracle over the host; a project whose
+  scene really is on disk still reaches the engine (the mutation direction — a pre-flight that fires on
+  a healthy project is just a new way to stop shipping); and a scan that cannot read the project is
+  **unknown**, which never refuses (rule 22's absence rule aimed at the box's own instrument). Four
+  passes had also been answering "which scene does this project run" with four copies of one regex over
+  `project.godot`, which cannot tell `run/main_scene` from another section's `main_scene`, nor a value
+  from a comment — one `_resolved_scene()` now, guarded by a source scan.
+
 * **A recursive search outside the project is a stall, not a tool call.** One session spent **123 s**
   on `grep -rl "GBSpec" /home/donutloop …` and died mid-search. `shell.sweep_outside_jail` refuses
   it and names the doors that stay inside the jail (`fs_grep`, `fs_find`, `godot_cli_api`). Ordinary

@@ -836,3 +836,131 @@ class BootLogParseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ScenePreflightTests(unittest.TestCase):
+    """The heavy passes refuse a run that cannot happen, *before* taking the one GPU seat.
+
+    From `Workspace/snake_03122026`'s first feature: `godot_cli_smoke` exited 1 with `Can't run
+    project: no main scene defined in the project`, `godot_cli_screenshot` exited 2 with `Cannot open
+    file 'res://scenes/main.tscn'`, and the lighting read-back answered "no scene to look at". Each
+    held the one GPU seat to hear the engine say what an offline read of `project.godot` already knew,
+    and each came back as a red **game** verdict when the missing thing was a file the loop had never
+    written (AGENTS rule 40's bootstrap half). Here the same three facts are a free refusal whose hint
+    names the file to write — asserted as **zero boots**, the only currency this box is short of.
+    """
+
+    PASSES = ("smoke", "screenshot", "environment", "playtest", "spec_check", "perturb_check")
+
+    def setUp(self):
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.tools.godot_cli import GodotCLI
+
+        class Caps:
+            def have(self, k): return True          # Xvfb "present": the refusal must hide behind nothing
+            def path(self, *a, **k): return "/usr/bin/godot"
+            def install_hint(self, k): return "install it"
+            def get(self, k):
+                return type("B", (), {"path": "/usr/bin/godot", "found": True,
+                                      "version": "4.7.2.stable", "reason": ""})()
+
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-preflight-"))
+        cfg = load_config(workspace=self.tmp)
+        self.cli = GodotCLI(cfg, Caps(), WorkspaceJail(self.tmp, cfg.safety.deny_write_globs),
+                            MemoryWatchdog.from_cfg(cfg.host), Guard(), journal=None)
+        self.cli.binary = lambda: "/usr/bin/godot"
+        self.cli._gl_dead_reason = lambda: ""       # the GL question is not what these tests are about
+        self.boots: list = []
+
+        class Verdict:
+            ok = True
+            exit = 0
+            wall = 0.0
+            log_lines = 0
+
+            def brief(self): return "BOOT"
+
+            def __getattr__(self, item):      # an offline stand-in for the engine's verdict object
+                return ""
+
+        def _run(argv, *a, **kw):
+            self.boots.append([str(x) for x in argv])
+            return Verdict()
+
+        self.cli._run = _run                          # nothing here may boot the real engine
+        self.proj = self.cli.scaffold_project(name="Preflight").data["project"]
+
+    # ------------------------------------------------------------------ refusal
+    def test_a_project_with_no_main_scene_is_refused_before_the_seat_is_taken(self):
+        for name in self.PASSES:
+            with self.subTest(pass_=name):
+                self.boots.clear()
+                res = getattr(self.cli, name)()
+                self.assertFalse(res.ok, name)
+                self.assertEqual(res.kind, "no-main-scene", f"{name} said {res.kind!r}: {res.error}")
+                self.assertIn("no main scene", res.error)
+                self.assertIn("godot_cli_scene", res.hint, "the hint must name the door that opens")
+                self.assertEqual(self.boots, [], f"{name} took the box's one seat for a refusal")
+
+    def test_a_declared_scene_that_was_never_written_names_the_file_and_costs_no_boot(self):
+        # The snake state exactly: the bootstrap declared `run/main_scene` and never wrote the .tscn.
+        settings = Path(self.proj) / "project.godot"
+        settings.write_text(settings.read_text(encoding="utf-8")
+                            + "\n[application]\n\nrun/main_scene=\"res://scenes/main.tscn\"\n",
+                            encoding="utf-8")
+        for name in self.PASSES:
+            with self.subTest(pass_=name):
+                self.boots.clear()
+                res = getattr(self.cli, name)()
+                self.assertFalse(res.ok, name)
+                self.assertEqual(res.kind, "scene-missing", f"{name}: {res.error}")
+                self.assertIn("scenes/main.tscn", res.error, "the refusal must name the missing file")
+                self.assertIn("godot_cli_scene", res.hint)
+                self.assertEqual(self.boots, [], f"{name} booted to be told the file is missing")
+
+    # ------------------------------------------------------------------ not a wall
+    def test_a_project_with_a_scene_on_disk_still_boots(self):
+        # The other direction, because a guard that fires on a healthy project is a new way to stop
+        # shipping: once the scene exists and is declared, the pass must reach the engine.
+        proj = Path(self.proj)
+        (proj / "scenes").mkdir(parents=True, exist_ok=True)
+        (proj / "scenes/main.tscn").write_text(
+            '[gd_scene load_steps=1 format=3]\n\n[node name="Main" type="Node2D"]\n',
+            encoding="utf-8")
+        settings = proj / "project.godot"
+        settings.write_text(settings.read_text(encoding="utf-8")
+                            + '\n[application]\n\nrun/main_scene="res://scenes/main.tscn"\n',
+                            encoding="utf-8")
+        self.assertIsNone(self.cli._preflight_scene("", tool="godot_cli_smoke"))
+        self.boots.clear()
+        self.cli.smoke()
+        self.assertTrue(any("--quit-after" in a for a in self.boots),
+                        "a runnable project was refused by the pre-flight: no smoke boot recorded")
+        self.boots.clear()
+        self.cli.screenshot()
+        self.assertTrue(any("--screenshot" in a for a in self.boots),
+                        "screenshot was refused although the scene exists")
+
+    def test_an_unreadable_project_is_unknown_and_never_refuses(self):
+        # Rule 22's absence rule, applied to the box's own instrument: the scanner not answering is not
+        # the project having no scene. The engine, not a guess, must get to speak.
+        from gamebuilder.tools import godot_cli as mod
+        real = mod.gp.scan_project
+        mod.gp.scan_project = lambda *a, **kw: (_ for _ in ()).throw(OSError("unreadable"))
+        try:
+            self.assertIsNone(self.cli._preflight_scene("", tool="godot_cli_smoke"))
+        finally:
+            mod.gp.scan_project = real
+
+    def test_which_scene_the_project_runs_is_read_in_exactly_one_place(self):
+        # Four passes used to keep their own `re.search(r'main_scene=...')` over project.godot, which
+        # cannot tell `run/main_scene` from another section's `main_scene`, nor a value from a comment.
+        from gamebuilder.tools import godot_cli as mod
+        src = Path(mod.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("search(r'main_scene=", src,
+                         "a second regex reading the main scene appeared in godot_cli.py")
+        self.assertGreaterEqual(src.count("self._resolved_scene("), 5,
+                                "the scene-dependent passes must go through _resolved_scene")

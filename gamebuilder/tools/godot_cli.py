@@ -517,6 +517,95 @@ class GodotCLI:
                                   "autoload, and the rule lane reads what the game reports")
         return rel
 
+    # ------------------------------------------------------------- pre-flight
+    def _resolved_scene(self, scene: str = "") -> str:
+        """The scene this project would run, as a `res://` path — or "" when nothing declares one.
+
+        One definition, read offline through the scanner. Four passes used to derive it with their own
+        `re.search` for `main_scene=…` over `project.godot`, and a regex cannot tell
+        `run/main_scene` from any other section's `main_scene`, nor tell a value from a comment — so the
+        box could boot a scene the engine itself would never have loaded.
+        """
+        want = str(scene or "").strip().strip('"')
+        if not want:
+            try:
+                want = str(getattr(gp.scan_project(self.project()), "main_scene", "") or "").strip()
+            except Exception:                                        # noqa: BLE001 - unknown, not absent
+                log.debug("the offline scan could not read the project's main scene", exc_info=True)
+                return ""
+        if not want:
+            return ""
+        if not want.startswith(("res://", "user://")):
+            want = "res://" + want.lstrip("/")
+        return want
+
+    #: Which heavy passes need a scene that can actually be *run* before they can say anything.
+    #: Each of these takes the one GPU seat; each used to take it to hear the engine say what an
+    #: offline read of `project.godot` already knew.
+    def _preflight_scene(self, scene: str = "", *, tool: str = "this pass") -> ToolResult | None:
+        """Refuse a scene-dependent boot that cannot run, and name the file to make.
+
+        The evidence is three wasted boots in `Workspace/snake_03122026`: `godot_cli_smoke` exited 1
+        with `Can't run project: no main scene defined in the project`, `godot_cli_screenshot` exited 2
+        with `Cannot open file 'res://scenes/main.tscn'`, and the lighting read-back answered *"no scene
+        to look at"* — all on the first feature of a project whose bootstrap had written no scene (rule
+        40's half of this). Each one held the seat, each came back as a red **game** verdict when the
+        missing thing was a file the loop had never written, and QA's session spent its rounds
+        re-asking. The cheapest oracle goes first: the scanner reads `application/run/main_scene` and
+        `stat()`s the target offline, so the refusal is free and the boot is not taken.
+
+        This refuses two states and no others: *nothing declared*, and *declared but not on disk*. A
+        scan that cannot be read is **unknown**, and unknown never refuses — the boot proceeds and the
+        engine, not this check, answers (rule 22's absence-is-not-absence, applied to the box's own
+        instrument).
+        """
+        proj = self.project()
+        want = str(scene or "").strip()
+        known = bool(want)
+        if not want:
+            want = self._resolved_scene()
+        if not want:
+            if not known and self._scan_readable():
+                return ToolResult(
+                    False,
+                    error=(f"{tool} boots the game, and this project declares no main scene "
+                           f"(`application/run/main_scene` is empty) — there is nothing to run"),
+                    kind="no-main-scene",
+                    hint="write the scene first: godot_cli_scene authors a .tscn the engine can load, "
+                         "then godot_cli_project_setting(key=\"application/run/main_scene\", "
+                         "value=\"res://scenes/main.tscn\") registers it — or pass a scene that exists "
+                         "(scene=\"res://…\"), which `godot_cli_inspect` will list")
+            return None
+        target = gp.res_to_path(proj, want)
+        # The jail first, always: `res://../../etc/passwd` is an escape, and answering it with a file
+        # probe would make this refusal an existence oracle over the host (`tests/test_lighting_lane.py`
+        # keeps that pair). The jail resolves before it answers — `is_relative_to` does not.
+        if not self.jail.contains(target):
+            return ToolResult(False,
+                              error=f"{want} resolves outside the project ({self.jail.rel(target)})",
+                              kind="sandbox",
+                              hint="name a scene inside the project — `godot_cli_inspect` lists the "
+                                   "scenes and scripts the project really has")
+        if not target.is_file():
+            return ToolResult(
+                False,
+                error=(f"{tool} would run {want}, and that file is not on disk "
+                       f"({self.jail.rel(target)})"),
+                kind="scene-missing",
+                hint=f"create it with godot_cli_scene, or fix `application/run/main_scene` "
+                     f"(godot_cli_project_setting) to name a scene that exists — "
+                     f"`godot_cli_inspect` reports the scenes and scripts the project really has")
+        return None
+
+    def _scan_readable(self) -> bool:
+        """Did the offline scan actually answer? An instrument that could not read the project may not
+        refuse on its behalf — unknown is not absence."""
+        try:
+            gp.scan_project(self.project())
+            return True
+        except Exception:                                            # noqa: BLE001
+            return False
+
     # ------------------------------------------------------------- diagnostics
     #: The engine's own words when game code reached for the fact recorder and the name was not
     #: there. GDScript says it this way, and this is the only failure in the lane where the author
@@ -1319,6 +1408,9 @@ class GodotCLI:
     def smoke(self, scene: str = "", frames: int = 120) -> ToolResult:
         """Boot the game headless for N frames — catches runtime crashes a validate pass cannot."""
         proj = self.project()
+        refusal = self._preflight_scene(scene, tool="godot_cli_smoke")
+        if refusal is not None:
+            return refusal
         argv = [self.binary(), "--headless", "--path", str(proj)]
         if scene:
             argv += ["--scene", scene]
@@ -1404,6 +1496,11 @@ class GodotCLI:
         if not self.caps.have("xvfb"):
             return ToolResult(False, error="screenshot needs a display server but Xvfb is absent",
                               kind="unavailable", hint=self.caps.install_hint("xvfb"))
+        refusal = self._preflight_scene(scene, tool="godot_cli_screenshot")
+        if refusal is not None:
+            # Before the GL probe and before the harness copy: a scene that does not exist needs no
+            # rendering device to be diagnosed, and this pass is the most expensive one the box does.
+            return refusal
         dead = self._gl_dead_reason()
         if dead:
             # Declining is not failing: a box that cannot make a device learns nothing new from a
@@ -1668,16 +1765,20 @@ class GodotCLI:
         if not (proj / "project.godot").is_file():
             return ToolResult(False, error="no project.godot", kind="no-project",
                               hint="godot_cli_new_project first")
+        # One definition of "which scene does this project run", read offline, and a refusal
+        # before the GPU seat is taken: the engine's own words about a scene that was never
+        # written are not a verdict about the game (`snake_03122026` paid three boots for
+        # hearing them). Unknown — a scan that cannot read the project — never refuses.
+        refusal = self._preflight_scene(scene, tool="godot_cli_environment")
+        if refusal is not None:
+            return refusal
+        scene = self._resolved_scene(scene)
         if not scene:
-            import re
-            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
-            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
-            scene = f"res://{m.group(1)}" if m else ""
-        if not scene:
-            return ToolResult(False, error="no scene to look at", kind="no-project",
-                              hint="pass scene='res://main.tscn', or set a main scene")
-        if not scene.startswith("res://"):
-            scene = "res://" + scene.lstrip("/")
+            return ToolResult(False, error="no scene to look at", kind="no-main-scene",
+                              hint="the offline scan could not read a main scene for this "
+                                   "project: pass scene=\"res://scenes/main.tscn\" for a "
+                                   "file that is on disk, or write one with godot_cli_scene "
+                                   "and register it")
         # `Path.is_relative_to` compares unnormalised parts, so `res://../../etc/passwd` *looks*
         # like it starts with the project. The jail resolves before it answers, which is the
         # difference between a jail and a string comparison.
@@ -1797,16 +1898,20 @@ class GodotCLI:
         if not (proj / "project.godot").is_file():
             return ToolResult(False, error="no project.godot", kind="no-project",
                               hint="godot_cli_new_project first")
+        # One definition of "which scene does this project run", read offline, and a refusal
+        # before the GPU seat is taken: the engine's own words about a scene that was never
+        # written are not a verdict about the game (`snake_03122026` paid three boots for
+        # hearing them). Unknown — a scan that cannot read the project — never refuses.
+        refusal = self._preflight_scene(scene, tool="godot_cli_playtest")
+        if refusal is not None:
+            return refusal
+        scene = self._resolved_scene(scene)
         if not scene:
-            import re
-            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
-            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
-            scene = f"res://{m.group(1)}" if m else ""
-        if not scene:
-            return ToolResult(False, error="no scene to play", kind="no-project",
-                              hint="pass scene='res://main.tscn'")
-        if not scene.startswith("res://"):
-            scene = "res://" + scene.lstrip("/")
+            return ToolResult(False, error="no scene to play", kind="no-main-scene",
+                              hint="the offline scan could not read a main scene for this "
+                                   "project: pass scene=\"res://scenes/main.tscn\" for a "
+                                   "file that is on disk, or write one with godot_cli_scene "
+                                   "and register it")
         scene_abs = gp.res_to_path(proj, scene)
         if not self.jail.contains(scene_abs):
             return ToolResult(False, error=f"{scene} resolves outside the workspace", kind="sandbox")
@@ -1948,16 +2053,20 @@ class GodotCLI:
         if not (proj / "project.godot").is_file():
             return ToolResult(False, error="no project.godot", kind="no-project",
                               hint="godot_cli_new_project first")
+        # One definition of "which scene does this project run", read offline, and a refusal
+        # before the GPU seat is taken: the engine's own words about a scene that was never
+        # written are not a verdict about the game (`snake_03122026` paid three boots for
+        # hearing them). Unknown — a scan that cannot read the project — never refuses.
+        refusal = self._preflight_scene(scene, tool="godot_cli_spec")
+        if refusal is not None:
+            return refusal
+        scene = self._resolved_scene(scene)
         if not scene:
-            import re
-            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
-            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
-            scene = f"res://{m.group(1)}" if m else ""
-        if not scene:
-            return ToolResult(False, error="no scene to play", kind="no-project",
-                              hint="pass scene='res://main.tscn'")
-        if not scene.startswith("res://"):
-            scene = "res://" + scene.lstrip("/")
+            return ToolResult(False, error="no scene to play", kind="no-main-scene",
+                              hint="the offline scan could not read a main scene for this "
+                                   "project: pass scene=\"res://scenes/main.tscn\" for a "
+                                   "file that is on disk, or write one with godot_cli_scene "
+                                   "and register it")
         scene_abs = gp.res_to_path(proj, scene)
         if not self.jail.contains(scene_abs):
             return ToolResult(False, error=f"{scene} resolves outside the workspace", kind="sandbox")
@@ -2324,16 +2433,20 @@ class GodotCLI:
         if not (proj / "project.godot").is_file():
             return ToolResult(False, error="no project.godot", kind="no-project",
                               hint="godot_cli_new_project first")
+        # One definition of "which scene does this project run", read offline, and a refusal
+        # before the GPU seat is taken: the engine's own words about a scene that was never
+        # written are not a verdict about the game (`snake_03122026` paid three boots for
+        # hearing them). Unknown — a scan that cannot read the project — never refuses.
+        refusal = self._preflight_scene(scene, tool="godot_cli_perturb")
+        if refusal is not None:
+            return refusal
+        scene = self._resolved_scene(scene)
         if not scene:
-            import re
-            txt = (proj / "project.godot").read_text(encoding="utf-8", errors="ignore")
-            m = re.search(r'main_scene="?res://([^"\n\s]+)', txt)
-            scene = f"res://{m.group(1)}" if m else ""
-        if not scene:
-            return ToolResult(False, error="no scene to play", kind="no-project",
-                              hint="pass scene='res://main.tscn'")
-        if not scene.startswith("res://"):
-            scene = "res://" + scene.lstrip("/")
+            return ToolResult(False, error="no scene to play", kind="no-main-scene",
+                              hint="the offline scan could not read a main scene for this "
+                                   "project: pass scene=\"res://scenes/main.tscn\" for a "
+                                   "file that is on disk, or write one with godot_cli_scene "
+                                   "and register it")
         scene_abs = gp.res_to_path(proj, scene)
         if not self.jail.contains(scene_abs):
             return ToolResult(False, error=f"{scene} resolves outside the workspace", kind="sandbox")
