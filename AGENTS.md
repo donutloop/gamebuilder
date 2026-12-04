@@ -36,9 +36,9 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
    (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
-   **2286 now** at
+**2286 now** at
    **253s serial / 220s wall /
-   263 worker-seconds**, box peak 1 — the newest thirty-one are rules 42–44, the paper lane and the
+   263 worker-seconds**, box peak 1 — the newest thirty-one are rules 42–43, the paper lane and the
    pre-flight: nine in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render
    three cells, a planted `a | b\nc` in a results row may not grow a column or a line, §1's research
    questions must carry the design's own sentence plus the mapped actions and the transition's
@@ -2603,6 +2603,37 @@ never for the agent's own account of it: **read the file before describing it**.
 rule was checked against the source or the artefact it names; every claim that was not is the reason
 rule 1 exists.
 
+**The same class, one hour later, in the half that was still unfinished** (the same run, 06:14).
+Three more ways for a validator to accuse the loop of writing GDScript correctly:
+
+* **Members are spelled with their underscore.** `_process`, `_draw`, `_score` were `arch-invalid`,
+  because `api`/`signals`/`owns_state` were checked with the *declaration* regex, which forbids a
+  leading underscore — the model was refused for naming a virtual method the engine calls. `MEMBER_RE`
+  is the member spelling (an identifier or `_` + an identifier); `IDENT_RE` stays where a declaration
+  is being checked. What `_member_name` still refuses is invention (`Score!`, `GetState`) and what no
+  repair may do is **lowercase a name the author chose** — the four gates would then be reading a
+  document that disagrees with the file on disk.
+* **A `reports` entry written in the rule lane's own notation is notation too.** The brief taught
+  `reports` to carry "the subjects of the design's rules", and the model wrote `monotonic(snake_length)`
+  — the exact shape `invariants` prints — and was refused for it. `_repair_reported` extracts the
+  observable (`snake_length`) using `invariants.REPORTED`, keeps a receipt, and the brief now shows the
+  accepted shape *and* the forbidden one; what stays refused is prose (`the score over time`), which no
+  instrument can fail. A validator that refuses the notation its own brief taught is not a gate.
+* **A claim the document already makes elsewhere is carried, not re-demanded.** `input_map` and
+  `state_owners` naming an owner that the module's own `handles`/`owns_state` had not echoed used to
+  come back as a defect for the author to retype; `_carry_claim` copies the already-declared owner
+  across, with a receipt in `problems` and a line in `docs/ARCHITECTURE.md`. Two fields holding two
+  answers about one fact is the defect; copying is the fix, and refusing until a human retypes it is
+  the loop making work out of its own bookkeeping.
+* **`validate` stops at the first offence — right for a verdict, wrong for a brief.** The live session
+  had three defect classes and `arch_review_rounds: 3`; each draft was shown **one** defect, fixed it,
+  and died on the next, so the best draft was the one that had got furthest and the run shipped the
+  fallback anyway. `_further_defects` neutralises each blamed value in a copy of the raw answer and
+  re-validates, to enumerate what else is wrong (bounded), and **stops where a repair would dig a
+  hole**: neutralising a refused `path` deletes the module, and the defects that then appear
+  ("nobody owns this state") are the harness's, not the author's. Held by
+  `tests/test_architecture_lane.py`'s `ModelDialectRoundTwoTests` and `DraftFeedbackTests`, including
+  the direction that matters — a healthy document must not acquire a defect from the sweep.
 
 ### 42. The recorder is installed with the project, and "report it from the game loop" is one spelling
 

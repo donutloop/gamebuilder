@@ -78,6 +78,7 @@ never believed, and named in the next role's brief.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -145,6 +146,17 @@ SCENE_RE = re.compile(r"^res://[A-Za-z0-9._/\-]+\.tscn$")
 IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 ACTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 AUTOLOAD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,30}$")
+
+#: A **member** of a GDScript file, which is not the same vocabulary as an identifier. Godot spells
+#: every frame callback `_process`/`_physics_process`/`_ready` and every private field `_score`, and
+#: `tools/godot_project.FUNC_RE` (the instrument `drift()` reads) reports those names with the
+#: underscore intact. Refusing them was never strictness: the live `snake_03122026` run watched
+#: `contracts[1].api: 'func _process(delta: float) -> void' is not a valid name` confiscate the
+#: model's entire document — the repair stripped the declaration and then `IDENT_RE` rejected what it
+#: had uncovered — so the loop built on the enforceable fallback while the terminal said `4/4 gates`.
+#: An instrument that cannot refuse a claim is not a gate, and a gate that refuses what its own
+#: instrument reports is worse than no gate.
+MEMBER_RE = re.compile(r"^(?:[a-z]|_[a-z])[a-z0-9_]{0,31}$")
 
 #: A *reported fact* is not an identifier. The invariant lane's subjects and the sampler's observed
 #: keys are `score`, `SnakeHead.position`, `Arena/Snake/score` — the same name space
@@ -598,15 +610,20 @@ def validate(raw: dict[str, Any], *, description: str = "", source: str = "model
             purpose=purpose,
             extends=_clean(item.get("extends"), 60),
             class_name=_clean(item.get("class_name"), 60),
-            api=_strs(item.get("api"), SANITY_API, pattern=IDENT_RE,
-                      field_=f"contracts[{i}].api", refuse_past=SANITY_API),
-            signals=_strs(item.get("signals"), 12, pattern=IDENT_RE,
-                          field_=f"contracts[{i}].signals"),
+            api=_strs(item.get("api"), SANITY_API, pattern=MEMBER_RE,
+                      field_=f"contracts[{i}].api", refuse_past=SANITY_API,
+                      hint="a member the file really defines — `setup`, `get_next_position`, "
+                           "`_process`. Name the member, not the declaration: no `func`, no "
+                           "parameter list, no return type"),
+            signals=_strs(item.get("signals"), 12, pattern=MEMBER_RE,
+                          field_=f"contracts[{i}].signals",
+                          hint="a signal the file really emits — `score_changed`, `died`"),
             depends_on=_strs(item.get("depends_on"), 12, field_=f"contracts[{i}].depends_on"),
             forbidden_deps=_strs(item.get("forbidden_deps"), 8,
                                  field_=f"contracts[{i}].forbidden_deps"),
-            owns_state=_strs(item.get("owns_state"), SANITY_STATE, pattern=IDENT_RE,
-                             field_=f"contracts[{i}].owns_state", refuse_past=SANITY_STATE),
+            owns_state=_strs(item.get("owns_state"), SANITY_STATE, pattern=MEMBER_RE,
+                             field_=f"contracts[{i}].owns_state", refuse_past=SANITY_STATE,
+                             hint="a value this module is the only writer of — `score`, `_lives`"),
             reports=_strs(item.get("reports"), 12, pattern=OBSERVABLE_RE,
                           field_=f"contracts[{i}].reports",
                           hint="a fact the game reports: `score`, `SnakeHead.position` or "
@@ -680,9 +697,13 @@ def validate(raw: dict[str, Any], *, description: str = "", source: str = "model
     owners: dict[str, str] = {}
     for state, script in list(oraw.items())[:64]:
         key = _clean(state, 40).lower()
-        if not IDENT_RE.match(key):
+        # The same vocabulary as `owns_state`, on purpose: the table and the module's own claim are
+        # two spellings of one promise, and a pair where one side accepts `_score` and the other
+        # refuses it is a document that can only be written wrong.
+        if not MEMBER_RE.match(key):
             raise bad(f"state_owners.{state}", "not a state name",
-                      "lowercase letters, digits and underscores, starting with a letter")
+                      "lowercase letters, digits and underscores — a leading `_` is allowed, "
+                      "because so is `var _score`")
         owners[key] = _path(script, f"state_owners.{state}")
 
     draw = raw.get("data_owners") or {}
@@ -726,28 +747,18 @@ def validate(raw: dict[str, Any], *, description: str = "", source: str = "model
                             f"{c.path}: extends {c.extends!r}, which is neither an engine class nor "
                             "a class_name this document declares",
                             "name the engine class, or declare the base module with that class_name")
-    for state, script in owners.items():
-        holder = next((c for c in contracts if c.path == script), None)
-        if holder is None:
-            raise ArchError("arch-invalid",
-                            f"state_owners.{state} points at {script}, which is not a declared "
-                            "module")
-        if state not in holder.owns_state:
-            raise ArchError("arch-invalid",
-                            f"state_owners.{state} says {script} writes it and that module's own "
-                            "contract does not",
-                            "list it in `owns_state` — two answers about who writes a variable is "
-                            "how a score gets clobbered")
-    for action, script in imap.items():
-        holder = next((c for c in contracts if c.path == script), None)
-        if holder is None:
-            raise ArchError("arch-invalid",
-                            f"input_map.{action} points at {script}, which is not a declared module")
-        if action not in holder.handles:
-            raise ArchError("arch-invalid",
-                            f"input_map.{action} says {script} handles it and that module does not "
-                            "claim to",
-                            "list the action in that module's `handles`")
+    for table, field, template, hint in _ECHO_CLAIMS:
+        values = owners if table == "state_owners" else imap
+        for name, script in values.items():
+            holder = next((c for c in contracts if c.path == script), None)
+            if holder is None:
+                raise ArchError("arch-invalid",
+                                f"{table}.{name} points at {script}, which is not a declared module",
+                                "declare the module under `contracts` — an owner with no contract is "
+                                "a value nobody is answerable for")
+            claimed = holder.owns_state if field == "owns_state" else holder.handles
+            if name not in claimed:
+                raise ArchError("arch-invalid", template.format(name=name, path=script), hint)
     # Two owners of one variable is the contradiction every other rule here exists to prevent, and
     # it is refused rather than warned about: the whole value of the document is that "who writes
     # score" has one answer.
@@ -1456,10 +1467,23 @@ def ask(client: Any, *, description: str, plan: Any = None,
                   "input actions: " + ", ".join(list(getattr(tech, "input_actions", []) or []))]
         rules = list(getattr(plan, "invariants", []) or [])
         if rules:
-            lines.append("rules the game must obey — the module that reports each rule's subject "
-                         "must list it in `reports`: "
-                         + "; ".join(f"{r.get('kind')}({(r.get('args') or {}).get('subject', '?')})"
-                                     for r in rules[:12]))
+            # The brief must print the shape the field accepts. This line used to render each rule as
+            # `monotonic(snake_length)` and tell the model to put it in `reports` — and `validate`
+            # refused exactly that string, so an obedient author was executed by the gauge that read
+            # its instructions (`monotonic(snake_length)` is the live run's own refusal). Rule 42's
+            # lesson, one lane over: the teaching and the tool must agree, and here the tool is
+            # `core/invariants.REPORTED`, so the brief renders through it.
+            from .invariants import reported_names as _reported
+            said = []
+            for r in rules[:12]:
+                names = _reported(r if isinstance(r, dict) else {})
+                kind = str((r or {}).get("kind") or "?")
+                names = ", ".join(names) if names else "(nothing — the offline scan checks this kind)"
+                said.append(f"{kind} → reports {names}")
+            lines.append("rules the game must obey — the module that reports each rule's fact lists "
+                         "that fact, in this exact shape, in `reports` (a bare observable name like "
+                         "`snake_length` or `SnakeHead.position` — never `monotonic(snake_length)`, "
+                         "never a sentence): " + "; ".join(said))
         for i, m in enumerate(list(getattr(plan, "milestones", []) or [])[:8], 1):
             lines.append(f"milestone {i}: {getattr(m, 'name', '')} — "
                          f"{getattr(m, 'playable_claim', '')}")
@@ -1473,8 +1497,9 @@ def ask(client: Any, *, description: str, plan: Any = None,
     lines += [
         "\nRules, each of which the reviewers will refuse a draft over:",
         "- `contracts[].path` is a res://….gd script; `systems` names which design systems it "
-        "implements; `api`/`signals`/`owns_state` are lowercase identifiers the file will really "
-        "define.",
+        "implements; `api`/`signals`/`owns_state` are the names the file really defines — write "
+        "`_process`, not `func _process(delta: float) -> void` (Godot's own frame callbacks and "
+        "private members start with an underscore, and the scanner reads them that way)",
         "- one owner per state value. If two modules want the same variable, one of them owns it "
         "and the other asks.",
         "- `depends_on` may only name other modules in this document, and `forbidden_deps` is a "
@@ -1484,7 +1509,10 @@ def ask(client: Any, *, description: str, plan: Any = None,
         "every case names its `oracle`: a shipped tool (godot_cli_validate, godot_cli_test, "
         "godot_cli_spec, assets_audit…) or tests/something.gd::test_something.",
         "- `input_map` maps every action the design promises to the one script that asks the engine "
-        "for it; `state_owners` and `data_owners` name one responsible script each.",
+        "for it; `state_owners` and `data_owners` name one responsible script each. **The table and "
+        "the module are one claim spelled twice:** if `input_map` names a module for `move_up`, that "
+        "module's own `handles` must list `move_up` too, and the same for `state_owners` and "
+        "`owns_state` — a document that says it in one place only is refused.",
         "- `extends` must be a Godot class or a `class_name` you declared here.",
     ]
     prompt = "\n".join(lines)
@@ -1551,9 +1579,78 @@ def ask(client: Any, *, description: str, plan: Any = None,
                 continue
             # Nothing here is a naming fact and nothing is a single list item: the document is refused,
             # and the reason goes to the artefact so the operator can see *why* the loop ends up on the
-            # fallback rather than the draft the model proposed.
-            return None, [said], cost
+            # fallback rather than the draft the model proposed. Every defect the draft carried, not
+            # just the one `validate` happened to reach — see `_further_defects`.
+            return None, _further_defects(data, said, f"{exc.kind}: {exc}", description), cost
     return None, problems or ["the document could not be repaired within 4 attempts"], cost
+
+
+def _neutralise(raw: dict[str, Any], message: str) -> bool:
+    """Set one refused thing aside **in a scratch copy** so the next refusal can surface.
+
+    Entry-level only, and deliberately so: popping a whole module would open a hole and then report
+    the defects the hole caused — a defect the author never wrote must never reach their brief. A
+    refusal about a `path`, an absent table entry or anything else this cannot lift ends the sweep
+    where it stands, which costs one unreported defect and buys the honesty of every reported one.
+    """
+    if _carry_claim(raw, message, []):
+        return True
+    hit = _blamed(raw, message)
+    if hit is not None:
+        key, idx, field = hit
+        items = raw.get(key)
+        if not isinstance(items, list) or idx >= len(items) or not isinstance(items[idx], dict):
+            return False
+        value = items[idx].get(field)
+        quoted = re.search(r"'([^']*)'", message or "")
+        if not isinstance(value, list) or not quoted:
+            return False                        # a scalar/path refusal: lifting it means deleting a module
+        want = quoted.group(1)
+        rest = [v for v in value if str(v).strip() != want]
+        if len(rest) == len(value):
+            return False
+        items[idx][field] = rest
+        return True
+    for table in ("input_map", "state_owners", "data_owners", "autoloads"):
+        m = re.match(r"^\s*arch-invalid:\s*" + table + r"\.(?P<name>[^ ]+)", message or "")
+        if m and isinstance(raw.get(table), dict) and m.group("name") in raw[table]:
+            del raw[table][m.group("name")]
+            return True
+    return False
+
+
+def _further_defects(raw: dict[str, Any], first_said: str, first_raw: str,
+                     description: str, *, bound: int = 6) -> list[str]:
+    """Every refusal this draft carries — not only the first one the validator happened to reach.
+
+    `validate` is a judge and stops at the first offence, which is right for a verdict and wrong for
+    a brief. On `snake_03122026` the loop spent three drafts and 214 s learning three defects one at
+    a time: draft 1 died on `reports`, was therefore never asked about `input_map`, and draft 2 —
+    told only about `reports`, which it fixed — died on `input_map`. With N defect classes and
+    `arch_review_rounds` N, an answer-at-a-time lane cannot converge; it can only run out of drafts
+    and fall back. Enumeration is free here (offline, no engine, no GPU seat, no completion), so the
+    sweep neutralises each found defect in a scratch copy and asks again. The scratch is never
+    believed — it exists to name what the same bytes *also* got wrong.
+    """
+    out = [first_said]
+    try:
+        scratch = copy.deepcopy(raw)
+    except Exception:                                          # noqa: BLE001 - a sweep, not a fault line
+        return out
+    if not _neutralise(scratch, first_raw):
+        return out
+    seen = {first_said}
+    for _ in range(max(0, int(bound))):
+        try:
+            validate(scratch, description=description, source="model")
+            break
+        except ArchError as exc:
+            said = f"{exc.kind}: {exc}" + (f" — hint: {exc.hint}" if exc.hint else "")
+            if said in seen or not _neutralise(scratch, f"{exc.kind}: {exc}"):
+                break
+            seen.add(said)
+            out.append(said)
+    return out
 
 
 def _extract(text: str) -> dict[str, Any] | None:
@@ -1665,6 +1762,104 @@ def _rewrite_path_refs(raw: dict[str, Any], old: str, new: str) -> int:
     return moved
 
 
+#: Where the whole text of a cut refusal lives. Said on every cut, because a drop that names no
+#: remedy is a `…` with a number on it (rule 20), and because the refused drafts are never stored
+#: anywhere else — the document on disk is the one that survived.
+WHERE_FULL_TEXT = "docs/ARCHITECTURE.md"
+
+
+#: The two tables that name an owner, and the module field that must echo the same claim. The
+#: table (`state_owners`, `input_map`) is the authority — it is what `coverage` and the engine's own
+#: `[input]` section are read against — and the module's list is its echo.
+#:
+#: The messages are constants rather than literals because `_carry_claim` **matches** them to repair
+#: them: a reworded refusal that the repair no longer recognises silently restores the bug where one
+#: missing echo confiscated the whole architecture. The live run died exactly that way — the model
+#: wrote `input_map.move_up → res://scripts/input_handler.gd` (the true claim, in the authoritative
+#: field), the handler's `handles` did not repeat it, and the document was refused outright even
+#: though the refusal's own hint said what to do.
+_ECHO_CLAIMS: tuple[tuple[str, str, str, str], ...] = (
+    ("state_owners", "owns_state",
+     "state_owners.{name} says {path} writes it and that module's own contract does not",
+     "list it in `owns_state` — two answers about who writes a variable is how a score gets clobbered"),
+    ("input_map", "handles",
+     "input_map.{name} says {path} handles it and that module does not claim to",
+     "list the action in that module's `handles`"),
+)
+
+
+def _echo_matcher(template: str) -> re.Pattern[str]:
+    """A matcher derived from the refusal's own wording, so the check and its repair cannot drift."""
+    parts: list[str] = []
+    for chunk in re.split(r"(\{(?:name|path)\})", template):
+        hole = re.fullmatch(r"\{(name|path)\}", chunk)
+        parts.append(f"(?P<{hole.group(1)}>[^ ]+)" if hole else re.escape(chunk))
+    return re.compile("".join(parts))
+
+
+def _same_script(left: Any, right: Any) -> bool:
+    """`scripts/player.gd`, `res://scripts/player.gd`, `res://scripts/player` — one file.
+
+    The refusal quotes the *normalised* path `validate` reached; the document holds whatever the
+    author typed. Comparing the raw strings aimed the carry at no module at all — the same off-by-one
+    class `_blamed` documents from the other side.
+    """
+    def norm(value: Any) -> str:
+        text = str(value or "").strip().replace("\\", "/")
+        fixed, _rec = _script_path(text)
+        return (fixed or text).lower()
+    return bool(left) and bool(right) and norm(left) == norm(right)
+
+
+def _carry_claim(raw: dict[str, Any], message: str, receipts: list[str]) -> bool:
+    """Copy a claim the document already made into the field that forgot to repeat it.
+
+    Not an invention: the author named the owner in the authoritative table, and the module's own
+    list is that same claim's second spelling. The lane's precedent is `_rewrite_path_refs` — “a
+    half-renamed contract contradicts itself worse than the refused one did”. Filling the echo is
+    also the *stricter* direction: `failure-paths` demands a same-frame case from a module that owns
+    state, so carrying a claim adds an obligation rather than removing one.
+
+    It refuses to act when the table names a module that is not declared at all — that is a claim
+    about a file nobody wrote, and it stays a refusal.
+    """
+    for table, field, template, _hint in _ECHO_CLAIMS:
+        m = _echo_matcher(template).search(message or "")
+        if not m:
+            continue
+        name, path = m.group("name"), m.group("path")
+        # The table entry itself must be the one the refusal quoted, or the carry would be answering
+        # a different line than the one that was refused.
+        if not any(str(k).strip().lower() == name.lower() and _same_script(v, path)
+                   for k, v in (raw.get(table) or {}).items()):
+            return False
+        target = next((c for c in raw.get("contracts") or [] if isinstance(c, dict)
+                       and _same_script(c.get("path"), path)), None)
+        if target is None:
+            return False
+        values = target.get(field)
+        items = list(values) if isinstance(values, list) else (
+            [values] if values not in (None, "", {}, []) else [])
+        have = {str(v).strip().lower() for v in items}
+        # Everything this table assigns to this module, not just the blamed entry: a model that
+        # forgets one action forgets all six, and `_ask`'s repair budget is five rounds — a one-at-a-
+        # time carry would run out on the author's bookkeeping and refuse the design (the same lesson
+        # `_repair_member` learned with signatures).
+        missing = [str(k).strip() for k, v in (raw.get(table) or {}).items()
+                   if _same_script(v, path) and str(k).strip().lower() not in have]
+        if not missing:
+            return False                        # already claimed: this refusal is about something else
+        items.extend(missing)
+        target[field] = items
+        said = ", ".join(f"`{x}`" for x in missing[:8]) + (" …" if len(missing) > 8 else "")
+        receipts.append(
+            f"{table} already said {path} {(('writes ' if field == 'owns_state' else 'handles ') + said)} "
+            f"and the module's own `{field}` did not repeat it; the contract says it once now, in both "
+            "places — the owner was the author's choice, not the harness's")
+        return True
+    return False
+
+
 def _repair_field(raw: dict[str, Any], message: str, receipts: list[str]) -> bool:
     """Fix the ONE field a refusal blamed, when the fix is a naming fact and not a claim.
 
@@ -1677,8 +1872,13 @@ def _repair_field(raw: dict[str, Any], message: str, receipts: list[str]) -> boo
 
     Nothing about the *game* is ever filled in here: no system, owner, case, budget or boundary is
     invented. Those are the parts only an instrument can fail, and an uncheckable claim stays refused.
+    The one exception is `_carry_claim`, which copies a claim the document has already made in its
+    authoritative table into the echo field that forgot it — copying the author's own words is a
+    naming fact; leaving the two halves disagreeing is the refusal that costs a run its design.
     Every repair is returned as a receipt that travels into the document's `problems`.
     """
+    if _carry_claim(raw, message, receipts):
+        return True
     hit = _blamed(raw, message)
     if hit is None:
         return False
@@ -1690,6 +1890,8 @@ def _repair_field(raw: dict[str, Any], message: str, receipts: list[str]) -> boo
     current = str(item.get(field) or "")
     if field in ("api", "signals"):
         return _repair_member(item, field, receipts)
+    if field == "reports":
+        return _repair_reported(item, receipts)
     if field != "path":
         return False
     if key == "scenes":
@@ -1714,6 +1916,71 @@ def _repair_field(raw: dict[str, Any], message: str, receipts: list[str]) -> boo
 #: What a model puts in front of a member name when it writes an interface out the way the editor
 #: shows it: decorators, `static`, `func`, `signal`.
 _MEMBER_PREFIX = re.compile(r"^(?:(?:@[\w.]+|\s)+)*(?:static\s+)?(?:func|signal)\s+", re.I)
+
+#: …and what it puts *around* a reported fact when it copies a rule across instead of naming the
+#: thing the rule is about: `monotonic(snake_length)`. The live run's own refusal, and the reason it
+#: wrote it that way is the lane's own brief (see `ask`), which used to render the rules exactly so.
+_RULE_SHAPE = re.compile(r"^(?P<kind>[A-Za-z][A-Za-z0-9_]*)\((?P<what>[^()]*)\)$")
+
+
+def _rule_reports(what: Any) -> list[str] | None:
+    """`monotonic(snake_length)` → [`snake_length`], read through the rule lane's own vocabulary.
+
+    This is a naming fact, not a guess about the game: `core/invariants.REPORTED` is the single table
+    of what each kind obliges somebody to report, so taking the parenthesised argument of a rule the
+    design already registered is the same reading the coverage gate and the fallback's reporter
+    staffing already do. A kind that reports nothing (`input_mapped`, `nodes_exist`), a rule whose
+    inside names two sides, or a head that is not a rule kind at all returns None — that is a claim,
+    and claims are refused, not repaired.
+    """
+    from .invariants import REPORTED                     # one vocabulary, imported lazily
+
+    m = _RULE_SHAPE.match(str(what or "").strip())
+    if not m:
+        return None
+    kind = m.group("kind").strip().lower()
+    inner = m.group("what").strip()
+    if kind not in REPORTED or not inner or "," in inner or not OBSERVABLE_RE.match(inner):
+        return None
+    return [inner]
+
+
+def _repair_reported(item: dict[str, Any], receipts: list[str]) -> bool:
+    """Repair the `reports` entries that are a rule spelled instead of the fact the rule needs.
+
+    The contract asks for an *observable* — the name `core/counterfactual.py`'s matcher and
+    `core/invariants.py`'s subjects already agree on — and a model that was just told "the module that
+    reports each rule's subject must list it in `reports`" answers with the rule. Stripping the rule
+    to its subject changes no claim (the instrument reads the same name either way), so it is a
+    receipt; a reports entry that is prose (`the score over time`) still dies, because nothing can
+    say what that instrument would have looked at.
+    """
+    values = item.get("reports")
+    if not isinstance(values, list):
+        return False
+    fixes: list[tuple[int, str, str]] = []
+    seen = {observable_key(v) for v in values if OBSERVABLE_RE.match(str(v or "").strip())}
+    for i, value in enumerate(values):
+        text = str(value or "").strip()
+        if not text or OBSERVABLE_RE.match(text):
+            continue
+        got = _rule_reports(text)
+        if not got or observable_key(got[0]) == observable_key(text):
+            return False                        # not a rule spelled out: this entry is a claim
+        fixes.append((i, got[0],
+                      f"the reported fact {text!r} was written as the rule; the invariant lane reads "
+                      f"that rule's subject, so the contract names `{got[0]}` — the claim is the "
+                      "rule's, the name the instrument reads is the subject's"))
+    if not fixes:
+        return False
+    for i, fixed, receipt in reversed(fixes):
+        if observable_key(fixed) in seen:                  # the repair collapsed two names into one
+            values.pop(i)
+        else:
+            values[i] = fixed
+            seen.add(observable_key(fixed))
+        receipts.append(receipt)
+    return True
 
 
 def _member_name(current: Any) -> tuple[str | None, str | None]:
@@ -1750,7 +2017,7 @@ def _member_name(current: Any) -> tuple[str | None, str | None]:
             return None, None
         s = tail
         said = "qualified name"
-    if not IDENT_RE.match(s):
+    if not MEMBER_RE.match(s):
         return None, None
     return s, (f"the {said or 'spelling'} {raw!r} was written as a declaration; the contract names "
                f"members, so it is kept as `{s}` — the signature itself lives in the file")
@@ -1770,10 +2037,10 @@ def _repair_member(item: dict[str, Any], field: str, receipts: list[str]) -> boo
     if not isinstance(values, list):
         return False
     fixes: list[tuple[int, str, str]] = []
-    seen = {str(v).strip() for v in values if IDENT_RE.match(str(v or "").strip())}
+    seen = {str(v).strip() for v in values if MEMBER_RE.match(str(v or "").strip())}
     for i, value in enumerate(values):
         text = str(value or "").strip()
-        if not text or IDENT_RE.match(text):
+        if not text or MEMBER_RE.match(text):
             continue
         fixed, receipt = _member_name(text)
         if not fixed or fixed == text:
@@ -2351,7 +2618,7 @@ class ArchOutcome:
                  f"{sum(len(c.cases) for c in self.arch.contracts)} case(s), "
                  f"{len(self.arch.state_owners)} owned state value(s) — source {self.arch.source}"]
         for d in (self.report.defects[:3] if self.report is not None else []):
-            lines.append("refused: " + diag.clip(d, 160))
+            lines.append("refused: " + diag.clip(d, 200, note=WHERE_FULL_TEXT))
         # Each fact once, in its own voice: refusals are refusals, receipts are receipts. The old
         # shape printed `problems[:2]` here and autodiscovery re-printed `problems[:4]` as `refused:`
         # — six lines for four facts, two of them mislabelled. A refusal the same draft made three
@@ -2360,11 +2627,18 @@ class ArchOutcome:
         for r in self.refusals:
             _seen[r] = _seen.get(r, 0) + 1
         for r, n in list(_seen.items())[:4]:
-            lines.append("refused: " + diag.clip(r, 160) + (f" (×{n})" if n > 1 else ""))
+            lines.append("refused: " + diag.clip(r, 200, note=WHERE_FULL_TEXT)
+                         + (f" (×{n})" if n > 1 else ""))
+        if len(_seen) > 4:
+            # A cut that names itself (rule 20). A draft now reports *every* defect it carried, so a
+            # headline that showed four and left the rest unmentioned would be the loop rationing its
+            # own diagnosis — the exact shape that made the 26-hour run unreadable.
+            lines.append(f"refused: +{len(_seen) - 4} more this session carried, each of them "
+                         "in " + WHERE_FULL_TEXT)
         for n in self.notes[:2]:
             lines.append("note:    " + diag.clip(n, 160))
         for p in [x for x in self.problems if x not in self.refusals and x not in self.notes][:3]:
-            lines.append("receipt: " + diag.clip(p, 160))
+            lines.append("receipt: " + diag.clip(p, 200, note=WHERE_FULL_TEXT))
         return lines
 
 
@@ -2451,10 +2725,26 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
                 # Not prose — too small a letterbox. The next draft gets a wider one; the defect the
                 # draft itself named still goes back as the brief.
                 budget = min(max(budget * 2, ASK_TOKENS), MAX_ASK_TOKENS)
+            # The whole text, once, where a person debugging the run will find it. The feed shows
+            # the head and the tail of a refusal; the run log gets every byte of every draft that
+            # died, with the round it died on — which is the difference between "arch refused my
+            # document" and "the validator blamed `state_owners.score`, because the model put the
+            # score under two modules". Nobody can debug a verdict they cannot read (rule 20).
+            log.debug("architecture draft %d refused: %s", attempt,
+                      " ;; ".join(problems_now) or "no reason reported")
             prior = problems_now or prior
             continue
         report = review(candidate, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
         candidate.review = report
+        # Not-ready is the interesting case and it used to be unrecordable: the four gates' verdicts
+        # reached the terminal in a cut form and the document, and nowhere else. One DEBUG line per
+        # draft, with the defects in full, so "why is the contract not ready" has an answer in the
+        # log the operator already has open.
+        if not report.ready:
+            log.debug("architecture draft %d reviewed NOT ready (%d/%d gates pass): %s",
+                      attempt, sum(1 for v in report.verdicts if v.verdict == PASS),
+                      len(REVIEWERS),
+                      " ;; ".join(report.refusals()[:8]) or "no named defect")
         # `problems_now` carries what the validators refused *and repaired* on the way in, and
         # `candidate.problems` carries the receipts `_ask` made on the model's behalf; both are facts
         # about this draft and both have to survive into the document, or the repairs become invisible.
@@ -2471,6 +2761,11 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
             # the whole session that produced it.
             out.problems = _unique(problems, candidate.problems or [])
             out.refusals = list(refused_drafts)
+            # …and they have to reach the *saved* document too, not just this call's return value:
+            # `headline()` points a reader at `docs/ARCHITECTURE.md` for the full text of a cut
+            # refusal, and a hint that names a file which does not hold it is the door that is not a
+            # door (rule 43). A draft that died is a fact about the session that produced this one.
+            candidate.problems = _unique(problems, refused_drafts, candidate.problems or [])
             store.save(candidate)
             return out
         # Not ready: the four gates' own words are the brief for the next draft. This is the

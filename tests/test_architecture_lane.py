@@ -1730,3 +1730,294 @@ class FallbackAlwaysExistsTests(unittest.TestCase):
                     out = A.refine(ws, DESC, plan=plan_of(), client=lambda **kw: "prose", rounds=0)
             self.assertIsNone(out.arch)
             self.assertTrue(any("nothing to build against" in p for p in out.problems), out.problems)
+
+
+# ------------------------------------------------- the refusals that ate a live run --
+class ModelDialectRoundTwoTests(unittest.TestCase):
+    """`snake_03122026`, 2026-12-04 09:14:47 — the three `arch refused:` lines the operator's own
+    terminal printed. Each was fatal, each was the harness refusing its own teaching, and together
+    they cost the run its architecture: the terminal said `arch READY — 4/4 gates` about a fallback
+    nobody designed while the model's real document sat confiscated.
+    """
+
+    def _raw(self, **overrides) -> dict:
+        raw = healthy_raw()
+        raw.update(overrides)
+        return raw
+
+    def _contract(self, raw: dict, i: int = 0) -> dict:
+        return raw["contracts"][i]
+
+    # ------------------------------------------------ the refusals that ate a live run --
+#: `snake_03122026`, 2026-12-04 09:14:47 — the three `arch refused:` lines the operator's own
+#: terminal printed. Each was fatal, each was the harness refusing its own teaching, and together
+#: they cost the run its architecture: the terminal said `arch READY — 4/4 gates` about a fallback
+#: nobody designed while the model's real document sat confiscated.
+
+    def _drive(self, raw: dict) -> A.Architecture:
+        """Run the same repair loop `_ask` runs, and fail the test if anything proves fatal."""
+        receipts: list[str] = []
+        for _ in range(8):
+            try:
+                return A.validate(raw, description=DESC, source="model")
+            except A.ArchError as exc:
+                if A._repair_field(raw, f"{exc.kind}: {exc}", receipts):
+                    continue
+                self.fail(f"a live-run refusal was fatal, not repaired: {exc.kind}: {exc} "
+                          f"(hint: {exc.hint})")
+        self.fail("the document never validated")
+
+    def test_the_frame_callback_the_model_listed_survives_its_own_declaration(self):
+        # `func _process(delta: float) -> void` is the spelling the engine's own API table hands a
+        # coder, and `tools/godot_project.FUNC_RE` reports `_process` to the drift gate exactly so.
+        # A gate that refuses what its own instrument reports is worse than no gate: this one
+        # refused the string, the repair stripped the declaration, `IDENT_RE` rejected what it had
+        # uncovered, and `_ask` threw the whole document away.
+        raw = self._raw()
+        self._contract(raw)["api"] = ["setup", "func _process(delta: float) -> void",
+                                      "func _draw() -> void"]
+        arch = self._drive(raw)
+        self.assertIn("_process", arch.contracts[0].api)
+        self.assertIn("_draw", arch.contracts[0].api)
+        fixed, receipt = A._member_name("func _process(delta: float) -> void")
+        self.assertEqual(fixed, "_process")
+        self.assertTrue(receipt and "declaration" in receipt,
+                        "the repair is a receipt, not a silent normalisation")
+
+    def test_a_member_name_is_a_member_name_and_junk_is_still_junk(self):
+        # Both halves of the widening, so it is a vocabulary and not a free pass.
+        for said in ("_process", "_physics_process", "_on_body_entered"):
+            self.assertTrue(A.MEMBER_RE.match(said), said)
+        self.assertEqual(A._member_name("func _Process(delta: float) -> void"), (None, None),
+                         "a leading underscore is Godot's spelling; a capital one is nobody's")
+        self.assertEqual(A._member_name("Score!"), (None, None))
+        self.assertEqual(A._member_name("_"), (None, None))
+
+    def test_a_private_state_value_owns_a_name_too(self):
+        # `var _score` is how GDScript writes a private field and `_writes()` reads it verbatim, so
+        # the ownership table must be able to name it — same vocabulary on both sides of one claim,
+        # which is the rule `OBSERVABLE_RE` exists for on the `reports` side.
+        raw = self._raw()
+        path = self._contract(raw)["path"]
+        self._contract(raw)["owns_state"] = ["_score"]
+        self._contract(raw)["handles"] = []
+        raw["state_owners"] = {"_score": path}
+        raw["input_map"] = {}
+        arch = self._drive(raw)
+        self.assertEqual(arch.contracts[0].owns_state, ["_score"])
+        self.assertEqual(arch.state_owners, {"_score": path})
+
+    def test_the_rule_shape_the_brief_taught_is_repaired_to_the_fact(self):
+        # `contracts[1].reports: 'monotonic(snake_length)' is not a valid name` — the model wrote it
+        # because the lane's own brief rendered the design's rules that way and said "list it in
+        # `reports`". Rule 42's shape again: an author that obeys the docs is executed by the gauge.
+        raw = self._raw()
+        self._contract(raw)["reports"] = ["monotonic(snake_length)"]
+        receipts: list[str] = []
+        arch = None
+        for _ in range(4):
+            try:
+                arch = A.validate(raw, description=DESC, source="model")
+                break
+            except A.ArchError as exc:
+                self.assertTrue(A._repair_field(raw, f"{exc.kind}: {exc}", receipts),
+                                "a rule copied into `reports` is a naming fact, not a claim")
+        self.assertIsNotNone(arch)
+        self.assertEqual(arch.contracts[0].reports, ["snake_length"])
+        self.assertTrue(any("invariant lane" in r for r in receipts),
+                        f"the receipt must say whose name this is: {receipts}")
+
+    def test_a_rule_that_owes_two_names_is_not_reduced_by_the_harness(self):
+        # Which side of a `conservation` is *the* reported fact is the author's claim, not a spelling;
+        # picking one would be the coercion every other line in this file refuses.
+        raw = self._raw()
+        self._contract(raw)["reports"] = ["conservation(energy, shots)"]
+        with self.assertRaises(A.ArchError) as cm:
+            A.validate(raw, description=DESC, source="model")
+        self.assertFalse(A._repair_field(raw, f"{cm.exception.kind}: {cm.exception}", []),
+                         "a repair that has to choose is a refusal")
+
+    def test_the_map_names_the_owner_and_the_module_now_says_so_too(self):
+        # One claim, two spellings, and the live run died of the gap: `input_map` named the handler,
+        # `handles` did not repeat it, and the document was refused outright — while the refusal's own
+        # hint said what to do. Carried with a receipt, and in **one** pass: a model that forgets one
+        # action forgets all six, and `_ask`'s repair budget is five rounds.
+        raw = self._raw()
+        handler = self._contract(raw)["path"]
+        raw["input_map"] = {a: handler for a in ("move_up", "move_down", "restart")}
+        self._contract(raw)["handles"] = []
+        receipts: list[str] = []
+        with self.assertRaises(A.ArchError) as cm:
+            A.validate(raw, description=DESC, source="model")
+        self.assertTrue(A._repair_field(raw, f"{cm.exception.kind}: {cm.exception}", receipts))
+        self.assertEqual(sorted(self._contract(raw)["handles"]),
+                         ["move_down", "move_up", "restart"],
+                         "every action the map assigns to this module arrives, in one repair")
+        self.assertEqual(len(receipts), 1, "one repair, one receipt — the budget is five rounds")
+        self.assertTrue(any("the owner was the author's choice, not the harness's" in r
+                            for r in receipts), receipts)
+        arch = self._drive(raw)
+        self.assertEqual(sorted(arch.contracts[0].handles), ["move_down", "move_up", "restart"])
+
+    def test_a_map_naming_an_undeclared_module_is_still_a_refusal(self):
+        # The direction that keeps the carry honest: nobody declared this file, so there is no claim
+        # to copy — choosing a handler is the author's job, and the document must die naming it.
+        raw = self._raw()
+        raw["input_map"] = {"move_up": "res://scripts/nobody_declared_me.gd"}
+        with self.assertRaises(A.ArchError) as cm:
+            A.validate(raw, description=DESC, source="model")
+        self.assertIn("not a declared module", str(cm.exception))
+        self.assertFalse(A._repair_field(raw, f"{cm.exception.kind}: {cm.exception}", []))
+
+    def test_the_brief_teaches_the_shape_the_validator_will_accept(self):
+        # The root cause: the brief rendered each rule as `monotonic(snake_length)` and said "list it
+        # in `reports`", and `validate` refused exactly that. The instructions and the instrument are
+        # one fact and must be rendered from one vocabulary (`invariants.REPORTED`).
+        client = _Client([json_answer(self._raw())])
+        A.ask(client, description=DESC, plan=plan_of())
+        prompt = client.calls[0]["prompt"]
+        said = prompt.replace("`", " ").replace("*", " ")
+        self.assertIn("monotonic → reports score", said,
+                      "the brief must show the fact the field takes, not the rule shaped as one")
+        self.assertNotIn("reports: monotonic(score)", said,
+                         "the brief may not teach the spelling the validator refuses")
+        self.assertIn("_process", prompt, "the dialect the file will really use")
+        self.assertIn("spelled twice", prompt,
+                      "the pairing the cross-field checks enforce has to be in the instructions")
+
+# ---------------------------------------------------------- every defect, not the last one --
+class DraftFeedbackTests(unittest.TestCase):
+    """A refused draft must teach the next one everything it learned.
+
+    `validate` stops at the first offence — right for a verdict, wrong for a brief. The live run had
+    three defect classes and `arch_review_rounds` three, and each draft was shown one defect, fixed
+    it, and died on the next: 214 s, three completions, and the fallback. Enumerating the rest is
+    free (offline, no engine, no GPU seat, no completion), so the sweep is taken.
+    """
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="gb-arch-draft-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.ws = Path(tmp)
+        self.plan = plan_of()
+
+    def _three_defect_draft(self) -> dict:
+        raw = healthy_raw()
+        raw["contracts"][0]["api"] = ["setup", "Score!"]              # not a name at all
+        raw["contracts"][1]["reports"] = ["the score over time"]      # prose, not a fact
+        raw["state_owners"] = {"ghost": "res://scripts/undeclared_owner.gd"}
+        return raw
+
+    def test_a_refused_draft_reports_every_defect_it_carried(self):
+        client = _Client([json_answer(self._three_defect_draft())])
+        arch, problems, cost = A.ask(client, description=DESC, plan=self.plan)
+        self.assertIsNone(arch)
+        self.assertGreaterEqual(len(problems), 3,
+                                f"one refusal per offence, not one per draft: {problems}")
+        joined = " ".join(problems)
+        for needle in ("api", "reports", "state_owners"):
+            self.assertIn(needle, joined, f"the next draft is never told about {needle}: {problems}")
+
+    def test_the_sweep_never_invents_a_defect_that_would_cost_a_deleted_module(self):
+        # Neutralising a refused *path* means deleting the module, and the defects the hole then
+        # reveals are the harness's, not the author's. The sweep stops where honesty requires it.
+        raw = self._three_defect_draft()
+        raw["contracts"][2]["path"] = "/etc/passwd"
+        first = A.ArchError("arch-invalid",
+                            "contracts[3].path: '/etc/passwd' traverses or escapes the project")
+        got = A._further_defects(raw, f"{first.kind}: {first}", f"{first.kind}: {first}", DESC,
+                                 bound=6)
+        self.assertEqual(len(got), 1,
+                         f"what the sweep could not lift without digging a hole stays unsaid: {got}")
+
+    def test_the_second_draft_is_handed_all_of_them_and_converges(self):
+        client = _Client([json_answer(self._three_defect_draft()), json_answer(healthy_raw())])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=2)
+        self.assertTrue(out.ready, "two drafts are enough once the second is told the truth")
+        self.assertEqual(len(client.calls), 2)
+        brief = client.calls[1]["prompt"]
+        for needle in ("api", "reports", "state_owners"):
+            self.assertIn(needle, brief, f"draft 2 was not told about {needle}")
+
+    def test_a_draft_that_passed_validation_but_failed_the_gates_says_which_gates(self):
+        """`validate` passing is not the review passing, and the run has to say which of the four
+        refused and why. Two counts on the screen (`NOT ready after 1 draft(s)`) and the defect list
+        in the log — the count is the fact, the list is the diagnosis, and the operator who asks
+        "which gate?" at 04:00 should not have to re-run the feature to find out."""
+        import logging
+
+        from gamebuilder.runlog import RunLog
+        from gamebuilder.util import diag
+
+        raw = healthy_raw()
+        raw["contracts"][0]["depends_on"] = [raw["contracts"][1]["path"]]
+        raw["contracts"][1]["depends_on"] = [raw["contracts"][0]["path"]]
+        runlog = RunLog(self.ws, session="arch-gates", min_level="debug")
+        self.addCleanup(runlog.close)
+        self.assertTrue(diag.install_log_bridge(runlog, levels=(logging.DEBUG,)))
+        out = A.refine(self.ws, DESC, plan=self.plan,
+                       client=_Client([json_answer(raw)] * 3), rounds=2)
+        runlog.close(reason="test over")
+        self.assertFalse(out.ready)
+        body = "\n".join(p.read_text(encoding="utf-8", errors="replace")
+                          for p in sorted((self.ws / ".gamebuilder").rglob("*.jsonl"))
+                          if p.is_file())
+        self.assertIn("reviewed NOT ready", body)
+        self.assertIn("2/4 gates", body, "the count of gates that did pass, not just the failure")
+        self.assertIn("dependency-cycle", body, "and the defect itself, not a pointer to it")
+
+    def test_a_refusal_is_readable_afterwards_by_somebody_who_was_not_there(self):
+        """The terminal cuts a refusal to fit; the run log may not cut it at all.
+
+        The live run's whole architecture failure was diagnosable only from `arch refused: …` lines
+        on screen while it happened — the operator's question afterwards ("what did the model actually
+        get blamed for?") had no artifact to answer it. The feed keeps the head and the tail of the
+        sentence; the DEBUG record, bridged by `diag.install_log_bridge`, keeps every byte of every
+        draft that died, which is the difference between a verdict and a diagnosis (rule 20).
+        """
+        import logging
+
+        from gamebuilder.runlog import RunLog
+        from gamebuilder.util import diag
+
+        runlog = RunLog(self.ws, session="arch-debug", min_level="debug")
+        self.addCleanup(runlog.close)
+        self.assertTrue(diag.install_log_bridge(runlog, levels=(logging.DEBUG,)))
+        client = _Client([json_answer(self._three_defect_draft()), json_answer(healthy_raw())])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=2)
+        runlog.close(reason="test over")
+        body = "\n".join(p.read_text(encoding="utf-8", errors="replace")
+                          for p in sorted((self.ws / ".gamebuilder").rglob("*.jsonl"))
+                          if p.is_file())
+        self.assertTrue(out.refusals, "the run must still have had a draft to refuse")
+        first = out.refusals[0]
+        self.assertIn(first[:60], body,
+                      "the refused draft is not in the log — a cut screen line is all we have")
+        self.assertIn("architecture draft 1 refused", body,
+                      "and it has to name the round, or four identical lines say nothing about order")
+
+    def test_the_saved_document_holds_the_refusals_the_headline_points_at(self):
+        # `headline()` cuts a long refusal and names `docs/ARCHITECTURE.md` as the rest of it — so the
+        # file must actually hold them, including the drafts that died on the way to the keeper.
+        client = _Client([json_answer(self._three_defect_draft()), json_answer(healthy_raw())])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=2)
+        self.assertTrue(out.ready)
+        page = (self.ws / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        for said in out.refusals:
+            self.assertIn(said.split(" — hint:")[0].strip(), page.replace("\n", " "),
+                          f"a refusal the terminal printed is missing from the document it cites")
+
+    def test_a_cut_refusal_names_the_file_that_holds_the_whole_text(self):
+        # Rule 20: every drop names itself *and its remedy*. A long refusal cut to a headline with no
+        # address is a `…` with a number on it, and four printed of six is a cut nobody mentioned.
+        out = A.ArchOutcome()
+        out.arch = healthy()
+        out.refusals = ["arch-invalid: contracts[1].api: the model wrote a whole declaration where "
+                        "a member belongs " * 6,
+                        "refused one", "refused two", "refused three", "refused four",
+                        "refused five, which the headline has no room for"]
+        lines = "\n".join(out.headline())
+        self.assertIn("dropped", lines)
+        self.assertIn("docs/ARCHITECTURE.md", lines, "the cut must say where the rest lives")
+        self.assertIn("+2 more", lines, "four printed of six is a cut, and a cut names itself")
+
