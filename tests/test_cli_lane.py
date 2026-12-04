@@ -32,7 +32,7 @@ import threading
 import time
 import unittest
 from unittest import mock
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -547,6 +547,86 @@ class BootNarrationTests(unittest.TestCase):
         self.assertTrue(logs, "the run wrote no log at all")
         body = logs[-1].read_text(encoding="utf-8")
         self.assertIn("boot", body, "the terminal narrated the boot and the log never heard about it")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+class HardStopKeepsItsLedgerTests(unittest.TestCase):
+    """The second Ctrl-C may not close the session record as a run that finished with nothing.
+
+    `Workspace/snake_03122026`, 21:37: the operator pressed Ctrl-C twice. The handler caught
+    `KeyboardInterrupt`, but in raw mode — with the steering lane owning the keyboard — the terminal's
+    0x03 is translated by the *product* into `SystemExit(130)` from `on_sigint`, which sailed past the
+    `except` entirely. The `finally` then ran with `rep` never assigned, and `run.json` closed as
+    `done 0 · failed 0 · attempted 0 · stop_reason "the run ended"` about a run that had planned a
+    feature, convened three sessions and been stopped by a person. Two rules in one line: every stop is
+    a person's, and the record has to say whose (rule 18); the ledger bills what actually ran (rule 40).
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        PAYLOADS.clear()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubVLM)
+        serve_forever_in_thread(self.srv, name="gb-stub-hardstop")
+        self.addCleanup(self.srv.shutdown)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _drive(self, boom):
+        from gamebuilder import cli
+        from gamebuilder.core import factory as F
+        env = dict(LANE_HEADROOM)
+        env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
+                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
+                    "AUTOPILOT_IDLE_S": "0", "GB_AUTOPILOT_IDLE_SLEEP_S": "0",
+                    "GB_AUTOPILOT_FAILURE_BACKOFF_BASE_S": "0",
+                    "GB_AUTOPILOT_FAILURE_BACKOFF_CAP_S": "0",
+                    "NO_COLOR": "1", "COLUMNS": "140"})
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(F.GameFactory, "_feature_pipeline", boom), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = cli.main(["autodiscovery", "make a 3D neon snake: 60fps, grid-locked food",
+                             "--dir", str(self.root), "--no-planner", "--features", "1",
+                             "--review-rounds", "0", "--no-input"])
+        return code, out.getvalue()
+
+    def _record(self) -> dict:
+        p = self.root / ".gamebuilder" / "run.json"
+        self.assertTrue(p.is_file(), f"the session closed no record at all: {p}")
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def test_the_hard_stop_is_recorded_as_a_person_stopping_it(self):
+        from gamebuilder.core.autopilot import FeatureOutcome
+
+        def boom(self, ap, feature, seed):
+            # The pipeline had published its outcome (rule 40) and *then* the second Ctrl-C landed.
+            ap.publish_outcome(FeatureOutcome(seq=1, feature_id=feature.id, title=feature.title))
+            raise SystemExit(130)
+
+        code, screen = self._drive(boom)
+        rec = self._record()
+        self.assertEqual(code, 130, "a stop is never a success exit")
+        self.assertEqual(rec.get("status"), "stopped",
+                         f"a person's Ctrl-C closed the record as {rec.get('status')!r}: {rec}")
+        self.assertEqual(int(rec.get("attempted") or 0), 1,
+                         f"the run swung at one feature and the record says {rec.get('attempted')}")
+        self.assertIn("stop", str(rec.get("stop_reason") or "").lower())
+
+    def test_a_keyboardinterrupt_typed_at_the_terminal_means_the_same_thing(self):
+        from gamebuilder.core.autopilot import FeatureOutcome
+
+        def boom(self, ap, feature, seed):
+            ap.publish_outcome(FeatureOutcome(seq=1, feature_id=feature.id, title=feature.title))
+            raise KeyboardInterrupt()
+
+        code, screen = self._drive(boom)
+        rec = self._record()
+        self.assertEqual(code, 130)
+        self.assertEqual(rec.get("status"), "stopped", rec)
+        self.assertEqual(int(rec.get("attempted") or 0), 1, rec)
 
 
 if __name__ == "__main__":

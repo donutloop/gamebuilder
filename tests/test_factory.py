@@ -1956,10 +1956,6 @@ class RepairBudgetFloorTests(_TeamCase):
                         "QA's pass is bounded by the pass, not by the author's clock")
 
 
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 class OverReachTests(_TeamCase):
     """A role reaching across the team is stopped by the boundary, and the feature survives it."""
 
@@ -2042,6 +2038,69 @@ class InterruptedFeatureTests(_TeamCase):
         self.assertTrue(rep.stop_reason, "a run stopped by a person says so")
         # the ledger is written, and the ledger is the only record that outlives the terminal
         self.assertEqual([r for r in self._rows() if r.get("ev") == "feature"].__len__(), 1)
+
+
+class SeamStopIsNotAnUnverifiedFeature(_TeamCase):
+    """A QA that was never convened is not a feature that failed to be measured.
+
+    `Workspace/snake_03122026`, 21:37:05: one Ctrl-C, the terminal printed `■ not convening qa: the
+    operator asked the run to stop (interrupted)` — and the same feature was booked
+    `unverified — QA produced no machine-captured verdict`. That sentence is not merely unkind, it is a
+    **trigger**: `core/stuck.py`'s `REPAIRS` table matches on it and staffs a priority-0 feature to fix
+    it, so the loop queued `fix-no-captured-verdict-blocking-i` and prepared to pay another team for the
+    operator's own keypress. The distinction the commit gate has to keep: nobody took the measurement
+    (nothing is claimed either way) versus the measurement came back red.
+    """
+
+    class _Ap:
+        """An autopilot whose operator asks it to stop after the first role is convened."""
+
+        def __init__(self):
+            self.abort = threading.Event()
+            self.stop_reason = "interrupt received"
+            self._current = None
+            self.outcomes: list = []
+            self.asks = 0
+
+        def should_stop_soon(self):
+            self.asks += 1
+            return self.asks > 1          # engineer runs; qa is refused at the seam
+
+    def _run(self, behaviour=None, stop=True):
+        from unittest import mock
+        git = FakeGit({})
+        armed = threading.Event()
+        team = TeamFactory(behaviour=dict(behaviour or {}, engineer={"on_run": armed.set}),
+                           git=git, verdicts=["approve"])
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Game over UI screen", detail="a screen that says GAME OVER",
+                   acceptance="the screen shows the final score", verify="godot_cli_test")
+        gf.harness_factory = team
+        # The operator's gesture, modelled where it happens: the author's session finishes, and while
+        # the next role is still queued a hand reaches for the keyboard. `should_stop_soon` is exactly
+        # the seam the product already asks (rule 18), so this patches nothing but the person.
+        with mock.patch.object(F.Autopilot, "should_stop_soon",
+                               lambda self: bool(armed.is_set()) and stop):
+            rep = gf.run("neon snake", max_features=1)
+        return rep.outcomes[-1], team
+
+    def test_the_stopped_feature_names_the_operator_and_not_a_defect(self):
+        from gamebuilder.core.autopilot import INTERRUPTED
+        out, team = self._run()
+        self.assertEqual(out.status, INTERRUPTED, out.error)
+        self.assertNotIn("produced no machine-captured verdict", out.error or "",
+                         "the ladder matches on that sentence and staffs a repair feature for it")
+        self.assertIn("operator", (out.error or "").lower())
+        self.assertEqual(out.sha, "", "a feature nobody measured commits nothing")
+        self.assertTrue(any("stopped at the role seam" in f for f in out.flags),
+                        f"the seam that stopped it must be named: {out.flags}")
+
+    def test_a_feature_that_ran_and_was_never_stopped_still_says_unverified(self):
+        # The other direction: the exemption may not become a way to lose the honesty gate. An
+        # autopilot that is not stopping, with a QA that captured nothing, is still refused.
+        out, team = self._run(behaviour={"qa": {}}, stop=False)
+        self.assertNotEqual(out.status, "done")
+        self.assertIn("machine-captured verdict", out.error or "")
 
 
 if __name__ == "__main__":

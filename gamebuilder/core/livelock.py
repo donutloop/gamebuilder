@@ -247,11 +247,30 @@ class LivelockLedger:
         self._escalated = [d for d in (raw.get("escalations") or []) if isinstance(d, dict)]
 
     def note_operator(self, *, lane: str, target: str, reason: str) -> None:
-        """Queue a decision the loop is not allowed to make. Facts in, verdicts untouched."""
-        self._notes = [n for n in self._notes
-                       if not (n.get("lane") == lane and n.get("target") == target)]
-        self._notes.append({"lane": lane, "target": target, "reason": reason[:600],
-                            "ts": self.clock()})
+        """Queue a decision the loop is not allowed to make. Facts in, verdicts untouched.
+
+        The identity of a note is the **lane and the reason**, not what the lane happened to be
+        working on: the architecture escalation fired once for the session's sentence and once for the
+        feature title, so NEEDS_OPERATOR.md carried two bullets for one fact and a person reading it at
+        04:00 counted two problems. Every target the same refusal was seen against is kept (bounded,
+        newest last) and printed on the one line — the fact survives, the duplication does not.
+        """
+        reason = (reason or "")[:600]
+        existing = next((n for n in self._notes
+                         if n.get("lane") == lane and n.get("reason") == reason), None)
+        if existing is not None:
+            targets = [str(t) for t in (existing.get("targets") or [existing.get("target") or ""])]
+            if target and target not in targets:
+                targets = (targets + [target])[-6:]
+            existing["targets"] = targets
+            existing["target"] = targets[0]
+            existing["seen"] = int(existing.get("seen") or 1) + 1
+            existing["ts"] = self.clock()
+        else:
+            self._notes = [n for n in self._notes
+                           if not (n.get("lane") == lane and n.get("target") == target)]
+            self._notes.append({"lane": lane, "target": target, "targets": [target] if target else [],
+                                "reason": reason, "seen": 1, "ts": self.clock()})
         self._save()
 
     def clear_operator_notes(self, *, lane: str = "", target: str = "") -> int:
@@ -459,8 +478,13 @@ class LivelockLedger:
                 lines.append(f"  inputs it has seen change: {len(v.seen_inputs)} — the last "
                              f"{len(v.seen_inputs) - 1} did not change its answer")
         for n in self._notes[-8:]:
-            lines.append(f"- `{n.get('lane')}` needs a decision on **{n.get('target')}**: "
-                         f"{n.get('reason')}")
+            targets = [str(t) for t in (n.get("targets") or []) if t] or [n.get("target") or ""]
+            who = ", ".join(f"**{t}**" for t in targets[:3])
+            if len(targets) > 3:
+                who += f" (+{len(targets) - 3} more)"
+            times = f" (said {n.get('seen')}×)" if int(n.get("seen") or 1) > 1 else ""
+            lines.append(f"- `{n.get('lane')}` needs a decision on {who}: "
+                         f"{n.get('reason')}{times}")
         if not stuck and not cycle and not self._notes:
             return ""
         lines += ["", "The run keeps working on other backlog; it has stopped paying for the lane "
@@ -496,6 +520,13 @@ class LivelockLedger:
                              "target": v.target, "inputs": v.inputs}
                          for k, v in self._verdicts.items() if v.since_inputs > 1},
             "deadlock": " → ".join(self.deadlock()) or "none",
+            # The queued "only a person can decide this" notes, on the machine plane too. The markdown
+            # file is for a human at 04:00; a reader of `status()` is a feed or a script asking the
+            # same question ("what is it stuck on?") and used to get nothing back about a blocker the
+            # loop had already given up on paying for.
+            "notes": [{"lane": n.get("lane"), "target": n.get("target"),
+                       "targets": list(n.get("targets") or []), "reason": n.get("reason"),
+                       "seen": int(n.get("seen") or 1)} for n in self._notes],
             "corrupt_kept": str(self._corrupt) if self._corrupt else "",
         }
 

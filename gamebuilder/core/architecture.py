@@ -144,6 +144,26 @@ IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 ACTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 AUTOLOAD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,30}$")
 
+#: A *reported fact* is not an identifier. The invariant lane's subjects and the sampler's observed
+#: keys are `score`, `SnakeHead.position`, `Arena/Snake/score` — the same name space
+#: `core/invariants.py` accepts and `core/counterfactual.py::observed_series` matches, so the
+#: architecture may not refuse what the rule lane already believed (`snakehead.position` was exactly
+#: this: the design's own rule subject, copied by `defaults()` into `reports`, refused by
+#: `IDENT_RE`, and the enforceable fallback therefore could not exist either — the whole document
+#: died because two lanes kept two vocabularies for one fact).
+OBSERVABLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:[./][A-Za-z0-9_]+){0,4}$")
+
+
+def observable_key(name: Any) -> str:
+    """The one canonical form for comparing two names of a reported fact.
+
+    Defined here and used by `defaults()` and the coverage gate together, because a comparison that
+    normalises on one side only is a second judge that disagrees with the first: `Arena/Snake.score`
+    and `arena.snake.score` are one fact, and `score` twice must never read as two.
+    """
+    parts = [p.strip().lower() for p in str(name or "").replace("/", ".").split(".")]
+    return ".".join(p for p in parts if p)
+
 #: the bounds a document may not exceed. Each is a smell an author can lift in one edit, and each is
 #: here because the alternative — an unbounded god-module — is what the loop ships when nobody says no.
 MAX_STATE = 12
@@ -448,7 +468,8 @@ def _clean(text: Any, cap: int = 240) -> str:
 
 
 def _strs(value: Any, cap: int, *, pattern: re.Pattern[str] | None = None,
-          lower: bool = False, field_: str = "field", refuse_past: int | None = None) -> list[str]:
+          lower: bool = False, field_: str = "field", refuse_past: int | None = None,
+          hint: str = "lowercase letters, digits and underscores, starting with a letter") -> list[str]:
     """A list of names, or a refusal naming the field and the shape that would have worked.
 
     A bare string where a list was meant is the single most common thing a model does with an array
@@ -473,8 +494,7 @@ def _strs(value: Any, cap: int, *, pattern: re.Pattern[str] | None = None,
             continue
         s = s.lower() if lower else s
         if pattern is not None and not pattern.match(s):
-            raise ArchError("arch-invalid", f"{field_}: {s!r} is not a valid name",
-                            "lowercase letters, digits and underscores, starting with a letter")
+            raise ArchError("arch-invalid", f"{field_}: {s!r} is not a valid name", hint)
         if s not in out:
             out.append(s)
             if refuse_past is not None and len(out) > refuse_past:
@@ -585,8 +605,11 @@ def validate(raw: dict[str, Any], *, description: str = "", source: str = "model
                                  field_=f"contracts[{i}].forbidden_deps"),
             owns_state=_strs(item.get("owns_state"), SANITY_STATE, pattern=IDENT_RE,
                              field_=f"contracts[{i}].owns_state", refuse_past=SANITY_STATE),
-            reports=_strs(item.get("reports"), 12, pattern=IDENT_RE,
-                          field_=f"contracts[{i}].reports"),
+            reports=_strs(item.get("reports"), 12, pattern=OBSERVABLE_RE,
+                          field_=f"contracts[{i}].reports",
+                          hint="a fact the game reports: `score`, `SnakeHead.position` or "
+                               "`Arena/Snake/score` — the same names the invariant lane takes "
+                               "as a rule subject"),
             reads=_strs(item.get("reads"), 8, field_=f"contracts[{i}].reads"),
             writes=_strs(item.get("writes"), 8, field_=f"contracts[{i}].writes"),
             handles=_strs(item.get("handles"), 12, pattern=ACTION_RE, lower=True,
@@ -821,24 +844,31 @@ def _r_coverage(arch: Architecture, ctx: ReviewContext) -> ReviewVerdict:
             if not any(low in k.lower() or k.lower() in low for k in arch.data_owners):
                 defects.append(f"data-unowned: {str(thing)!r} is saved or loaded by the design and "
                                "nobody is responsible for it in `data_owners`")
-        reporters = {r for c in arch.contracts for r in c.reports}
+        reporters = {observable_key(r) for c in arch.contracts for r in c.reports}
+        from .invariants import reported_names as _reported
         for rule in list(getattr(plan, "invariants", []) or []):
-            args = dict((rule or {}).get("args") or {})
             kind = str((rule or {}).get("kind") or "")
-            subject = _clean(args.get("subject") or (rule or {}).get("subject"), 60).lower()
-            # A rule whose subject is a node list, an action or "no errors" needs no reporting
-            # module; demanding one would be a defect the author cannot lift.
-            if kind in ("input_mapped", "nodes_exist", "no_project_errors", "reachable",
-                        "distinct_members"):
+            # What this kind needs reported is the vocabulary's answer, not this gate's guess: an
+            # `event_after_input` is reported through its `event`, a `conservation` through both sides,
+            # an `input_mapped` not at all. Asking every kind for a `subject` refused rules the rule
+            # lane had itself accepted, and called the author — who could not satisfy it — the defect.
+            names = _reported(rule or {})
+            if not names:
+                # Either an offline kind (the scan reports it) or a rule whose author named nothing.
+                # The first is nothing to check; the second cannot be reached from the design lane,
+                # which requires the field, so it is only said when the rule *should* report something.
+                from .invariants import REPORTED as _REPORTED
+                if _REPORTED.get(kind):
+                    checks += 1
+                    defects.append(f"rule-nameless: the rule {kind} names nothing for the game to "
+                                   "report, so it can never be measured — name the one fact it is about")
                 continue
-            checks += 1
-            if not subject:
-                defects.append(f"rule-subjectless: the rule {kind} names no subject, so nothing can "
-                               "report it and `rules-measured` cannot pass")
-            elif subject not in reporters:
-                defects.append(f"rule-unreported: the rule {kind}({subject}) will never be measured "
-                               f"— no module lists {subject!r} in `reports`, so nothing calls "
-                               "GBSpec.report for it")
+            for subject in names:
+                checks += 1
+                if observable_key(subject) not in reporters:
+                    defects.append(f"rule-unreported: the rule {kind}({subject}) will never be "
+                                   f"measured — no module lists {subject!r} in `reports`, so nothing "
+                                   "calls GBSpec.report/GBSpec.event for it")
         served = {m.lower() for s in arch.scenes for m in s.milestones}
         for milestone in list(getattr(plan, "milestones", []) or []):
             checks += 1
@@ -1380,6 +1410,24 @@ ASK_TOKENS = 16000
 MAX_ASK_TOKENS = 64000
 
 
+def _unique(*groups: Any) -> list[str]:
+    """One fact, once, in first-seen order (rule 20).
+
+    Two drafts can name the same refusal, and the fallback path joins the draft refusals to the
+    fallback's own receipts — so `out.problems` used to carry `no model available to design the
+    architecture with` twice for one dead client. `headline()` renders a *repeat* as `(×N)`, which only
+    means something if the list underneath it says the fact once; a reader counting lines in
+    `docs/ARCHITECTURE.md` must not count one blocker twice.
+    """
+    seen: dict[str, None] = {}
+    for group in groups:
+        for item in (group or []):
+            text = str(item or "").strip()
+            if text:
+                seen.setdefault(text, None)
+    return list(seen)
+
+
 def ask(client: Any, *, description: str, plan: Any = None,
         prior_defects: list[str] | None = None, max_tokens: int = ASK_TOKENS,
         allowed: list[str] | None = None) -> tuple[Architecture | None, list[str], dict[str, Any]]:
@@ -1551,7 +1599,16 @@ def _blamed(raw: dict[str, Any], message: str) -> tuple[str, int, str] | None:
         for i, item in enumerate(items):
             if not isinstance(item, dict):
                 continue
-            have = str(item.get(field, ""))
+            have = item.get(field, "")
+            if isinstance(have, list):
+                # A list field (`api`, `signals`, `reports`) is blamed by *entry*, so the entry is the
+                # address. Matching only `str(have)` would never hit, the index would be believed, and
+                # the repair would edit whichever item `validate` happened to have numbered — the
+                # off-by-one this function's own docstring warns about, arriving from the other side.
+                if any(str(x).strip() == want for x in have):
+                    return key, i, field
+                continue
+            have = str(have)
             # The validator speaks in normalised paths (`_path` prefixes `res://` before it refuses), the
             # author speaks in whatever they typed — `'scripts/player'` in the document and
             # `'res://scripts/player'` in the message are the same line. Matching only the exact string
@@ -1628,6 +1685,8 @@ def _repair_field(raw: dict[str, Any], message: str, receipts: list[str]) -> boo
         return False
     item = items[idx]
     current = str(item.get(field) or "")
+    if field in ("api", "signals"):
+        return _repair_member(item, field, receipts)
     if field != "path":
         return False
     if key == "scenes":
@@ -1646,6 +1705,86 @@ def _repair_field(raw: dict[str, Any], message: str, receipts: list[str]) -> boo
     if moved:
         receipts.append(f"and {moved} reference(s) to it moved with the name (one module, one name — "
                         "owners, dependencies and handlers were not chosen by the harness)")
+    return True
+
+
+#: What a model puts in front of a member name when it writes an interface out the way the editor
+#: shows it: decorators, `static`, `func`, `signal`.
+_MEMBER_PREFIX = re.compile(r"^(?:(?:@[\w.]+|\s)+)*(?:static\s+)?(?:func|signal)\s+", re.I)
+
+
+def _member_name(current: Any) -> tuple[str | None, str | None]:
+    """`func get_next_position(pos: Vector2i, action: StringName) -> Vector2i` → `get_next_position`.
+
+    The contract's `api`/`signals` fields name *members*, and GDScript spells a member as a
+    declaration. Stripping the keyword, the parameter list, the return type and the class the author
+    qualified it with is a fact about the engine's own notation, not a guess about intent: the claim
+    does not change, and the signature lives in the file the enforceability gate reads anyway. What
+    would take taste is refused instead — a name nobody wrote is never invented, and a name the
+    author chose (`GetState`) is never re-lowercased, because a repair that makes the document
+    disagree with the code is worse than the refusal it avoided.
+
+    Like every repair here it returns a receipt, so the change is readable in
+    `docs/ARCHITECTURE.md` rather than invisible.
+    """
+    raw = str(current or "").strip().strip("`").strip()
+    if not raw:
+        return None, None
+    said = ""
+    s = _MEMBER_PREFIX.sub("", raw)
+    if s != raw:
+        said = "declaration"
+    if "(" in s:
+        s = s.split("(", 1)[0].strip()
+        said = said or "signature"
+    s = s.split("->", 1)[0].strip()
+    s = s.split(":", 1)[0].strip()
+    if not s or s == raw:
+        return None, None                       # a repair that changes nothing is a refusal
+    if "." in s:                                 # `SnakeBody.reset` names the member of a class
+        head, _dot, tail = s.rpartition(".")
+        if not (head.isidentifier() and tail.isidentifier()):
+            return None, None
+        s = tail
+        said = "qualified name"
+    if not IDENT_RE.match(s):
+        return None, None
+    return s, (f"the {said or 'spelling'} {raw!r} was written as a declaration; the contract names "
+               f"members, so it is kept as `{s}` — the signature itself lives in the file")
+
+
+def _repair_member(item: dict[str, Any], field: str, receipts: list[str]) -> bool:
+    """Repair the entries a refusal blamed inside `api`/`signals`, in place.
+
+    Every failing entry in the blamed list is repaired in one pass, because a model that writes one
+    signature writes eight — and `_ask`'s repair budget is five rounds, so a one-at-a-time repair
+    would run out of rounds on the model's *spelling* and drop its design. The safety property is
+    kept the other way round: if any single entry is not a naming problem, nothing is repaired and
+    the document is refused, so this cannot be used to push a document through with junk where its
+    interface should be.
+    """
+    values = item.get(field)
+    if not isinstance(values, list):
+        return False
+    fixes: list[tuple[int, str, str]] = []
+    seen = {str(v).strip() for v in values if IDENT_RE.match(str(v or "").strip())}
+    for i, value in enumerate(values):
+        text = str(value or "").strip()
+        if not text or IDENT_RE.match(text):
+            continue
+        fixed, receipt = _member_name(text)
+        if not fixed or fixed == text:
+            return False                        # this entry is not a naming problem: refuse
+        fixes.append((i, fixed, receipt))
+    if not fixes:
+        return False
+    for i, fixed, receipt in reversed(fixes):
+        if fixed in seen:                       # the repair collapsed two names into one
+            values.pop(i)
+        else:
+            values[i] = fixed
+            seen.add(fixed)
+        receipts.append(receipt)
     return True
 
 
@@ -1675,6 +1814,21 @@ def _script_path(current: str) -> tuple[str | None, str | None]:
         return s + ".gd", (f"the model named the script {current!r} without an extension; the "
                            "contract names the engine's own form, `<name>.gd`")
     return (s, None) if ext == "gd" else (None, None)
+
+
+def _slug_name(text: Any, fallback: str) -> str:
+    """A design system's name → an identifier the validator will accept, or the fallback.
+
+    This is the fallback's own naming rule, applied to our own words, and it exists because the
+    fallback must be *satisfiable by construction* (rule 37): a system called `3D Renderer` used to
+    reach `validate` as `3d_renderer`, fail `IDENT_RE` on `owns_state`/`signals`, and — since
+    `_drop_blamed` may only drop an unnammable *file* — take the whole enforceable document down with
+    it. A fallback that can be killed by the plan's prose is a wall wearing a safety net.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")[:24]
+    if not IDENT_RE.match(slug):
+        slug = ("m_" + slug).strip("_")[:24]
+    return slug if IDENT_RE.match(slug) else fallback
 
 
 def _normalise_scenes(paths: list[Any]) -> tuple[list[str], list[str]]:
@@ -1788,7 +1942,7 @@ def defaults(description: str, plan: Any = None) -> dict[str, Any]:
     owners_data: dict[str, str] = {}
     imap: dict[str, str] = {}
     for i, system in enumerate(systems[:10], start=1):
-        slug = re.sub(r"[^a-z0-9]+", "_", system.lower()).strip("_") or f"system{i}"
+        slug = _slug_name(system, f"system{i}")
         path = f"res://scripts/{slug}.gd"
         owns = [slug] if not owners.get(slug) else []
         contracts.append({
@@ -1835,26 +1989,55 @@ def defaults(description: str, plan: Any = None) -> dict[str, Any]:
     # Wiring that here — rather than leaving the fallback to fail `rule-unreported` forever — is what
     # makes an undesigned game *checkable*; a rule nothing reports is the `rules-measured` breach the
     # invariant lane already refuses, and a fallback that could never pass review would be a wall.
-    reporters = {r for c in contracts for r in c["reports"]}
+    reporters = {observable_key(r) for c in contracts for r in c["reports"]}
     subjects = []
+    unnamed: list[str] = []
+    from .invariants import reported_names as _reported
     for rule in list(getattr(plan, "invariants", []) or []):
-        args = dict((rule or {}).get("args") or {})
-        subject = " ".join(str(args.get("subject") or (rule or {}).get("subject") or "").split())
-        subject = subject.lower()
-        if subject and subject not in reporters and subject not in subjects:
-            subjects.append(subject)
+        # The fact each kind obliges somebody to report comes from the vocabulary's table, so the
+        # fallback staffs a reporter for an event rule's *event* rather than for a subject it has not
+        # got — which is what left `event_after_input` permanently unreported and the document
+        # permanently not-ready on the live run.
+        for subject in _reported(rule or {}):
+            subject = " ".join(str(subject).split())
+            # The key is canonical, the *name kept* is the plan's own spelling: `SnakeHead.position` is
+            # what the sampler's whole-key match looks for, and lowercasing it here would make the
+            # contract disagree with the node the instrument reads.
+            key = observable_key(subject)
+            if not key:
+                continue
+            if not OBSERVABLE_RE.match(subject):
+                # The rule lane accepts a free-text subject; a *reported fact* has to be a name, because
+                # `GBSpec.report(name, …)` and the sampler's keys are names. Naming it for the design
+                # would invent a claim, and refusing the whole enforceable document over one prose
+                # subject is rule 37's wall again — so it is left out, and said.
+                unnamed.append(subject)
+                continue
+            if key not in reporters and key not in {observable_key(s) for s in subjects}:
+                subjects.append(subject)
     by_state = {s: c for c in contracts for s in c["owns_state"]}
     sink = contracts[-1] if contracts else None
     for subject in subjects[:12]:
-        home = by_state.get(subject) or sink
+        home = by_state.get(observable_key(subject)) or by_state.get(subject) or sink
         if home is None:
             break
         if subject not in home["reports"]:
             home["reports"].append(subject)
-        reporters.add(subject)
-        for case in home["cases"]:
-            if case["kind"] == "happy" and "reports" not in case["then"]:
-                case["then"] = f"it reports {subject} from the game loop and no error is printed"
+        reporters.add(observable_key(subject))
+    # The happy case says what the module will hand the instrument, in the same words the `reports`
+    # field uses. This used to be a one-shot string built inside the loop above — guarded on
+    # `"reports" not in case["then"]` against a generated sentence that already contained the word
+    # `reports`, so it never once fired and every fallback module promised only to "report its own
+    # values", which no gate can fail. One case per module, naming every fact it owns.
+    for c in contracts:
+        if not c["reports"]:
+            continue
+        facts = ", ".join(f"`{r}`" for r in c["reports"][:6])
+        for case in c["cases"]:
+            if case["kind"] == "happy":
+                case["then"] = (f"it reports {facts} from the game loop "
+                                f"(`GBSpec.report`/`GBSpec.event`/`report_list`, whichever the rule "
+                                "reads) and no error is printed")
                 break
     # The saved things the design promises: each one gets exactly one responsible module, or the
     # coverage gate will (rightly) say nobody is in charge of the save file.
@@ -1905,7 +2088,10 @@ def defaults(description: str, plan: Any = None) -> dict[str, Any]:
             f"state value, one handler per input action.",
             "contracts": contracts, "scenes": scene_contracts, "autoloads": {},
             "input_map": imap, "state_owners": owners, "data_owners": owners_data,
-            "decisions": [], "problems": scene_receipts}
+            "decisions": [], "problems": scene_receipts + [
+        f"the rule subject {s!r} is not a name the harness can report (`GBSpec.report` takes a name, "
+        f"and so does the node sampler): no module was told to report it, and the coverage gate will "
+        f"say so — rename the rule to name one fact" for s in unnamed[:6] if s]}
 
 
 # ---------------------------------------------------------------------- store
@@ -2280,7 +2466,7 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
             # came back as prose, or a field the validators refused and repaired, stays in the record
             # even though the draft that finally passed is ready. "Ready" describes the document, not
             # the whole session that produced it.
-            out.problems = list(problems) + list(candidate.problems or [])
+            out.problems = _unique(problems, candidate.problems or [])
             out.refusals = list(refused_drafts)
             store.save(candidate)
             return out
@@ -2296,13 +2482,26 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
         fallback, receipts = _fallback_document(description, plan)
         if fallback is None:
             # The one remaining way to hand the team nothing. It is still not an exit (rule 18), but it
-            # must never be a shrug either: the reasons go to the run log at WARNING, to the ledger's
-            # note, to the terminal, and to a person through the single NEEDS_OPERATOR.md writer.
-            out.problems = problems + list(receipts)
+            # must never be a shrug either: the reasons go to the run log, to the ledger's note, to the
+            # terminal through the caller's own line, and to a person through the single
+            # NEEDS_OPERATOR.md writer.
+            out.problems = _unique(problems, receipts, [
+                # The `or "no reason reported"` below was the code admitting it could reach here with
+                # nothing to say. A run with no contract has a reason, and saying it is the whole job
+                # of this branch: the caller's line, the ledger note and NEEDS_OPERATOR.md all read it.
+                "nothing to build against: neither the model nor the enforceable fallback produced "
+                "a document, so no module contract exists for this feature"])
             out.refusals = list(refused_drafts)
             out.cost = cost_total
-            log.warning("the architecture lane produced no document at all: %s",
-                        "; ".join(out.problems[:4]) or "no reason reported")
+            # DEBUG, not WARNING, and the reason is the terminal. The feed owns the logger's WARNING
+            # stream (`feed.attach()` puts every `log.warning` on the volatile line), so a WARNING here
+            # arrived as a second, unclocked copy of the sentence the caller was about to print — the
+            # `log.warning` + `!` + `arch` triple the live run's log shows for one fact (rule 9: one
+            # voice per fact; `client.note_wait` obeys the same rule). The bridge still writes the
+            # record to the run log, traceback-and-all fidelity, so nothing is silenced — the screen
+            # just stops saying it twice in two wordings.
+            log.debug("the architecture lane produced no document at all: %s",
+                      "; ".join(out.problems[:4]) or "no reason reported")
             _escalate(livelock, description, out.problems)
             out.escalated = True
             return out
@@ -2317,14 +2516,15 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
                    else "it passed all four gates")
         _note = (f"nobody designed this architecture: the model produced nothing this "
                  f"session could keep, so the enforceable fallback is in force and {verdict}")
-        fallback.problems = (list(fallback.problems or []) + list(problems) + list(receipts)
-                             + [_note])
+        # The document is believed and *printed*: these lines reach `docs/ARCHITECTURE.md` and the
+        # feed's `arch refused:` rendering. One fact, once, or a person counts one blocker twice.
+        fallback.problems = _unique(fallback.problems, problems, receipts, [_note])
         best_arch, best_report = fallback, report
         notes_out = [_note]
         out.rounds = max(out.rounds, 0)
     out.arch, out.report, out.ready, out.cost = best_arch, best_report, bool(
         best_report and best_report.ready), dict(cost_total)
-    out.problems = problems + list(best_arch.problems or [])
+    out.problems = _unique(problems, best_arch.problems or [])
     out.refusals = list(refused_drafts)
     out.notes = list(notes_out)
     store.save(best_arch)

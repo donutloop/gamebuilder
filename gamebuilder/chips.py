@@ -335,8 +335,17 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
         return f"vision {d.get('polish')}/5 {flags}".strip()
 
     if name == "shell_run":
-        code = _first([_EXIT], text)
-        return f"exit={code if code is not None else '?'}"
+        # The exit code the tool *measured*, read from its own `data` first. The text fallback looks
+        # for `exit=0`, and the shell lane writes `(exit 0, 0.0s)` — with no `=` — so in the live run
+        # every one of the engineer's eleven commands rendered `exit=?`, green or red alike: the one
+        # place an operator could see a non-zero shell exit was a column that could not say it. `?`
+        # now means the honest thing — nobody measured it (timed out, or no code came back).
+        code = d.get("exit")
+        if code is None:
+            code = _first([_EXIT], text)
+        if code is None:
+            return "exit=timeout" if d.get("timed_out") else "exit=?"
+        return f"exit={code}"
 
     return ""
 

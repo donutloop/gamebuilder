@@ -360,6 +360,24 @@ class Roadmap:
         self.save()
         return f
 
+    def mark_planned(self, fid: str, note: str = "") -> Feature | None:
+        """Put a feature back in the queue **as neither a pass nor a failure**.
+
+        The only caller is a feature the operator stopped mid-flight. `mark_failed` is not that fact:
+        it applies the attempt ceiling, so four Ctrl-Cs in a row would retire a feature the loop never
+        got to measure — retirement is the budget that attempts spend (rule 18), not a toll on a
+        person's stop sign. `attempts` is not touched here either way: history the next pass needs is
+        not a counter to zero out.
+        """
+        f = self.get(fid)
+        if not f:
+            return None
+        f.status = PLANNED
+        f.note = (note or "interrupted").strip()[:400]
+        f.ts = time.time()
+        self.save()
+        return f
+
     def mark_failed(self, fid: str, reason: str, blocked: bool = False) -> Feature | None:
         f = self.get(fid)
         if not f:

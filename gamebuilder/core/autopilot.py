@@ -39,12 +39,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .planner import refuse_unverifiable as _refuse_unverifiable
 from .roadmap import BLOCKED, Feature, Roadmap
 from .metrics import billed
 from .stuck import (BREAKOUT, DECOMPOSE, PRODUCE, QUEUE_KEY, REPAIR, REST, ROTATE, REVIVE,
                      STUCK_QUEUE, Move, StuckCabinet, StuckSignal)
 from .generate import BacklogGenerator
 from .steer import Note, SteerError, SteerInbox, turns_requested
+
+#: A feature a **person** stopped mid-flight. Not a verdict — nothing was measured, so nothing may be
+#: claimed either way — and deliberately not a `failed` feature, because the status decides who spends
+#: an attempt (`Roadmap.mark_failed` retires at the attempt ceiling) and who gets consulted about it
+#: (the escalation ladder). An operator's Ctrl-C is a stop sign, not a defect report.
+INTERRUPTED = "interrupted"
+
+#: Outcomes that neither spend a feature's attempts nor send the stuck ladder looking for a move.
+#: `skipped` is the loop's own honest "there was nothing here to measure"; `interrupted` is the
+#: operator's. Both used to fall into the failure branch, which made a person's stop sign a work item.
+NOT_A_FAILURE = ("done", "skipped", INTERRUPTED)
 
 log = logging.getLogger("gamebuilder.autopilot")
 
@@ -166,7 +178,21 @@ class AutopilotReport:
 
     @property
     def failed(self) -> int:
-        return sum(1 for o in self.outcomes if not o.ok)
+        """Features the **box** could not ship.
+
+        Not `not o.ok`: that counted an honest `skipped` decline and a feature somebody stopped with
+        Ctrl-C as failures, so the closing block told the operator the loop had lost two features when
+        one was a decision and one was their own keypress. A stop is a person's, and the report says so.
+        """
+        return sum(1 for o in self.outcomes if o.status not in NOT_A_FAILURE)
+
+    @property
+    def interrupted(self) -> int:
+        return sum(1 for o in self.outcomes if o.status == INTERRUPTED)
+
+    @property
+    def skipped(self) -> int:
+        return sum(1 for o in self.outcomes if o.status == "skipped")
 
     def exit_code(self) -> int:
         """0 shipped something, 1 nothing shipped, 3 the host/endpoint refused to cooperate."""
@@ -584,6 +610,17 @@ class Autopilot:
                 # a healthy project, buying breakout sessions nobody asked for.
                 self.cabinet.note_progress()
                 self.stuck_hint = self.stuck_hint_for = ""
+            elif outcome.status == INTERRUPTED:
+                # **A person stopped this one; the box did not.** The escalation ladder exists for a
+                # blocker nobody was assigned to. Feeding it a feature whose QA session was never
+                # convened because somebody pressed Ctrl-C makes the loop staff *work* against its own
+                # operator's gesture, and that happened on `snake_03122026`: one Ctrl-C at 21:37 and
+                # `↷ stuck … produced no machine-captured verdict` booked `repair`, queueing a
+                # priority-0 `fix-no-captured-verdict-blocking-i` for the next session to chase. The
+                # stop reason ends the cycle on the next turn; until then the queue is left alone, the
+                # attempts stay unspent, and nothing here counts as a failure.
+                self.reporter(f"  ◻ {feature.id} interrupted by the operator — the ladder is not "
+                              f"asked about a stop a person asked for")
             else:
                 consecutive_failures += 1
                 self._note_error(outcome)
@@ -906,8 +943,13 @@ class Autopilot:
             res.seq, res.feature_id, res.title = seq, feature.id, feature.title
             if ev.is_set() and res.status != "done":
                 res.flags.append("time-boxed")
-            if res.status not in ("done", "skipped"):
+            if res.status not in NOT_A_FAILURE:
                 self.roadmap.mark_failed(feature.id, res.error or "unverified")
+            elif res.status == INTERRUPTED:
+                # The feature stays planned with its attempts intact — see the note in `_run_cycle`.
+                # `mark_failed` is what retires a feature at the attempt ceiling, and a person's
+                # Ctrl-C must not be able to spend one.
+                self.roadmap.mark_planned(feature.id, f"interrupted: {res.error or 'stopped'}")
             return res
         except Exception as exc:                                # noqa: BLE001 - the loop outlives the team
             log.exception("feature %s crashed the pipeline", feature.id)
@@ -1005,7 +1047,7 @@ class Autopilot:
             # Handover for the next, amnesiac session. Written whether or not this one succeeded:
             # a session that explains its own failure is what keeps feature N+1 from repeating it.
             self._write_state(harness, feature, out)
-            if out.status != "done":
+            if out.status not in NOT_A_FAILURE:
                 self.roadmap.mark_failed(feature.id, out.error or "unverified")
             return out
         except Exception as exc:                            # noqa: BLE001 - the loop outlives the session
@@ -1142,13 +1184,23 @@ class Autopilot:
             log.warning("planner failed (%s); falling back to the seeded backlog", exc)
             return 0
         added = 0
-        for it in items:
+        kept, refusals = _refuse_unverifiable(items if isinstance(items, list) else [])
+        for said in refusals:
+            # Said, not swallowed. A dropped item nobody hears is the same failure as an empty
+            # ledger, and the operator watching the terminal needs to know the loop *refused* an
+            # idea rather than that the model never had it.
+            self.reporter(f"  ⛌ planner refused: {said[:200]}")
+            log.warning("planner item refused: %s", said)
+        for it in kept:
             if isinstance(it, dict):
                 self.roadmap.add(str(it.get("title") or ""), detail=str(it.get("detail") or ""),
                                  priority=int(it.get("priority") or 100), origin="agent",
                                  verify=str(it.get("verify") or ""),
                                  acceptance=str(it.get("acceptance") or ""))
                 added += 1
+        if not added and items:
+            self.reporter(f"  ⛌ every proposed feature was refused ({len(refusals)}); the loop "
+                          f"keeps the backlog it has")
         return added
 
     def _stop_reason(self, max_features: int, max_minutes: float, t0: float,
