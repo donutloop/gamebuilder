@@ -479,7 +479,128 @@ def _mtime(root: Path, rel: str) -> float:
         return 0.0
 
 
-def require(store: ADRStore, path: str) -> tuple[bool, str, str]:
+# --------------------------------------------------------------------------- writing
+#
+# Three sentences used to be the whole cost of this door, and one run could not pay them. The gate
+# asks for six filled sections; the project already holds a module contract that says who owns each
+# state value, what api it exposes and which facts it reports — and the session whose author died with
+# **26 reads to 1 write** spent its clock on exactly that question. `draft_for` is the bridge: it
+# renders a decision **from the contract**, and stamps where each line came from. It fills only what the
+# caller left blank, it is opt-in per call, and it refuses rather than pads — a decision the loop
+# drafted by itself is still a receipt a person can read and disagree with, provided it says so.
+
+def _module_for(arch: Any, path: str) -> Any:
+    """The contract module that owns `path`.
+
+    Delegates to `Architecture.contract()` rather than matching here: "which module owns this file" is
+    one question with one answer in this repo, and a second matcher in this lane would disagree with
+    the four gates about which files are the author's (rule 19's two-answers bug, in the lane whose job
+    is to quote the contract).
+    """
+    if arch is None:
+        return None
+    try:
+        return arch.contract(str(path or "").strip())
+    except Exception:                                                # noqa: BLE001 - a helper, not a gate
+        return None
+
+
+def _joined(items: Any, n: int = 6, tick: bool = True) -> str:
+    got = [str(i) for i in (items or []) if str(i).strip()][:n]
+    return ", ".join(f"`{g}`" if tick else g for g in got)
+
+def draft_for(arch: Any, paths: list[str], *, feature: str = "") -> dict[str, Any]:
+    """A submittable decision rendered from the module contract, or `{}` when there is nothing to draft.
+
+    No contract, or no module claiming this file, is a named absence — the tool then refuses and says
+    which, instead of padding six sections with the author's name and a shrug.
+    """
+    want = [_norm(p) for p in paths if str(p).strip()]
+    if arch is None or not want:
+        return {}
+    module = _module_for(arch, want[0])
+    if module is None:
+        return {}
+    name = (str(getattr(module, "class_name", "") or "").strip()
+            or Path(str(getattr(module, "path", "") or want[0])).stem)
+    purpose = str(getattr(module, "purpose", "") or "").strip()
+    api, signals = getattr(module, "api", []) or [], getattr(module, "signals", []) or []
+    reports, deps = getattr(module, "reports", []) or [], getattr(module, "depends_on", []) or []
+    owns = list(getattr(module, "owns_state", []) or [])
+    writes = [w for w in (getattr(module, "writes", []) or []) if str(w).strip()]
+    handles = list(getattr(module, "handles", []) or [])
+    verify = str(getattr(module, "verify", "") or "").strip()
+    # The document's own ownership map, quoted rather than re-derived: the contract says who owns each
+    # state value globally, and quoting it is what makes the decision checkable against the gates.
+    owned_elsewhere = sorted(k for k, v in (getattr(arch, "state_owners", {}) or {}).items()
+                             if _norm(str(v)) == _norm(str(getattr(module, "path", ""))) or k in owns)
+    owns = owns or owned_elsewhere
+
+    context = " ".join(x for x in (
+        f"The module contract names {_norm(str(getattr(module, 'path', '') or want[0]))} "
+        f"(class `{name}`) as the owner of {_joined(owns, 6, False) or 'its own state'}:",
+        purpose,
+        (f"Systems: {_joined(getattr(module, 'systems', []) or [], 4, False)}."
+         if getattr(module, "systems", None) else ""),
+        (f"Handles input: {_joined(handles, 4, False)}." if handles else ""),
+        (f"Persists: {_joined(writes, 3, False)}." if writes else ""),
+        f"Feature in progress: {feature}." if feature else "",
+    ) if str(x).strip()).strip()
+    decision = " ".join(x for x in (
+        f"`{name}` is the only module that writes "
+        + (_joined(owns, 6, False) if owns else "its own state")
+        + ", and it reaches the rest of the game through "
+        + (_joined(api, 4) if api else "the api named in the contract")
+        + ((" and the signals " + _joined(signals, 3)) if signals else "") + ".",
+        "Nothing else writes those values and nothing reaches into the node for them.",
+    ) if str(x).strip()).strip()
+    consequences = " ".join(x for x in (
+        "Anything else that needs these values reads them or asks; a second writer is a contract "
+        "break and the drift gate names it.",
+        (f"Depends on {_joined(deps, 4, False)}." if deps else "Depends on nothing the contract "
+                                                              "declares."),
+        (f"Reports {_joined(reports, 4)} so the rule and causal lanes can measure it." if reports
+         else "Reports nothing yet — an unreported fact is measured as unevidenced, so this module "
+              "owes the loop a `report` call before any rule about its state can be judged."),
+        (f"Decided checkable by `{verify}`." if verify else ""),
+    ) if str(x).strip()).strip()
+    # A title cut mid-clause reads like a truncated file, so: the first clause of the purpose, or the
+    # ownership sentence, never half a sentence.
+    brief = (purpose.split(":", 1)[-1].split(".", 1)[0].split(",", 1)[0].strip()
+             or f"the contract's owner of {_joined(owns, 3, False) or 'its state'}")
+    return {
+        "title": f"{name}: {brief[:80]}",
+        "context": context, "decision": decision, "consequences": consequences,
+        "affects": want,
+        # The receipts go where the record already renders them — `evidence`, "Evidence cited" — because
+        # a drafted decision is not a decision a person argued, and the reviewer is entitled to see
+        # which it is without opening the JSON. `source` stays the role's: validate() admits
+        # agent|model|operator, and inventing a fourth value here would have the record refused.
+        "evidence": ["drafted from .gamebuilder/architecture.json module " + name,
+                     "sections rendered from the contract: context, decision, consequences"],
+    }
+
+
+def write_hint(paths: list[str], *, seeded: bool = False) -> str:
+    """The one sentence every door says when a write has no decision behind it.
+
+    Three places wrote this hint by hand and each taught a different call; the gate's version assumed
+    the author already knew the six section names, which is precisely the assumption a stuck session is
+    paying for.
+    """
+    joined = ", ".join(f'"{p}"' for p in paths[:3]) or '"scripts/….gd"'
+    if seeded:
+        return (f'adr_write(affects=[{joined}], draft_from_contract=true) — the module contract '
+                'already says who owns this file, what api it exposes and what it reports, so the six '
+                'sections render from it; anything you pass yourself wins, and the record says which '
+                'lines came from where')
+    return (f'adr_write(title=…, decision=…, consequences=…, affects=[{joined}]) — all six sections, '
+            'each 20+ characters, or the register refuses it; '
+            f'adr_status(action="draft", paths=[{joined}]) shows the version the module contract '
+            'would render')
+
+
+def require(store: ADRStore, path: str, *, arch: Any = None) -> tuple[bool, str, str]:
     """The write gate's one question: may this file be written right now? `(ok, kind, hint)`.
 
     Not-applicable is `(True, "", "")`: the engine's own files, docs, and anything that is not a
@@ -506,9 +627,10 @@ def require(store: ADRStore, path: str) -> tuple[bool, str, str]:
             f"{want}; fix or remove them — the lane will not guess whether your decision is in a "
             "file it could not parse")
     return False, "adr-missing", (
-        f"no accepted ADR covers {want}; call adr_write first: title, decision (what you chose and "
-        f"over what), affects=[\"{want}\"] — the ADR is the place the design gets argued, and the "
-        "code is the place it stops being arguable")
+        f"no accepted ADR covers {want}; "
+        # An offer that would fail is a hint that costs a turn, so the door is only opened when there
+        # really is a contract module behind this file to render the answer from.
+        + write_hint([want], seeded=bool(draft_for(arch, [want]))))
 
 
 # ------------------------------------------------------------------- the rendering --

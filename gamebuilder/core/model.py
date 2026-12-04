@@ -40,6 +40,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .counterfactual import report_hint   # one wording for "report it", one owner (rule 20)
+
 log = logging.getLogger("gamebuilder.model")
 
 DATA = ".gamebuilder/model.json"
@@ -199,8 +201,8 @@ class ModelCard:
                         f"cause is someone nobody asked (see *Questions not yet asked*)")
         for name in self.unreported:
             rows.append(f"- `{name}` was claimed to be a cause but **the game never reported it**: the "
-                        f"loop cannot tell a cause from a fact it never sampled. Report it from the game "
-                        f"loop (`GBSpec.report`/`report_state`, or `GBFeel`) or stop claiming it")
+                        f"loop cannot tell a cause from a fact it never sampled. "
+                        + report_hint(name))
         for line in self.open_refutations:
             rows.append(f"- open refutation: {line}")
         for note in self.missing:

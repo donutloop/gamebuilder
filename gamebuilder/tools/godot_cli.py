@@ -16,6 +16,7 @@ import hashlib
 import os
 import json
 import logging
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from typing import Any
 
 from ..caps import Caps
 from ..core import artefacts
+from ..core import counterfactual as cf
 from ..safety.guard import Guard, Tier
 from ..safety import gpu
 from ..safety.sandbox import WorkspaceJail
@@ -59,6 +61,10 @@ ENV_NAME = "gb_env.gd"
 PLAYTEST_NAME = "gb_playtest.gd"
 FEEL_NAME = "gb_feel.gd"
 SPEC_RECORDER_NAME = "gb_spec.gd"
+#: The name game code calls the recorder by. `gb_spec.gd` is `extends Node` with no `class_name`, so
+#: `GBSpec.report(...)` in a game script resolves **only** through this autoload — see
+#: `GodotCLI._ensure_spec_recorder`.
+SPEC_AUTOLOAD_NAME = "GBSpec"
 SPECRUN_NAME = "gb_specrun.gd"
 PERTURB_NAME = "gb_perturb.gd"
 EVAL_TEMPLATE = "gb_eval.gd"
@@ -331,6 +337,24 @@ class GodotCLI:
             # artist lane replaces it when the look target asks for one.
             icon.write_text(self.ICON_SVG, encoding="utf-8")
             created.append("icon.svg")
+        # The fact recorder goes in with the rest of the bootstrap, not "later, when a lane needs
+        # it": the production plan, the module contract and the model card all order the author to
+        # "report it from the game loop with `GBSpec.report`", and that identifier only exists once
+        # the recorder is on disk *and* registered as the autoload. A bootstrap that ships the
+        # instruction without the door is how a whole run reads rules as unevidenced.
+        try:
+            recorder = self._ensure_spec_recorder()
+        except Exception as exc:                                    # noqa: BLE001 - a scaffold still
+            log.debug("recorder install failed: %s", exc)            # builds without it
+            todo.append(f"the fact recorder could not be installed ({type(exc).__name__}) — "
+                        f"rules about the game's own values stay unevidenced until "
+                        f"tools/{SPEC_RECORDER_NAME} exists with a {SPEC_AUTOLOAD_NAME} autoload")
+        else:
+            if recorder:
+                created.append(f"{recorder} (+ autoload {SPEC_AUTOLOAD_NAME})")
+            else:
+                todo.append(f"tools/{SPEC_RECORDER_NAME} is missing from the install — the rule lane "
+                            f"has nothing to read until it is restored (reinstall gamebuilder)")
         if self.journal:
             self.journal.note_file_op("write", f"{self.jail.rel(proj)}/project.godot")
         return ToolResult(True, content=f"godot project at {self.jail.rel(proj)}\n"
@@ -445,7 +469,84 @@ class GodotCLI:
         # be compared. `_ensure_script` owns that decision for every instrument in the install.
         return self._ensure_script(HARNESS_NAME)
 
+    def _ensure_spec_recorder(self) -> str:
+        """Install the fact recorder **and** make its name resolve from game code. `(recorder path)`,
+        or "" when the template is missing from the install.
+
+        Copying `gb_spec.gd` in was never enough on its own. The recorder is `extends Node` with no
+        `class_name`, so the only way a game script can say `GBSpec.report("score", _score)` is
+        through the **autoload singleton** — and GDScript resolves that identifier at *parse* time.
+        Measured against the 4.7.2 arm64 binary: a script whose only line of interest is
+        `GBSpec.report("score", 0)` fails
+        `Parse Error: Identifier "GBSpec" not declared in the current scope`, so every rule the
+        design states lands `unevidenced` forever, the `rules-measured` gate can never be satisfied,
+        and the author is stuck: `tools/gb_spec.gd` is the install's instrument (writing it is
+        refused), so the loop's own instruction — "report it from the game loop with `GBSpec.report`"
+        — named a door no session could open. (`Workspace/snake_03122026`, 2026-12-04: the engineer
+        asked `godot_cli_eval`, `godot_cli_api` and `fs_find` about GBSpec, got "no" three times, and
+        spent its whole 700 s budget without writing a file.)
+
+        Registering the autoload is idempotent, and a project that already ships its own `GBSpec` is
+        left alone — the loop may install a missing gauge, it may not replace someone's recorder.
+        """
+        try:
+            rel = self._ensure_script(SPEC_RECORDER_NAME)
+        except Unavailable:
+            return ""
+        proj = self.project()
+        pg = proj / "project.godot"
+        if not pg.is_file():
+            return rel
+        try:
+            existing = gp.scan_project(proj).autoloads
+        except Exception:                                        # noqa: BLE001 - unknown, not absent
+            return rel
+        if SPEC_AUTOLOAD_NAME in existing:
+            return rel
+        try:
+            text, msg = gp.set_setting_text(pg.read_text(encoding="utf-8"),
+                                            f"autoload/{SPEC_AUTOLOAD_NAME}",
+                                            f'"*res://{rel}"')
+        except Exception as exc:                                 # noqa: BLE001 - a scaffold still works
+            log.debug("could not register the %s autoload: %s", SPEC_AUTOLOAD_NAME, exc)
+            return rel
+        if "already set" not in msg:
+            pg.write_text(text, encoding="utf-8")
+            self._note_instrument(f"registered autoload {SPEC_AUTOLOAD_NAME} = res://{rel}: the "
+                                  "recorder's name only resolves from game code through the "
+                                  "autoload, and the rule lane reads what the game reports")
+        return rel
+
     # ------------------------------------------------------------- diagnostics
+    #: The engine's own words when game code reached for the fact recorder and the name was not
+    #: there. GDScript says it this way, and this is the only failure in the lane where the author
+    #: is *forbidden* to write the missing file themselves.
+    _UNDECLARED_RECORDER = re.compile(
+        r"\bIdentifier\b.{0,40}\b" + SPEC_AUTOLOAD_NAME + r"\b", re.I | re.S)
+
+    def _recorder_notes(self, v: GodotVerdict) -> list[str]:
+        """Name the door when a script failed on an undeclared `GBSpec`.
+
+        Without this line the author has no way out, and this run proved it: writing
+        `tools/gb_spec.gd` is refused (it is the install's instrument — `Agent._instrument_gate`),
+        `godot_cli_api` answers "no such class" (correctly — it is a Node, not a ClassDB class),
+        `godot_cli_inspect` says `autoloads=0`. Three true answers with no instruction between them is
+        how one engineer session spent its whole 700 s budget and wrote no file. The hint is the door,
+        and it names **both** halves of the fix: install the recorder, and reach it the one way that
+        compiles under `--script` (`core/counterfactual.py`'s `RECORDER_IDIOM`).
+        """
+        text = "\n".join(str(getattr(e, "message", "") or "") for e in (v.errors or []))
+        if not text or not self._UNDECLARED_RECORDER.search(text):
+            return []
+        return [f"{SPEC_AUTOLOAD_NAME} is the game's fact recorder — the file the rule lane reads — "
+                f"and two separate things make it missing here, so check both. "
+                f"(1) it is not in the project: it is the install's instrument at "
+                f"tools/{SPEC_RECORDER_NAME}, so ask for it — godot_cli_new_project installs it and "
+                f"registers the {SPEC_AUTOLOAD_NAME} autoload (do not write it yourself: the "
+                f"instrument gate refuses that). (2) reach it the only way that compiles here: "
+                f"{cf.RECORDER_IDIOM}. Keep the reporting call either way: a rule the game "
+                f"never reports is `unevidenced`, never passed"]
+
     def _delta(self, kind: str, v: GodotVerdict) -> list[str]:
         """Compare this pass's errors with the last one of the same kind.
 
@@ -457,6 +558,7 @@ class GodotCLI:
         keys = {(e.file, e.line, e.message[:80]) for e in v.errors}
         prev = self._last_errors.get(kind, set())
         out: list[str] = []
+        out.extend(self._recorder_notes(v))
         if prev:
             fixed = len(prev - keys)
             new = len(keys - prev)
@@ -1163,7 +1265,13 @@ class GodotCLI:
         argv = [self.binary(), "--headless", "--path", str(proj), "--check-only",
                 "--script", rel]
         v = self._run(argv, 90.0, "check", f"check-{f.stem}")
-        return ToolResult(v.ok, content=v.brief(), data={"file": rel},
+        # The cheapest door an author uses for one file must still hand over the fix: an undeclared
+        # recorder is precisely the failure the author cannot repair by writing the file themselves.
+        content = v.brief()
+        notes = self._recorder_notes(v)
+        if notes:
+            content += "\n" + "\n".join(notes)
+        return ToolResult(v.ok, content=content, data={"file": rel},
                           kind="godot-check" if not v.ok else "ok", meta={"verdict": v})
 
     def run_tests(self, suite: str = "", only: str = "", timeout: float | None = None) -> ToolResult:
@@ -1450,10 +1558,9 @@ class GodotCLI:
          "`godot_cli_api(class=[…])` reports the real signature of anything else you are about to call"),
         ("gbresult",
          "print exactly **one** `GB_RESULT {json}` line and nothing else on that channel — the lanes "
-         "parse the last one and ignore prose. Report the facts a rule needs with "
-         "`GBSpec.report(name, value)` / `report_state(name, state)` / `event(name)`, called every "
-         "frame from the game loop; a fact the game never reports is measured as *unevidenced*, "
-         "which is not a pass"),
+         "parse the last one and ignore prose. The facts a rule needs come from the recorder "
+         "node — " + cf.RECORDER_IDIOM + " — sampled every frame; a fact the game never "
+         "reports is measured as *unevidenced*, which is not a pass"),
     )
 
     def _eval_hint(self, code: str, v: Any) -> str:
@@ -1961,7 +2068,7 @@ class GodotCLI:
         if drift_kind == "new-scene":
             log.info("spec: %s", drift_why)
 
-        self._ensure_script(SPEC_RECORDER_NAME)
+        self._ensure_spec_recorder()
         self._ensure_script(SPECRUN_NAME)
         self._ensure_imported()
 
@@ -2129,7 +2236,7 @@ class GodotCLI:
                     lines.append(f"      fix: {x.hint}")
         if summary["unevidenced"]:
             lines.append("  unevidenced is not passed: the game never reported the facts these rules "
-                         "need — wire GBSpec.report/report_list/report_state/event where they change")
+                         "need — " + cf.RECORDER_IDIOM)
         for p in problems:
             lines.append(f"  refused rule: {p}")
 
@@ -2305,7 +2412,7 @@ class GodotCLI:
         (out / cf.CLAIMS_FILE).write_text(json.dumps(payload, indent=2,
                                                      sort_keys=True, default=str),
                                           encoding="utf-8")
-        self._ensure_script(SPEC_RECORDER_NAME)
+        self._ensure_spec_recorder()
         self._ensure_script(PERTURB_NAME)
         self._ensure_imported()
 
@@ -2376,7 +2483,7 @@ class GodotCLI:
                     lines.append(f"      gauge: {x.hint}")
         if summary["unevidenced"]:
             lines.append("  unevidenced is not held: the game never reported the fact these claims "
-                         "need — call GBSpec.report(name, value) where it changes")
+                         "need — " + cf.RECORDER_IDIOM)
         if summary["inconclusive"]:
             lines.append("  inconclusive is not held either: the gauge could not move, so nothing was "
                          "learned about those claims — fix the lever (node path, property, setting key, "

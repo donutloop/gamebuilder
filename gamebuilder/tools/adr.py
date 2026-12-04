@@ -42,11 +42,11 @@ class AdrTools:
 
     # ------------------------------------------------------------------ reads
     def status(self, action: str = "read", id: str = "", paths: list | None = None) -> ToolResult:
-        """The register, one record, or the coverage of a list of paths."""
+        """The register, one record, the coverage of a list of paths, or a draft to answer."""
         action = (action or "read").lower()
-        if action not in ("read", "show", "coverage"):
+        if action not in ("read", "show", "coverage", "draft"):
             raise ToolError(f"unknown action {action!r}", kind="bad-arguments",
-                            hint="action is read | show | coverage")
+                            hint="action is read | show | coverage | draft")
         records = self.store.all()
         corrupt = list(getattr(self.store, "corrupt", []) or [])
         if action == "show":
@@ -79,13 +79,40 @@ class AdrTools:
                 lines.append(f"unreadable record(s): {', '.join(cov.unreadable[:4])} — coverage is "
                              "unknown until a person resolves them")
             return ToolResult(True, content="\n".join(lines), data=cov.as_dict())
+        if action == "draft":
+            # Reading the answer costs nothing and grants nothing, so the roles that cannot write an
+            # ADR (QA, reviewer) can still see what the engineer is being asked to sign.
+            want = [str(p) for p in (paths or []) if str(p).strip()]
+            if not want:
+                raise ToolError("draft needs the path you are about to write",
+                                kind="bad-arguments",
+                                hint='adr_status(action="draft", paths=["scripts/score.gd"])')
+            from ..core.architecture import ArchStore
+            try:
+                arch = ArchStore(self.workspace).load()
+            except Exception:                                        # noqa: BLE001 - a read, not a gate
+                arch = None
+            draft = adr_lane.draft_for(arch, want, feature=str(getattr(self, "_feature", "") or ""))
+            if not draft:
+                raise ToolError(
+                    "nothing to draft from" if arch is None else
+                    f"no module in the contract owns {want[0]}",
+                    kind="adr-no-draft",
+                    hint="arch_status to see what the contract does name; a decision about a file the "
+                         "contract does not own is a new module, and `arch_amend` is that door")
+            lines = ["a decision rendered from the module contract — read it, edit what is wrong:"]
+            for key in ("title", "context", "decision", "consequences"):
+                lines.append(f"  {key}: {draft[key]}")
+            lines.append("  affects: " + ", ".join(draft["affects"]))
+            lines.append("  → submit it with: adr_write(affects=[…], draft_from_contract=true)")
+            return ToolResult(True, content="\n".join(lines),
+                              data={"drafted": sorted(k for k in draft if k not in
+                                                      ("affects", "evidence"))})
         # read
         if not records:
             raise ToolError("no architecture decisions are recorded for this project",
                             kind="missing",
-                            hint="write one before the code: adr_write(title=…, decision=…, "
-                                 "affects=[\"scripts/…\"]) — `fs_write` to a code path is refused "
-                                 "until an accepted record covers it")
+                            hint=adr_lane.write_hint(["scripts/…"], seeded=True))
         lines = [f"{len(records)} decision(s) in the register"]
         for a in records[-14:]:
             decided = ("decided" if a.decided_at else "NOT accepted")
@@ -101,11 +128,19 @@ class AdrTools:
     def write(self, title: str = "", decision: str = "", affects: list | None = None,
               context: str = "", consequences: str = "", supersedes: list | None = None,
               evidence: list | None = None, role: str = "", feature: str = "",
-              author: str = "", status: str = "accepted") -> ToolResult:
-        """Put a decision on the record. The write gate consults this within the same session."""
+              author: str = "", status: str = "accepted",
+              draft_from_contract: bool = False) -> ToolResult:
+        """Put a decision on the record. The write gate consults this within the same session.
+
+        `draft_from_contract` fills the sections a role would otherwise have to invent from the module
+        contract that already exists — see `_draft_from_architecture`. It is opt-in per call and only
+        ever fills a section the caller left blank, because a decision the loop wrote itself is a
+        receipt nobody agreed to.
+        """
         known = self.store.ids()
+        paths = [str(p) for p in (affects or []) if str(p).strip()]
         raw = {"title": title, "decision": decision, "context": context,
-               "consequences": consequences, "affects": affects or [],
+               "consequences": consequences, "affects": paths,
                "supersedes": supersedes or [], "evidence": evidence or [],
                "author": str(author or self._role or "agent"), "role": str(role or self._role or ""),
                "feature": str(feature or getattr(self, "_feature", "") or ""),
@@ -118,21 +153,51 @@ class AdrTools:
             if arch is not None:
                 raw["arch_fingerprint"] = arch.fingerprint()
         except Exception:                                            # noqa: BLE001 - a stamp, not a gate
-            pass
+            arch = None
+        drafted: list[str] = []
+        if draft_from_contract:
+            # The bridge between a required artefact and the fact that its answer is already written
+            # down elsewhere. Only blanks are filled — a sentence the role typed always wins — and the
+            # record carries the receipt, because a decision the loop drafted by itself is a decision
+            # nobody argued with.
+            blank = [k for k in ("title", "context", "decision", "consequences")
+                     if not str(raw.get(k) or "").strip()]
+            draft = adr_lane.draft_for(arch, paths, feature=raw["feature"]) if blank else {}
+            if blank and not draft:
+                raise ToolError(
+                    "nothing to draft from" if arch is None else
+                    f"no module in the contract owns {paths[0]}",
+                    kind="adr-no-draft",
+                    hint=(adr_lane.write_hint(paths[:1] or ["scripts/….gd"], seeded=False)
+                          if arch is not None else
+                          "there is no .gamebuilder/architecture.json to draft against: `arch_status` "
+                          "to see the contract, then adr_write with the sections you chose"))
+            if draft:
+                for key in ("title", "context", "decision", "consequences"):
+                    if key in blank:
+                        raw[key] = draft[key]
+                        drafted.append(key)
+                raw["evidence"] = list(raw.get("evidence") or []) + list(draft.get("evidence") or [])
         rec, problems = adr_lane.validate(raw, known_ids=known)
         if problems:
             # A refusal the model can act on: the field, the reason, and the shape that would pass.
             raise ToolError("architecture decision refused — " + problems[0], kind="adr-invalid",
                             hint="adr_write(title=\"…\", decision=\"what you chose and over what\", "
                                  "affects=[\"scripts/score.gd\"]); the decision is a sentence a "
-                                 "reviewer could disagree with, and affects names the files it governs")
+                                 "reviewer could disagree with, and affects names the files it governs"
+                                 + (" — or pass draft_from_contract=true and let the module contract "
+                                    "render the sections you left blank" if arch is not None else ""))
         assert rec is not None
         self.store.save(rec)
         for old in rec.supersedes:
             self.store.supersede(old, rec.id)
         return ToolResult(True, content=f"recorded {rec.id} ({rec.status}, "
-                                        f"{len(rec.affects)} file(s)) — {rec.title}",
-                          data={"count": len(rec.affects), "status": rec.status, "id": rec.id})
+                                        f"{len(rec.affects)} file(s)) — {rec.title}"
+                                        + (f"\nnote: {', '.join(drafted)} rendered from the module "
+                                           f"contract — read it; a decision nobody read is a caption"
+                                           if drafted else ""),
+                          data={"count": len(rec.affects), "status": rec.status, "id": rec.id,
+                                "drafted": drafted})
 
 
 def specs(tools: AdrTools) -> list[ToolSpec]:
@@ -141,14 +206,15 @@ def specs(tools: AdrTools) -> list[ToolSpec]:
                  "Read the decision register, one decision, or the coverage of the paths you are "
                  "about to change.",
                  {"type": "object", "properties": {
-                     "action": {"type": "string", "enum": ["read", "show", "coverage"]},
+                     "action": {"type": "string", "enum": ["read", "show", "coverage", "draft"]},
                      "id": {"type": "string"},
                      "paths": {"type": "array", "items": {"type": "string"}}},
                   "additionalProperties": False},
                  tools.status, tier=Tier.READ, category="adr",
                  when_to_use="Before you write or edit a script: `coverage` says which files already "
                              "have an accepted decision and which need one, so you are not refused "
-                             "mid-change. `show` reads a decision you are reviewing against."),
+                             "mid-change; `draft` shows the decision the module contract would render "
+                             "for a path. `show` reads a decision you are reviewing against."),
         ToolSpec("adr_write",
                  "Record an architecture decision (title, decision, affects) before implementing it.",
                  {"type": "object", "properties": {
@@ -162,6 +228,7 @@ def specs(tools: AdrTools) -> list[ToolSpec]:
                      "role": {"type": "string"},
                      "feature": {"type": "string"},
                      "author": {"type": "string"},
+                     "draft_from_contract": {"type": "boolean"},
                      "status": {"type": "string", "enum": list(adr_lane.STATUSES)}},
                   "required": ["title", "decision", "affects"],
                   "additionalProperties": False},
@@ -170,5 +237,9 @@ def specs(tools: AdrTools) -> list[ToolSpec]:
                              "`godot_cli_scene` to the files it governs: what you chose, what you "
                              "rejected, and which files it covers. The write is refused until an "
                              "accepted record covers the path — an ADR typed after the code is a "
-                             "caption, and the bar names it (`adr-after-the-fact`)."),
+                             "caption, and the bar names it (`adr-after-the-fact`). "
+                             "`draft_from_contract=true` fills the sections you left blank from the "
+                             "module contract and stamps the record as drafted — the answer to \"who "
+                             "owns the score\" is already written there, and re-inventing it is what a "
+                             "stuck session spends its budget on."),
     ]

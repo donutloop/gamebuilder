@@ -38,8 +38,9 @@ from .architecture import ArchStore as arch_store                               
 from .architecture import refine as arch_refine                                               # noqa: E402
 from .adr import ADRStore as ADRStore, is_code_path as adr_is_code_path                   # noqa: E402
 from .acceptance import (
-    ask as ask_acceptance, criteria_from, fingerprint as criteria_fingerprint, is_current,
-    load_report, path_for, summarise as summarise_acceptance, write_report)
+    ask as ask_acceptance, breaches as acceptance_breaches, criteria_from,
+    fingerprint as criteria_fingerprint, is_current, load_report, path_for,
+    summarise as summarise_acceptance, write_report)
 from .autopilot import Autopilot, FeatureOutcome, INTERRUPTED, Progress
 from .blackboard import Blackboard
 from .counterexamples import CounterexampleStore
@@ -424,6 +425,13 @@ class RoleRun:
     refused: list[str] = field(default_factory=list)
     captures: list = field(default_factory=list)        # core/evidence.py Records the engine produced
     acceptance: str = ""                                # the acceptance review's one-line tally
+    #: Why QA's own answer says the feature is not entitled to `done` (`acceptance.breaches`, the same
+    #: renderer the bar reads). Its own field rather than more text in `note`, for the truncation
+    #: reason: `note` is reused as the reviewer's diagnosis and the fixer's brief. What it does change
+    #: is the marker and the ledger — a QA that closed `✓ … acceptance · 0/1 met · 1 blocking` billed
+    #: its refusal as a success (`Workspace/snake_03122026`, both QA sessions on
+    #: `initialize-godot-project-and-scene`).
+    acceptance_refusal: str = ""
     calls: list[str] = field(default_factory=list)      # tool ids actually called, in order (cost ledger)
     #: The session was cut off by its own wall clock rather than finishing. `ok` alone cannot say
     #: this: an aborted session has no `error`, so `ok=not run.note` used to print `✓ engineer …
@@ -3550,7 +3558,8 @@ class GameFactory:
                     log.debug("could not record the truncated session", exc_info=True)
             self.progress.role_end(role.name, turns=run.turns, tool_calls=run.tool_calls,
                                    ok=not (run.note or run.truncation
-                                           or run.review == "changes"),
+                                           or run.review == "changes"
+                                           or run.acceptance_refusal),
                                    note=self._role_note(run),
                                    verify=self._role_verdict(run))
             return run
@@ -3571,9 +3580,9 @@ class GameFactory:
             # `ok` and `note` see the truncation too: the ledger is the only record that survives the
             # terminal, and a row saying `ok: true` for a session that wrote nothing is what let the
             # eight-hour run look healthy to everything that reads this file (rule 15).
-            _note = "; ".join(x for x in (run.note, run.truncation) if x)
+            _note = "; ".join(x for x in (run.note, run.truncation, run.acceptance_refusal) if x)
             self.metrics.role(feature=feature.id, role=role.name,
-                              ok=not (run.note or run.truncation),
+                              ok=not (run.note or run.truncation or run.acceptance_refusal),
                               turns=run.turns, tool_calls=run.tool_calls, calls=list(run.calls),
                               tokens=run.tokens, engine_passes=run.engine_passes,
                               box_tools=run.box_tools,
@@ -3660,6 +3669,11 @@ class GameFactory:
             bits.append("reviewer requested changes")
         if run.acceptance:
             bits.append(run.acceptance)
+        if run.acceptance_refusal:
+            # The tally above is the number; this is why it is not greener. A QA that closed `✓` over
+            # its own blocking defect told the operator the measurement succeeded. One label for the
+            # pair (rule 20): the tally says `acceptance · 0/1 met`, this says *because*.
+            bits.append("because " + run.acceptance_refusal)
         if run.refused:
             bits.append("asked for tools outside its scope: " + ", ".join(run.refused[:3]))
         if run.note:
@@ -3800,14 +3814,24 @@ class GameFactory:
             out.flags.append(f"acceptance: {len(expected)} criteria went unanswered"
                              + ("" if client is not None and hasattr(client, "complete")
                                 else " (no client on QA's session)"))
+            run.acceptance_refusal = "; ".join(acceptance_breaches(None, expected))
             return summarise_acceptance(None, expected)
         try:
             write_report(self.workspace, rep)
         except OSError as exc:                                  # noqa: BLE001 - no file, no verdict
             out.flags.append(f"acceptance report could not be written: {exc}")
+            run.acceptance_refusal = (f"the answer could not be recorded ({exc}) — the bar reads "
+                                      f"{len(expected)} criteria as unchecked")
             return summarise_acceptance(None, expected)
         if rep.blocking:
             out.flags.append("acceptance defects: " + "; ".join(d.summary for d in rep.blocking[:2])[:180])
+        # The bar's own words, quoted rather than re-derived: one renderer for "this feature is not
+        # done", used by the terminal marker, the cost ledger and the gate. The tally line stays the
+        # tally; these are the reasons behind it, and they are the reason the marker is not a tick.
+        run.acceptance_refusal = "; ".join(acceptance_breaches(rep, expected))[:400]
+        if rep.unmet and not rep.blocking:
+            out.flags.append(f"acceptance: {rep.unmet} of {len(expected)} criteria not met "
+                             "(or ticked without evidence)")
         return summarise_acceptance(rep, expected)
 
     # ------------------------------------------------------- quality evidence

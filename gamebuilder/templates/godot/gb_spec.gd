@@ -20,12 +20,38 @@ extends Node
 #   * `event(name)` is discrete and frame-stamped, so "died without colliding" or "won without
 #     eating" is a claim about an ordering, not a vibe about a screenshot.
 #
-# Sample call sites (all optional; each unlocks the rules that need it):
-#   GBSpec.report("score", _score)                    where the score changes
-#   GBSpec.report("segments", _snake.size())          where growth happens
-#   GBSpec.report_list("cells", cells_as_strings)     each move, cells as "x,y"
-#   GBSpec.report_state("phase", "dead")              where the game changes phase
-#   GBSpec.event("died", {"reason": "wall"})          the moment it actually happens
+# Sample call sites (all optional; each unlocks the rules that need it).
+#
+# HOW TO REACH THIS NODE — read this before you write a reporting call. The recorder is a Node at
+# the project root, and the ONLY spelling that compiles in every pass is the node path:
+#
+#	var _spec: Node = null
+#
+#	func _ready() -> void:
+#		_spec = get_node_or_null("/root/GBSpec")     # harness-injected, or the autoload below
+#
+#	func _report() -> void:
+#		if _spec:
+#			_spec.call("report", "score", _score)
+#			_spec.call("report_list", "cells", cells_as_strings)
+#			_spec.call("report_state", "phase", "dead")
+#			_spec.call("event", "died", {"reason": "wall"})
+#
+# Why not `GBSpec.report("score", _score)`? Measured on Godot 4.7.2 arm64: a script whose only
+# reporting line is the bare `GBSpec.` form dies with
+# `Compile Error: Identifier not found: GBSpec` in every `--script` pass — the lint pass, the test
+# lane, `godot_cli_spec` and `godot_cli_perturb` — because autoload singletons are not registered
+# for GDScript compilation when the engine runs a script instead of booting the game. It compiles
+# in a plain game boot, so the failure looks like a heisenbug: green when you play it, red when the
+# box measures it. Fetching the node in `_ready()` (not as a field initialiser — `get_node()` with an
+# absolute path outside the tree is an error) and calling it with `.call(...)` is the form that works
+# in both worlds, and a null `_spec` simply means nobody is listening, which is the run's problem,
+# not your script's.
+#
+# `godot_cli_new_project` ships this file and registers it as the `GBSpec` autoload, so the live game
+# has a recorder too; the invariant and counterfactual harnesses make one themselves when the project
+# has none, so a game that never adopted the contract still gets sampled (and its unreported rules
+# come back `unevidenced`, never passed).
 #
 # Keep the method names and `dump()` if you ship it as an autoload — the lane reads your instance
 # instead of making one, exactly like `GBFeel`.

@@ -89,6 +89,8 @@ from typing import Any, Callable, Iterable
 
 from ..util import diag
 
+from .counterfactual import RECORDER_IDIOM, report_hint as cf_report_hint   # one wording for "report it"
+
 log = logging.getLogger("gamebuilder.architecture")
 
 PATH = ".gamebuilder/architecture.json"
@@ -868,7 +870,8 @@ def _r_coverage(arch: Architecture, ctx: ReviewContext) -> ReviewVerdict:
                 if observable_key(subject) not in reporters:
                     defects.append(f"rule-unreported: the rule {kind}({subject}) will never be "
                                    f"measured — no module lists {subject!r} in `reports`, so nothing "
-                                   "calls GBSpec.report/GBSpec.event for it")
+                                   "reports it to the recorder node "
+                                   f"({cf_report_hint(subject).split(': ', 1)[-1]})")
         served = {m.lower() for s in arch.scenes for m in s.milestones}
         for milestone in list(getattr(plan, "milestones", []) or []):
             checks += 1
@@ -2035,8 +2038,8 @@ def defaults(description: str, plan: Any = None) -> dict[str, Any]:
         facts = ", ".join(f"`{r}`" for r in c["reports"][:6])
         for case in c["cases"]:
             if case["kind"] == "happy":
-                case["then"] = (f"it reports {facts} from the game loop "
-                                f"(`GBSpec.report`/`GBSpec.event`/`report_list`, whichever the rule "
+                case["then"] = (f"it reports {facts} from the game loop through the recorder "
+                                f"node (its `report`/`event`/`report_list`, whichever the rule "
                                 "reads) and no error is printed")
                 break
     # The saved things the design promises: each one gets exactly one responsible module, or the
@@ -2089,9 +2092,9 @@ def defaults(description: str, plan: Any = None) -> dict[str, Any]:
             "contracts": contracts, "scenes": scene_contracts, "autoloads": {},
             "input_map": imap, "state_owners": owners, "data_owners": owners_data,
             "decisions": [], "problems": scene_receipts + [
-        f"the rule subject {s!r} is not a name the harness can report (`GBSpec.report` takes a name, "
-        f"and so does the node sampler): no module was told to report it, and the coverage gate will "
-        f"say so — rename the rule to name one fact" for s in unnamed[:6] if s]}
+        f"the rule subject {s!r} is not a name the harness can report (the recorder's `report` "
+        f"takes a name, and so does the node sampler): no module was told to report it, and the "
+        f"coverage gate will say so — rename the rule to name one fact" for s in unnamed[:6] if s]}
 
 
 # ---------------------------------------------------------------------- store

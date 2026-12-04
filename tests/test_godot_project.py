@@ -684,6 +684,83 @@ class ScaffoldHonestyTests(unittest.TestCase):
         self.assertIn('config/name="Mine"', (proj / "project.godot").read_text(encoding="utf-8"),
                       "re-scaffolding overwrote a project that already existed")
 
+    # ---- the fact recorder ---------------------------------------------------------------
+    #
+    # The production plan, the module contract, the model card and every `unevidenced` hint all order
+    # the author to "report it from the game loop" — and on `Workspace/snake_03122026` (2026-12-04) the
+    # recorder they meant was not in the project at all: `fs_find **/gb_spec*.gd` answered *nothing
+    # matching*, `godot_cli_api` answered "GBSpec: NOT in this build", and the session spent its whole
+    # 700 s budget without writing a file. A bootstrap that ships the instruction without the door is
+    # the same rule-8 failure as a `main_scene` pointing at a scene nobody wrote.
+
+    def test_the_recorder_the_contract_orders_the_author_to_call_ships_with_the_project(self):
+        cli, ws = self._cli()
+        res = cli.scaffold_project(name="Snake")
+        proj = Path(res.data["project"])
+        self.assertTrue((proj / "tools" / "gb_spec.gd").is_file(),
+                        "the loop tells every author to report facts to GBSpec; the bootstrap must "
+                        "be the one that puts the recorder there")
+        text = (proj / "project.godot").read_text(encoding="utf-8")
+        self.assertIn('GBSpec="*res://tools/gb_spec.gd"', text,
+                      "the recorder is `extends Node` with no class_name: without the autoload the "
+                      "name does not resolve, and the author is told to call an identifier that does "
+                      "not exist")
+        self.assertIn("gb_spec.gd", res.content, "what the bootstrap installed has to be said")
+        scan = gp.scan_project(proj)
+        self.assertIn("GBSpec", scan.autoloads)
+        self.assertNotIn("autoload-missing", {p.code for p in scan.problems},
+                         "the bootstrap must not register an autoload pointing at nothing")
+
+    def test_the_recorder_is_registered_once_however_often_the_bootstrap_runs(self):
+        cli, ws = self._cli()
+        cli.scaffold_project(name="Snake")
+        cli.scaffold_project(name="Snake")
+        proj = cli.project()
+        text = (proj / "project.godot").read_text(encoding="utf-8")
+        self.assertEqual(text.count('GBSpec='), 1,
+                         "a duplicated autoload is two nodes answering to one name")
+
+    def test_a_recorder_the_project_ships_for_itself_is_not_replaced(self):
+        cli, ws = self._cli()
+        cli.scaffold_project(name="Snake")
+        proj = cli.project()
+        write(proj, "autoload/events.gd", "extends Node\nfunc report(n, v):\n\tpass\n")
+        proj_file = proj / "project.godot"
+        proj_file.write_text(proj_file.read_text(encoding="utf-8").replace(
+            'GBSpec="*res://tools/gb_spec.gd"', 'GBSpec="*res://autoload/events.gd"'),
+            encoding="utf-8")
+        cli._ensure_spec_recorder()
+        text = proj_file.read_text(encoding="utf-8")
+        self.assertIn('GBSpec="*res://autoload/events.gd"', text,
+                      "the loop may install a missing gauge; it may not swap somebody's recorder "
+                      "out from under them")
+
+    def test_the_hint_for_an_undeclared_recorder_names_a_door_that_exists(self):
+        """Three true answers with no instruction between them is how that session died.
+
+        `godot_cli_api` says "no such class", `godot_cli_inspect` says `autoloads=0`, and writing the
+        file is refused by the instrument gate — so the failure must name both halves of the fix: the
+        call that installs the recorder, and the one spelling that compiles under `--script`.
+        """
+        from gamebuilder.tools.godot_log import GodotVerdict, GodotError
+        cli, ws = self._cli()
+
+        def verdict(message: str):
+            return GodotVerdict(kind="lint", ok=False, exit_code=1, wall_s=0.2,
+                                errors=[GodotError(file="res://scripts/player.gd", line=4,
+                                                   message=message)])
+
+        for wording in ("Compile Error: Identifier not found: GBSpec",
+                        'Parse Error: Identifier "GBSpec" not declared in the current scope'):
+            notes = cli._recorder_notes(verdict(wording))
+            self.assertEqual(len(notes), 1, wording)
+            self.assertIn("godot_cli_new_project", notes[0], "the door must be a real command")
+            self.assertIn('get_node_or_null("/root/GBSpec")', notes[0],
+                          "the half the author cannot guess: the node form, not the bare identifier")
+        self.assertEqual(cli._recorder_notes(verdict(
+            "Compile Error: Identifier not found: GBFeel")), [],
+            "a hint that fires on every identifier is noise, and the author stops reading it")
+
 
 
 
