@@ -3476,6 +3476,17 @@ class GameFactory:
                         log.debug("repair feature %s: raising the %s budget %.0fs -> %.0fs",
                                   feature.id, role.name, limit, floor)
                         limit = floor
+            # The arithmetic that kills sessions, said out loud. Eighteen engineer sessions on the
+            # eight-hour `snake` run died at *exactly* 420 s with the implementation still streaming,
+            # and the number was invisible: it is `minutes_per_feature` divided by a denominator that
+            # used to be the five-role roster even when two of those roles were being skipped for the
+            # same feature (rule 15). A session that dies at a round second is a budget story, and a
+            # reader who cannot see the division cannot tell a starved session from a slow model.
+            log.debug("budget for %s on %s: %.1f min split over %d session(s) = %.0fs each%s",
+                      role.name, feature.id,
+                      float(self.cfg.autopilot.minutes_per_feature),
+                      max(1, getattr(self, "_team", 0) or len(self.roles)), limit,
+                      " (a named repair pass, not split at all)" if minutes and minutes > 0 else "")
             # The operator's only view of a minutes-long role session is this line and the beat that
             # keeps it moving: without it "running Blender" and "wedged" are the same terminal.
             self.progress.role_start(role.name, role.title, turns=budget, limit_s=limit,

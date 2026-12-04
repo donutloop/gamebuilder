@@ -37,9 +37,9 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    modules;
    (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
    2286 then,
-   **2317 now** at
-   **247s serial / 222s wall /
-   265 worker-seconds**, box peak 1 — the newest thirty-one are rule 44's debug lane (seven in
+   **2318 now** at
+   **250s serial / 228s wall /
+   271 worker-seconds**, box peak 1 — the newest thirty-two are rule 44's debug lane (seven in
    `tests/test_architecture_lane.py` and `tests/test_factory.py`: the bridged run log must hold a
    refused draft's whole validator sentence with its round number, a not-ready review its gate count and
    defects, and which of the contract's three doors opened; five in `tests/test_diag_lane.py`: the drop
@@ -2790,7 +2790,11 @@ Six things are now true, each asserted where it lives:
   validator's whole sentence>` and `… reviewed NOT ready (2/4 gates pass): <the gates' own defects>`.
   The terminal keeps the cut form; the log keeps the bytes, so "which gate, and on what field?" has an
   answer without re-running the feature. `tests/test_architecture_lane.py` reads the bridged JSONL back
-  and asserts the text, the round number and the gate count.
+  and asserts the text, the round number and the gate count. And the clock each role session is given is
+  said as it is computed — `budget for engineer on <feature>: 35.0 min split over 3 session(s) = 700s
+  each` — because a session that dies at a *round* second died at a budget, and rule 15's denominator
+  (the number behind eighteen engineer sessions dying at exactly 420 s with their implementation still
+  streaming) had never been written down anywhere.
 * **A filtered level is counted, not merely obeyed, and the file is named.** One closing row carries
   the log's path, how many records it holds and what the floor hid — `log
   .gamebuilder/runlog/<session>.jsonl · 94 record(s) · 412 line(s) sat below the info floor and were

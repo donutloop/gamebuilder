@@ -570,6 +570,27 @@ class BudgetShareTests(_TeamCase):
         gf.run("neon snake", max_features=1)
         return gf, team, rec
 
+    def test_the_division_that_starves_a_session_is_written_down(self):
+        """A session that dies at a round number of seconds died at a *budget*, and the budget was
+        computed by an arithmetic nobody printed.
+
+        Eighteen engineer sessions on the eight-hour `snake` run ended at exactly 420 s with the
+        implementation still streaming; the number was `minutes_per_feature` over a denominator that
+        counted roles which were being skipped for that very feature. One debug line naming the split
+        makes "starved" and "slow model" two different sentences in the log the operator already has
+        open — and it is the line that would have found rule 15's bug in minutes.
+        """
+        with self.assertLogs("gamebuilder.factory", level="DEBUG") as captured:
+            self._run_one({"minutes_per_feature": 35.0})
+        lines = [m for m in captured.output if "budget for " in m]
+        self.assertTrue(lines, "the per-session clock was computed in silence again")
+        first = lines[0]
+        self.assertIn("35.0 min", first)
+        self.assertIn("700s each", first,
+                      "three running sessions share 35 minutes — the number the fix is about")
+        self.assertIn("3 session(s)", first)
+        self.assertIn("engineer", first)
+
     def test_a_skipped_role_gives_its_minutes_back_to_the_sessions_that_run(self):
         gf, team, rec = self._run_one({"minutes_per_feature": 35.0})
         self.assertEqual(len(F.ROLES), 5, "the roster this used to divide by is five roles")
