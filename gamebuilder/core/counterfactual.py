@@ -59,6 +59,65 @@ from typing import Any, Iterable
 
 from .gaps import fingerprint
 
+#: **How a fact is reported** — the one wording the whole loop uses to say it, and it is a fact about
+#: the engine, not a style choice. Measured on Godot 4.7.2 arm64: a game script that says
+#: `GBSpec.report("score", _score)` dies with `Compile Error: Identifier not found: GBSpec` in every
+#: `--script` pass (the lint pass, the test lane, `godot_cli_spec`, `godot_cli_perturb`) because GDScript
+#: resolves an autoload singleton only when the engine *boots the game*, not when it runs a script. So
+#: the shorthand compiled in a real boot and red-lined under every instrument — a game that obeyed the
+#: old hint was punished by its own gauge, and a rule nobody could report stayed `unevidenced` forever
+#: while the AAA `rules-measured` gate breached. `templates/godot/gb_spec.gd` carries the same snippet
+#: for the human, and every hint that says "report it from the game loop" quotes this one (rule 20: one
+#: fact, one voice).
+#: The literal GDScript the loop teaches, as data rather than as prose, so an engine test can compile
+#: **the exact lines the hints tell the author to write**. A hint nobody can execute is a rumour; here
+#: the cost of the rumour was every rule the design stated coming back `unevidenced`, because the
+#: shorthand does not compile under the instruments that would have measured them.
+RECORDER_SNIPPET = (
+    "var _spec: Node = null\n"
+    "\n"
+    "func _ready() -> void:\n"
+    "\t_spec = get_node_or_null(\"/root/GBSpec\")\n"
+    "\n"
+    "func _report() -> void:\n"
+    "\tif _spec:\n"
+    "\t\t_spec.call(\"report\", \"score\", 0)\n")
+
+#: …and the shorthand that must **not** be taught, kept as data so the same test can prove the gauge
+#: really does refuse it (measured: `Compile Error: Identifier not found: GBSpec` under `--script`).
+RECORDER_WRONG = '\tGBSpec.report("score", 0)\n'
+
+#: The idiom in the three pieces that compose into a sentence, so a lane needing a different call
+#: (`node.get(name)` rather than a local variable) asks for it as an argument instead of doing string
+#: surgery on prose — which is how a hint silently stops matching the template it came from.
+RECORDER_FETCH = 'fetch it in `_ready()` with `_spec = get_node_or_null("/root/GBSpec")`'
+RECORDER_CALL = '_spec.call("report", name, value)'
+RECORDER_CAUTION = ('the bare `GBSpec.report(...)` form does not compile in a `--script` pass, and '
+                    '`get_node()` with an absolute path is an error outside the tree, so fetch it in '
+                    '`_ready()`, not as a field initialiser')
+
+
+def recorder_idiom(call: str = RECORDER_CALL) -> str:
+    """The sentence, with the calling half substituted. `RECORDER_IDIOM` is this with the default."""
+    return (f'the recorder is a **node**, not a global: {RECORDER_FETCH} and call it as `{call}`, '
+            f'guarded for null — {RECORDER_CAUTION}')
+
+
+RECORDER_IDIOM = recorder_idiom()
+
+
+def report_hint(what: str, method: str = "report", *, extra: str = "", call: str = "") -> str:
+    """The lane's one sentence for "go and report this fact".
+
+    Fourteen call sites used to write the bare-`GBSpec.` shorthand themselves, each slightly differently,
+    and every one of them sent an author to code that could not compile under the instruments. One
+    renderer now says it, so the hint and the template cannot drift apart.
+    """
+    tail = f" — {extra}" if extra else ""
+    return (f"report `{what}` where the game changes it: {recorder_idiom(call or RECORDER_CALL)}"
+            + (f"; this rule reads `{method}`" if method != "report" else "")
+            + tail)
+
 log = logging.getLogger("gamebuilder.counterfactual")
 
 PATH = ".gamebuilder/causal_claims.jsonl"
@@ -776,7 +835,8 @@ def _compare(predict: str, b: dict[str, Any], p: dict[str, Any], *, expect: Any,
     if predict in ("increase", "decrease", "above", "below") and not numeric:
         return (INCONCLUSIVE,
                 "the observable is not numeric, so a magnitude prediction cannot be checked",
-                "report a number from the game loop (GBSpec.report) or predict `change`/`equals` instead")
+                "report a number from the game loop — " + RECORDER_IDIOM
+                + " — or predict `change`/`equals` instead")
     if predict == "increase":
         d = p["max"] - b["max"]
         ok = d > tol
@@ -1249,14 +1309,15 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
         # is exactly the kind of false accusation this judge must never make.
         if ob is not None and op is not None and gb is not None and gp is not None \
                 and (_conflicts(ob, gb) or _conflicts(op, gp)):
+            conflict_hint = ("one of them is a copy nobody keeps current. Report the real thing — "
+                             + report_hint(claim.observable, extra="read the same field the node holds")
+                             + " — or drop the claim: the loop will not judge a cause on a fact two "
+                             "instruments disagree about")
             out.append(Verdict(**base, state=INCONCLUSIVE,
                                evidence=(f"the game reports `{claim.observable}` as {_fmt(gb)} in the "
                                          f"baseline while the node itself ({ob_key}) reads {_fmt(ob)} — "
                                          f"two instruments, two answers"),
-                               hint=f"one of them is a copy nobody keeps current. Report the real thing "
-                                    f"(GBSpec.report('{claim.observable}', …) reading the same field the "
-                                    f"node holds) or drop the claim — the loop will not judge a cause on "
-                                    f"a fact two instruments disagree about"))
+                               hint=conflict_hint))
             continue
         detail_key = ob_key or ""
         if ob is not None and op is not None:
@@ -1268,9 +1329,8 @@ def evaluate(claims: list[Claim], capture: dict[str, Any], *,
             out.append(Verdict(**base, state=UNEVIDENCED,
                                evidence=(f"the game never reported `{claim.observable}` in the baseline "
                                          f"arm" + (f" ({why})" if (why := str(rec.get('error') or '')) else "")),
-                               hint=f"report it from the game loop with GBSpec.report('{claim.observable}', "
-                                    "value) (or report_list/report_state) — an unreported fact is not "
-                                    "a held one"))
+                               hint=report_hint(claim.observable,
+                                               extra="an unreported fact is not a held one")))
             continue
         if p is None:
             out.append(Verdict(**base, state=INCONCLUSIVE,

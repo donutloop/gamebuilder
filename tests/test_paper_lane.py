@@ -46,7 +46,7 @@ def _contract(path: str, owns: list[str], *, forbidden: list[str] | None = None,
     return SimpleNamespace(
         path=path, systems=["move"], api=["setup", "reset"], signals=["changed"],
         owns_state=owns, depends_on=[], forbidden_deps=forbidden or [],
-        reports=["score"], reads=[], cases=[_case(k) for k in kinds],
+        reports=list(owns), reads=[], cases=[_case(k) for k in kinds],
         verify="godot_cli_test",
     )
 
@@ -108,6 +108,219 @@ class _Ws(unittest.TestCase):
         self._write(".gamebuilder/evidence.jsonl", json.dumps({
             "tests": {"total": 3, "passed": 2, "failed": 1}, "exit": 3,
             "perf": {"fps": 58}}) + "\n")
+
+
+class MarkupTests(_Ws):
+    """The paper is a document somebody reads, so its markup and its phrasing are part of the claim.
+
+    Two things the operator saw in `Workspace/snake_03122026/docs/RESEARCH.md` and called *odd*, neither
+    of which any assertion about citations, fingerprints or absence could have caught:
+
+    * the vocabulary table rendered as a five-column row under a three-column header, because the
+      `Causal claim` definition contains `held | refuted | unevidenced | inconclusive` and nothing
+      escaped the pipes — the section a reader uses to learn what `held` means was itself unreadable;
+    * §1 asked the reader to care about the loop's instrument (`RQ(rule input_mapped(?)): does every
+      captured play satisfy it, and does the instrument report its subject?`) — printed **twice**, for
+      two different rules, with a `?` where the player's controls should have been. The rule lane fixed
+      its own version of that bug in rule 41 (`invariants.REPORTED`); the paper had kept its copy.
+    """
+
+    def _plan_with_rules(self):
+        plan = _plan()
+        plan.invariants = [
+            {"id": "cells-uniq", "kind": "distinct_members",
+             "text": "the snake never holds one cell twice", "args": {"subject": "cells"}},
+            {"id": "in-a", "kind": "input_mapped", "args": {"actions": ["move_up", "move_right"]}},
+            {"id": "in-b", "kind": "input_mapped", "args": {"actions": ["restart", "pause"]}},
+            {"id": "die-event", "kind": "event_after_input",
+             "text": "dying is always preceded by a collision",
+             "args": {"event": "died", "actions": ["move_left"]}},
+        ]
+        return plan
+
+    def test_the_research_questions_ask_about_the_game_not_about_the_loop(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake", plan=self._plan_with_rules(),
+                                            arch=_arch(), captures=[_capture()])
+        assert paper is not None
+        doc = paper.render()
+        self.assertIn("the snake never holds one cell twice", doc,
+                      "the design's own sentence about the game belongs in §1")
+        for action in ("move_up", "move_right", "restart", "pause"):
+            self.assertIn(action, doc, "the controls the player actually presses")
+        self.assertIn("died", doc)
+        self.assertNotIn("(?)", doc, "a placeholder where a subject should be is the confident ?")
+        self.assertNotIn("does the instrument report its subject",
+                         doc, "that is a question about the loop, not about the game")
+        rows = [ln for ln in doc.splitlines() if ln.lstrip().startswith("- RQ(rule")]
+        self.assertEqual(len(rows), len(set(rows)),
+                         f"two rules produced one identical question, so one is never asked:\n{rows}")
+        # A rule nobody wrote a sentence for gets its registry named, not a padded line.
+        unworded = [ln for ln in rows if "in-a" in ln]
+        self.assertEqual(len(unworded), 1, rows)
+        self.assertIn("registered by plan", unworded[0],
+                      "who wrote the rule is a fact the reader needs, and it is not the design")
+        self.assertNotIn("as the design stated it", doc)
+
+    def test_a_pipe_or_a_newline_in_a_cell_cannot_grow_a_column(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(
+            description="a game", plan=self._plan_with_rules(), arch=_arch(),
+            claims=[{"id": "c1", "text": "gravity | combo\nboth rise", "verdict": "held",
+                     "artefact": ".gamebuilder/perturb/main-s1.json"}])
+        assert paper is not None
+        doc = paper.render()
+        self.assertIn("gravity \\| combo", doc, "the cell's own text survives, escaped")
+        # every table row in the document must have exactly as many unescaped pipes as its header
+        blocks: list[list[str]] = [[]]
+        for line in doc.splitlines():
+            if line.startswith("|"):
+                blocks[-1].append(line)
+            elif blocks[-1]:
+                blocks.append([])
+        for block in blocks:
+            if not block:
+                continue
+            widths = {len(re.findall(r"(?<!\\)\|", ln)) for ln in block}
+            self.assertEqual(len(widths), 1,
+                             f"a table row grew a column of its own: {block}")
+
+    def test_the_shipped_vocabulary_table_renders_three_columns(self):
+        """The row that started this: `Verdicts: held | refuted | unevidenced | inconclusive.`"""
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch())
+        assert paper is not None
+        causal = [ln for ln in paper.render().splitlines()
+                  if ln.startswith("| **Causal claim**")]
+        self.assertEqual(len(causal), 1)
+        self.assertEqual(len(re.findall(r"(?<!\\)\|", causal[0])), 4,
+                         "three cells means four unescaped pipes; more means the table is broken")
+        self.assertIn("\\|", causal[0], "the vocabulary's own text survives, escaped")
+
+    def test_the_question_names_the_states_and_the_guard_the_rule_actually_declares(self):
+        """The vocabulary in `core/invariants.py` is the paper's, so its holes are the paper's.
+
+        `guarded_transition`'s instrument sentence used to read "goes from→to only while guard was
+        true" with the field names in bare prose, so the substitution never happened and every such
+        question in the document was about an unnamed transition of an unnamed state.
+        """
+        self._midrun()
+        plan = self._plan_with_rules()
+        plan.invariants = [{
+            "id": "gt", "kind": "guarded_transition",
+            "text": "the game only dies when the head hits something",
+            "args": {"subject": "game_state", "from_state": "Playing", "to_state": "GameOver",
+                     "guard": "collision_detected"}, "source": "model"}]
+        doc = P.PaperStore(self.ws).build(description="a game", plan=plan, arch=_arch()).render()
+        row = [ln for ln in doc.splitlines() if "`gt`" in ln][0]
+        for want in ("Playing", "GameOver", "collision_detected", "the game only dies when the head "
+                                                                            "hits something"):
+            self.assertIn(want, row, row)
+        self.assertNotIn("goes from→to", row, "the placeholders must be filled or said absent")
+
+    def test_a_claim_that_ends_its_own_sentence_is_not_asked_twice(self):
+        """`…moving at 10 cells/second.?` — the detail that says *generated*, in a paper about a game."""
+        self._midrun()
+        plan = _plan()
+        plan.milestones = [{"name": "crawl", "text": "", "playable_claim":
+                            "The player controls a cube on a 20x20 grid at 10 cells/second."}]
+        doc = P.PaperStore(self.ws).build(description="a game", plan=plan, arch=_arch()).render()
+        self.assertIn("cells/second?", doc)
+        self.assertNotIn("second.?", doc)
+
+
+    def test_a_reporter_that_is_not_the_owner_is_said_rather_than_printed_twice(self):
+        """Definition 2 owns a value; Definition 6 may not silently hand the same value to a module.
+
+        The fixture used to give every module `reports=["score"]`, and the generated document printed
+        `score ↦ food.gd` two paragraphs after `score ↦ move.gd`. The renderer may not smooth that over
+        (the contract is what it is) and may not print it as though it were unremarkable: the reader is
+        shown the disagreement, with the owner named.
+        """
+        self._midrun()
+        honest = _arch()                      # reports == owns_state: the healthy shape
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                           plan=self._plan_with_rules(), arch=honest)
+        assert paper is not None
+        doc = paper.render()
+        self.assertNotIn("reports a value it does not own", doc,
+                         "a contract that agrees with itself must not be accused")
+        strayed = _arch()
+        strayed.contracts[1].reports = ["score"]        # food.gd claims to report move.gd's value
+        paper2 = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                            plan=self._plan_with_rules(), arch=strayed)
+        assert paper2 is not None
+        line = [ln for ln in paper2.render().splitlines() if "↦" in ln and "score" in ln]
+        self.assertTrue(any("does not own" in ln and "move.gd" in ln for ln in line),
+                        f"the disagreement is invisible:\n{line}")
+
+    def test_a_shortened_line_names_what_it_dropped_and_where_the_rest_lives(self):
+        """Rule 20, applied to the paper: five `[:200]` cuts, one bare sentence ending mid-word.
+
+        The operator's `docs/RESEARCH.md` carried
+        `architecture lane: arch-invalid: … the same names the invariant lan` — the cut was invisible,
+        and the complete refusal was sitting in `.gamebuilder/architecture.json` two directories away.
+        """
+        self._midrun()
+        long_problem = ("arch-invalid: contracts[1].reports: 'input_mapped(move_up)' is not a valid "
+                        "name — hint: a fact the game reports: `score`, `SnakeHead.position` or "
+                        "`Arena/Snake/score` — the same names the invariant lane takes as a rule "
+                        "subject, and the gate refuses anything else " + ("detail " * 40))
+        arch = _arch(); arch.problems = [long_problem]
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                           plan=self._plan_with_rules(), arch=arch)
+        assert paper is not None
+        doc = paper.render()
+        hits = [ln for ln in doc.splitlines() if "architecture lane:" in ln]
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn(long_problem[:60], hits[0], "the head of the refusal survives")
+        self.assertIn(long_problem[-20:], hits[0],
+                      "and so does the tail — a head-only cut hides the consequence of the refusal")
+        self.assertNotIn("and the gate refuses anything else", hits[0], "the middle is what got cut")
+        self.assertIn("chars", hits[0], "the drop must name itself (rule 20: no bare `…`)")
+        self.assertIn("+", hits[0])
+        self.assertIn(".gamebuilder/architecture.json", hits[0],
+                      "and name where the whole bytes are, or the reader cannot go and look")
+        self.assertEqual(P.clip("a short refusal that needs no cutting", 200),
+                         "a short refusal that needs no cutting",
+                         "shortening is a bound, not a rewrite of everything that passes through it")
+
+    def test_registered_rules_are_not_reported_as_unregistered_when_only_the_capture_is_missing(self):
+        """§1 asks the questions the design registered; §6.2 may not then say none exist.
+
+        The two sections used to contradict each other on the operator's own artefacts: §1 listed the
+        design's rules and §6.2 answered "No rules were registered". What is missing is the *capture*,
+        and that is a different fact — with a different fix (`godot_cli_spec`).
+        """
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                            plan=self._plan_with_rules(), arch=_arch())
+        assert paper is not None
+        doc = paper.render()
+        self.assertNotIn("No rules were registered", doc,
+                         "§1 lists four registered rules; §6.2 contradicts the paper's own §1")
+        self.assertIn("4 rule(s) are registered in the design", doc)
+        self.assertIn("none has been captured", doc)
+        self.assertIn("godot_cli_spec", doc, "the absence must come with the instrument that lifts it")
+        # The other direction: a project with no registered rules keeps the original sentence.
+        bare = _plan()
+        bare.invariants = []
+        paper2 = P.PaperStore(self.ws).build(description="a 3d neon snake", plan=bare, arch=_arch())
+        assert paper2 is not None
+        self.assertIn("No rules were registered", paper2.render())
+
+    def test_a_rule_whose_id_is_its_kind_is_named_once(self):
+        """A harness-registered rule arrives with `id == kind`; printing both is caption stutter."""
+        self._midrun()
+        plan = _plan()
+        plan.invariants = [{"id": "input_mapped", "kind": "input_mapped",
+                            "args": {"actions": ["move_up"]}}]
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake", plan=plan, arch=_arch())
+        assert paper is not None
+        line = [ln for ln in paper.render().splitlines() if ln.lstrip().startswith("- RQ(rule")][0]
+        self.assertIn("`input_mapped`", line)
+        self.assertNotIn("`input_mapped` · input_mapped", line,
+                         f"the same word twice is the caption voice, not a fact: {line}")
 
 
 class AssemblyTests(_Ws):

@@ -899,6 +899,56 @@ class AcceptanceGateTests(_TeamCase):
         self.assertIn("blocking defect", rep.outcomes[0].error)
         self.assertEqual(git.commits, [])
 
+    # ---- the marker and the ledger, not only the gate ----------------------------------------
+    #
+    # Those six tests are the gate, and the gate worked on the live run: nothing shipped. What nobody
+    # read was the terminal, which said `✓ qa 11t 15c 2m40s · acceptance · 0/1 met · 1 blocking` — a
+    # green tick beside the sentence that contradicted it, and a cost-ledger row saying `ok: true` for
+    # the session whose own answer named the blocking defect (`Workspace/snake_03122026`,
+    # `initialize-godot-project-and-scene`, both QA sessions). `ok` cannot mean "the session returned";
+    # it has to mean "nothing in this session's measurement says the feature is not done", exactly as a
+    # truncated session stopped meaning "no error arrived" (rule 9).
+
+    def _rows(self):
+        p = Path(self.tmp) / ".gamebuilder" / "run_metrics.jsonl"
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def test_a_qa_that_reports_a_blocking_defect_does_not_close_green(self):
+        rep, git, gf = self._run(self.AccClient(reply=self.blob(severity="blocking")))
+        qa = [r for r in self._rows() if r.get("ev") == "role" and r.get("role") == "qa"]
+        self.assertEqual(len(qa), 1, qa)
+        self.assertFalse(qa[0]["ok"],
+                         "the measurement said the feature is not done and the ledger billed it as a "
+                         "success — the same confident-green the truncation fix closed")
+        self.assertIn("blocking defect", qa[0]["note"],
+                      "the reason has to travel with the ✗, or a reader has to guess which refusal it was")
+        self.assertTrue(any(f.startswith("acceptance defects:") for f in rep.outcomes[0].flags),
+                        rep.outcomes[0].flags)
+        # The other half of the same claim: a red QA row must never be what skips the reviewer. The
+        # skip gate reads QA's *captured pass*, not the marker — prose and markers do not skip anyone
+        # (rule 15), and a reviewer not convened is a refusal nobody voted on.
+        self.assertFalse(any(f.startswith("reviewer not convened") for f in rep.outcomes[0].flags),
+                         rep.outcomes[0].flags)
+
+    def test_a_feature_that_met_every_criterion_still_closes_green(self):
+        """The other direction: a marker that goes red on healthy work is noise, and noise is read as "
+        "'nothing is wrong' by everybody.
+        """
+        rep, git, gf = self._run(self.AccClient(reply=self.blob()))
+        qa = [r for r in self._rows() if r.get("ev") == "role" and r.get("role") == "qa"]
+        self.assertEqual(len(qa), 1, qa)
+        self.assertTrue(qa[0]["ok"], qa[0]["note"])
+        self.assertEqual(rep.done, 1)
+
+    def test_criteria_nobody_answered_are_a_failed_measurement_not_a_finished_one(self):
+        """A QA that could not ask is not a QA that measured — but it is not the game's fault either."""
+        rep, git, gf = self._run(self.AccClient(raises=ConnectionError("endpoint down")))
+        qa = [r for r in self._rows() if r.get("ev") == "role" and r.get("role") == "qa"]
+        self.assertEqual(len(qa), 1, qa)
+        self.assertFalse(qa[0]["ok"], "nobody answered the criteria; the row may not read as a check")
+        self.assertIn("no acceptance review", qa[0]["note"])
+        self.assertEqual(git.commits, [])
+
     def test_the_verdict_is_captured_as_an_artefact_not_quoted_from_a_transcript(self):
         rep, git, gf = self._run(self.AccClient(reply=self.blob()))
         self.assertEqual(rep.done, 1, [o.error for o in rep.outcomes])

@@ -684,6 +684,83 @@ class ScaffoldHonestyTests(unittest.TestCase):
         self.assertIn('config/name="Mine"', (proj / "project.godot").read_text(encoding="utf-8"),
                       "re-scaffolding overwrote a project that already existed")
 
+    # ---- the fact recorder ---------------------------------------------------------------
+    #
+    # The production plan, the module contract, the model card and every `unevidenced` hint all order
+    # the author to "report it from the game loop" — and on `Workspace/snake_03122026` (2026-12-04) the
+    # recorder they meant was not in the project at all: `fs_find **/gb_spec*.gd` answered *nothing
+    # matching*, `godot_cli_api` answered "GBSpec: NOT in this build", and the session spent its whole
+    # 700 s budget without writing a file. A bootstrap that ships the instruction without the door is
+    # the same rule-8 failure as a `main_scene` pointing at a scene nobody wrote.
+
+    def test_the_recorder_the_contract_orders_the_author_to_call_ships_with_the_project(self):
+        cli, ws = self._cli()
+        res = cli.scaffold_project(name="Snake")
+        proj = Path(res.data["project"])
+        self.assertTrue((proj / "tools" / "gb_spec.gd").is_file(),
+                        "the loop tells every author to report facts to GBSpec; the bootstrap must "
+                        "be the one that puts the recorder there")
+        text = (proj / "project.godot").read_text(encoding="utf-8")
+        self.assertIn('GBSpec="*res://tools/gb_spec.gd"', text,
+                      "the recorder is `extends Node` with no class_name: without the autoload the "
+                      "name does not resolve, and the author is told to call an identifier that does "
+                      "not exist")
+        self.assertIn("gb_spec.gd", res.content, "what the bootstrap installed has to be said")
+        scan = gp.scan_project(proj)
+        self.assertIn("GBSpec", scan.autoloads)
+        self.assertNotIn("autoload-missing", {p.code for p in scan.problems},
+                         "the bootstrap must not register an autoload pointing at nothing")
+
+    def test_the_recorder_is_registered_once_however_often_the_bootstrap_runs(self):
+        cli, ws = self._cli()
+        cli.scaffold_project(name="Snake")
+        cli.scaffold_project(name="Snake")
+        proj = cli.project()
+        text = (proj / "project.godot").read_text(encoding="utf-8")
+        self.assertEqual(text.count('GBSpec='), 1,
+                         "a duplicated autoload is two nodes answering to one name")
+
+    def test_a_recorder_the_project_ships_for_itself_is_not_replaced(self):
+        cli, ws = self._cli()
+        cli.scaffold_project(name="Snake")
+        proj = cli.project()
+        write(proj, "autoload/events.gd", "extends Node\nfunc report(n, v):\n\tpass\n")
+        proj_file = proj / "project.godot"
+        proj_file.write_text(proj_file.read_text(encoding="utf-8").replace(
+            'GBSpec="*res://tools/gb_spec.gd"', 'GBSpec="*res://autoload/events.gd"'),
+            encoding="utf-8")
+        cli._ensure_spec_recorder()
+        text = proj_file.read_text(encoding="utf-8")
+        self.assertIn('GBSpec="*res://autoload/events.gd"', text,
+                      "the loop may install a missing gauge; it may not swap somebody's recorder "
+                      "out from under them")
+
+    def test_the_hint_for_an_undeclared_recorder_names_a_door_that_exists(self):
+        """Three true answers with no instruction between them is how that session died.
+
+        `godot_cli_api` says "no such class", `godot_cli_inspect` says `autoloads=0`, and writing the
+        file is refused by the instrument gate — so the failure must name both halves of the fix: the
+        call that installs the recorder, and the one spelling that compiles under `--script`.
+        """
+        from gamebuilder.tools.godot_log import GodotVerdict, GodotError
+        cli, ws = self._cli()
+
+        def verdict(message: str):
+            return GodotVerdict(kind="lint", ok=False, exit_code=1, wall_s=0.2,
+                                errors=[GodotError(file="res://scripts/player.gd", line=4,
+                                                   message=message)])
+
+        for wording in ("Compile Error: Identifier not found: GBSpec",
+                        'Parse Error: Identifier "GBSpec" not declared in the current scope'):
+            notes = cli._recorder_notes(verdict(wording))
+            self.assertEqual(len(notes), 1, wording)
+            self.assertIn("godot_cli_new_project", notes[0], "the door must be a real command")
+            self.assertIn('get_node_or_null("/root/GBSpec")', notes[0],
+                          "the half the author cannot guess: the node form, not the bare identifier")
+        self.assertEqual(cli._recorder_notes(verdict(
+            "Compile Error: Identifier not found: GBFeel")), [],
+            "a hint that fires on every identifier is noise, and the author stops reading it")
+
 
 
 
@@ -759,3 +836,131 @@ class BootLogParseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ScenePreflightTests(unittest.TestCase):
+    """The heavy passes refuse a run that cannot happen, *before* taking the one GPU seat.
+
+    From `Workspace/snake_03122026`'s first feature: `godot_cli_smoke` exited 1 with `Can't run
+    project: no main scene defined in the project`, `godot_cli_screenshot` exited 2 with `Cannot open
+    file 'res://scenes/main.tscn'`, and the lighting read-back answered "no scene to look at". Each
+    held the one GPU seat to hear the engine say what an offline read of `project.godot` already knew,
+    and each came back as a red **game** verdict when the missing thing was a file the loop had never
+    written (AGENTS rule 40's bootstrap half). Here the same three facts are a free refusal whose hint
+    names the file to write — asserted as **zero boots**, the only currency this box is short of.
+    """
+
+    PASSES = ("smoke", "screenshot", "environment", "playtest", "spec_check", "perturb_check")
+
+    def setUp(self):
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.tools.godot_cli import GodotCLI
+
+        class Caps:
+            def have(self, k): return True          # Xvfb "present": the refusal must hide behind nothing
+            def path(self, *a, **k): return "/usr/bin/godot"
+            def install_hint(self, k): return "install it"
+            def get(self, k):
+                return type("B", (), {"path": "/usr/bin/godot", "found": True,
+                                      "version": "4.7.2.stable", "reason": ""})()
+
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-preflight-"))
+        cfg = load_config(workspace=self.tmp)
+        self.cli = GodotCLI(cfg, Caps(), WorkspaceJail(self.tmp, cfg.safety.deny_write_globs),
+                            MemoryWatchdog.from_cfg(cfg.host), Guard(), journal=None)
+        self.cli.binary = lambda: "/usr/bin/godot"
+        self.cli._gl_dead_reason = lambda: ""       # the GL question is not what these tests are about
+        self.boots: list = []
+
+        class Verdict:
+            ok = True
+            exit = 0
+            wall = 0.0
+            log_lines = 0
+
+            def brief(self): return "BOOT"
+
+            def __getattr__(self, item):      # an offline stand-in for the engine's verdict object
+                return ""
+
+        def _run(argv, *a, **kw):
+            self.boots.append([str(x) for x in argv])
+            return Verdict()
+
+        self.cli._run = _run                          # nothing here may boot the real engine
+        self.proj = self.cli.scaffold_project(name="Preflight").data["project"]
+
+    # ------------------------------------------------------------------ refusal
+    def test_a_project_with_no_main_scene_is_refused_before_the_seat_is_taken(self):
+        for name in self.PASSES:
+            with self.subTest(pass_=name):
+                self.boots.clear()
+                res = getattr(self.cli, name)()
+                self.assertFalse(res.ok, name)
+                self.assertEqual(res.kind, "no-main-scene", f"{name} said {res.kind!r}: {res.error}")
+                self.assertIn("no main scene", res.error)
+                self.assertIn("godot_cli_scene", res.hint, "the hint must name the door that opens")
+                self.assertEqual(self.boots, [], f"{name} took the box's one seat for a refusal")
+
+    def test_a_declared_scene_that_was_never_written_names_the_file_and_costs_no_boot(self):
+        # The snake state exactly: the bootstrap declared `run/main_scene` and never wrote the .tscn.
+        settings = Path(self.proj) / "project.godot"
+        settings.write_text(settings.read_text(encoding="utf-8")
+                            + "\n[application]\n\nrun/main_scene=\"res://scenes/main.tscn\"\n",
+                            encoding="utf-8")
+        for name in self.PASSES:
+            with self.subTest(pass_=name):
+                self.boots.clear()
+                res = getattr(self.cli, name)()
+                self.assertFalse(res.ok, name)
+                self.assertEqual(res.kind, "scene-missing", f"{name}: {res.error}")
+                self.assertIn("scenes/main.tscn", res.error, "the refusal must name the missing file")
+                self.assertIn("godot_cli_scene", res.hint)
+                self.assertEqual(self.boots, [], f"{name} booted to be told the file is missing")
+
+    # ------------------------------------------------------------------ not a wall
+    def test_a_project_with_a_scene_on_disk_still_boots(self):
+        # The other direction, because a guard that fires on a healthy project is a new way to stop
+        # shipping: once the scene exists and is declared, the pass must reach the engine.
+        proj = Path(self.proj)
+        (proj / "scenes").mkdir(parents=True, exist_ok=True)
+        (proj / "scenes/main.tscn").write_text(
+            '[gd_scene load_steps=1 format=3]\n\n[node name="Main" type="Node2D"]\n',
+            encoding="utf-8")
+        settings = proj / "project.godot"
+        settings.write_text(settings.read_text(encoding="utf-8")
+                            + '\n[application]\n\nrun/main_scene="res://scenes/main.tscn"\n',
+                            encoding="utf-8")
+        self.assertIsNone(self.cli._preflight_scene("", tool="godot_cli_smoke"))
+        self.boots.clear()
+        self.cli.smoke()
+        self.assertTrue(any("--quit-after" in a for a in self.boots),
+                        "a runnable project was refused by the pre-flight: no smoke boot recorded")
+        self.boots.clear()
+        self.cli.screenshot()
+        self.assertTrue(any("--screenshot" in a for a in self.boots),
+                        "screenshot was refused although the scene exists")
+
+    def test_an_unreadable_project_is_unknown_and_never_refuses(self):
+        # Rule 22's absence rule, applied to the box's own instrument: the scanner not answering is not
+        # the project having no scene. The engine, not a guess, must get to speak.
+        from gamebuilder.tools import godot_cli as mod
+        real = mod.gp.scan_project
+        mod.gp.scan_project = lambda *a, **kw: (_ for _ in ()).throw(OSError("unreadable"))
+        try:
+            self.assertIsNone(self.cli._preflight_scene("", tool="godot_cli_smoke"))
+        finally:
+            mod.gp.scan_project = real
+
+    def test_which_scene_the_project_runs_is_read_in_exactly_one_place(self):
+        # Four passes used to keep their own `re.search(r'main_scene=...')` over project.godot, which
+        # cannot tell `run/main_scene` from another section's `main_scene`, nor a value from a comment.
+        from gamebuilder.tools import godot_cli as mod
+        src = Path(mod.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("search(r'main_scene=", src,
+                         "a second regex reading the main scene appeared in godot_cli.py")
+        self.assertGreaterEqual(src.count("self._resolved_scene("), 5,
+                                "the scene-dependent passes must go through _resolved_scene")

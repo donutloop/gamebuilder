@@ -298,5 +298,74 @@ class SpecEngineTests(unittest.TestCase):
         self.assertIn("does not map", r.content)
 
 
+@need_godot
+class RecorderIdiomTests(unittest.TestCase):
+    """The reporting idiom the loop **teaches** must compile under the instruments that judge it.
+
+    Every hint, the contract's case text and the model card used to say `GBSpec.report("score", …)`. That
+    is an autoload identifier, and GDScript resolves one only when the engine *boots the game* — so the
+    form compiled in a real boot and died with `Compile Error: Identifier not found: GBSpec` in every
+    `--script` pass: the lint pass, the test lane, `godot_cli_spec`, `godot_cli_perturb`. The lane's own
+    fixtures had it right (`_spec = get_node_or_null("/root/GBSpec")`); only the teaching was wrong, and
+    an author who obeyed the hint was punished by its own gauge — which is how a rule the design stated
+    stayed `unevidenced` forever while `rules-measured` breached and the author rewrote a correct file.
+
+    These generate the script from the shipped constant, so the day the advice changes the **engine**
+    decides whether it is right, not an opinion about GDScript.
+    """
+
+    def _scaffold(self, tag: str):
+        ws = self.tmp / tag
+        cli = make_cli(ws)
+        r = cli.scaffold_project(name="Probe", actions=["jump"])
+        self.assertTrue(r.ok, r.content)
+        return cli, cli.project()
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-recorder-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_the_bootstrap_hands_over_the_recorder_the_whole_lane_reads(self):
+        from gamebuilder.tools import godot_project as gp
+        cli, proj = self._scaffold("install")
+        self.assertTrue((proj / "tools" / "gb_spec.gd").is_file(),
+                        "the recorder is the file the rule lane reads; the bootstrap is the door")
+        text = (proj / "project.godot").read_text(encoding="utf-8")
+        self.assertIn('GBSpec="*res://tools/gb_spec.gd"', text,
+                      "no autoload means the recorder exists but nothing can reach it")
+        self.assertNotIn("autoload-missing", {p.code for p in gp.scan_project(proj).problems})
+
+    def test_the_idiom_the_loop_teaches_compiles_under_the_instruments(self):
+        from gamebuilder.core.counterfactual import RECORDER_SNIPPET
+        cli, proj = self._scaffold("right")
+        (proj / "scripts" / "reporter.gd").write_text(
+            "extends Node3D\n" + RECORDER_SNIPPET + "\nfunc _process(_d):\n\t_report()\n",
+            encoding="utf-8")
+        r = cli.check_script(str(proj / "scripts" / "reporter.gd"))
+        self.assertTrue(r.ok, r.content)
+        self.assertNotIn("not found", r.content,
+                         "the idiom the author is told to write must not be refused by the gauge")
+        self.assertIn("registered autoload GBSpec", r.content,
+                      "what the lane had to do to make the name resolve is said, not hidden")
+
+    def test_the_shorthand_the_loop_must_never_teach_is_red_and_names_the_door(self):
+        """The mutation half: if the engine ever *accepts* the shorthand, the hints may go back to it.
+
+        Until then the failure is worth nothing unless it says what to do — the author may not write
+        the recorder (the instrument gate refuses it), so the door has to be named by the lane.
+        """
+        from gamebuilder.core.counterfactual import RECORDER_WRONG
+        cli, proj = self._scaffold("wrong")
+        (proj / "scripts" / "shorthand.gd").write_text(
+            "extends Node3D\nfunc _process(_d):\n" + RECORDER_WRONG, encoding="utf-8")
+        r = cli.check_script(str(proj / "scripts" / "shorthand.gd"))
+        self.assertFalse(r.ok, "the bare `GBSpec.` form must be red here, or the whole teaching "
+                               "argument in core/counterfactual.py is stale")
+        self.assertIn("GBSpec", r.content)
+        self.assertIn("godot_cli_new_project", r.content, "the fix must name a real command")
+        self.assertIn('get_node_or_null("/root/GBSpec")', r.content,
+                      "and the one spelling that compiles under --script")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

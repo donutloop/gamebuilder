@@ -217,6 +217,101 @@ class RuleRow:
         return {"rule": self.rule, "verdict": self.verdict, "cite": self.cite}
 
 
+def cell(text: Any) -> str:
+    """One markdown table cell. The escaping is not decoration and not cosmetic.
+
+    An unescaped `|` inside a cell splits the row into extra columns, and the shipped vocabulary table
+    did exactly that: the `Causal claim` row read `Verdicts: held | refuted | unevidenced | inconclusive.`
+    and the generated `docs/RESEARCH.md` rendered it as a five-column row under a three-column header —
+    the "the paper looks odd" the operator saw, in the one section a reader uses to learn what `held`
+    means. The same door also collapses newlines, because a cell that breaks the line breaks the table.
+    Rule 20's argument applies to markup: one renderer, called by every table, so no row can grow a
+    column of its own.
+    """
+    return " ".join(str(text if text is not None else "").split()).replace("|", "\\|")
+
+
+def row(*cells: Any, sep: bool = False) -> str:
+    """A table row. The separators come from here, never from the data."""
+    if sep:
+        return "| " + " | ".join("---" for _ in cells) + " |"
+    return "| " + " | ".join(cell(c) for c in cells) + " |"
+
+
+def clip(text: Any, limit: int = 200, *, where: str = "") -> str:
+    """Shorten a line without silencing it, and say what the shortening cost.
+
+    Five places in this module used `str(x)[:200]`, which is rule 20's bare cut: the operator's
+    `docs/RESEARCH.md` carried `…the same names the invariant lan` — a sentence ending mid-word, with no
+    marker that anything was dropped and no address for the rest, while the full text sat in
+    `.gamebuilder/architecture.json` two directories away. `util/diag.clip` is the product's answer and
+    this module may not import it (the stdlib-only promise that keeps the paper out of the toolkit);
+    this is the same contract, restated: keep the head **and** the tail, name the dropped count, and
+    name where the whole bytes live. An excerpt that does not say it is an excerpt is a lie by omission.
+    """
+    raw = str(text if text is not None else "")
+    s = " ".join(raw.split())
+    if len(s) <= limit:
+        return s
+    head = max(24, int(limit)) * 3 // 5
+    tail = max(8, int(limit) - head)
+    dropped = len(s) - head - tail
+    lines = raw.count("\n") + 1        # counted before the collapse, so it is a measurement
+    lines_txt = f", {lines} lines" if lines > 1 else ""
+    rest = f" — full text: {cell(where)}" if str(where or "").strip() else ""
+    return f"{s[:head]} […] {s[-tail:]} [+{dropped} chars{lines_txt} dropped{rest}]"
+
+
+def _rule_rq(rule: Any) -> str:
+    """A registered rule as a question about **the game**, for §1.
+
+    This used to print `RQ(rule input_mapped(?)): does every captured play satisfy it, and does the
+    instrument report its subject?` — twice, identically, for two different rules. Both halves were
+    wrong in the same way the coverage gate had been before rule 41: it asked every kind for a `subject`
+    (which `input_mapped` has never had; `actions` is its field), and it asked about the loop's
+    instrument instead of the player's experience. The design's own sentence for the rule is the paper's
+    subject-matter, and the vocabulary in `core/invariants.py` decides what else is worth naming.
+    """
+    from . import invariants as inv            # the one owner of what each kind means
+    raw = rule if isinstance(rule, dict) else {}
+    kind = str((raw.get("kind") if isinstance(rule, dict) else getattr(rule, "kind", "")) or "").strip()
+    args = dict(raw.get("args") or {}) if isinstance(rule, dict) else dict(
+        getattr(rule, "args", None) or {})
+    rid = str((raw.get("id") if isinstance(rule, dict) else getattr(rule, "id", "")) or "").strip()
+    entry = inv.VOCAB.get(kind)
+    instrument = str(entry[3]) if entry else "(no instrument the rule lane recognises)"
+    # Only the backticked spelling is substituted: the instrument sentences in `invariants.VOCAB` name
+    # their fields that way on purpose, because replacing a bare word would hit the prose around it
+    # ("the reported **event** …" is not the rule's `event` field).
+    for key, val in args.items():
+        shown = (", ".join(f"`{v}`" for v in val) if isinstance(val, (list, tuple))
+                 else f"`{val}`" if isinstance(val, str) else str(val))
+        instrument = instrument.replace(f"`{key}`", shown)
+    names = inv.reported_names(rule)
+    if not names:      # an offline kind names its own subjects, and `?` is never one of them
+        for key in ("actions", "nodes", "event", "subject", "setting", "node", "property"):
+            val = args.get(key)
+            if isinstance(val, (list, tuple)) and val:
+                names = [str(v) for v in val]
+                break
+            if isinstance(val, str) and val.strip():
+                names = [val.strip()]
+                break
+    about = (", ".join(f"`{n}`" for n in names[:6])
+             + (f" (+{len(names) - 6} more)" if len(names) > 6 else "")) if names else "nothing named"
+    # The design's own sentence is the paper's subject-matter. Where the design wrote none, nothing is
+    # invented to fill the line and the registry is named instead: a rule the harness added is not
+    # evidence of what the game was meant to do, and a reader is entitled to that distinction.
+    src = str((raw.get("source") if isinstance(rule, dict) else getattr(rule, "source", "")) or "plan")
+    text = " ".join(str((raw.get("text") if isinstance(rule, dict)
+                        else getattr(rule, "text", "")) or "").split())
+    claim = (text if text else
+             f"(no sentence from the design — registered by {src}) the {kind or 'unnamed'} obligation")
+    ident = f"`{rid}` · {kind}" if rid and rid != kind else f"`{rid or kind}`"
+    return (f"RQ(rule {ident}): {claim} — asked of the game, over {about}; "
+            f"the instrument that can fail it: {instrument}")
+
+
 @dataclass
 class Paper:
     """The write-up. Rendered to `docs/RESEARCH.md`; the JSON twin is the machine truth."""
@@ -228,6 +323,7 @@ class Paper:
     subject_fp: str = ""
     abstract: list[str] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)      # research questions, cited or origin-named
+    rules_registered: int = 0        # rules the design registers, whether or not anything was captured
     concepts: list[list[str]] = field(default_factory=list)  # [term, definition, implemented by]
     system_model: dict[str, Any] = field(default_factory=dict)
     review: dict[str, str] = field(default_factory=dict)     # gate -> verdict ("not run" allowed)
@@ -302,10 +398,10 @@ class Paper:
           "vocabulary; no measurement in §6 means anything without them._")
         A("")
         if self.concepts:
-            A("| term | definition | enforced by |")
-            A("| --- | --- | --- |")
+            A(row("term", "definition", "enforced by"))
+            A(row("term", "definition", "enforced by", sep=True))
             for term, definition, where in self.concepts:
-                A(f"| **{term}** | {definition} | `{where}` |")
+                A(row(f"**{term}**", definition, f"`{where}`"))
         else:
             A("_no concepts were bound into this assembly (the vocabulary table is never empty in "
               "the shipped lane — this line itself would be a bug)._")
@@ -323,20 +419,22 @@ class Paper:
               "cases⟩ as registered; the four gates below decided whether this definition is "
               "believed.")
             A("")
-            A("| module | implements | api | signals | owns state | depends on | forbidden | "
-              "cases (happy/edge/fault/race/other) | verify |")
-            A("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            A(row("module", "implements", "api", "signals", "owns state", "depends on",
+                  "forbidden", "cases (happy/edge/fault/race/other)", "verify"))
+            A(row("module", "implements", "api", "signals", "owns state", "depends on",
+                  "forbidden", "cases (happy/edge/fault/race/other)", "verify", sep=True))
             for m in sm.get("modules") or []:
                 cases = m.get("cases") or {}
                 cs = "/".join(str(cases.get(k, 0)) for k in
                               ("happy", "edge", "fault", "race", "other"))
-                A(f"| `{m.get('path', '?')}` | {', '.join(m.get('systems') or []) or '—'} | "
-                  f"{', '.join(f'`{x}`' for x in (m.get('api') or [])) or '—'} | "
-                  f"{', '.join(f'`{x}`' for x in (m.get('signals') or [])) or '—'} | "
-                  f"{', '.join(f'`{x}`' for x in (m.get('owns_state') or [])) or '—'} | "
-                  f"{', '.join(m.get('depends_on') or []) or '—'} | "
-                  f"{', '.join(m.get('forbidden_deps') or []) or '—'} | {cs} | "
-                  f"`{m.get('verify') or '—'}` |")
+                A(row(f"`{m.get('path', '?')}`",
+                      ", ".join(m.get("systems") or []) or "—",
+                      ", ".join(f"`{x}`" for x in (m.get("api") or [])) or "—",
+                      ", ".join(f"`{x}`" for x in (m.get("signals") or [])) or "—",
+                      ", ".join(f"`{x}`" for x in (m.get("owns_state") or [])) or "—",
+                      ", ".join(m.get("depends_on") or []) or "—",
+                      ", ".join(m.get("forbidden_deps") or []) or "—",
+                      cs, f"`{m.get('verify') or '—'}`"))
             A("")
             owners = sm.get("state_owners") or {}
             A("**Definition 2 (ownership).** The partial map *o* : state ↦ *M*, required total on "
@@ -379,8 +477,17 @@ class Paper:
                 A("")
                 A("**Definition 6 (reporting responsibility).** ρ : observable ↦ *M* — the module "
                   "that must report each invariant subject from the game loop.")
+                owners = {str(k): str(v)
+                          for k, v in (self.system_model.get("state_owners") or {}).items()}
                 for k, v in sorted(reports.items()):
-                    A(f"- `{k}` ↦ `{v}`")
+                    # One owner per value is the contract's own rule (Definition 2). A module that
+                    # *reports* a value another module owns is legal, and was printed silently — so the
+                    # document showed `score ↦ food.gd` two paragraphs after saying `score ↦ move.gd`,
+                    # which is exactly the "looks odd" a reader cannot argue with. Said, not smoothed.
+                    owner = owners.get(str(k), "")
+                    says = ("  **(reports a value it does not own — "
+                            f"`{owner}` owns `{k}`)**") if owner and owner != v else ""
+                    A(f"- `{k}` ↦ `{v}`{says}")
             A("")
             A("**Four-gate review.** " + (" · ".join(
                 f"{g}: **{v}**" for g, v in sorted(self.review.items())) or "never run"))
@@ -415,8 +522,8 @@ class Paper:
         A("### 6.1 Causal claims (interventions the box actually ran)")
         A("")
         if self.claims:
-            A("| claim | verdict | provenance | seeds | repeatable | evidence |")
-            A("| --- | --- | --- | --- | --- | --- |")
+            A(row("claim", "verdict", "provenance", "seeds", "repeatable", "evidence"))
+            A(row("claim", "verdict", "provenance", "seeds", "repeatable", "evidence", sep=True))
             for c in self.claims:
                 seeds = ", ".join(str(s) for s in (c.seeds or [])) or "—"
                 rep = ("yes" if c.repeatable is True else
@@ -424,8 +531,8 @@ class Paper:
                        "unknown (nobody asked twice)")
                 via = c.via or "unknown"
                 stale = " ⚠stale" if c.stale else ""
-                A(f"| {c.text} | **{c.verdict or 'unrecorded'}**{stale} | {via} | {seeds} | "
-                  f"{rep} | {c.cite or 'no artefact — reported in Threats'} |")
+                A(row(c.text, f"**{c.verdict or 'unrecorded'}**{stale}", via, seeds, rep,
+                      c.cite or "no artefact — reported in Threats"))
         else:
             A("_No causal claims have been captured. This is an absence of measurement, not a "
               "clean bill._")
@@ -435,6 +542,13 @@ class Paper:
         if self.rules:
             for r in self.rules:
                 A(f"- `{r.rule}` — **{r.verdict or 'unrecorded'}** {r.cite}".rstrip())
+        elif self.rules_registered:
+            # §1 asked these of the game; saying "no rules were registered" two sections later would
+            # contradict the paper's own §1. What is absent is the *capture*, and that is the fact.
+            A(f"_{self.rules_registered} rule(s) are registered in the design and **none has been "
+              "captured**: the seeded play that could falsify them has not been run "
+              "(`godot_cli_spec`). An absence of measurement, not a clean bill; an unreported fact is "
+              "`unevidenced` territory, never a tick._")
         else:
             A("_No rules were registered, or none were reported; an unreported fact is the game "
               "going quiet, which is `unevidenced` territory, never a tick._")
@@ -570,13 +684,16 @@ class PaperStore:
                         (m.get("playable_claim") if isinstance(m, dict) else ""))
             name = str(getattr(m, "name", "") or (m.get("name") if isinstance(m, dict) else ""))
             if claim:
-                paper.questions.append(f"RQ(milestone “{name}”): is it playable that {claim}?")
+                # The design's sentence may already end in its own punctuation; `…at 10 cells/second.?`
+                # is the kind of detail that makes a generated document read as a generated document.
+                claim = claim.rstrip().rstrip(".").rstrip(";").rstrip(":").strip()
+                if claim:
+                    paper.questions.append(f"RQ(milestone “{name}”): is it playable that {claim}?")
         for r in (list(getattr(plan, "invariants", []) or []) if plan is not None else []):
-            kind = (r.get("kind") if isinstance(r, dict) else getattr(r, "kind", "")) or "?"
-            args = (r.get("args") if isinstance(r, dict) else getattr(r, "args", {})) or {}
-            paper.questions.append(
-                f"RQ(rule {kind}({args.get('subject', '?')})): does every captured play satisfy "
-                f"it, and does the instrument report its subject?")
+            paper.rules_registered += 1
+            rq = _rule_rq(r)
+            if rq not in paper.questions:
+                paper.questions.append(rq)
 
         # ---- system model, from the contract the four gates already judged
         if arch is not None:
@@ -676,8 +793,12 @@ class PaperStore:
                     det = v.get("detail") if isinstance(v.get("detail"), dict) else {}
                     pred = str(v.get("predict") or det.get("predict") or "")
                     claims.append({
-                        "id": str(v.get("id") or "?"),
-                        "text": (f"{v.get('kind', '?')} `{v.get('observable', '?')}`"
+                        "id": str(v.get("id") or "(the capture names no id)"),
+                        # Absence is said here, not symbolised: a `?` in a results table reads as a
+                        # value the reader must go and decode, and the one question this table has to
+                        # answer is which observable the box measured.
+                        "text": (f"{v.get('kind') or '(kind the capture does not name)'} "
+                                 f"`{v.get('observable') or '(observable the capture does not name)'}`"
                                  + (f" → {pred}" if pred else "")),
                         "verdict": str(v.get("state") or ""),
                         "via": str(det.get("observable_via") or ""),
@@ -704,7 +825,7 @@ class PaperStore:
             cite = self._ref(paper, art, "the capture whose verdict this row reports") if art else ""
             cid = str(row.get("id", ""))
             rp = rep_map.get(cid, {}).get("reliable") if isinstance(rep_map.get(cid), dict) else None
-            paper.claims.append(ClaimRow(id=cid, text=str(row.get("text", ""))[:220],
+            paper.claims.append(ClaimRow(id=cid, text=clip(row.get("text", ""), 220, where=art),
                                          verdict=str(row.get("verdict", "") or ""),
                                          via=str(row.get("via", "") or ""),
                                          seeds=[int(s) for s in (row.get("seeds") or []) if isinstance(s, (int, float)) or str(s).lstrip("-").isdigit()],
@@ -720,7 +841,8 @@ class PaperStore:
                                                 "artefact": getattr(r, "artefact", "")}
             art = str(rr.get("artefact") or "")
             cite = self._ref(paper, art, "the spec capture that judged this rule") if art else ""
-            paper.rules.append(RuleRow(rule=str(rr.get("rule", ""))[:200],
+            paper.rules.append(RuleRow(rule=clip(rr.get("rule", ""), 200,
+                                                 where=rr.get("artefact", "")),
                                        verdict=str(rr.get("verdict", "") or ""), cite=cite))
         # counterexamples: falsified rules, with their replay bytes
         for x in (counterexamples or []):
@@ -731,7 +853,7 @@ class PaperStore:
             }
             art = str(xx.get("artefact") or "")
             cite = self._ref(paper, art, "the falsification's captured bytes") if art else ""
-            paper.rules.append(RuleRow(rule=str(xx.get("brief", ""))[:200] + " (FALSIFIED)",
+            paper.rules.append(RuleRow(rule=clip(xx.get("brief", ""), 200) + " (FALSIFIED)",
                                        verdict="fail", cite=cite))
 
         # ---- verification: only a captured evidence record can fill this; the author's summary
@@ -807,7 +929,7 @@ class PaperStore:
         for p in problems[:4]:
             if str(p).startswith("nobody designed"):
                 continue      # the FALLBACK threat above is the one voice for that fact (rule 20)
-            paper.threats.append(f"architecture lane: {str(p)[:200]}")
+            paper.threats.append(f"architecture lane: {clip(p, 200, where='.gamebuilder/architecture.json')}")
         if not metrics:
             paper.threats.append("run_metrics.jsonl could not be read: costs and session counts "
                                  "are unmeasured, not free")

@@ -531,7 +531,7 @@ class Agent:
         try:
             from . import adr as adr_lane
             store = adr_lane.ADRStore(Path(str(self.cfg.paths.workspace)))
-            ok, kind, hint = adr_lane.require(store, path)
+            ok, kind, hint = adr_lane.require(store, path, arch=self._contract_for_gate())
         except Exception as exc:                                   # noqa: BLE001 - a gate, not a fault line
             log.debug("the ADR gate could not read the register; letting the write through", exc_info=True)
             # A lane that cannot see its own register must not become the reason nothing can be built;
@@ -540,6 +540,20 @@ class Agent:
         if ok:
             return None
         return (kind, f"{name} refused: no accepted architecture decision covers {path}", hint)
+
+    def _contract_for_gate(self) -> Any:
+        """The module contract, for the one sentence the ADR refusal needs.
+
+        The gate is allowed to *know* the contract exists — not to read it into a decision — because
+        the difference between the two hint spellings is the difference between a refusal the author
+        can act on and one they can only obey. `quality.py` never opens the register and this lane
+        never reads the contract to decide anything: same document, one judge per question.
+        """
+        try:
+            from .architecture import ArchStore
+            return ArchStore(Path(str(self.cfg.paths.workspace))).load()
+        except Exception:                                          # noqa: BLE001 - a hint, not a gate
+            return None
 
     def _arch_gate(self, name: str, args: dict[str, Any]) -> tuple[str, str, str] | None:
         """No module contract, no code. `(kind, error, hint)` or None.

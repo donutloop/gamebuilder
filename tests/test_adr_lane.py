@@ -399,6 +399,156 @@ def _cfg(ws: Path):
     return load_config(workspace=ws)
 
 
+# ------------------------------------------------------- the contract as the answer --
+class ContractDraftTests(unittest.TestCase):
+    """The decision the gate demands is already written down — in the module contract.
+
+    The gate asks for six filled sections before a single line of code; the project holds a contract
+    that already names who owns each state value, what api it exposes, which facts it reports and what
+    verifies it. The run this holds still had an author spend **26 reads to 1 write** and die on its
+    clock asking "who owns the score", with `adr_write` refusing three times for `adr-invalid.decision`
+    and the gate's hint listing four section names and no answers (`Workspace/snake_03122026`,
+    06:23:12–06:39:08). A gate whose answer is on disk has to offer the bridge, and the bridge has to
+    say what it wrote.
+    """
+
+    DESC = ("make a 3D neon snake: 60fps, grid-locked AI food spawning, game-over screen")
+
+    def setUp(self):
+        from gamebuilder.core import architecture as arch_lane
+        from gamebuilder.tools.adr import AdrTools
+        self.ws = make_ws()
+        self.arch = arch_lane.validate(arch_lane.defaults(self.DESC), source="default")
+        assert self.arch is not None and self.arch.contracts, "fixture: a contract with modules in it"
+        arch_lane.ArchStore(self.ws).save(self.arch)
+        self.contract_path = self.arch.contracts[0].path
+        self.rel = self.contract_path.replace("res://", "")
+        self.tools = AdrTools(type("C", (), {"paths": type("P", (), {"workspace": self.ws})()})(),
+                              None, None, workspace=self.ws, store=ADRStore(self.ws))
+
+    # ---- drafting ----
+    def test_a_decision_renders_from_the_module_it_decides_about(self):
+        draft = lane.draft_for(self.arch, [self.rel], feature="grid-movement")
+        self.assertTrue(draft, "the contract is the answer; drafting nothing from it is the bug")
+        rec, problems = lane.validate({**draft, "author": "engineer", "role": "engineer"}, now=1.0)
+        self.assertIsNone(problems or None, problems)
+        assert rec is not None
+        self.assertTrue(rec.decision and len(rec.decision) >= lane.MIN_DECISION)
+        self.assertIn("PlayerController", " ".join([rec.title, rec.context, rec.decision]))
+        self.assertTrue(any("architecture.json" in e for e in rec.evidence),
+                        "a decision the lane drafted says so in the record a reviewer reads")
+
+    def test_the_rendered_consequences_name_the_instrument_that_can_fail_them(self):
+        """Enforceability or refusal, the rule every artefact in this repo obeys."""
+        draft = lane.draft_for(self.arch, [self.rel])
+        self.assertIn(self.arch.contracts[0].verify, draft["consequences"],
+                      "a decision with no verify command is a paragraph about a module")
+        if not self.arch.contracts[0].reports:
+            self.assertIn("unevidenced", draft["consequences"],
+                          "a module that reports nothing owes the loop a report call, and the "
+                          "decision must not hide that")
+
+    def test_absence_is_a_named_absence_and_never_a_padded_record(self):
+        self.assertEqual(lane.draft_for(None, [self.rel]), {},
+                         "no contract is not a licence to invent six sections")
+        self.assertEqual(lane.draft_for(self.arch, ["scripts/somebody_elses_file.gd"]), {},
+                         "drafting about a file the contract does not own would put words in "
+                         "a module's mouth")
+        from gamebuilder.tools.base import ToolError
+        with self.assertRaises(ToolError) as cm:
+            self.tools.write(title="Stray", affects=["scripts/somebody_elses_file.gd"],
+                             draft_from_contract=True)
+        self.assertEqual(cm.exception.kind, "adr-no-draft")
+        self.assertIn('adr_status(action="draft"', cm.exception.hint,
+                      "the refusal names the instrument that says what the contract does own")
+        self.assertNotIn("there is no .gamebuilder/architecture.json", cm.exception.hint,
+                         "a contract that exists but does not cover this file is not a missing "
+                         "contract — the two refusals are different facts")
+        (self.ws / ".gamebuilder" / "architecture.json").unlink()
+        with self.assertRaises(ToolError) as cm2:
+            self.tools.write(title="Stray", affects=[self.rel], draft_from_contract=True)
+        self.assertEqual(cm2.exception.kind, "adr-no-draft")
+        self.assertIn("architecture.json", cm2.exception.hint,
+                      "with nothing to draft against, the author is told which absence they hit")
+
+    def test_the_author_wins_where_it_spoke_and_the_lane_fills_only_the_blanks(self):
+        own = ("The HUD polls the score once per frame instead of subscribing, because the score "
+               "changes at grid-step rate and a signal storm would reorder input.")
+        res = self.tools.write(decision=own, affects=[self.rel], draft_from_contract=True)
+        self.assertTrue(res.ok, res.content)
+        rec = self.store_get(res.data["id"])
+        self.assertEqual(rec.decision, own, "a sentence the role wrote is never overwritten by a "
+                                            "sentence the lane rendered")
+        self.assertNotIn("decision", res.data["drafted"])
+        self.assertIn("context", res.data["drafted"])
+        self.assertIn("rendered from the module", res.content,
+                      "what the lane wrote on the author's behalf is said, not hidden")
+
+    def store_get(self, id_: str):
+        rec = self.tools.store.get(id_)
+        assert rec is not None
+        return rec
+
+    # ---- the gate, both directions ----
+    def test_the_refusal_offers_the_draft_only_when_there_is_something_to_draft_from(self):
+        ok, kind, hint = require(ADRStore(self.ws), self.rel, arch=self.arch)
+        self.assertFalse(ok)
+        self.assertEqual(kind, "adr-missing")
+        self.assertIn("draft_from_contract=true", hint)
+        self.assertIn(self.rel, hint)
+        ok2, kind2, hint2 = require(ADRStore(self.ws), self.rel)          # no contract in hand
+        self.assertFalse(ok2)
+        self.assertNotIn("draft_from_contract", hint2,
+                         "offering a draft that cannot be rendered is a hint that wastes a turn")
+        self.assertIn("adr_status", hint2, "and the empty version still names a real door")
+        # …and the same refusal when the contract exists but says nothing about this file: the offer
+        # would come back `adr-no-draft`, which is a turn spent to learn the gate was lying.
+        _ok, _kind, hint3 = require(ADRStore(self.ws), "scripts/somebody_elses_file.gd",
+                                    arch=self.arch)
+        self.assertNotIn("draft_from_contract", hint3)
+
+    def test_a_drafted_decision_unlocks_the_write_the_gate_refused(self):
+        """The loop closed: refused → one call → written. Nothing invented, nothing bypassed."""
+        from gamebuilder.core.agent import Agent
+        from gamebuilder.tools.adr import AdrTools, specs
+        from gamebuilder.tools.base import ToolRegistry, ToolSpec
+        from gamebuilder.safety.guard import Guard, Tier
+        from gamebuilder.core.session import Session
+        cfg = _cfg(self.ws)
+        cfg.safety.adr_required = True
+        reg = ToolRegistry()
+        for n in ("fs_write", "fs_read"):
+            reg.register(ToolSpec(n, f"{n} stub", {}, lambda **kw: ToolResult(True, content="ok"),
+                                  tier=Tier.WRITE))
+        reg.extend(specs(AdrTools(cfg, None, None, workspace=self.ws, store=ADRStore(self.ws))))
+        agent = Agent(cfg, client=None, registry=reg, caps=None, jail=None, guard=Guard(),
+                      watchdog=None, journal=None, session=Session(self.ws / "s.jsonl"),
+                      estimator=None,
+                      ctx=type("Ctx", (), {"record_tool_result": lambda *x, **k: None})(),
+                      breaker=None)
+        agent.allow_only = ["fs_write", "fs_read", "adr_write"]
+        first = agent.execute_tool("fs_write", {"path": self.rel, "content": "extends Node"})
+        self.assertEqual(first.kind, "adr-missing")
+        self.assertIn("draft_from_contract=true", first.hint)
+        wrote = agent.execute_tool("adr_write", {"affects": [self.rel], "draft_from_contract": True,
+                                                 "decision": ""})
+        self.assertTrue(wrote.ok, wrote.content)
+        again = agent.execute_tool("fs_write", {"path": self.rel, "content": "extends Node"})
+        self.assertTrue(again.ok, again.content)
+
+    def test_the_draft_can_be_read_without_writing_anything(self):
+        res = self.tools.status(action="draft", paths=[self.rel])
+        self.assertTrue(res.ok)
+        self.assertIn("PlayerController", res.content)
+        self.assertIn("draft_from_contract=true", res.content, "and it ends by naming the door")
+        self.assertEqual(self.tools.store.all(), [],
+                         "reading the answer must not file a decision nobody agreed to")
+        from gamebuilder.tools.base import ToolError
+        with self.assertRaises(ToolError) as cm:
+            self.tools.status(action="draft")
+        self.assertEqual(cm.exception.kind, "bad-arguments")
+
+
 # --------------------------------------------------------------------------- bar --
 class BarGateTests(unittest.TestCase):
     """The two gates, on two bars, and the reason they are not on the same one."""

@@ -43,19 +43,19 @@ PASS, FAIL, UNEVIDENCED = "pass", "fail", "unevidenced"
 #: evaluator is the "capability invented by config" failure the broker lane refuses outright.
 VOCAB: dict[str, tuple[str, tuple[str, ...], dict[str, Any], str]] = {
     "monotonic": ("playtest", ("subject",), {"min": None},
-                  "GBSpec.report(subject) sampled every frame"),
+                  "the reported fact `subject`, sampled every frame by the harness"),
     "conservation": ("playtest", ("lhs", "rhs"), {"offset": 0.0},
-                     "two GBSpec.report() values compared every frame"),
+                     "two reported facts compared every frame by the harness"),
     "forbidden_value": ("playtest", ("subject", "forbidden"), {},
-                        "GBSpec.report(subject) never holds a member of forbidden"),
+                        "the reported fact `subject` never holds a member of `forbidden`"),
     "distinct_members": ("playtest", ("subject",), {},
-                         "GBSpec.report_list(subject) never holds a duplicate"),
+                         "the reported list `subject` never holds a duplicate"),
     "guarded_transition": ("playtest", ("subject", "from_state", "to_state", "guard"), {},
-                           "GBSpec.report_state(subject) goes from→to only while guard was true"),
+                           "the reported state `subject` goes `from_state`→`to_state` only while `guard` held"),
     "event_after_input": ("playtest", ("event", "actions"), {},
-                          "GBSpec.event(event) only ever follows a press of one of actions"),
+                          "the reported event `event` only ever follows a press of one of `actions`"),
     "reachable": ("playtest", ("event",), {"within_frames": 0},
-                  "GBSpec.event(event) is observed at least once in the schedule"),
+                  "the reported event `event` is observed at least once in the schedule"),
     "input_mapped": ("offline", ("actions",), {},
                      "the parsed [input] section of project.godot"),
     "nodes_exist": ("offline", ("nodes",), {},
@@ -512,6 +512,7 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
     events: [{name, frame, ...}]}`. `sequence` is the injected schedule that produced it, so a
     falsification can carry its own repro.
     """
+    from .counterfactual import report_hint   # one wording for "report it", one owner
     events = [dict(e) for e in (report.get("events") or [])]
     pressed = [str(s.get("action") or "") for s in (sequence or [])
                if s.get("press") in (True, "true", 1)]
@@ -520,8 +521,7 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
     def unevidenced(inv: Invariant, missing: str) -> Verdict:
         return Verdict(inv.id, inv.kind, UNEVIDENCED,
                        evidence=f"nothing reported `{missing}` during {frames_seen} sampled frame(s)",
-                       hint=f"call GBSpec.report(\"{missing}\", value) (or report_list/report_state) "
-                            f"where the game changes it — an unreported rule is not a satisfied one",
+                       hint=report_hint(missing, extra="an unreported rule is not a satisfied one"),
                        measured_by=inv.measured_by)
 
     for inv in invs:
@@ -545,9 +545,15 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
                            evidence=(f"`{name}` cannot be judged: the game reports "
                                      f"{hit['report']} while the node ({hit['key']}) holds "
                                      f"{hit['node']} — two instruments, two answers"),
-                           hint=f"report the same field the node holds (GBSpec.report(\"{name}\", "
-                                f"node.{name})) or stop reporting a copy of it; the loop will not "
-                                f"pass a rule on a fact its own sampler contradicts",
+                           hint=report_hint(
+                                 name,
+                                 # The contradiction's own instruction, in front of the general one: the
+                                 # report must be the field the node holds, or it must stop existing.
+                                 extra="report the same field the node holds — or stop reporting a copy "
+                                       "of it; the loop will not pass a rule on a fact its own sampler "
+                                       "contradicts",
+                                 # the witness here is the node, so the value must come from the node
+                                 call='_spec.call("report", name, node.get(name))'),
                            measured_by=inv.measured_by)
 
         # The witness is appended centrally, so a falsification cites its instrument the same way a
@@ -726,8 +732,8 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
                     inv.id, kind, UNEVIDENCED,
                     evidence=f"`{name}` never fired in {frames_seen} sampled frame(s), so the "
                              f"ordering was never tested",
-                    hint=f"call GBSpec.event(\"{name}\") where it happens, or the rule is about a "
-                         f"thing the game does not do",
+                    hint=report_hint(name, "event",
+                                     extra="otherwise the rule is about a thing the game does not do"),
                     measured_by=inv.measured_by))
                 continue
             bad = None
@@ -775,7 +781,7 @@ def evaluate(invs: Sequence[Invariant], report: dict[str, Any], *,
                                f"sampled")),
                     hint=("the promised outcome is unreachable with the schedule injected — either "
                           f"the rule is wrong or the game cannot get there" if state == FAIL else
-                          f"call GBSpec.event(\"{name}\") where it happens, and pump enough frames"),
+                          report_hint(name, "event", extra="and pump enough frames")),
                     counterexample={"sequence": _seq_frames(sequence), "within_frames": within},
                     measured_by=inv.measured_by))
             else:

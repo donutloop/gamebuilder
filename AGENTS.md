@@ -35,8 +35,34 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1926 then, 1940 then, 2160 then, **2255 now** at **257s serial / 226s wall /
-   281 worker-seconds**, box peak 1 — the newest thirty-four are rule 41's, all of them offline:
+   (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
+   **2286 now** at
+   **253s serial / 220s wall /
+   263 worker-seconds**, box peak 1 — the newest thirty-one are rules 42–44, the paper lane and the
+   pre-flight: nine in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render
+   three cells, a planted `a | b\nc` in a results row may not grow a column or a line, §1's research
+   questions must carry the design's own sentence plus the mapped actions and the transition's
+   states/guard, a cut line must name its dropped count and the file holding the rest, §6.2 may not
+   contradict §1 about registered rules, and a reporter that is not the owner is said with the owner
+   named — every one mutation-checked), five in `tests/test_godot_project.py` (`ScenePreflightTests`: six heavy passes refusing
+   a sceneless project with **zero boots recorded**, a traversal refused as `sandbox` before its bytes
+   are asked about, a project with a real scene still reaching the engine, an unreadable scan never
+   refusing, and the four main-scene regexes gone), five in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render three
+   cells, a planted `a | b\nc` in a results row may not grow a column or a line, and §1's research
+   questions must carry the design's own sentence plus the mapped actions and the transition's
+   states/guard — every one mutation-checked), four in
+   `tests/test_godot_project.py` (`ScaffoldHonestyTests`' recorder half — the bootstrap hands over the
+   fact recorder and registers its autoload, once, leaving a project's own recorder alone; the refusal
+   for an undeclared one names both doors and stays silent about an unrelated identifier), three in
+   `tests/test_spec_engine.py` (`RecorderIdiomTests` compiles **the shipped `RECORDER_SNIPPET`** under
+   the real 4.7.2 `--check-only` and proves the shipped `RECORDER_WRONG` does not — the only engine boots
+   in the batch, in a module that was already `box`), seven in `tests/test_adr_lane.py`
+   (`ContractDraftTests`: a decision rendered from the module contract validates, quotes its `verify`
+   command, fills only blanks, refuses rather than pads, and opens the write gate it was refused by —
+   through the real `Agent.execute_tool`, both directions), three in `tests/test_factory.py` (a QA whose
+   own acceptance answer says *blocking* closes ✗ and bills `ok: false`, a healthy one still closes ✓,
+   and an unanswered criterion is a failed measurement — with the reviewer's convening still decided by
+   the capture, not the marker). Before them, the newest thirty-four were rule 41's, all of them offline:
    fourteen in `tests/test_architecture_lane.py` (`ModelDialectTests` on the GDScript spellings the
    validator used to die on, `FallbackAlwaysExistsTests` on the live plan producing a four-gate-ready
    fallback, the event-rule-owes-an-event pair, and the one-voice halves), six in
@@ -385,6 +411,21 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
    (`test_a_truncated_reviewer_does_not_make_its_clock_the_fixers_task`); and **a person's stop is not
    a truncation** — `ap.abort`/AUTOSTOP set the same event the timer sets, so `_operator_stopping(ap)`
    decides whose ending is reported, in both directions.
+   **A role that measured "no" may not close `✓`** (`RoleRun.acceptance_refusal`). `ok` on a role
+   session has never meant "the feature is fine" — QA writes nothing and the reviewer decides nothing —
+   but it did stop meaning "nothing in this session's measurement says the feature is unready". On
+   `Workspace/snake_03122026` both QA sessions on `initialize-godot-project-and-scene` closed
+   `✓ qa 11t 15c 2m40s · acceptance · 0/1 met · 1 blocking`, and the cost ledger filed `ok: true` beside
+   that note. The gate did its job (nothing shipped, `git.commits == []`); the *screen* and the *ledger*
+   were the liars, and an operator reading either at 04:00 would have kept waiting for a feature that
+   was already dead. So: `_acceptance_review` stores `acceptance_breaches(rep, expected)` — the **same
+   renderer the bar reads**, not a second opinion — in its own field (not `note`, which
+   `_rework_brief` reuses as the reviewer's diagnosis), and the marker, the `run_metrics.jsonl` role row
+   and `out.flags` all consult it. The tally line stays the tally (`acceptance · 0/1 met`); the reason
+   rides on it as `because …`, one label per fact (rule 20). `tests/test_factory.py::AcceptanceGateTests`
+   holds both directions: a blocking defect and an unanswered criterion each close `✗` with the reason in
+   the ledger `note`, and a feature whose criteria were all met with evidence still closes `✓` — a marker
+   that goes red on healthy work is noise, and noise is read as "nothing is wrong" by everybody.
    **The feature's clock is divided by the sessions that run, not by the roster**
    (`GameFactory._team_share`, `BudgetShareTests`). `_run_role` used to compute
    `minutes_per_feature * 60 / len(self.roles)` — five — while `role_skips()` was *not convening* the
@@ -2280,6 +2321,40 @@ no completion**, which is exactly why it can afford to run every time. These hol
   unchanged reassembly is silent rather than a second voice) and records one `run_metrics.jsonl`
   `ev=paper` line — `note` being the append no summary reads. `autopilot.paper_lane` is a real off:
   it hides the document, never the facts the ledgers already hold.
+* **The document is about the game, in markup that renders.** Two things the operator called *odd* in
+  `Workspace/snake_03122026/docs/RESEARCH.md`, neither of which any assertion about citations or
+  fingerprints could catch. (a) The vocabulary table rendered a five-column row under a three-column
+  header, because the `Causal claim` definition contains `held | refuted | unevidenced | inconclusive`
+  and nothing escaped the pipes — the section a reader uses to learn what `held` means was itself
+  unreadable. Every table now goes through `paper.cell()`/`paper.row()` (one renderer for one markup
+  fact, rule 20 applied to markdown: separators come from the renderer, never from the data, and a cell
+  collapses newlines too). (b) §1 printed `RQ(rule input_mapped(?)): does every captured play satisfy
+  it, and does the instrument report its subject?` — **twice**, for two different rules, with a
+  placeholder where the player's controls should have been: the paper asked every kind for a `subject`
+  (`input_mapped` has never had one; `actions` is its field — rule 41's bug, one lane over) and asked
+  about the loop's instrument rather than the player's experience. `_rule_rq()` now leads with the
+  design's **own sentence** for the rule (`Snake body segments must never occupy the same grid cell.`),
+  names the game's nouns through `invariants.reported_names()` / the kind's own args, and quotes
+  `VOCAB`'s instrument sentence with its **fields substituted** — which required `invariants.VOCAB` to
+  name `from_state`/`to_state`/`guard`/`forbidden`/`actions` in backticks, because substitution into
+  bare prose would hit the words around them (`the reported **event** …` is not the `event` field). A
+  rule with no sentence says who registered it (`registered by plan|harness|author`) instead of padding
+  the line, and a milestone claim already ending in `.` no longer acquires a second `?`. Absence is
+  still said, never symbolised: the results table writes *(observable the capture does not name)*, not
+  `?` — a `?` in a results row is a value the reader has to go and decode. Held by
+  `tests/test_paper_lane.py::MarkupTests` (the shipped vocabulary row asserts four unescaped pipes =
+  three cells; a planted `a | b\nc` in a claims row must not grow a column or a line; the RQ lines are
+  distinct per rule, name the mapped actions, the states and the guard, and contain no `(?)`; a 430-char
+  architecture refusal must keep its head **and** its tail and name the dropped count and the file that
+  holds the rest; §6.2 may not say "no rules were registered" two sections after §1 listed four; and a
+  reporter that is not the owner of the value it reports is *said*, with the owner named — every one
+  mutation-checked: unescape `cell()` or restore the old `subject`-only renderer and the run fails).
+  Four naive `[:200]` cuts in the renderer were the same failure in the same document: `paper.clip()`
+  keeps head **and** tail, counts lines *before* collapsing them (a number in the accounting must be
+  measured, not estimated) and names the artefact holding the whole bytes; and
+  `RQ(rule \`input_mapped\` · input_mapped)` printed one word twice whenever a harness-registered rule
+  used its own kind as its id.
+
 * **A paper over an unstarted project is fiction with a title page.** With no plan, no contract, no
   capture and no ledger line, `build()` returns `None` and writes nothing (rule 8, one level up).
 
@@ -2382,6 +2457,28 @@ downstream — sessions, boots, tokens, the operator's conclusions — paid for 
   (`Feature.origin` outside `INTENT_ORIGINS` — a field, never prose) gets at least
   `autopilot.repair_minutes` for its authoring sessions; an ordinary feature keeps exactly the
   operator's `minutes_per_feature`, and QA/reviewer stay bounded by their own pass.
+* **A pass that cannot run is refused before the seat is taken, and the project's scene is read in one
+  place.** Three boots on the same first feature of `Workspace/snake_03122026`: `godot_cli_smoke`
+  exited 1 with *`Can't run project: no main scene defined in the project`*, `godot_cli_screenshot`
+  exited 2 with *`Cannot open file 'res://scenes/main.tscn'`*, and the lighting read-back answered
+  *"no scene to look at"* — each holding the one GPU seat to hear the engine say what an offline read of
+  `project.godot` already knew, and each filed as a red **game** verdict when the missing thing was a
+  file the loop had never written. `GodotCLI._preflight_scene()` answers first (free: the scanner plus
+  one `stat()`), the hint names `godot_cli_scene` / `godot_cli_project_setting`, and the kinds
+  (`no-main-scene`, `scene-missing`) joined `circuit.REFUSAL_KINDS`, because the harness saying "there
+  is nothing to run" is a decision with a named fix, not a broken box. Four properties, all asserted in
+  `tests/test_godot_project.py::ScenePreflightTests` with `_run` stubbed to **record entry**:
+  six scene-dependent passes (`smoke`, `screenshot`, `environment`, `playtest`, `spec_check`,
+  `perturb_check`) refuse with *zero boots recorded* — a refusal that costs a boot is the bug, not the
+  fix; a traversal path is refused as `sandbox` **before** any `is_file()` of it, because a
+  file-does-not-exist message about `/etc/passwd` is an existence oracle over the host; a project whose
+  scene really is on disk still reaches the engine (the mutation direction — a pre-flight that fires on
+  a healthy project is just a new way to stop shipping); and a scan that cannot read the project is
+  **unknown**, which never refuses (rule 22's absence rule aimed at the box's own instrument). Four
+  passes had also been answering "which scene does this project run" with four copies of one regex over
+  `project.godot`, which cannot tell `run/main_scene` from another section's `main_scene`, nor a value
+  from a comment — one `_resolved_scene()` now, guarded by a source scan.
+
 * **A recursive search outside the project is a stall, not a tool call.** One session spent **123 s**
   on `grep -rl "GBSpec" /home/donutloop …` and died mid-search. `shell.sweep_outside_jail` refuses
   it and names the doors that stay inside the jail (`fs_grep`, `fs_find`, `godot_cli_api`). Ordinary
@@ -2507,6 +2604,120 @@ rule was checked against the source or the artefact it names; every claim that w
 rule 1 exists.
 
 
+### 42. The recorder is installed with the project, and "report it from the game loop" is one spelling
+
+The same run (`snake_03122026`, 2026-12-04, 06:23:12 → 06:39:08) spent **700.0311024188995 s, 16 turns,
+27 calls — 26 reads, 1 write** and never shipped `initialize-godot-project-and-scene`. Read alone, the
+session looks like a model that likes reading. Read with the artefacts, it walked into a wall the harness
+built: the design's rules, the module contract and the model card all ordered it to *report the facts the
+rules need*, and
+
+* the recorder was **not in the project** — `fs_find **/gb_spec*.gd` → "nothing matching", and
+  `godot_cli_api` answered *"GBSpec: NOT in this build — ask near names from ClassDB"*; the scaffold only
+  ever installed `tools/gb_harness.gd` + `tools/gb_assert.gd`, while `godot_cli_spec`/`godot_cli_perturb`
+  silently shipped `gb_spec.gd` into `tools/` as a side effect of a pass whose *own* verdicts then came
+  back `unevidenced`. Rule 40's own argument, applied to the file it never covered: a project's copy of an
+  instrument must come from the install, and the loop may not be told to call a gauge it has no door to;
+* the name was **unreachable from the scripts it had to write**. `templates/godot/gb_spec.gd` is
+  `extends Node` with no `class_name`, so the only way the name resolves is the **autoload** — which the
+  scaffold never registered — and GDScript resolves an autoload identifier only when the engine boots the
+  game. The real 4.7.2 arm64 binary, measured: a game script with bare `GBSpec.report("score", 0)` is
+  **red** (`Compile Error: Identifier not found: GBSpec`) under `--check-only --script` and under
+  `--script`, and **green** when the same script is loaded by a booting game. The lane's own fixtures
+  (`tests/test_spec_engine.py`'s `MAIN_BUGGY`) had it right all along — `_spec = get_node_or_null
+  ("/root/GBSpec")` + `_spec.call("report", …)` — while every hint, the contract's happy-case `then`, the
+  VOCAB instrument sentences and the model card taught the shorthand. An author who obeyed the docs was
+  punished by the gauge that reads them: a correct file goes red, an unmeasured rule stays `unevidenced`,
+  `rules-measured` breaches, and the loop cannot tell the difference between "wrong" and "not compiled".
+
+Four things are now true, each asserted:
+
+* **`scaffold_project()` hands over the gauge** (`godot_cli._ensure_spec_recorder`, the same door the
+  spec/perturb passes use): `tools/gb_spec.gd` is installed from the shipped template, drift is restored
+  unless a person's `gamebuilder: patched instrument` header says otherwise (rule 40's rule, reused), and
+  `[autoload] GBSpec="*res://tools/gb_spec.gd"` is registered — an existing `GBSpec` entry is **never**
+  replaced, because installing a missing gauge is allowed and swapping somebody's recorder is not. One
+  autoload entry, however often the bootstrap runs; the registration is *said* through `_note_instrument`
+  (a silent install is the drift this repository refuses). Held by `tests/test_godot_project.py
+  ::ScaffoldHonestyTests` (install, idempotence, a project's own recorder left alone).
+* **One spelling, in one place.** `counterfactual.RECORDER_SNIPPET` / `RECORDER_WRONG` / `RECORDER_IDIOM`
+  are the shipped teaching, and `report_hint(name)` is the one renderer of "how do I report this fact" —
+  `invariants.py`'s VOCAB and unevidenced hints, `counterfactual.py`'s four verdict hints, `model.py`'s
+  unreported-fact sentence, `architecture.py`'s `rule-unreported` defect and its case `then`, and
+  `godot_cli`'s verdict summaries all call it. The hints now say what is wrong about the shorthand rather
+  than merely being right: *fetch it in `_ready()`* (the field-initialiser form is `get_node: Not a child
+  node`, which the template's own comment had always said and nobody had read).
+* **The failure names both doors.** `_recorder_notes(v)` reads the verdict (not the author's text, which
+  could be fiction) for the two spellings this build really prints, and says: run `godot_cli_new_project`
+  (you may not write the file — rule 40's instrument gate refuses it), and reach the recorder through the
+  node. Attached by `lint`, `run_tests`, `spec_check` and `check_script` — the passes that can see the
+  error. An unrelated `Identifier not found: GBFeel` must not attract the lecture (`MutationPairTests`, in
+  the offline half).
+* **The engine decides whether the teaching is right.** `tests/test_spec_engine.py::RecorderIdiomTests`
+  generates the script **from `RECORDER_SNIPPET`** and asks the real binary: the shipped idiom compiles
+  under `--check-only`, and the shipped `RECORDER_WRONG` does not — with `godot_cli_new_project` and
+  `get_node_or_null("/root/GBSpec")` named in the failure. So the advice cannot rot back into a rumour:
+  if Godot ever *accepts* the shorthand, that test says so instead of the hints quietly keeping a line
+  that only fails in production.
+
+**The test-hygiene note this one cost:** `check_script` takes a path the **jail** resolves, so a
+project-relative path silently resolves to `workspace/scripts/…`, returns `not-found` in `error=`, and
+leaves `ToolResult.content` **empty** — an assertion about the engine's output then reads as "the engine
+said nothing about GBSpec". A missing file whose message lives in `error` and not `content` is exactly
+the bug AGENTS rule 3 names; the test passing an absolute path is the workaround, the fix is that
+`ToolResult.failure` already reads either — do not assert on `content` alone in a new CLI test.
+
+### 43. A required artefact whose answer is already on disk has to offer the bridge, not the form
+
+The same feature, four minutes later (06:39:08 → 06:42:31): the gate refused `fs_write
+(snakelogic.gd)` — `no accepted architecture decision covers scripts/snakelogic.gd` — the author tried
+`adr_write` **three times** and got `adr-invalid.decision` each time, `arch_status` returned `no module
+contract`, and the session died at **26 reads to 1 write** with the file it was written still unwritten.
+Everything in that sentence is true and nothing in it is a mystery: the project's own
+`.gamebuilder/architecture.json` already said who owns the score, what api `SnakeLogic` exposes, which
+facts it reports and which command verifies it. Rule 36's "a gate with no door is a wall" was satisfied
+in the letter (`adr_write` is in the engineer's toolkit) and violated in fact: the door existed and the
+answers were somewhere else, and the loop had no bridge between them.
+
+* **The contract is the answer, so the lane quotes it.** `adr.draft_for(arch, paths, feature=…)` renders
+  `title`/`context`/`decision`/`consequences` from the `Contract` that owns the file — its `purpose`,
+  `owns_state`, `api`, `signals`, `reports`, `handles`, `writes`, `verify` — and nothing else.
+  Ownership is resolved through **`Architecture.contract()`**, the matcher the four gates already use:
+  a second "who owns this file" in this lane would disagree with them about which files the author
+  wrote (rule 19's two-answers bug, in the lane whose job is to quote the document). The rendered
+  `consequences` names the module's `verify` command, and where the contract promises no reports it says
+  so in those terms (an unreported fact is `unevidenced`), because an ADR with no instrument behind it is
+  the paragraph `architecture.enforceability` already refuses.
+* **The author wins where it spoke; the lane fills only blanks.**
+  `adr_write(affects=[…], draft_from_contract=true)` fills just the sections the caller left empty and
+  returns which ones it wrote (`data["drafted"]`) — said in the content,
+  *“read it; a decision nobody read is a caption”*. The drafting receipts go in `evidence` (the field
+  `render()` prints as “Evidence cited”), never in a new field and never in `source`: `validate()` admits
+  `agent|model|operator`, and a fourth value invented here would have the record refused for saying too
+  much.
+* **Absence is a named absence; padding is refused.** No contract, or no contract module claiming the
+  file ⇒ `adr-no-draft` with the two refusals kept apart (`there is no .gamebuilder/architecture.json`
+  versus what `adr_status(action="draft")` says about this path). A six-section record padded out with
+  the author's name and a shrug is the form this lane exists to prevent.
+* **`adr_status(action="draft", paths=[…])` is READ tier.** QA and the reviewer cannot author a decision
+  (rule 36) and can still see what the engineer is being asked to sign — a required artefact only one role
+  can read is a receipt, not a shared document.
+* **A hint may only offer a door that opens.** `require()` computes
+  `seeded=bool(draft_for(arch, [want]))`, so the seeded wording appears only when that call would
+  actually render: no contract, or a file the contract does not name, gets the six-sections hint instead.
+  Three call sites used to hand-write this hint and each taught a different call; they now all call
+  `adr.write_hint()` (one fact, one voice, one label — rule 20).
+* **`_contract_for_gate()` is the only thing the agent reads of the contract**, and it reads it to phrase
+  a refusal, never to decide one — `quality.py` still never opens `.gamebuilder/adr/` and the gates stay
+  fields. Held by `tests/test_adr_lane.py::ContractDraftTests` (draft → `validate()` green both ways, the
+  verify command quoted, absence not padded, blanks-only filling, the gate refusing and then accepting the
+  same `fs_write` through the real `Agent.execute_tool`, and the read-only draft door).
+
+**The vocabulary lesson for every future gate in this repo:** when a refusal names fields, the message is
+not finished until it names where the values come from. `adr-invalid.decision` told the model what a
+decision is *not*; nothing told it that the answer was 400 bytes away in a file the same session had
+already been pointed at by another refusal. A hint is an instruction — the model reads it as one.
+
 ## Godot gotchas already paid for (do not re-learn them)
 
 - `godot --headless --quit` exits 0 even when an unreferenced `.gd` file is broken → the lint
@@ -2528,6 +2739,7 @@ rule 1 exists.
   `godot_project.importable_assets()` against the `.import` sidecars actually on disk — so a copy
   whose cache does not describe its own files is re-imported instead of trusted. A `.godot` cache
   that is *valid but stale* is the nasty case: it looks like a missing loader, not like a stale cache.
+- **`--script` does not register the autoloads.** A game script that names one — `GBSpec.report("score", 0)`, `GBFeel.sfx(...)` — dies with `Compile Error: Identifier not found: GBSpec` under `--check-only --script` and under every harness pass (lint, test, spec, perturb), while the *same line* compiles when the engine boots the game: autoload singletons are registered for a boot, not for a script run. Measured on 4.7.2 arm64. The shorthand is therefore green in play and red under the instruments, which is worse than simply broken — an author who obeyed the hint was refused by its own gauge (rule 42). The portable idiom, and the one every hint now teaches: `_spec = get_node_or_null("/root/GBSpec")` in `_ready()` (never as a field initialiser — `get_node()` with an absolute path outside the tree is an error), then `_spec.call("report", …)` guarded for null.
 - A **headless run hears only shallowly**: the audio driver is `Dummy`, and `AudioStreamPlayer.playing`
   *does* turn true for a stream's length while nothing is mixed. `playing` may therefore corroborate
   that `play()` ran and nothing more — which action made which sound comes from the game's `GBFeel.sfx()`
