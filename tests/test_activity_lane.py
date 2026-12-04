@@ -216,6 +216,50 @@ class JournalTests(unittest.TestCase):
                                            "query", "feature", "id", "kind")})
         self.assertLessEqual(len(many), ARG_MAX_KEYS, "the summary grew without a ceiling")
 
+    def test_a_list_of_names_is_the_call_not_a_payload(self):
+        """The journal must be able to say *what was asked*, not merely that something was asked.
+
+        On the 2026-12-04 run the two engine-seat calls of the feature were journalled as
+
+            godot_cli_api            tool_started  args={}
+            godot_cli_project_setting tool_started  args={"op": "input_bind"}
+
+        — because `brief_args` dropped every list, and the thing that identified each call was in a
+        list: which class the build was asked about, which action was being bound. An operator asking
+        "why did that boot cost what it cost?" could not reconstruct the call from the file that
+        exists to answer that question (rule 16: facts are stored, sentences are rendered — and a
+        fact that never arrives is not rendered at all).
+        """
+        asked = brief_args({"classes": ["Camera3D", "SceneTree", "Timer", "Node2D", "Label",
+                                        "Camera3D", "Sprite2D"], "deep": True})
+        self.assertIn("classes", asked, "the identity of the call was dropped: the log says `{}`")
+        self.assertIn("Camera3D", asked["classes"])
+        self.assertIn("(+1 more)", asked["classes"],
+                      "the cut may be bounded but it has to say it was bounded")
+        self.assertNotIn("Sprite2D", asked["classes"], "the bound is real")
+        self.assertIs(asked["deep"], True)
+
+        bound = brief_args({"op": "input_bind", "action": "move_up", "keys": ["up", "arrowup"]})
+        self.assertEqual(bound.get("action"), "move_up")
+        self.assertEqual(bound.get("keys"), "up, arrowup",
+                         f"which action, bound to which keys? {bound!r}")
+
+    def test_a_list_of_structures_is_still_a_payload_and_stays_out(self):
+        """The other direction: the fix may not smuggle the project's data into a log line.
+
+        `godot_cli_spec(invariants=[{…}, {…}])` and `arch_amend(adds=[{…}])` carry documents, not
+        names. The rule is "names are identity, structures are payload", and a structure in the list
+        means the whole key is a payload.
+        """
+        deep = brief_args({"invariants": [{"kind": "monotonic", "subject": "score"}],
+                          "claims": [{"kind": "input_effect", "node": "Player"}],
+                          "cases": [{"title": "x", "then": "y"}],
+                          "path": "GodotProject"})
+        self.assertEqual(deep, {"path": "GodotProject"},
+                         f"a structured payload reached the journal: {deep!r}")
+        mixed = brief_args({"classes": ["Camera3D", {"nested": 1}]})
+        self.assertEqual(mixed, {}, "one dict in the list and the key is a payload, not a name list")
+
     def test_the_journal_stays_bounded(self):
         """An autopilot that runs for a week must not grow a hundred-megabyte live log."""
         j = ActivityJournal(self.ws)

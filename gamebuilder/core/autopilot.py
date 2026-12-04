@@ -478,7 +478,8 @@ class Autopilot:
                 # and the caller reads it from `self.report` after this raise.
                 if self.report is not None:
                     self.report.stop_reason = self.stop_reason or "stopped by the operator"
-                raise
+                self._stamp_clock()          # how long the loop was busy, said by the frame the
+                raise                        # stop actually unwinds (see `_stamp_clock`)
             except BaseException as exc:                            # noqa: BLE001 - the process outranks the bug
                 attempts += 1
                 log.exception("factory cycle crashed — recovering and continuing")
@@ -589,6 +590,7 @@ class Autopilot:
 
             seq += 1
             self._current_feature_id = feature.id
+            self._current_seq = seq          # published with the outcome — see `publish_outcome`
             if self.apply_steer(feature):
                 # The wind-down was asked for *before* this feature started, so the loop ends here
                 # without spending another session on it.
@@ -922,11 +924,48 @@ class Autopilot:
         `done 0 failed 0` and an empty outcome list although two features had run and one had failed.
         The pipeline calls this the moment it has an object, and everything it measures during the
         feature lands in the report the operator reads afterwards.
+
+        The **sequence number** is stamped here too. The team pipeline builds its own `FeatureOutcome`
+        with `seq=0` and the supervisor filled it in only once the pipeline *returned* — so the one row
+        that always exists early, the feature a hard stop caught mid-flight, closed as
+        `■  0  —   17t 26c 711s  Project scaffold and headless runner` under a live line that had said
+        `◆ feature 1`. The loop numbers its own features; that number is the loop's, not the frame
+        which happened to allocate the object's.
         """
+        if not int(getattr(outcome, "seq", 0) or 0):
+            try:
+                outcome.seq = int(getattr(self, "_current_seq", 0) or 0)
+            except (TypeError, ValueError):                        # noqa: BLE001 - a display field
+                pass
         if not any(o is outcome for o in self.outcomes):
             self.outcomes.append(outcome)
         self._published_outcome = outcome
         return outcome
+
+    def _stamp_clock(self) -> float:
+        """Publish the loop's elapsed clock into the report, from wherever the loop has got to.
+
+        `AutopilotReport.wall_s` used to be written in exactly two places, both of them **normal
+        exits** — after a feature returns, and after the loop breaks. A hard stop unwinds both frames,
+        so the closing block printed `in 15m16s (0s of it in the feature loop; the design, the
+        contract and the boot took the rest)` while the feature row four lines below said `711s` and
+        the engineer's own close line said `11m40s`. One question — how long was the loop busy? —
+        answered `0` by the frame that never got to answer it (AGENTS rule 45 published the *outcome*
+        for exactly this reason; this is the same bug one field over). Called from the two pipeline
+        frames' `finally`, which the unwinding passes through too, and from the operator-stop path in
+        :meth:`run`.
+
+        Monotonic on purpose (`max` with what is already recorded): re-entering the cycle after an
+        incident starts a new `t0`, and a recovering loop may not report a *shorter* run than it has
+        already said.
+        """
+        rep = getattr(self, "report", None)
+        if rep is None:
+            return 0.0
+        t0 = float(getattr(self, "_t0", None) or self.clock())
+        rep.wall_s = max(float(getattr(rep, "wall_s", 0.0) or 0.0),
+                         max(0.0, self.clock() - t0))
+        return rep.wall_s
 
     def _run_pipeline(self, seq: int, seed: str, feature: Feature, push_enabled: bool) -> FeatureOutcome:
         """Hand the feature to a team pipeline (see :mod:`gamebuilder.core.factory`).
@@ -967,6 +1006,9 @@ class Autopilot:
             if timer is not None:
                 timer.cancel()
             self._current = None
+            # Published from the frame a hard stop unwinds, not only from the ones it returns
+            # through (see `_stamp_clock`).
+            self._stamp_clock()
 
     def _run_feature(self, seq: int, seed: str, feature: Feature, push_enabled: bool) -> FeatureOutcome:
         out = FeatureOutcome(seq=seq, feature_id=feature.id, title=feature.title)
@@ -1068,6 +1110,7 @@ class Autopilot:
             if timer is not None:
                 timer.cancel()
             self._current = None
+            self._stamp_clock()                             # same reason as in `_run_pipeline`
             self.progress.stop_role()
             if harness is not None:
                 try:
@@ -1190,6 +1233,7 @@ class Autopilot:
                           f"falling back to the deterministic backlog")
             log.warning("planner failed (%s); falling back to the seeded backlog", exc)
             return 0
+        self._bill_planner(items)          # the backlog is one completion, and it costs
         added = 0
         kept, refusals = _refuse_unverifiable(items if isinstance(items, list) else [])
         for said in refusals:
@@ -1219,6 +1263,34 @@ class Autopilot:
             self.reporter(f"  ⛌ every proposed feature was refused ({len(refusals)}); the loop "
                           f"keeps the backlog it has")
         return added
+
+    def _bill_planner(self, items: Any) -> None:
+        """Bill the backlog completion to **the team's own ledger**, or say nothing at all.
+
+        Asking for ten features is one strict-json_schema completion of `max_tokens=2000` — on the
+        2026-12-04 run the whole 10-feature backlog came out of one, and it appeared in no ledger:
+        the cost block printed its team total over a contributor that was simply never mentioned.
+        AGENTS rule 15 wrote this rule for the reviewer's verdict and QA's acceptance answer ("the
+        loop's own completions belong to no role session and still have to be billed"); the planner
+        was the same omission one lane over.
+
+        A planner that reports no `calls` asked for nothing (an injected double, `--no-planner`), and
+        there is nothing to bill and nothing to invent — `tokens=None` means *unknown*, printed as
+        such, never as 0.
+        """
+        metrics = getattr(self, "metrics", None)
+        try:
+            calls = int(getattr(items, "calls", 0) or 0)
+            if metrics is None or calls <= 0:
+                return
+            got = len(items) if isinstance(items, list) else 0
+            metrics.role(feature="(backlog)", role="planner", ok=bool(got), turns=1,
+                         tool_calls=0, calls=[], reads=0, engine_passes=0,
+                         tokens=getattr(items, "usage", None),
+                         wall_s=float(getattr(items, "wall_s", 0.0) or 0.0),
+                         note=f"{got} feature(s) proposed")
+        except Exception:                                          # noqa: BLE001 - a ledger, not a fault
+            log.debug("the planner completion was not billed to the cost ledger", exc_info=True)
 
     def _stop_reason(self, max_features: int, max_minutes: float, t0: float,
                      consecutive_failures: int) -> str:

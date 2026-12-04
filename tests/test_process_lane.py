@@ -164,6 +164,63 @@ class _Case(unittest.TestCase):
         return cfg, ledger, gf
 
 
+class PlannerBillingTests(_Case):
+    """The backlog is one completion, and it has to appear in the bill like every other one.
+
+    The 2026-12-04 run asked the model for its ten features in a single strict-json_schema call
+    (`max_tokens=2000`) and the answer never reached `run_metrics.jsonl`: the closing block printed its
+    team total over a contributor that was simply never mentioned. AGENTS rule 15 wrote this rule for
+    the reviewer's verdict and QA's acceptance answer — *a completion the loop asked for outside any
+    role session still has to be billed* — and the planner was the same omission one lane over. The
+    usage block was being read into a local and thrown away with the response object.
+    """
+
+    ITEMS = [{"title": "Grid-locked movement", "detail": "one cell per tick",
+              "acceptance": "the snake advances one cell per tick", "verify": "godot_cli_test"},
+             {"title": "AI food spawning", "detail": "never inside the body",
+              "acceptance": "food never spawns on the snake", "verify": "godot_cli_test"}]
+
+    def _rows(self, role: str = "planner") -> list[dict]:
+        return [r for r in RunMetrics(self.tmp / ".gamebuilder" / METRICS_FILE).events()
+                if r.get("ev") == "role" and r.get("role") == role]
+
+    def _plan(self, items):
+        from gamebuilder.core.autopilot import Autopilot
+        cfg, ledger, gf = make(self.tmp)
+        cfg.autopilot.idle_sleep_s = 0.0
+        loop = Autopilot(cfg, ledger, harness_factory=lambda *a, **k: None,
+                         planner=lambda seed, rm: items,
+                         metrics=gf.metrics, reporter=lambda m: None, sleep=lambda s: None,
+                         host_probe=lambda: (60.0, 1.0), workspace=self.tmp)
+        return loop._plan_more("3d neon snake")
+
+    def test_the_backlog_completion_is_billed_to_the_teams_own_ledger(self):
+        from gamebuilder.core.planner import FeatureList
+        added = self._plan(FeatureList(self.ITEMS, usage=4123, wall_s=6.5, calls=1))
+        self.assertEqual(added, 2, "the list still behaves like the list every caller expects")
+        rows = self._rows()
+        self.assertEqual(len(rows), 1, "a completion was spent and the ledger says nothing")
+        row = rows[0]
+        self.assertEqual(row["tokens"], 4123)
+        self.assertEqual(row["wall_s"], 6.5, "a backlog that took 6.5s may not bill 0s")
+        self.assertTrue(row["ok"])
+        self.assertIn("2 feature(s) proposed", row["note"])
+        self.assertEqual(str(self.tmp / ".gamebuilder" / METRICS_FILE),
+                         str(RunMetrics(self.tmp / ".gamebuilder" / METRICS_FILE).path),
+                         "one ledger, one total — the planner bills where the team bills")
+
+    def test_an_endpoint_that_reported_no_usage_bills_unknown_never_zero(self):
+        """`metrics.billed`'s rule: no usage block is an unbilled session, not a free one."""
+        from gamebuilder.core.planner import FeatureList
+        self._plan(FeatureList(self.ITEMS, usage=None, wall_s=2.0, calls=1))
+        self.assertIsNone(self._rows()[0]["tokens"])
+
+    def test_a_planner_that_asked_for_nothing_bills_nothing(self):
+        """The other direction: an injected planner spends no completion and may not be flattered."""
+        self._plan([dict(i) for i in self.ITEMS])          # a plain list: no call was ever made
+        self.assertEqual(self._rows(), [], "nothing was asked, so nothing may be billed")
+
+
 class OperatorStopSeamTests(_Case):
     """A stop nobody can rely on is not a stop button.
 

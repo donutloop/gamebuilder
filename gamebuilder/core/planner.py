@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 from .architecture import VERIFY_COMMANDS
@@ -32,6 +33,33 @@ from .architecture import VERIFY_COMMANDS
 log = logging.getLogger("gamebuilder.planner")
 
 MAX_ITEMS = 10
+
+
+class FeatureList(list):
+    """The planner's items, **plus what the one completion cost**.
+
+    A list, because every caller already treats the planner's output as a list — `refuse_unverifiable`,
+    `isinstance(items, list)`, `for it in items` — and a dict would have made this a breaking API
+    change for the sake of two numbers.
+
+    Those two numbers are the reason it exists. `plan_features` asks for a real completion
+    (`max_tokens=2000`, strict json_schema, the whole backlog in one answer) and used to throw the
+    usage block away with the response object, so the inference never reached `run_metrics.jsonl` and
+    the closing block printed its team total over a contributor that appeared nowhere. That is the
+    bug AGENTS rule 15 names for the reviewer's verdict and QA's acceptance answer — *a completion the
+    loop asked for outside any role session still has to be billed* — happening to the backlog itself.
+
+    `usage is None` means the endpoint never said, which prints as *unknown* and never as 0.
+    `calls == 0` means no completion was made at all (an injected planner, a transport failure before
+    the request), and then there is nothing to bill and nothing to invent.
+    """
+
+    def __init__(self, items: Any = (), *, usage: int | None = None,
+                 wall_s: float = 0.0, calls: int = 1) -> None:
+        super().__init__(items or [])
+        self.usage = usage
+        self.wall_s = float(wall_s or 0.0)
+        self.calls = int(calls)
 
 PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -141,6 +169,7 @@ def plan_features(client, seed: str, done_titles: list[str] | None = None,
                   engine: str = "godot", max_items: int = MAX_ITEMS) -> list[dict[str, Any]]:
     """Ask for the next features. Returns [] on any failure — the caller decides the fallback."""
     done_titles, open_titles = done_titles or [], open_titles or []
+    _t0 = time.time()
     user = [f"Game seed:\n{seed[:1200]}", ""]
     if done_titles:
         user.append("Already built and committed (do not re-plan these): "
@@ -167,18 +196,27 @@ def plan_features(client, seed: str, done_titles: list[str] | None = None,
         raise RuntimeError(f"planner cannot call the client: {exc}") from exc
     except Exception as exc:                                # noqa: BLE001 - transport/endpoint faults
         log.warning("planner request failed: %s", exc)
-        return []
+        # The request was made, so it is billed as *unknown* rather than as nothing: an endpoint that
+        # answered with garbage, or not at all, may still have done the work (rule 45: a session that
+        # never reached the endpoint is unbilled, not free).
+        return FeatureList([], usage=None, wall_s=round(time.time() - _t0, 2), calls=1)
 
     data = _extract_json(raw)
+    # What the answer cost, kept with the answer. The endpoint either reported a usage figure or it
+    # did not; `None` is the honest third state and the ledger prints it as *unknown*.
+    usage = getattr(res, "usage", None)
+    spent = (int(getattr(usage, "prompt_tokens", 0) or 0)
+             + int(getattr(usage, "completion_tokens", 0) or 0)) or None
+    wall = round(time.time() - _t0, 2)
     if isinstance(data, dict):
         items = data.get("features")
     elif isinstance(data, list):
         items = data
     else:
         log.warning("planner returned unparseable output: %r", (raw or "")[:160])
-        return []
+        return FeatureList([], usage=spent, wall_s=wall, calls=1)
     if not isinstance(items, list):
-        return []
+        return FeatureList([], usage=spent, wall_s=wall, calls=1)
 
     out: list[dict[str, Any]] = []
     for it in items[:max_items]:
@@ -196,7 +234,7 @@ def plan_features(client, seed: str, done_titles: list[str] | None = None,
                     "acceptance": str(it.get("acceptance") or "").strip()[:300],
                     "verify": str(it.get("verify") or "").strip()[:120],
                     "priority": max(1, min(priority, 999))})
-    return out
+    return FeatureList(out, usage=spent, wall_s=wall, calls=1)
 
 
 #: Words that mean "this item is the installer's job, not a session's". The check is on the

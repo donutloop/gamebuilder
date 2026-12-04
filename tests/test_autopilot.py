@@ -1433,5 +1433,120 @@ class OperatorStopIsNotAFailureTests(unittest.TestCase):
                         f"the ladder was consulted about a stop: {lines}")
 
 
+class HardStopAccountingTests(unittest.TestCase):
+    """What a hard stop leaves in the report has to be as true as what a normal exit leaves.
+
+    The 2026-12-04 `snake_03122026` closing block, one screenful:
+
+        0 feature(s) shipped, 0 without a verified commit in 15m16s (0s of it in the feature loop;
+        the design, the contract and the boot took the rest) · 17 turns · 26 tool calls
+        ■  0  —         17t  26c   711s  Project scaffold and headless runner
+
+    Both lines are the loop's own, and they disagree: the row says the feature loop ran 711 s, the
+    head says it ran none of the 15m16s. And the row is numbered `0` under a live line that had said
+    `◆ feature 1`. Both had the same root cause — the fields were written where the *normal return*
+    happens, and the second Ctrl-C unwinds that frame instead of returning through it. Rule 40
+    published the outcome object for exactly this reason; these two fields were the rest of the bug.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-ap-hardstop-"))
+        self.cfg = make_cfg(self.tmp)
+        self.ledger = self._ledger()
+
+    def _ledger(self):
+        """A fresh queue with the one feature the run gets stopped inside of."""
+        n = getattr(self, "_n", 0)
+        self._n = n + 1
+        ledger = make_ledger(self.tmp / f"run{n}")
+        ledger.set_seed("3d neon snake", "3d-neon-snake")
+        ledger.add("Project scaffold and headless runner", priority=10)
+        return ledger
+
+    def _hard_stop(self, loop, feature, seed):
+        """The real `_feature_pipeline`'s shape: publish the frame, then get stopped dead in it."""
+        out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
+        loop.publish_outcome(out)                    # the pipeline's own object, published early
+        out.turns, out.tool_calls = 17, 26
+        raise SystemExit(130)                        # `on_sigint` in raw mode: the second Ctrl-C
+
+    def _loop(self, clock):
+        return Autopilot(self.cfg, self.ledger, harness_factory=lambda *a, **k: None,
+                         reporter=lambda m: None, sleep=lambda s: None,
+                         clock=clock, pipeline=self._hard_stop)
+
+    @staticmethod
+    def _advancing(start: float = 1_000.0, step: float = 300.0):
+        """A clock that moves — each reading is a quarter of an hour later.
+
+        The loop is timed by reading this clock several times per feature, so an unwinding pipeline
+        genuinely sits *later* than the `t0` the cycle stamped. A frozen clock is the other test.
+        """
+        state = {"t": start}
+
+        def tick() -> float:
+            now = state["t"]
+            state["t"] = now + step
+            return now
+        return tick
+
+    def test_the_report_still_knows_how_long_the_loop_was_busy(self):
+        loop = self._loop(self._advancing())
+        with self.assertRaises(SystemExit):
+            loop.run("3d neon snake", max_features=1)
+        # The stop lands 711 s after the loop started — mid-feature, which is the whole point.
+        # (The clock advances on every read inside the pipeline so the arithmetic is the loop's own.)
+        rep = loop.report
+        self.assertEqual(len(rep.outcomes), 1, "the published frame must survive the unwind")
+        self.assertGreater(rep.wall_s, 0.0,
+                           "`0s of it in the feature loop` over a 711 s feature row is two answers "
+                           "to one question, and the wrong one is the headline")
+
+    def test_the_clock_moves_with_the_clock_it_is_measured_against(self):
+        """A wall clock that never moves must not be able to produce a confident non-zero either."""
+        loop = self._loop(lambda: 5_000.0)
+        with self.assertRaises(SystemExit):
+            loop.run("3d neon snake", max_features=1)
+        self.assertEqual(loop.report.wall_s, 0.0)     # the loop said 0 because 0 s went past
+
+    def test_the_feature_the_stop_caught_keeps_its_number(self):
+        loop = self._loop(self._advancing())
+        with self.assertRaises(SystemExit):
+            loop.run("3d neon snake", max_features=1)
+        out = loop.report.outcomes[0]
+        self.assertEqual(out.seq, 1,
+                         "the live line said `◆ feature 1` and the summary row says `0`; the loop "
+                         "numbers its features, so the number may not depend on which frame "
+                         "happened to allocate the outcome")
+
+    def test_the_number_is_the_same_on_both_paths(self):
+        """The other direction, and the one that keeps this honest: the number is the loop's.
+
+        A pipeline that *returns* its outcome gets `seq` stamped by `_run_pipeline`; the unwinding one
+        gets it from `publish_outcome`. If those two ever disagree, the timeline row and the summary row
+        stop being the same feature — which is the drift `outcome_row` exists to prevent.
+        """
+        def returning(loop, feature, seed):
+            out = FeatureOutcome(seq=0, feature_id=feature.id, title=feature.title)
+            loop.publish_outcome(out)
+            out.status = "done"
+            return out
+
+        loop = Autopilot(self.cfg, self._ledger(), harness_factory=lambda *a, **k: None,
+                         reporter=lambda m: None, sleep=lambda s: None,
+                         pipeline=returning)
+        rep = loop.run("3d neon snake", max_features=1)
+        self.assertEqual(rep.outcomes[0].seq, 1)
+
+        loop = Autopilot(self.cfg, self._ledger(), harness_factory=lambda *a, **k: None,
+                         reporter=lambda m: None, sleep=lambda s: None,
+                         clock=self._advancing(), pipeline=self._hard_stop)
+        with self.assertRaises(SystemExit):
+            loop.run("3d neon snake", max_features=1)
+        self.assertEqual(loop.report.outcomes[0].seq, rep.outcomes[0].seq,
+                         "the feature the stop caught is numbered differently from the one that "
+                         "finished — the two rows are then not the same feature")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

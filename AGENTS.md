@@ -36,10 +36,25 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
    (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
-   2286 then,
-   **2356 now** at
-   **246s serial / 224s wall /
-   269 worker-seconds** across **67 modules**, box peak 1 (the newest thirty-eight are rule 45's self-heal lane: the livelock ledger's unresolved records and the factory's staffed measurement fixes, the architecture's autoload/system/contract carries with their receipts, the planner carrying a hand-written `godot --path . --quit` onto `godot_cli_validate` rather than refusing the work, the client's idle-stream ceiling (`kind=stalled`, retryable) with its chatty-stream mutation pair, the counted single-voice stderr filter, the named suppressed run-log floor, and `tests/test_console_lane.py` — fifteen offline tests measuring the operator's console as `light` (seat=0, engine=0, live=0, 0.6s), added to `tests/lanes.json` by subset calibration, not by editing).
+   2286 then, 2356 then,
+   **2382 now** at
+   **252s serial / 236s wall /
+   284 worker-seconds** across **67 modules**, box peak 1 (the newest twenty-six are the 2026-12-04
+   `snake_03122026` reporting batch below — four in `tests/test_autopilot.py` (the unwound loop's clock,
+   a frozen clock not being allowed to invent one, the `seq` the stop caught, and the same number on
+   both paths), six in `tests/test_factory_feed.py` (`RoleCloseLineHonestyTests`: the verdict clause
+   surviving the budget, a cut note saying how much it dropped, the tally counting what it hid, `+1 tool`
+   not `+1 tools`, and the JSON plane being clipped not sliced), four in `tests/test_factory.py` (the
+   reads figure meaning one thing on the screen and in the ledger, a reads-only session still called
+   reads-only, and the un-run measurement not being billed a pass in either direction), three in
+   `tests/test_process_lane.py` (`PlannerBillingTests`: billed, unknown-never-zero, and an injected
+   planner billing nothing), two in `tests/test_godot_project.py` (the scaffold not reporting actions it
+   bound, and a genuinely deaf one being named), five in `tests/test_architecture_lane.py`
+   (`BootLineTests`: a receipt never printed as the reason the gates refused, the cut not mangling the
+   hint, and pointers that are doors), and two in `tests/test_activity_lane.py` (a list of names is the
+   call, a list of structures is still a payload). None of the twenty-six boots an engine, takes the
+   seat or holds a completion, so `tests/lanes.json` needed no re-measurement.) the thirty-eight before
+   them are rule 45's self-heal lane: the livelock ledger's unresolved records and the factory's staffed measurement fixes, the architecture's autoload/system/contract carries with their receipts, the planner carrying a hand-written `godot --path . --quit` onto `godot_cli_validate` rather than refusing the work, the client's idle-stream ceiling (`kind=stalled`, retryable) with its chatty-stream mutation pair, the counted single-voice stderr filter, the named suppressed run-log floor, and `tests/test_console_lane.py` — fifteen offline tests measuring the operator's console as `light` (seat=0, engine=0, live=0, 0.6s), added to `tests/lanes.json` by subset calibration, not by editing).
    The thirty-two before them were rule 44's debug lane (seven in
    `tests/test_architecture_lane.py` and `tests/test_factory.py`: the bridged run log must hold a
    refused draft's whole validator sentence with its round number, a not-ready review its gate count and
@@ -2916,6 +2931,87 @@ itself; a human stops it*) read to its conclusion — **a block is work, and wor
 **What is deliberately not claimed:** the loop still *reports* refusals — that is instrumentation, not
 a human queue. `tests/lanes.json` was re-measured (`make calibrate`), not edited, and
 `tests.test_console_lane` is in the table by measurement (`light`, no seat, no boot, no completion).
+
+### 46. The reporting batch: the 2026-12-04 run's own artefacts, read line by line
+
+The same session (`Workspace/snake_03122026`, `20261204-047a4c`, 15m16s, one feature, one engineer
+killed at 700.03 s, zero commits) left `run.json`, `run_metrics.jsonl`, `livelock.json` and a 124 KB run
+log on disk. Every item below is quoted from those bytes — not from the terminal, which is where the
+first nine looked fine — and each is asserted where it lives. They share one shape: **a field was
+written on the path that returned, and the path that was interrupted or emptied read as a fact of a
+different kind.** Rule 40 published the *outcome* for exactly this reason; these are the fields one
+frame further out.
+
+* **The loop's own clock has to be published from the frames a hard stop unwinds.** The closing block
+  printed `0 feature(s) shipped … in 15m16s (0s of it in the feature loop; the design, the contract and
+  the boot took the rest)` above a feature row that said `711s` and an engineer close line that said
+  `11m40s`. `AutopilotReport.wall_s` was written in two places, both normal returns; the second Ctrl-C
+  unwinds them (`Autopilot._stamp_clock`, called from `_run_pipeline`/`_run_feature`'s `finally` and from
+  the operator-stop path in `run`, monotonic by `max` so an incident-recovered cycle may not report a
+  shorter run than it already said). The published `FeatureOutcome` also kept `seq=0` while the live line
+  had said `◆ feature 1`: the pipeline builds its frame with `seq=0` and the supervisor filled it in only
+  on the return path, so the number now comes from `publish_outcome` — the loop numbers its own features,
+  and both paths must agree or the two rows are not the same feature
+  (`tests/test_autopilot.py::HardStopAccountingTests`, four tests, one per direction, mutation-checked by
+  neutering the stamping).
+* **One call-type vocabulary for the screen and the ledger.** The same 26-call engineer was `24 reads`
+  on its close line (everything that is not a write) and `14 reads` in the cost ledger
+  (`metrics.OBSERVE_CALLS`) twenty lines apart. `metrics.call_tally`/`call_phrase` are now the only
+  answer, and a call that neither read the project nor changed it is said as `5 neither` rather than
+  folded into "reads" (`tests/test_factory.py::TruncatedSessionTests`, both directions, the ledger figure
+  and the screen figure asserted equal).
+* **The role's close line may be cut; it may not cut off the part that was the point.** The note was
+  taken with `truncate_to(note, 80)`, so rule 9's whole verdict — `nothing was written, so this feature
+  is NOT implemented` — landed as `(24 reads, 2 writ…`; it goes through `diag.clip` now (head **and**
+  tail, with the accounting), on both planes. And the six-tool tally dropped the rest in silence: 26
+  calls billed above a tally that accounted for nine, `fs_read×14` among the missing — the one number
+  that says the session read instead of building. Omitted tools now arrive as `[+2 tools, 4 calls not
+  shown]` (singular under one, failures counted), and the shown-plus-hidden must add up to the session
+  (`tests/test_factory_feed.py::RoleCloseLineHonestyTests`).
+* **An un-run measurement is not a measurement that found nothing.** The QA row —
+  `{"role": "qa", "ok": true, "turns": 1, "tool_calls": 0, "note": ""}` — was written a second after the
+  operator's second Ctrl-C: nothing read, no capture, and the one record that survives the terminal
+  says the measurement happened and was content. `RoleRun.unmeasured` now carries the sentence (naming
+  *whose* ending it was, so rule 41's person is never booked as the box losing), the marker consults it,
+  and the ledger `ok` with it — while a QA that captured its verdict still closes `✓`
+  (`test_a_measurement_lane_stopped_before_it_ran_is_not_billed_a_pass`, both directions). This is the
+  shape rule 9's timer check could not see: the session was not truncated, and `ok` alone cannot say it.
+* **A bootstrap may not invent the defect its own auditor reports** (rule 8, one level down, again).
+  `godot_cli_new_project` answered `5 input action(s) are declared with no keys yet` about five actions
+  it had *just bound*, unconditionally. The engineer believed its own tool: `godot_cli_project_setting`
+  came back *"action 'move_up' already had those bindings; InputMap confirms: InputEventKey:4194306, …"*
+  and two `godot_cli_inspect` calls proved the tool wrong — three calls and an engine boot spent on a
+  defect that did not exist, inside a 700 s session that shipped nothing. The claim now comes from
+  `scan_project` over the bytes as written (the same instrument that later grades the project), an action
+  that really is deaf is **named** rather than counted, and an unreadable scan claims nothing as bound
+  (`ScaffoldHonestyTests`, both directions).
+* **The journal has to say what was asked.** Two engine-seat calls of that feature were journalled as
+  `godot_cli_api … args={}` and `godot_cli_project_setting … args={"op": "input_bind"}`, because
+  `activity.brief_args` dropped every list and the identity of each call was in one — which class the
+  build was asked about, which action was being bound, which file `fs_find` was looking for. A list of
+  *names* is identity (`classes: Camera3D, SceneTree (+1)`); one dict in the list makes the whole key a
+  payload and it stays out, as `claims`/`cases`/`invariants` do (`tests/test_activity_lane.py`, both
+  directions).
+* **The backlog is one completion and has to appear in the bill.** The whole ten-feature backlog came
+  out of a single strict-json_schema call (`max_tokens=2000`) that reached no ledger: rule 15's omission,
+  in the one lane it never covered. `planner.FeatureList` is a `list` that carries `usage`/`wall_s`/
+  `calls` (a dict would have been a breaking API change for two numbers), and `Autopilot._bill_planner`
+  writes `role=planner` into **the team's own ledger** — unknown tokens when the endpoint said nothing,
+  and no row at all when no completion was made (`tests/test_process_lane.py::PlannerBillingTests`).
+* **The boot line names a refusal, never a receipt.** `ArchOutcome` has kept `refusals`, `problems`
+  (receipts) and `notes` apart since rule 35 for exactly this, and `_arch_reason` read `problems` first:
+  the line printed `the design's 'GridManager' had no owner: carried onto …` — a carry the lane did on
+  the author's behalf — as *the reason the four gates refused the document*. Refusals first, then the
+  gates' own verdicts, then problems; and the whole sentence goes through `diag.clip`, because the hard
+  `[:120]` had glued the counter onto the gate's hint (`… hint: declare i, +5 more in …`), which reads
+  as a mangled instruction. A pointer to `.gamebuilder/architecture.json` appears only when that file
+  exists (`tests/test_architecture_lane.py::BootLineTests`).
+
+**The method note, because it is the part that keeps being true:** every one of these nine was invisible
+in the terminal and obvious in the artefact. `run_metrics.jsonl`, `run.json`, `live/beat.json` and the
+run log are the only reason the loop can be audited at all — which is why the closing block names the
+log's path and its suppressed-line count (rule 44), and why reading them before theorising is still the
+first rule of this file.
 
 
 ## Godot gotchas already paid for (do not re-learn them)
