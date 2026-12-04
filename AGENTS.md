@@ -36,9 +36,24 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
    (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
-**2286 now** at
-   **253s serial / 220s wall /
-   263 worker-seconds**, box peak 1 — the newest thirty-one are rules 42–43, the paper lane and the
+   2286 then,
+   **2316 now** at
+   **257s serial / 215s wall /
+   258 worker-seconds**, box peak 1 — the newest thirty are rule 44's debug lane (seven in
+   `tests/test_architecture_lane.py` and `tests/test_factory.py`: the bridged run log must hold a
+   refused draft's whole validator sentence with its round number, a not-ready review its gate count and
+   defects, and which of the contract's three doors opened; five in `tests/test_diag_lane.py`: the drop
+   accounting survives the display cut while the body gives way, and the journal records the seat's
+   answer rather than the filename's; three in `tests/test_activity_lane.py`: `expect_device_pass` is a
+   claim, `box_pass` a measurement, absence neither; three in `tests/test_runlog.py::DebugFloorTests`:
+   the floor counts what it swallowed and the closing block names the flag that opens it, checked
+   against the real parser; two in `tests/test_autopilot.py`: a stopped feature is `■` and the closing
+   block says which clock it is printing; one in `tests/test_core.py`: `res.metrics["box_pass"]` exists
+   and is written both ways) — none of them boots an engine, takes the seat or holds a completion, so
+   `tests/lanes.json` needed no re-measurement, and the two that could rot silently are mutation-checked:
+   delete `ToolResult.metrics` and the boot ledger's seat-sampled figure falls back to the name table
+   while the test dies, and print `✗` for every non-`ok` row and the interrupted-feature test dies.
+   The thirty-one before them were rules 42–43, the paper lane and the
    pre-flight: nine in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render
    three cells, a planted `a | b\nc` in a results row may not grow a column or a line, §1's research
    questions must carry the design's own sentence plus the mapped actions and the transition's
@@ -2748,6 +2763,71 @@ answers were somewhere else, and the loop had no bridge between them.
 not finished until it names where the values come from. `adr-invalid.decision` told the model what a
 decision is *not*; nothing told it that the answer was 400 bytes away in a file the same session had
 already been pointed at by another refusal. A hint is an instruction — the model reads it as one.
+
+### 44. The debug lane: the loop knows more than the screen shows, and the log says how much it hid
+
+Rule 20 made excerpts honest. What it did not make reachable was the other half of the problem: the
+`log.debug("why we dropped it")` calls this package has contained since the beginning were invisible
+twice over — first with no handler installed anywhere, then behind the run log's `info` floor — so a
+debugging reader had no reason to suspect that a whole class of explanation existed, and went to
+reconstruct the run out of `.gamebuilder/*.json` by hand. That reconstruction (`snake_03122026`,
+2026-12-04) is what produced rules 40–43; this rule is the same questions answerable from one file.
+Six things are now true, each asserted where it lives:
+
+* **The level is a door, and there is one switch for it.** `runlog.LEVELS` has `debug`; `--log-level
+  debug` (or `GB_LOG_LEVEL=debug`) opens it, and `GB_DEBUG`/`GB_DIAG` additionally un-clip every
+  excerpt through `diag.verbose()`. `diag.install_log_bridge` is the only thing that turns a
+  `log.debug(...)` into a record — an unbridged debug call is a comment, and a bridge whose *logger*
+  level drops records before the handlers collects nothing while reporting success.
+* **The screen never sees them.** `feed.attach()` listens at WARNING and the bridge is what carries
+  DEBUG, so a debug line can never become the second voice rule 20 forbids. The bridge is installed
+  per run log, not per process, or a resumed run would keep writing the first session's file.
+* **The statements sit where the artefacts were not enough.** The three doors of
+  `GameFactory._prepare_contract` (the stored document with its fingerprint/source/module count, the
+  drafter's answer *including what it refused with*, or the enforceable fallback with its receipt
+  count) — three outcomes that all end as the same `architecture.json` and all fail identically on the
+  terminal; and `architecture.refine`'s per-attempt outcome: `architecture draft N refused: <every
+  validator's whole sentence>` and `… reviewed NOT ready (2/4 gates pass): <the gates' own defects>`.
+  The terminal keeps the cut form; the log keeps the bytes, so "which gate, and on what field?" has an
+  answer without re-running the feature. `tests/test_architecture_lane.py` reads the bridged JSONL back
+  and asserts the text, the round number and the gate count.
+* **A filtered level is counted, not merely obeyed.** `RunLog.suppressed`/`suppressed_first` tally what
+  the floor swallowed, `status()` carries them, and the closing block says `log 412 line(s) sat below
+  the info floor and were not written; the first was `agenda gains` — --log-level debug keeps …`,
+  printed only when the count is non-zero and the log is not `off`. An uncounted filter is this
+  repository's confident zero again — `counts()` alone cannot tell "the loop had nothing to say at
+  debug" from "you filtered it out" — and the flag the line names is checked against the real parser,
+  because a hint that sends a reader to a flag which exits 2 is rule 43's broken door.
+* **A claim and a measurement may not share a name.** The journal's pre-call row now says
+  `expect_device_pass` (a guess from the tool's name, which is the only thing that exists before the
+  handler runs) and the completion row carries `box_pass`, sampled from the one seat counter around
+  the call — `False` included, because absence must not be renderable as either answer. They used to
+  be one field, `heavy`, derived from `HEAVY_PREFIXES`, and the live journal reads `godot_cli_status …
+  heavy=true` for a tool that reads files. The root was one level down: **`ToolResult.metrics` did not
+  exist**, so rule 15's seat-sampled billing — `getattr(res, "metrics", {})` — answered `{}` for every
+  call that ever ran and fell through to the `startswith("godot_cli_")` table it was written to
+  replace. The ledger's boot column was fiction in both directions inside a single line, and a defaulted
+  `getattr` on an undeclared field is why nobody noticed. Held by `tests/test_core.py::BoxPassAccounting-
+  Tests` (the answer rides on the result both ways), `tests/test_activity_lane.py` (claim vs measurement
+  vs absence) and `tests/test_diag_lane.py` (the journal records the seat's answer, not the filename's).
+* **A display budget and a diagnostic budget are one number, and the accounting is not the flexible
+  part.** `feed._TOOL_LINE` is handed to `diag.summarize` *and* to `truncate_to`; the old fixed 110
+  display cut ran after a 110-character summarize that had reserved 24 characters for an accounting
+  sentence 30 long, so the first thing cut was `[+203 chars, 4 lines dropped` — the fragment that
+  denied being a fragment, with the failing assertion losing the remaining columns. `util/term.
+  truncate_to` now keeps a trailing drop accounting and shortens the body instead.
+
+**And the closing block names the clock it is printing.** `report.summary_lines` takes the operator's
+wall (`RunLog.elapsed()`, the same number the journal's `run_closed` row carries) alongside the feature
+loop's `AutopilotReport.wall_s`, prints the larger, and names the smaller in parentheses when they
+differ by ≥5 s; the turn and call totals are labelled `across the features`, because the team-cost row
+beside them bills the *team*, design and architecture included. The live run printed `in 51s` above a
+`wall_s=300.7` journal row and a cycle row accounting for 283 s — two answers to "how long was my
+run?", neither wrong, both misleading. The same block now marks an interrupted feature `■` — the glyph
+the feed already uses for `not convening qa: the operator asked the run to stop` — instead of the `✗`
+that rule 41 spends a whole paragraph on, and `skipped` gets `·`: one mark per kind of ending, so the
+timeline cannot accuse a person of the box's failures. Held by `tests/test_autopilot.py` (both),
+`tests/test_runlog.py::DebugFloorTests` and `tests/test_factory.py::ContractDoorLoggingTests`.
 
 ## Godot gotchas already paid for (do not re-learn them)
 

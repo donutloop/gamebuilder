@@ -42,6 +42,14 @@ log = logging.getLogger("gamebuilder.feed")
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
 HEAVY_PREFIXES = ("godot_cli_", "blender_cli_", "shell_run", "vision_")
 
+#: Columns a committed tool line may spend on the verdict. `diag.summarize` and the display cut
+#: are given the SAME number, because the drop accounting `summarize` appends ("+203 chars, 4
+#: lines dropped") is part of the answer and was the first thing the narrower cut removed — the
+#: line then reported itself as complete (rule 20: shortened, never silenced). A red pass gets
+#: the whole budget; a green one gives 46 columns back, since green lines are only printed when
+#: they are slow and the tool name already says most of it.
+_TOOL_LINE = 168
+
 #: Instant, deterministic refusals — the harness saying "that call could never work for you", not the
 #: box breaking. A scoped role is no longer even *shown* the tools it may not use, so one of these lines
 #: means the model invented a name or tried to edit what it never read: the first is a diagnosis, the
@@ -105,6 +113,13 @@ def _fenced(fn: Callable) -> Callable:
     return guard
 
 
+#: The two marks `outcome_row` needs beyond ✓/✗. Module-level because `outcome_row` is imported by
+#: `report` and by the autopilot's fallback reporter, neither of which has a `FactoryFeed` to ask —
+#: and they are the SAME glyphs the feed uses for a stop and for a note, so the row and the line
+#: above it cannot spell one event two ways.
+STOP_MARK, NOTE_MARK = "■", "·"
+
+
 def outcome_row(out, t: Theme | None = None) -> str:
     """One feature's outcome as a row: verdict, seq, sha, cost, title.
 
@@ -115,7 +130,20 @@ def outcome_row(out, t: Theme | None = None) -> str:
     sha as `—` rather than eight dashes pretending to be a sha.
     """
     t = t or Theme(False)
-    mark = f"{t.green}✓{t.reset}" if out.ok else f"{t.red}✗{t.reset}"
+    # One glyph per kind of ending, and a person's stop is not the box losing.
+    # `✗` used to stand for every non-`ok` row, including the feature someone stopped with Ctrl-C —
+    # while two lines above it the same feed printed `■ not convening qa: the operator asked the run
+    # to stop` and `◻ … the ladder is not asked about a stop a person asked for`. One fact, three
+    # marks, one of them an accusation nobody earned (rule 41: a person's stop is not a defect).
+    status = str(getattr(out, "status", "") or "")
+    if out.ok:
+        mark = f"{t.green}✓{t.reset}"
+    elif status == "interrupted":
+        mark = f"{t.yellow}{STOP_MARK}{t.reset}"
+    elif status == "skipped":
+        mark = f"{t.muted}{NOTE_MARK}{t.reset}"
+    else:
+        mark = f"{t.red}✗{t.reset}"
     return (f"{mark} {getattr(out, 'seq', 0):>2}  {t.muted}{(out.sha or '—'):<9}{t.reset}"
             f"{out.turns:>3}t{out.tool_calls:>4}c{out.wall_s:>6.0f}s  "
             f"{truncate_to(out.title, 46)}")
@@ -439,8 +467,10 @@ class FactoryFeed:
                 self._tool_args = getattr(ev, "args", None) or {}
             self._paint()
             heavy = ev.tool_name.startswith(HEAVY_PREFIXES)
+            # The pre-call row carries an *expectation* (from the tool's name — nothing on this box
+            # knows yet); the completion row carries the seat's own measured answer.
             self._jr("tool_started", tool=ev.tool_name, args=getattr(ev, "args", None) or {},
-                     heavy=heavy)
+                     expect_device_pass=heavy)
             if self.tool_lines and not self.enabled and heavy:
                 # An engine pass is minutes long: on a pipe it says so the moment it starts, rather
                 # than waiting for the heartbeat to notice. Cheap tools stay silent.
@@ -457,7 +487,13 @@ class FactoryFeed:
             # Summarise the tool's own lines *then* flatten: an engine verdict is multi-line, and
             # collapsing first would hand the line picker one long paragraph to cut anywhere.
             raw = getattr(ev, "text", "") or ""
-            head = diag.summarize(raw, 110)
+            # The screen budget and the display budget are the same number on purpose, and a red
+            # pass gets the wider one: this is the line that explains a feature, and the accounting
+            # that follows it ("+203 chars, 4 lines dropped") is part of the answer. Cutting the
+            # accounting off — which is what the old fixed 110 did, because `summarize` reserved 24
+            # characters for a 30-character sentence — hid how much of the engine's verdict the
+            # operator was not being shown (rule 20: shortened, never silenced).
+            head = diag.summarize(raw, _TOOL_LINE if not ok else _TOOL_LINE - 46)
             said = " ".join(raw.split())
             # `godot_cli_test: 12 passed` under a line that already says `⚙ godot_cli_test` is the
             # same word twice on one line; keep the part that is not already on screen
@@ -471,9 +507,15 @@ class FactoryFeed:
                             "kind": getattr(ev, "reason", "") or "", "dur_s": round(dur, 3),
                             "head": head, "text": diag.clip(said, _TOOL_TEXT_BUDGET),
                             "chip": chip_text})
+            # `box_pass` is what the one device gate recorded around this call — `False` included,
+            # which is the difference between "it never touched the GB10" and "nobody looked". The
+            # feed used to log a heavy pass from `HEAVY_PREFIXES` and journalled `godot_cli_status`
+            # (an offline read) as holding the GPU; the name prefix now only decides whether a line
+            # worth printing *may* have arrived, never what the record claims.
             self._jr("tool_finished", tool=ev.tool_name, ok=ok, dur_s=dur,
                      kind=str(getattr(ev, "reason", "") or ""), head=head, chip=chip_text,
-                     text=said, args=self._tool_args_captured())
+                     text=said, args=self._tool_args_captured(),
+                     box_pass=(getattr(ev, "metrics", None) or {}).get("box_pass"))
             with self._lock:
                 row = self._tools.setdefault(ev.tool_name, [0, 0, 0.0])
                 row[0] += 1
@@ -481,6 +523,8 @@ class FactoryFeed:
                 row[2] += dur
                 self._tool = ""
                 heavy = ev.tool_name.startswith(HEAVY_PREFIXES)
+            if (getattr(ev, "metrics", None) or {}).get("box_pass") is True:
+                heavy = True                       # the gate said so; the prefix does not get a vote
             quiet = False
             if not ok:
                 kind = str(getattr(ev, "reason", "") or "")
@@ -501,7 +545,7 @@ class FactoryFeed:
                 # Debugging outranks the column layout; the volatile row is unaffected.
                 self._commit(f"{CHILD}{mark} {t.muted}{self.MARK_TOOL} "
                              f"{ev.tool_name:<28}{dur:>6.1f}s{t.reset}{why} "
-                             f"{t.muted}{truncate_to(head, 110)}{t.reset}")
+                             f"{t.muted}{truncate_to(head, _TOOL_LINE)}{t.reset}")
             self._paint()
         elif kind in ("delta", "reasoning"):
             with self._lock:

@@ -336,7 +336,7 @@ class Agent:
 
         before = GATE.acquisitions()
         res = self.tools.call(name, args, caps=self.caps)
-        self._note_box_pass(name, before)
+        self._note_box_pass(name, before, res)
         if res.ok:
             self._note_read(name, args)
 
@@ -367,7 +367,7 @@ class Agent:
         return res
 
     # ------------------------------------------------------------ box accounting
-    def _note_box_pass(self, name: str, before: int) -> None:
+    def _note_box_pass(self, name: str, before: int, res: Any = None) -> None:
         """Bill the call by what the box recorded, not by what the tool is called.
 
         The ledger used to decide "was this an engine pass?" with `name.startswith("godot_cli_")`,
@@ -376,12 +376,24 @@ class Agent:
         around the call cannot drift like that table, and it also catches a lane that boots something
         indirectly (the camera capturing inside an engine pass, a vendor pull that then inspects the
         GLB) because the seat does not care which module asked for it.
+        The answer is written on the result **both ways** — `box_pass: False` is the measured
+        difference between "this call never touched the GB10" and "nobody looked", which is what
+        the ledger's unknown-vs-zero rule and the feed's timeline row both need. Before this, both
+        consulted a filename prefix and called `godot_cli_status` a device pass: an offline read that
+        never enters the seat, journalled as holding the one GPU while it was not (rule 15's
+        name-based billing bug, still live in the screen). A gate that could not be read leaves the
+        field absent, which every reader must treat as unknown.
         """
         try:
             after = GATE.acquisitions()
         except Exception:                                       # noqa: BLE001 - telemetry never wins
             return
         took = after - before
+        if res is not None:
+            try:
+                res.metrics["box_pass"] = bool(took > 0)
+            except Exception:                                   # noqa: BLE001 - a display input
+                pass
         if took > 0:
             self.stats["engine_passes"] += took
             box: dict[str, int] = self.stats["box_tools"]
@@ -843,6 +855,10 @@ class Agent:
                                        dur=float(tool_res.duration_s or 0.0),
                                        reason="" if tool_res.ok else (tool_res.kind or ""),
                                        data=tool_res.chip_data(),
+                                       # What the harness measured around the call — above all whether
+                                       # it held the one device seat — so the feed and the journal
+                                       # never have to guess a heavy pass from a filename again.
+                                       metrics=dict(tool_res.metrics or {}),
                                        text=(tool_res.content or tool_res.error or "")[:400]))
                 halt = self.breaker.observe(call.name, tool_res, args)
                 if halt.halted:

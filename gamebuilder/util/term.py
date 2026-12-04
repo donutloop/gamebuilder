@@ -64,16 +64,15 @@ def display_width(s: str) -> int:
     return n
 
 
-def truncate_to(s: str, width: int, ell: str = "…") -> str:
-    """Cut to a *display* width, counting what the terminal actually draws.
+#: A `diag` drop accounting at the end of a line: `… [+203 chars, 4 lines dropped — full bytes: x]`.
+#: Matched so a display cut can spend its columns on the body and keep the accounting, which is the
+#: one part that tells a reader the line they are reading is a fragment. Trailing colour is allowed
+#: because callers wrap values in a reset.
+_DROP_TAIL_RE = re.compile(r"(\s*\[\+[^\]]*dropped[^\]]*\](?:\x1b\[[0-9;]*m)*)\s*$")
 
-    Counting escape characters as columns was the old bug, and it had two halves: a coloured line
-    came out half its intended length, and cutting inside an escape sequence left a bare ESC on
-    screen — which swallows the following characters until the next terminator. So sequences are
-    copied whole and cost nothing, exactly as `display_width` treats them.
-    """
-    if display_width(s) <= width:
-        return s
+
+def _cut_to(s: str, width: int, ell: str) -> str:
+    """The plain head cut, ANSI-aware: sequences are copied whole and cost nothing."""
     out, used, i = [], 0, 0
     limit = max(width - display_width(ell), 0)
     n = len(s)
@@ -91,6 +90,30 @@ def truncate_to(s: str, width: int, ell: str = "…") -> str:
         used += w
         i += 1
     return "".join(out) + ell
+
+
+def truncate_to(s: str, width: int, ell: str = "…") -> str:
+    """Cut to a *display* width, counting what the terminal actually draws.
+
+    Counting escape characters as columns was the old bug, and it had two halves: a coloured line
+    came out half its intended length, and cutting inside an escape sequence left a bare ESC on
+    screen — which swallows the following characters until the next terminator. So sequences are
+    copied whole and cost nothing, exactly as `display_width` treats them.
+
+    A trailing drop accounting survives the cut and the body gives way instead. The live run's tool
+    line ended `[+203 chars, 4 lines dro…`: the words that said *this is an excerpt, and here is
+    where the whole bytes live* were themselves cut off, so the line denied being an excerpt while
+    carrying the proof of it (AGENTS rule 20 — a diagnostic may be shortened, never silenced).
+    """
+    if display_width(s) <= width:
+        return s
+    m = _DROP_TAIL_RE.search(s)
+    if m:
+        tail = m.group(1).rstrip()
+        cost = display_width(tail) + 1
+        if cost + 8 < width:                 # otherwise the accounting IS the line; let it be cut
+            return _cut_to(s[:m.start(1)], width - cost, ell) + " " + tail
+    return _cut_to(s, width, ell)
 
 
 def _wide(ch: str) -> bool:

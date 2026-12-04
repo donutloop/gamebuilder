@@ -369,6 +369,58 @@ class ThreeAudiencesTests(unittest.TestCase):
         self.assertIn(NEEDLE, tool[-1]["text"])
         self.assertIn("test_scene_has_content", tool[-1]["head"])
 
+    def test_the_cut_may_eat_the_prose_but_never_the_words_saying_it_was_cut(self):
+        """`[+203 chars, 4 lines dropped]` is not a decoration that may be sliced away.
+
+        The live run's tool line ended `[+203 chars, 4 lines dro…`: the display cut spent its columns
+        on the accounting and cut *it*, so the one sentence that told the operator how much of the
+        engine's verdict they were not being shown was itself missing. The body gives way and the
+        accounting survives; a line that hides that it is an excerpt is the lie this lane exists to
+        remove, and the mutation is a one-character one: `ell` back on the accounting and this fails.
+        """
+        from gamebuilder.util.term import truncate_to, display_width
+
+        body = "FAIL tests/test_boot.gd::test_scene_has_content: " + ("x" * 200)
+        acct = "  [+203 chars, 4 lines dropped]"
+        cut = truncate_to(body + acct, 110)
+        self.assertTrue(cut.endswith(acct.strip()), f"the accounting did not survive: {cut!r}")
+        self.assertLessEqual(display_width(cut), 110, "the line still has to fit the terminal")
+        self.assertIn("FAIL tests/test_boot.gd", cut, "and it still has to name the subject")
+
+    def test_a_red_pass_gets_enough_line_to_hold_the_verdict_and_the_accounting(self):
+        """The screen budget and the display budget are one number, or the accounting wins and the
+        diagnosis loses — which is exactly the trade the live run made at 110 columns."""
+        from gamebuilder.feed import _TOOL_LINE
+        from gamebuilder.util import diag
+
+        self.assertGreaterEqual(_TOOL_LINE, 140,
+                                "a red tool line narrower than this cannot hold a verdict and its "
+                                "drop accounting, and the accounting is not optional")
+        head = diag.summarize(INCIDENT, _TOOL_LINE)
+        self.assertIn(NEEDLE, head, "the line that names the failure must survive the screen budget")
+        self.assertIn("dropped", head, "and so must the words saying there is more elsewhere")
+
+    def _finish_with_metrics(self, tool, metrics, *, ok=True):
+        self.feed.event(self.StreamEvent("tool_start", tool_name=tool))
+        self.feed.event(self.StreamEvent("tool_end", tool_name=tool, ok=ok, dur=0.2,
+                                         text="done", metrics=dict(metrics)))
+        return self._journal_tool_rows()[-1]
+
+    def test_the_journal_records_what_the_seat_said_not_what_the_filename_suggests(self):
+        """`heavy=` on a row used to come from `name.startswith("godot_cli_")`, and the live run's
+        journal reads `godot_cli_status … tool_started args={} heavy=true` — for a tool that answered
+        in 0.0 s without taking the seat, the engine or a completion. The gate now answers the
+        question, `False` included; only when the gate could not be read may the field be absent, and
+        absence must never be rendered as either of the two answers it could have been."""
+        row = self._finish_with_metrics("godot_cli_status", {"box_pass": False})
+        self.assertIs(row.get("box_pass"), False,
+                      "an offline read journalled as a device pass blames the wrong thing")
+        row = self._finish_with_metrics("godot_cli_validate", {"box_pass": True, "box_tools": 1})
+        self.assertIs(row.get("box_pass"), True)
+        row = self._finish_with_metrics("godot_cli_screenshot", {})
+        self.assertNotIn("box_pass", row,
+                         "no measurement is unknown, and unknown is not written as `False`")
+
     def test_a_tool_that_said_little_is_recorded_exactly_as_it_said_it(self):
         self._finish("ok")
         self.assertEqual(self._journal_tool_rows()[-1]["text"], "ok")

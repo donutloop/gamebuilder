@@ -92,6 +92,80 @@ class WrittenBothPlanesTests(unittest.TestCase):
             self.assertEqual(normalise_level(raw), want)
 
 
+class DebugFloorTests(unittest.TestCase):
+    """A filtered level is an absence, and an absence has to be counted and said.
+
+    `log.debug("why we dropped it")` has lived in this package since the beginning and was
+    unreachable twice over: first with no handler at all, then behind a floor that hid it without
+    ever admitting how much it hid. `counts()` alone cannot tell "the loop had nothing to say at
+    debug" apart from "you filtered it out" — and this repository has been bitten three times by a
+    filtered zero printed as a measured one.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-runlog-floor-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def _log(self, min_level="info"):
+        return RunLog(self.tmp, session=f"floor-{min_level}", min_level=min_level)
+
+    def test_the_floor_counts_what_it_swallowed_and_names_the_first(self):
+        log = self._log("info")
+        for i in range(3):
+            log.event("architecture draft refused", level="debug", text=f"reason {i}")
+        log.event("role closed", level="info", text="qa done")
+        st = log.status()
+        self.assertEqual(st["counts"]["debug"], 0, "nothing at debug reached the file")
+        self.assertEqual(st["suppressed"], 3, "but the log knows it turned three away")
+        self.assertEqual(st["suppressed_first"], "architecture draft refused",
+                         "a count with no example cannot be checked against the file")
+        self.assertEqual(st["level"], "info", "and the reader has to see which floor was in force")
+
+    def test_the_same_run_at_debug_writes_them_and_reports_no_suppression(self):
+        log = self._log("debug")
+        log.event("architecture draft refused", level="debug", text="state_owners.score")
+        st = log.status()
+        self.assertEqual(st["counts"]["debug"], 1)
+        self.assertEqual(st["suppressed"], 0,
+                         "the knob working must not still claim the records were hidden")
+        body = log.paths.human.read_text(encoding="utf-8")
+        self.assertIn("state_owners.score", body, "debug lines have to be readable, not just counted")
+
+    def test_the_closing_block_opens_the_door_it_names(self):
+        """The hint is printed only when something was actually suppressed, and the flag it names is
+        one `cli` accepts — a hint that sends a person to a flag which exits 2 is the door that is not
+        a door (rule 43), and a line about hidden lines nobody hid is wallpaper."""
+        from gamebuilder.report import summary_lines
+
+        class R:
+            seed, wall_s, stop_reason, outcomes, done, failed, turns, tool_calls =                 "s", 10.0, "", [], 0, 0, 0, 0
+
+        class L:
+            def stats(self):
+                return {"open": 0}
+
+            def next(self):
+                return None
+
+        hidden = summary_lines(R(), L(), log_status={"state": "writing", "level": "info",
+                                                     "suppressed": 412,
+                                                     "suppressed_first": "agenda gains"})
+        said = "\n".join(hidden)
+        self.assertIn("412", said)
+        self.assertIn("--log-level debug", said)
+        self.assertIn("agenda gains", said, "an example the reader can find in the file")
+        import re
+        from gamebuilder import cli
+        src = Path(cli.__file__).read_text(encoding="utf-8")
+        self.assertIn('"--log-level"', src, "the flag the line names must exist on the real parser")
+        quiet = "\n".join(summary_lines(R(), L(), log_status={"state": "writing", "level": "debug",
+                                                               "suppressed": 0}))
+        self.assertNotIn("--log-level", quiet, "nothing hidden, nothing announced")
+        off = "\n".join(summary_lines(R(), L(), log_status={"state": "off", "suppressed": 90}))
+        self.assertNotIn("--log-level", off,
+                         "a log that never opened is a different fact; do not sell a filter knob")
+
+
 class FeedWritesTheLogTests(unittest.TestCase):
     """The feed is the writer. If these break, the log quietly stops and nobody notices for a week."""
 

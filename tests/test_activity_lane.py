@@ -82,6 +82,50 @@ def _set_beat(ws: Path, **changes) -> None:
 
 # ------------------------------------------------------------------ the journal (the writer)
 
+class DevicePassIsMeasuredOrAbsentTests(unittest.TestCase):
+    """"Did this call hold the one GPU?" has exactly two honest answers: the gate's, and silence.
+
+    The feed answered it with `name.startswith("godot_cli_")` on both the pre-start row and the
+    completion row, so the live run's journal says `godot_cli_status` was a heavy pass — a tool that
+    reads files and takes no seat, no engine and no token. A record that guesses is worse than a
+    record that says nothing, because the next reader (a human at 04:00, or the stuck ladder) has no
+    way to tell the guess from the measurement.
+    """
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory(prefix="gb-activity-box-")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.j = ActivityJournal(self.tmp, clock=lambda: 1000.0)
+        self.j.run_opened(mode="factory", seed="s")
+        self.j.role_started("qa", "verify")
+
+    def _rows(self):
+        path = Path(self.tmp) / ".gamebuilder" / "live" / "events.jsonl"
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def test_a_pre_start_row_says_what_is_expected_and_calls_it_that(self):
+        self.j.tool_started("godot_cli_validate", {}, expect_device_pass=True)
+        row = [r for r in self._rows() if r["kind"] == "tool_start"][-1]
+        self.assertTrue(row.get("expect_device_pass"),
+                        "the row that earns a timeline entry is a claim about the next few minutes")
+        self.assertNotIn("heavy", row, "one name for a claim and another for a fact")
+
+    def test_the_measured_answer_arrives_on_the_completion_row(self):
+        self.j.tool_started("godot_cli_status", {}, expect_device_pass=True)
+        self.j.tool_finished("godot_cli_status", ok=True, dur_s=0.1, box_pass=False)
+        row = [r for r in self._rows() if r["kind"] == "tool"][-1]
+        self.assertIs(row["box_pass"], False,
+                      "the gate said it never entered the seat; that is the record's answer")
+
+    def test_a_call_nobody_could_measure_leaves_the_field_absent(self):
+        self.j.tool_started("fs_read", {}, expect_device_pass=False)
+        self.j.tool_finished("fs_read", ok=True, dur_s=0.1, box_pass=None)
+        row = [r for r in self._rows() if r["kind"] == "tool"][-1]
+        self.assertNotIn("box_pass", row,
+                         "absence is unknown: written as False it exonerates, as True it accuses")
+
+
 class JournalTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()

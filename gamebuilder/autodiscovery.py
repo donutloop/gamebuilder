@@ -421,7 +421,8 @@ def run(args) -> int:                                            # noqa: ANN001 
                          "log": str(runlog.paths.human) if runlog.enabled else ""})
     else:
         print()
-        for line in summary_lines(rep, ledger, theme=t, resumed=resumed, session=session_id):
+        for line in summary_lines(rep, ledger, theme=t, resumed=resumed, session=session_id,
+                                 session_wall=_session_wall(runlog), log_status=_log_status(runlog)):
             print(line)
         # §3.5's diversity instrument, recorded once per run by the lane that closes it — not by the
         # display function, which stays a reader. The screen and the ledger then answer "what did the
@@ -650,6 +651,23 @@ def _live_run_opened(feed, description: str, ws: Path, *, features: int = 0) -> 
         journal.run_opened(mode="autodiscovery", seed=description, workspace=ws, features=features)
     except Exception:                                                # noqa: BLE001 - never a fault line
         pass
+
+
+def _log_status(runlog: Any) -> dict:
+    """What the log can say about itself, for the closing block. A read, never a verdict."""
+    try:
+        status = runlog.status()
+        return status if isinstance(status, dict) else {}
+    except Exception:                                          # noqa: BLE001 - a display input
+        return {}
+
+
+def _session_wall(runlog: Any) -> float:
+    """How long the operator waited, from the log's own clock. Never a zero it did not measure."""
+    try:
+        return float(runlog.elapsed())
+    except Exception:                                          # noqa: BLE001 - a display input
+        return 0.0
 
 
 def _live_run_closed(feed, rep, *, journal=None) -> None:

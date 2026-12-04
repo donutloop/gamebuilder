@@ -267,6 +267,11 @@ class StreamEvent:
     # measured chip, bounded so the event stream never ships a whole diff to a terminal.
     data: dict[str, Any] = field(default_factory=dict)
     dur: float = 0.0
+    # What the *harness* measured around the call (not the tool's own claims): whether the one
+    # device seat was taken inside it, and how many times. The feed used to answer "was this a
+    # device pass?" with a filename prefix and printed `heavy=True` about a tool that only reads
+    # files; the gate is the only thing that knows, and it now says so on the event.
+    metrics: dict[str, Any] = field(default_factory=dict)
     reason: str = ""             # ToolResult.kind when the tool failed
     # A bounded, whitelisted slice of the call's *arguments* (see core.activity.brief_args). A live
     # view that knows only the tool name can say "running fs_edit"; the builder wants "changing

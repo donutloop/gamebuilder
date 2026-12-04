@@ -1147,6 +1147,44 @@ class CliSurfaceTests(unittest.TestCase):
         self.assertEqual(a.features, 3)
         self.assertEqual(" ".join(a.description), "a snake game")
 
+    def test_a_run_somebody_stopped_is_marked_and_not_counted_as_broken(self):
+        """Three lines said one thing about the same fact: `not convening qa: the operator asked the
+        run to stop`, `the ladder is not asked about a stop a person asked for`, and `✗ 1 — no
+        machine-captured verdict`. Two of them were right and the third was an accusation, printed
+        under `0 feature(s) shipped, 0 without a verified commit` so nobody could tell who was being
+        blamed. The mark is the outcome's kind, not the outcome's success."""
+        from gamebuilder.feed import outcome_row
+        from gamebuilder.util.term import Theme
+
+        stopped = FeatureOutcome(1, "godot-project-init", "Godot project init and headless run",
+                                 "interrupted", error="stopped before qa was convened")
+        broken = FeatureOutcome(2, "hud", "Score HUD", "unverified",
+                                error="no green verify pass")
+        t = Theme(False)
+        row_stopped = outcome_row(stopped, t)
+        row_broken = outcome_row(broken, t)
+        self.assertIn("■", row_stopped, "a person's stop has its own mark in the timeline")
+        self.assertNotIn("✗", row_stopped, "and it is not the box's failure mark")
+        self.assertIn("✗", row_broken, "a feature the loop failed is still accused by name")
+
+    def test_the_closing_block_names_the_clock_it_is_printing(self):
+        """The run printed `in 51s` for a session the journal had timed at 300.7 s, three lines above
+        a cycle row accounting for 283 of them. One question — how long was my run? — answered twice
+        in one block, and neither answer was the one the operator was asking."""
+        from gamebuilder.report import summary_lines
+
+        tmp = Path(tempfile.mkdtemp(prefix="gb-ap-wall-"))
+        ledger = make_ledger(tmp)
+        ledger.set_seed("s")
+        rep = type("R", (), {})()
+        rep.seed, rep.wall_s, rep.stop_reason = "s", 51.0, "stopped by the operator"
+        rep.outcomes, rep.done, rep.failed = [], 0, 0
+        out = "\n".join(summary_lines(rep, ledger, session_wall=300.7))
+        self.assertIn("5m", out, "the operator waited five minutes; the block says so")
+        self.assertIn("51s", out, "and the feature loop's own share is named, not hidden")
+        plain = "\n".join(summary_lines(rep, ledger))
+        self.assertIn("51s", plain, "without the figure it says what it always said — no zero, no lie")
+
     def test_summary_lines_report_ship_versus_unverified_and_the_next_feature(self):
         from gamebuilder.report import summary_lines
 

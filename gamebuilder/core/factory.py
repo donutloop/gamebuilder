@@ -1472,6 +1472,15 @@ class GameFactory:
             log.debug("the module contract could not be read", exc_info=True)
             arch = None
         if arch is not None:
+            # Which of the three doors this document came out of is the first question a person
+            # debugging a contract asks, and it was answerable only by opening the JSON: a stored
+            # document, a drafter's answer and the enforceable fallback fail *differently*, and the
+            # symptom on the terminal is the same line. Debug only: the terminal already says the
+            # one case worth a human's attention (the derived fallback).
+            log.debug("contract for %r: the stored document, fingerprint %s, source %s, %d module(s), "
+                      "ready %s", feature.id, arch.fingerprint()[:12] or "unknown", arch.source,
+                      len(arch.contracts or []),
+                      bool(getattr(arch, "review", None) and arch.review.ready))
             return {"arch_ran": True, "arch_ready": bool(getattr(arch, "review", None)
                                                          and arch.review.ready)}
         defects = [f"no module contract exists for {feature.title!r} yet"]
@@ -1479,6 +1488,13 @@ class GameFactory:
         if callable(self.architect):
             try:
                 made = self.architect(defects)
+                log.debug("contract for %r: asked the designer for a draft (defect: %s) — %s",
+                          feature.id, defects[0][:90],
+                          "it produced a document" if getattr(made, "arch", None) is not None
+                          else "it produced nothing: "
+                               + ("; ".join(str(p)[:120]
+                                            for p in (getattr(made, "problems", None) or []))
+                                  or "no reason reported"))
             except Exception:                                # noqa: BLE001 - a draft, not a fault line
                 log.debug("the architecture driver could not draft a contract", exc_info=True)
         if getattr(made, "arch", None) is None:
@@ -1514,6 +1530,12 @@ class GameFactory:
                            f"enforceable fallback "
                            f"({'ready' if getattr(made, 'ready', False) else 'not ready'}) before any "
                            "code was written")
+        log.debug("contract for %r: nobody designed it, so the enforceable fallback is in force "
+                  "(ready %s, %d module(s), %d receipt(s) on the derivation)",
+                  feature.id, bool(getattr(made, "ready", False)),
+                  len(getattr(made, "arch", None).contracts or [])
+                  if getattr(made, "arch", None) is not None else 0,
+                  len(getattr(made, "problems", None) or []))
         return {"arch_ran": True, "arch_ready": bool(getattr(made, "ready", False))}
 
     def _contract_absent(self, feature: Feature, why: str) -> None:
@@ -2610,6 +2632,12 @@ class GameFactory:
         #: Which role the operator's stop interrupted, if any. The commit gate reads it so a QA that
         #: was never convened is not reported as a QA that found nothing.
         self._stopped_at_seam = ""
+        #: …and every seam it interrupted, in order. One name is not the fact: the live run printed
+        #: `✓ engineer 4t 6c 33s` two lines above `so engineer was never convened`, because the
+        #: single field kept the *last* seam (the round-2 fixer) while the reason the feature was
+        #: unmeasured was the first one (QA). A stop that misnames who was absent is rule 40's lie
+        #: about the run, wearing rule 41's honesty fix.
+        self._stopped_short: list[str] = []
         # How many sessions this feature will *actually* run. The feature's wall clock is shared by
         # the sessions that exist, so this is the denominator — not `len(self.roles)`, the five-role
         # roster. When the designer and the artist were both skipped (which is the normal shape: the
@@ -2646,6 +2674,8 @@ class GameFactory:
                     # Remembered for the commit gate below: a QA that was never convened because a
                     # person stopped the run is not a feature that failed to be verified.
                     self._stopped_at_seam = name
+                    if name not in self._stopped_short:
+                        self._stopped_short.append(name)
                     self.progress.line(f"  \u25a0 not convening {name}: the operator asked the run to stop "
                                        f"({self._why_stopping(ap)})")
                     break
@@ -2795,11 +2825,20 @@ class GameFactory:
                 # own gesture — seen live on `snake_03122026`: `fix-no-captured-verdict-blocking-i`),
                 # and it spent one of the feature's three attempts. The ladder belongs to failures of
                 # the box, and this is not one.
-                who = str(self._stopped_at_seam)
+                who = [r for r in (self._stopped_short or [str(self._stopped_at_seam)])
+                       if r and r not in self._ran]
+                if "qa" in who and who[0] != "qa":
+                    # The absence that matters is the measurement's. Listing the fixer that never got a
+                    # second pass alongside it buries the one fact the operator needs: no verdict exists.
+                    who = ["qa"] + [r for r in who if r != "qa"]
+                said = ", ".join(who[:-1]) + (" and " if len(who) > 1 else "") + (who[-1:] and who[-1] or "")
+                ran = ", ".join(dict.fromkeys(self._ran))
                 out.status = INTERRUPTED
-                out.error = (f"the operator stopped the run ({self._why_stopping(ap)}), so {who} was "
-                             "never convened — no measurement was taken, so nothing is claimed either "
-                             "way")
+                out.error = (f"the operator stopped the run ({self._why_stopping(ap)}), so {said or "nobody"} "
+                             f"{'was' if len(who) < 2 else 'were'} never convened — no measurement "
+                             "was taken, so nothing is claimed either way"
+                             + (f" ({ran} did run; its own session keeps whatever it recorded)"
+                                if ran else ""))
                 out.flags.append("the feature is left planned: a person's stop does not spend its "
                                  "attempts")
                 self.progress.line(f"  \u25a0 {feature.id} interrupted by the operator — not counted as a "

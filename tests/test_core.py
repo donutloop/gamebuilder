@@ -1127,6 +1127,24 @@ class BoxPassAccountingTests(unittest.TestCase):
         self.assertEqual(st["box_tools"], {"fs_deep_grep": 2},
                          "the ledger must be able to name which tool held the box")
 
+    def test_the_answer_rides_on_the_result_both_ways_and_not_as_a_rumour(self):
+        """`res.metrics["box_pass"]` is measured, and `False` is a measurement too.
+
+        The cost ledger has asked for `res.metrics` since the day it was written — through
+        `getattr(res, "metrics", {})`, on a field `ToolResult` never had. Every read answered `{}`,
+        the seat-sampled count fell through to the very name table it existed to replace, and the
+        ledger kept billing offline `godot_cli_*` reads as boots while `godot_cli_eval` went free.
+        A defaulted `getattr` on a field nobody declared is how an absent measurement becomes a
+        confident wrong number; the feed's `heavy=` guess had the same root and journalled
+        `godot_cli_status` as holding the one GPU.
+        """
+        boot = self._run("fs_deep_grep")
+        read = self._run("godot_cli_fake_read")
+        self.assertIs(True, boot.metrics.get("box_pass"),
+                      "a pass that entered the seat must say so, not merely be countable")
+        self.assertIs(False, read.metrics.get("box_pass"),
+                      "`False` is the difference between never touching the GB10 and nobody looking")
+
     def test_an_offline_scan_named_like_an_engine_tool_bills_no_pass(self):
         self._run("godot_cli_fake_read")
         self._run("godot_cli_fake_read")

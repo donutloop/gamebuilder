@@ -497,6 +497,54 @@ class _TeamCase(unittest.TestCase):
         return ledger, gf
 
 
+class ContractDoorLoggingTests(_TeamCase):
+    """Which of the three doors the module contract came out of is a fact, and it was in nobody's
+    output.
+
+    The stored document, the designer's draft and the enforceable fallback all end as
+    `.gamebuilder/architecture.json`, and all three fail the same way on the terminal — so debugging
+    "the team built against somebody's guess" meant opening the JSON and reading `source` by hand.
+    The three doors now say which one opened, what it carried, and (for the drafter) what it answered
+    when it refused. Debug-level, because the terminal already says the one case a human must see:
+    that the contract in force was derived, not designed.
+    """
+
+    def _one(self, *, architect=None):
+        cfg, ledger, gf = make(self.tmp)
+        ledger.add("Player can jump", detail="x" * 60, acceptance="y" * 20, verify="godot_cli_test")
+        gf.architect = architect
+        gf.progress = type("P", (), {"line": lambda self, *a, **k: None})()
+        return gf, ledger.next()
+
+    def _debug(self, fn):
+        import logging
+        with self.assertLogs("gamebuilder.factory", level="DEBUG") as captured:
+            fn()
+        return [r.getMessage() for r in captured.records]
+
+    def test_the_derived_fallback_admits_it_in_the_log(self):
+        gf, feat = self._one(architect=None)
+        body = " | ".join(self._debug(lambda: gf._prepare_contract(feat)))
+        self.assertIn("enforceable fallback", body)
+        self.assertIn("nobody designed it", body,
+                      "the log has to say who did not do the work, not merely what is in force")
+
+    def test_a_refusal_from_the_designer_is_heard_rather_than_inferred(self):
+        gf, feat = self._one(architect=lambda defects: type(
+            "M", (), {"arch": None, "problems": ["the answer came back as prose"]})())
+        body = " | ".join(self._debug(lambda: gf._prepare_contract(feat)))
+        self.assertIn("asked the designer", body)
+        self.assertIn("prose", body, "what it answered, not just that it did not answer")
+
+    def test_a_stored_contract_names_its_fingerprint_and_source(self):
+        from gamebuilder.core import architecture as A
+        gf, feat = self._one()
+        A.refine(self.tmp, "a neon snake", plan=None, client=None, rounds=0)   # writes one
+        body = " | ".join(self._debug(lambda: gf._prepare_contract(feat)))
+        self.assertIn("the stored document", body,
+                      "the door this call took is the first thing a debugging reader asks")
+        self.assertIn("source default", body, "and the answer names who designed it")
+
 class BudgetShareTests(_TeamCase):
     """The feature's wall clock belongs to the sessions that **run**, not to the roster.
 

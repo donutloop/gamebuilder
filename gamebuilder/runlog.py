@@ -163,6 +163,12 @@ class RunLog:
         self._rotated = 0
         self.dropped = 0                                  # events the log could not shape — never silent
         self._drop_first = ""
+        #: Records this floor swallowed, and the first event name among them. `counts()` alone could
+        # not tell "the loop had nothing to say at debug" apart from "you filtered it out" — the
+        # confident zero again, this time about the log itself. Counting the floor makes the absence
+        # sayable, which is what the closing block needs to name the switch without guessing.
+        self.suppressed = 0
+        self._suppressed_first = ""
         self._ends_newline: bool | None = None      # asked once per file, not once per record
         if self._enabled:
             try:
@@ -214,7 +220,9 @@ class RunLog:
                 "path": str(self.paths.human), "bytes": size,
                 "jsonl": str(self.paths.machine), "counts": self.counts(),
                 "rotations": self._rotated, "dropped": self.dropped,
-                **({"drop_reason": self._drop_first} if self._drop_first else {})}
+                "level": self.min_level, "suppressed": self.suppressed,
+                **({"drop_reason": self._drop_first} if self._drop_first else {}),
+                **({"suppressed_first": self._suppressed_first} if self._suppressed_first else {})}
 
     # ------------------------------------------------------------------- write
     def event(self, event: str, *, level: Any = None, role: str = "", tool: str = "",
@@ -230,6 +238,9 @@ class RunLog:
         lvl = normalise_level(level) if level not in (None, "") else level_for(
             event, ok=ok if ok is None else bool(ok), kind=str(kind or ""))
         if LEVELS.index(lvl) < LEVELS.index(self.min_level):
+            self.suppressed += 1
+            if not self._suppressed_first:
+                self._suppressed_first = _clean(event) or "log"
             return
         self._counts[lvl] = self._counts.get(lvl, 0) + 1
         rec: dict[str, Any] = {
@@ -275,7 +286,17 @@ class RunLog:
     def close(self, *, reason: str = "", **fields: Any) -> None:
         """The last line of the log describes the end, not the middle of the run."""
         self.event("run_closed", level="notice", text=reason,
-                   wall_s=round(self.clock() - self._started, 1), **fields)
+                   wall_s=round(self.elapsed(), 1), **fields)
+
+    def elapsed(self) -> float:
+        """Seconds since the command started — the operator's clock, not the feature loop's.
+
+        The closing block used to print only `AutopilotReport.wall_s`, which begins when the first
+        feature is swung at, so a run that spent four minutes on the design and the module contract
+        reported itself as a 51-second run three lines below a cycle row accounting for 283 of them.
+        One question, one clock; the difference between the two is now said rather than hidden.
+        """
+        return max(0.0, self.clock() - self._started)
 
     # ---------------------------------------------------------------- internals
     def _append(self, path: Path, blob: str) -> None:

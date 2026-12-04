@@ -94,6 +94,14 @@ class ToolResult:
     duration_s: float = 0.0
     fingerprint: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
+    #: What the *harness* measured around the call — whether it held the one device seat, how many
+    #: times, how long it ran. Distinct from `data` (what the tool claims) and `meta` (how it was
+    #: refused). This field did not exist: the cost ledger read `getattr(res, "metrics", {})`, which
+    #: answered `{}` for every tool that ever ran, so the seat-sampled boot count silently fell back
+    #: to `name.startswith("godot_cli_")` and billed `godot_cli_inspect` — a file read — as a boot
+    #: while `godot_cli_eval` went unbilled. A defaulted `getattr` is how a missing measurement
+    #: becomes a confident wrong number (AGENTS rule 15; the same class as `budget.spend`).
+    metrics: dict[str, Any] = field(default_factory=dict)
 
     @property
     def failure(self) -> str:

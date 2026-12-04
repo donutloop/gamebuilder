@@ -280,20 +280,34 @@ class ActivityJournal:
         self._cur.update({"role": "", "tool": "", "tool_args": {}, "tool_since": 0.0})
         self._beat()
 
-    def tool_started(self, tool: str, args: Any = None, *, heavy: bool = False) -> None:
+    def tool_started(self, tool: str, args: Any = None, *,
+                     expect_device_pass: bool = False, heavy: bool | None = None) -> None:
+        """Note the call that has just begun, and put a timeline row down if it may be a long one.
+
+        The row is a *claim about the next few minutes*, not a measurement: before the handler runs,
+        nothing on this box knows whether the one device seat will be entered. The field therefore
+        says `expect_device_pass`, and the measured answer arrives on the completion row
+        (`tool_finished(box_pass=…)`, from the seat's own counter). They used to share one name —
+        `heavy`, from a filename prefix — and the live run's journal says
+        `godot_cli_status … tool_started args={} heavy=true` for a tool that returned in 0.0 s having
+        taken no seat, no engine and no token. That is the kind of sentence which gets a box blamed
+        for a wait it never caused. `heavy=` stays accepted as the old spelling of the same expectation.
+        """
+        if heavy is not None:
+            expect_device_pass = bool(heavy)
         about = brief_args(args)
         self._cur.update({"tool": tool, "tool_args": about,
                           "tool_since": round(float(self.clock()), 3)})
-        # heavy passes are minutes long, so they deserve a timeline row the moment they *begin*;
-        # the instant ones would turn the tail into a scroll of fs_read
-        if heavy:
+        # passes that take the seat are minutes long, so they deserve a timeline row the moment they
+        # *begin*; the instant ones would turn the tail into a scroll of fs_read
+        if expect_device_pass:
             self._append({"kind": "tool_start", "role": self._cur.get("role", ""), "tool": tool,
-                          "about": about, "heavy": True})
+                          "about": about, "expect_device_pass": True})
         self._beat(force=True)
 
     def tool_finished(self, tool: str, *, ok: bool = True, dur_s: float = 0.0, kind: str = "",
                       head: str = "", chip: str = "", args: Any = None,
-                      text: str = "") -> None:
+                      text: str = "", box_pass: Any = None) -> None:
         # `fail_kind`, never `kind`: the dict literal used to carry both, and the second silently
         # won — so a green tool call came back with `kind: ""` and the reader, which dispatches on
         # `kind == "tool"`, dropped every completion row from the tail.
@@ -308,7 +322,11 @@ class ActivityJournal:
                       # verdict and says out loud when it had to shorten it.
                       "head": diag.clip(_flat(head), 240),
                       "text": diag.clip(_flat(text), _TOOL_TEXT_BUDGET),
-                      "chip": diag.clip(_flat(chip), 160)})
+                      "chip": diag.clip(_flat(chip), 160),
+                      # measured by the caller from the seat's own counter, never from the name.
+                      # Absent means nobody could read the gate — which is unknown, and must never
+                      # be rendered as "it did not touch the box" (the confident zero, rule 15).
+                      **({"box_pass": bool(box_pass)} if box_pass is not None else {})})
         self._cur.update({"tool": "", "tool_since": 0.0})
         self._beat(force=True)
 

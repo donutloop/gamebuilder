@@ -200,8 +200,18 @@ def feed_hint(feed: Any, t: Any, *, quiet: bool = False) -> list[str]:
 # the closing block
 # --------------------------------------------------------------------------- #
 def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = False,
-                  session: str = "") -> list[str]:
-    """The block printed when the run stops. Same renderer as the live timeline, one column each."""
+                  session: str = "", session_wall: float = 0.0,
+                  log_status: Any = None) -> list[str]:
+    """The block printed when the run stops. Same renderer as the live timeline, one column each.
+
+    `session_wall` is the operator's clock — from the moment they ran the command to the moment it
+    closed — and it is said when it differs from `rep.wall_s`, which is only the *feature loop*. On
+    `snake_03122026` the head printed `in 51s` for a run the journal had timed at 300.7 s, three lines
+    above a cycle row that said `hypothesise 250s · construct 33s`: one question (how long was my run?)
+    with two answers in the same block, neither of them wrong and both of them misleading. Absence of
+    the figure is unknown, never a flattering zero: pass nothing and the head says what it always
+    said, the loop's own wall.
+    """
     from .feed import outcome_row
 
     t = theme or make_theme()
@@ -210,9 +220,14 @@ def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = F
     calls = getattr(rep, "tool_calls", 0) or sum(o.tool_calls for o in outcomes)
     done = int(getattr(rep, "done", 0) or 0)
     failed = int(getattr(rep, "failed", 0) or 0)
+    loop = float(getattr(rep, "wall_s", 0.0) or 0.0)
+    wall = max(loop, float(session_wall or 0.0))
     head = f"  {t.green}{done} feature(s) shipped{t.reset}, {failed} without a verified commit in " \
-           f"{human_dur(float(getattr(rep, 'wall_s', 0.0) or 0.0))}"
-    head += f" · {turns} turns · {calls} tool calls" if (turns or calls) else ""
+           f"{human_dur(wall)}"
+    if wall - loop >= 5.0:                       # a five-second rounding gap is not worth a clause
+        head += (f" {t.muted}({human_dur(loop)} of it in the feature loop; the design, the contract "
+                 f"and the boot took the rest){t.reset}")
+    head += (f" · {turns} turns · {calls} tool calls across the features" if (turns or calls) else "")
     if resumed:
         head = f"  {t.cyan}continued{t.reset}{head[2:]}" if head.startswith("  ") else head
     out = [head]
@@ -230,6 +245,24 @@ def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = F
         out.append(f"  {t.muted}stopped {t.reset}{t.yellow}{reason}{t.reset}")
     if session:
         out.append(f"  {t.muted}session{t.reset} {session}")
+    # The debug floor, said only when it actually swallowed something. `log.debug("why we dropped
+    # it")` calls have existed in this package since the beginning and were unreachable twice over
+    # — no handler, then a floor that hid them — so a debugging reader had no reason to suspect a
+    # whole class of explanation existed at all. The count is measured at the floor, the flag named
+    # is the one `cli` accepts, and the first suppressed event is quoted so the sentence can be
+    # checked against the file it describes (rule 20: a hint names a door that opens).
+    ls = log_status if isinstance(log_status, dict) else {}
+    hidden = int(ls.get("suppressed") or 0)
+    if hidden and str(ls.get("state") or "") != "off":
+        first = str(ls.get("suppressed_first") or "")
+        said = (f"  {t.muted}log{t.reset} {hidden} line(s) sat below the "
+                f"{t.yellow}{ls.get('level') or 'info'}{t.reset}{t.muted} floor and were not written")
+        if first:
+            said += f"{t.reset}{t.muted}; the first was `{first}`"
+        said += (f"{t.reset}{t.muted} — {t.cyan}--log-level debug{t.reset}{t.muted} "
+                 f"(or GB_LOG_LEVEL=debug) keeps what the loop knows and the screen does not show"
+                 f"{t.reset}")
+        out.append(said)
     return out
 
 
