@@ -35,9 +35,13 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, **2272 now** at **250s serial /
-   221s wall /
-   277 worker-seconds**, box peak 1 — the newest seventeen are rules 42–44's: four in
+   (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, **2277 now** at
+   **254s serial / 218s wall /
+   273 worker-seconds**, box peak 1 — the newest twenty-two are rules 42–44 and the paper lane's:
+   five in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render three
+   cells, a planted `a | b\nc` in a results row may not grow a column or a line, and §1's research
+   questions must carry the design's own sentence plus the mapped actions and the transition's
+   states/guard — every one mutation-checked), four in
    `tests/test_godot_project.py` (`ScaffoldHonestyTests`' recorder half — the bootstrap hands over the
    fact recorder and registers its autoload, once, leaving a project's own recorder alone; the refusal
    for an undeclared one names both doors and stays silent about an unrelated identifier), three in
@@ -2308,6 +2312,32 @@ no completion**, which is exactly why it can afford to run every time. These hol
   unchanged reassembly is silent rather than a second voice) and records one `run_metrics.jsonl`
   `ev=paper` line — `note` being the append no summary reads. `autopilot.paper_lane` is a real off:
   it hides the document, never the facts the ledgers already hold.
+* **The document is about the game, in markup that renders.** Two things the operator called *odd* in
+  `Workspace/snake_03122026/docs/RESEARCH.md`, neither of which any assertion about citations or
+  fingerprints could catch. (a) The vocabulary table rendered a five-column row under a three-column
+  header, because the `Causal claim` definition contains `held | refuted | unevidenced | inconclusive`
+  and nothing escaped the pipes — the section a reader uses to learn what `held` means was itself
+  unreadable. Every table now goes through `paper.cell()`/`paper.row()` (one renderer for one markup
+  fact, rule 20 applied to markdown: separators come from the renderer, never from the data, and a cell
+  collapses newlines too). (b) §1 printed `RQ(rule input_mapped(?)): does every captured play satisfy
+  it, and does the instrument report its subject?` — **twice**, for two different rules, with a
+  placeholder where the player's controls should have been: the paper asked every kind for a `subject`
+  (`input_mapped` has never had one; `actions` is its field — rule 41's bug, one lane over) and asked
+  about the loop's instrument rather than the player's experience. `_rule_rq()` now leads with the
+  design's **own sentence** for the rule (`Snake body segments must never occupy the same grid cell.`),
+  names the game's nouns through `invariants.reported_names()` / the kind's own args, and quotes
+  `VOCAB`'s instrument sentence with its **fields substituted** — which required `invariants.VOCAB` to
+  name `from_state`/`to_state`/`guard`/`forbidden`/`actions` in backticks, because substitution into
+  bare prose would hit the words around them (`the reported **event** …` is not the `event` field). A
+  rule with no sentence says who registered it (`registered by plan|harness|author`) instead of padding
+  the line, and a milestone claim already ending in `.` no longer acquires a second `?`. Absence is
+  still said, never symbolised: the results table writes *(observable the capture does not name)*, not
+  `?` — a `?` in a results row is a value the reader has to go and decode. Held by
+  `tests/test_paper_lane.py::MarkupTests` (the shipped vocabulary row asserts four unescaped pipes =
+  three cells; a planted `a | b\nc` in a claims row must not grow a column or a line; the RQ lines are
+  distinct per rule, name the mapped actions, the states and the guard, and contain no `(?)` — all three
+  mutation-checked: unescape `cell()` or restore the old `subject`-only renderer and the run fails).
+
 * **A paper over an unstarted project is fiction with a title page.** With no plan, no contract, no
   capture and no ledger line, `build()` returns `None` and writes nothing (rule 8, one level up).
 

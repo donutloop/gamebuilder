@@ -110,6 +110,125 @@ class _Ws(unittest.TestCase):
             "perf": {"fps": 58}}) + "\n")
 
 
+class MarkupTests(_Ws):
+    """The paper is a document somebody reads, so its markup and its phrasing are part of the claim.
+
+    Two things the operator saw in `Workspace/snake_03122026/docs/RESEARCH.md` and called *odd*, neither
+    of which any assertion about citations, fingerprints or absence could have caught:
+
+    * the vocabulary table rendered as a five-column row under a three-column header, because the
+      `Causal claim` definition contains `held | refuted | unevidenced | inconclusive` and nothing
+      escaped the pipes — the section a reader uses to learn what `held` means was itself unreadable;
+    * §1 asked the reader to care about the loop's instrument (`RQ(rule input_mapped(?)): does every
+      captured play satisfy it, and does the instrument report its subject?`) — printed **twice**, for
+      two different rules, with a `?` where the player's controls should have been. The rule lane fixed
+      its own version of that bug in rule 41 (`invariants.REPORTED`); the paper had kept its copy.
+    """
+
+    def _plan_with_rules(self):
+        plan = _plan()
+        plan.invariants = [
+            {"id": "cells-uniq", "kind": "distinct_members",
+             "text": "the snake never holds one cell twice", "args": {"subject": "cells"}},
+            {"id": "in-a", "kind": "input_mapped", "args": {"actions": ["move_up", "move_right"]}},
+            {"id": "in-b", "kind": "input_mapped", "args": {"actions": ["restart", "pause"]}},
+            {"id": "die-event", "kind": "event_after_input",
+             "text": "dying is always preceded by a collision",
+             "args": {"event": "died", "actions": ["move_left"]}},
+        ]
+        return plan
+
+    def test_the_research_questions_ask_about_the_game_not_about_the_loop(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake", plan=self._plan_with_rules(),
+                                            arch=_arch(), captures=[_capture()])
+        assert paper is not None
+        doc = paper.render()
+        self.assertIn("the snake never holds one cell twice", doc,
+                      "the design's own sentence about the game belongs in §1")
+        for action in ("move_up", "move_right", "restart", "pause"):
+            self.assertIn(action, doc, "the controls the player actually presses")
+        self.assertIn("died", doc)
+        self.assertNotIn("(?)", doc, "a placeholder where a subject should be is the confident ?")
+        self.assertNotIn("does the instrument report its subject",
+                         doc, "that is a question about the loop, not about the game")
+        rows = [ln for ln in doc.splitlines() if ln.lstrip().startswith("- RQ(rule")]
+        self.assertEqual(len(rows), len(set(rows)),
+                         f"two rules produced one identical question, so one is never asked:\n{rows}")
+        # A rule nobody wrote a sentence for gets its registry named, not a padded line.
+        unworded = [ln for ln in rows if "in-a" in ln]
+        self.assertEqual(len(unworded), 1, rows)
+        self.assertIn("registered by plan", unworded[0],
+                      "who wrote the rule is a fact the reader needs, and it is not the design")
+        self.assertNotIn("as the design stated it", doc)
+
+    def test_a_pipe_or_a_newline_in_a_cell_cannot_grow_a_column(self):
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(
+            description="a game", plan=self._plan_with_rules(), arch=_arch(),
+            claims=[{"id": "c1", "text": "gravity | combo\nboth rise", "verdict": "held",
+                     "artefact": ".gamebuilder/perturb/main-s1.json"}])
+        assert paper is not None
+        doc = paper.render()
+        self.assertIn("gravity \\| combo", doc, "the cell's own text survives, escaped")
+        # every table row in the document must have exactly as many unescaped pipes as its header
+        blocks: list[list[str]] = [[]]
+        for line in doc.splitlines():
+            if line.startswith("|"):
+                blocks[-1].append(line)
+            elif blocks[-1]:
+                blocks.append([])
+        for block in blocks:
+            if not block:
+                continue
+            widths = {len(re.findall(r"(?<!\\)\|", ln)) for ln in block}
+            self.assertEqual(len(widths), 1,
+                             f"a table row grew a column of its own: {block}")
+
+    def test_the_shipped_vocabulary_table_renders_three_columns(self):
+        """The row that started this: `Verdicts: held | refuted | unevidenced | inconclusive.`"""
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a game", plan=_plan(), arch=_arch())
+        assert paper is not None
+        causal = [ln for ln in paper.render().splitlines()
+                  if ln.startswith("| **Causal claim**")]
+        self.assertEqual(len(causal), 1)
+        self.assertEqual(len(re.findall(r"(?<!\\)\|", causal[0])), 4,
+                         "three cells means four unescaped pipes; more means the table is broken")
+        self.assertIn("\\|", causal[0], "the vocabulary's own text survives, escaped")
+
+    def test_the_question_names_the_states_and_the_guard_the_rule_actually_declares(self):
+        """The vocabulary in `core/invariants.py` is the paper's, so its holes are the paper's.
+
+        `guarded_transition`'s instrument sentence used to read "goes from→to only while guard was
+        true" with the field names in bare prose, so the substitution never happened and every such
+        question in the document was about an unnamed transition of an unnamed state.
+        """
+        self._midrun()
+        plan = self._plan_with_rules()
+        plan.invariants = [{
+            "id": "gt", "kind": "guarded_transition",
+            "text": "the game only dies when the head hits something",
+            "args": {"subject": "game_state", "from_state": "Playing", "to_state": "GameOver",
+                     "guard": "collision_detected"}, "source": "model"}]
+        doc = P.PaperStore(self.ws).build(description="a game", plan=plan, arch=_arch()).render()
+        row = [ln for ln in doc.splitlines() if "`gt`" in ln][0]
+        for want in ("Playing", "GameOver", "collision_detected", "the game only dies when the head "
+                                                                            "hits something"):
+            self.assertIn(want, row, row)
+        self.assertNotIn("goes from→to", row, "the placeholders must be filled or said absent")
+
+    def test_a_claim_that_ends_its_own_sentence_is_not_asked_twice(self):
+        """`…moving at 10 cells/second.?` — the detail that says *generated*, in a paper about a game."""
+        self._midrun()
+        plan = _plan()
+        plan.milestones = [{"name": "crawl", "text": "", "playable_claim":
+                            "The player controls a cube on a 20x20 grid at 10 cells/second."}]
+        doc = P.PaperStore(self.ws).build(description="a game", plan=plan, arch=_arch()).render()
+        self.assertIn("cells/second?", doc)
+        self.assertNotIn("second.?", doc)
+
+
 class AssemblyTests(_Ws):
     def test_an_unstarted_project_gets_no_paper(self):
         # rule 8: a read may not manufacture its subject — a title page over nothing is fiction.
