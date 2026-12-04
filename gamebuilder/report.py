@@ -274,10 +274,14 @@ def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = F
             # whole class of explanation existed. The count is measured at the floor and the first
             # suppressed event is quoted, so the sentence can be checked against the file above it.
             first = str(ls.get("suppressed_first") or "")
+            head = str(ls.get("suppressed_head") or "")
             said += (f"{t.muted} · {hidden} line(s) sat below the "
                      f"{t.yellow}{ls.get('level') or 'info'}{t.reset}{t.muted} floor and were not written")
             if first:
-                said += f"; the first was `{first}`"
+                # Name the line, not the verb: a reader opens the file looking for a thing, and
+                # `the first was \`log\`` (the bridge's literal event name) named nothing at all.
+                said += f"; the first was `{first}`" + (f" {t.muted}— {head[:88]}{t.reset}"
+                                                        if head else "")
             said += (f" — {t.cyan}--log-level debug{t.reset}{t.muted} (or GB_LOG_LEVEL=debug) keeps "
                      f"what the loop knows and the screen does not show{t.reset}")
         out.append(said)

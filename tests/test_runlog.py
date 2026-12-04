@@ -121,6 +121,22 @@ class DebugFloorTests(unittest.TestCase):
                          "a count with no example cannot be checked against the file")
         self.assertEqual(st["level"], "info", "and the reader has to see which floor was in force")
 
+    def test_a_suppressed_bridged_line_is_named_by_its_module_and_its_words(self):
+        r"""`the first was `log`` named nothing: every bridged record used to arrive as `log`.
+
+        The closing block quotes the first row the floor hid so a reader knows what they are missing
+        and where to look. An identity (`log.autopilot`, `log.godot_cli`) plus a clipped head is a
+        pointer into the file; the literal verb "log" — and a bare count — were both the flattering
+        zero in a different costume.
+        """
+        log = self._log("info")
+        log.event("log.autopilot", level="debug", text="gamebuilder.autopilot: planner refused: x")
+        st = log.status()
+        self.assertEqual(st["suppressed"], 1)
+        self.assertEqual(st["suppressed_first"], "log.autopilot", st)
+        self.assertIn("planner refused", st.get("suppressed_head", ""),
+                      "the reader has to see what the hidden line was about: " + str(st))
+
     def test_the_closing_block_tells_a_reader_where_the_records_are(self):
         """Debugging a run starts with opening its file, and the closing block never said where it was.
 

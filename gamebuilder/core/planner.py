@@ -247,6 +247,48 @@ def _looks_like_installer_work(text: str) -> str:
     return ""
 
 
+#: Which shipped pass decides a raw engine command the planner wrote by hand. Keyed on the words a
+#: `godot …` command actually carries, in the order that matters (a `--headless --quit` boot is a
+#: validate; a run that names `test` is the test lane; `--import` is the import pass).
+_RAW_DOORS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("test", "tests/"), "godot_cli_test"),
+    (("smoke",), "godot_cli_smoke"),
+    (("screenshot", "shot"), "godot_cli_screenshot"),
+    (("--import", "import"), "godot_cli_import"),
+    (("profile", "fps", "perf"), "godot_cli_profile"),
+    (("--quit", "--headless", "--path", "validate", "check"), "godot_cli_validate"),
+    (("audit",), "godot_cli_audit"),
+)
+
+
+#: Marks a note that is a **receipt**, not a refusal: the item was kept and its `verify` was carried
+#: onto the audited door. The caller prints the two differently (`⛌` vs `↻`) because a repair is not a
+#: rejection, and a screen that labels both "refused" teaches the reader that the loop is dropping
+#: work when it is fixing its own spelling.
+CARRIED = "↻ carried: "
+
+
+def is_carried(note: str) -> bool:
+    """Is this note a repair receipt rather than a refusal?"""
+    return str(note or "").startswith(CARRIED)
+
+
+def _shipped_door(verify: str) -> str:
+    """The registry pass that decides a hand-written `godot …` command, or "" when nothing maps.
+
+    A naming fact, repaired with a receipt (the architecture lane's rule, one level earlier): the
+    planner said the right thing in the engine's vocabulary, and the loop knows the audited door for
+    it. Refusing the item instead left the project with nobody to scaffold it.
+    """
+    low = str(verify or "").lower()
+    if not low.startswith("godot "):
+        return ""
+    for needles, tool in _RAW_DOORS:
+        if any(n in low for n in needles):
+            return tool
+    return ""
+
+
 def refuse_unverifiable(items: list[dict[str, Any]], *,
                         instruments: set[str] | frozenset[str] | None = None
                         ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -283,15 +325,33 @@ def refuse_unverifiable(items: list[dict[str, Any]], *,
         verify = str((it or {}).get("verify") or "").strip()
         head = verify.split("(")[0].split()[0].strip("`",).strip(",") if verify else ""
         head = head.rstrip(":")
-        if not verify or not (head in names or verify.startswith("tests/")
-                              or verify.startswith("res://tests/")
-                              or head.startswith("godot ") or head.startswith("make ")):
+        # A raw engine or make command *is* an oracle (the architecture lane's `_oracle_ok` says so,
+        # and imports the same rule) — but the first version of this check compared the *first word*
+        # against `"godot "`, which can never match: `split()[0]` has no space in it. So the door was
+        # decorative, and on the live run the planner's perfectly good `Initialize Godot Project`
+        # (verify: `godot --path . --quit`) was refused as a wish, leaving nobody to scaffold the
+        # project while the loop printed two red lines about it.
+        bare = verify.lower().startswith(("godot ", "make "))
+        if not verify or not (head in names or verify.startswith(("tests/", "res://tests/")) or bare):
             refusals.append(
                 f"{title!r} names no instrument that can decide it (verify: {verify!r}). Name a "
                 "shipped tool (`godot_cli_test`, `godot_cli_validate`, `godot_cli_screenshot`, "
                 "`assets_audit`, …) or a `tests/test_*.gd` file, or the item is a wish — and a wish "
                 "buys sessions that can only end unverified.")
             continue
+        if bare:
+            # Naming the engine is not naming the *audited door*. The registry's pass is the one with
+            # the guard, the jail, the capability probe, the memory admission and the single GPU seat
+            # behind it; a session that shells out to `godot` itself settles a claim the agent is not
+            # allowed to make (the broker lane learned this the same way). Carried, with a receipt.
+            tool = _shipped_door(verify)
+            if tool and tool != head:
+                it = dict(it)
+                it["verify"] = tool
+                refusals.append(
+                    CARRIED + f"{title!r} named `{verify}` — carried onto `{tool}`, the same pass through the "
+                    f"registry (guard, jail, capability probe, memory admission and the one GPU seat "
+                    f"are behind that call); the item was kept, not refused")
         kept.append(it)
     return kept, refusals
 

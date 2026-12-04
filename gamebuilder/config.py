@@ -59,6 +59,12 @@ class LLMConfig:
 
     request_timeout_s: float = 300.0
     first_token_timeout_s: float = 120.0
+    #: Ceiling on the silence *between* useful SSE events, once the stream is open. The socket
+    #: timeout above only fires when nothing at all arrives; a server that keeps the connection warm
+    #: with `: keep-alive` comments (or empty `data:` objects) resets it forever, and the live run
+    #: sat in that state for 742 s and 900 s with nothing on the screen but `… waiting for first
+    #: token`. Bounded, retried, and named — not waited out.
+    idle_event_timeout_s: float = 150.0
     max_retries: int = 4
     retry_base_delay_s: float = 0.75
     retry_max_delay_s: float = 20.0
@@ -363,8 +369,10 @@ class AutopilotConfig:
     arch_review_rounds: int = 3
     #: Completions a feature may buy re-drafting an unready document (0 = the lane only reads).
     arch_redraft_per_feature: int = 1
-    #: Amendments one feature may propose before the lane stops paying for opinions and calls a person
-    #: (`NEEDS_OPERATOR.md`). A bound on spending, not on working: the loop keeps building.
+    #: Amendments one feature may propose before the lane stops paying for the same opinion. A bound on
+    #: **spending**, never on working: the record goes to the ledger as unresolved work, the feature
+    #: builds to the contract on disk, and the design lane re-drafts at the next boundary. Nothing here
+    #: waits for a person and nothing here writes a "somebody must decide" file.
     arch_amend_per_feature: int = 3
     #: The research paper (`core/paper.py`): `docs/RESEARCH.md` + `.gamebuilder/paper.json`,
     #: regenerated at every feature boundary from artefacts already on disk. Free (offline reads —
@@ -552,7 +560,8 @@ _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
            "critical_gib", "emergency_gib", "poll_interval_s", "blender_as_cap_gib",
            "shell_as_cap_gib",
            "hard_timeout_s", "gpu_poll_interval_s", "request_timeout_s",
-           "first_token_timeout_s", "retry_base_delay_s", "retry_max_delay_s",
+           "first_token_timeout_s", "idle_event_timeout_s",
+           "retry_base_delay_s", "retry_max_delay_s",
            "timeout_s", "temperature", "top_p",
            "presence_penalty", "frequency_penalty", "validate_timeout_s",
            "import_timeout_s", "test_timeout_s", "smoke_timeout_s", "export_timeout_s",

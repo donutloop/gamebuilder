@@ -357,6 +357,18 @@ class LLMClient:
         model = payload.get("model", "")
         ttft = 0.0
         raw_buf = ""
+        # An idle ceiling that survives a chatty, unproductive stream. `request_timeout_s` is the
+        # socket's own read timeout and only bites when *no* bytes arrive; a server that dribbles out
+        # keep-alive comments (or `data:` frames with nothing in them) keeps that timer reset and the
+        # run waits forever — on `snake_03122026` two sessions sat 742 s and 900 s in exactly that
+        # state and the loop, correctly, was still waiting. Progress is measured in *useful* events
+        # (content, reasoning, tool arguments): the ceiling bounds the silence between them, and a
+        # breach is a retryable transport fault, so the existing ladder re-asks instead of the run
+        # hanging. Absence of a configured bound (0) means "as before", for an operator who wants the
+        # socket timeout to be the only governor.
+        idle_limit = max(0.0, float(getattr(self.cfg, "idle_event_timeout_s", 0.0) or 0.0))
+        first_limit = max(0.0, float(getattr(self.cfg, "first_token_timeout_s", 0.0) or 0.0))
+        last_useful = t0
 
         try:
             resp = urllib.request.urlopen(
@@ -381,6 +393,16 @@ class LLMClient:
             for raw in resp:
                 if abort is not None and abort.is_set():
                     break
+                now = time.time()
+                limit = first_limit if not ttft else idle_limit
+                if limit and (now - last_useful) > limit:
+                    raise LLMError(
+                        f"stream produced nothing useful for {now - last_useful:.1f}s "
+                        f"(bound {limit:.0f}s"
+                        + (" — still waiting for the first token" if not ttft
+                           else " — no token, no reasoning, no tool call")
+                        + ")",
+                        kind="stalled", retryable=True)
                 line = raw.decode("utf-8", "replace").rstrip("\r\n")
                 if not line:
                     continue
@@ -415,12 +437,14 @@ class LLMClient:
                 if rdelta is None:
                     rdelta = delta.get("reasoning_content")
                 if rdelta:
+                    last_useful = time.time()
                     acc.reasoning.append(str(rdelta))
                     if on_event:
                         on_event(StreamEvent("reasoning", text=str(rdelta)))
 
                 piece = delta.get("content")
                 if piece:
+                    last_useful = time.time()
                     if not ttft:
                         ttft = time.time() - t0
                     acc.content.append(str(piece))
@@ -428,6 +452,7 @@ class LLMClient:
                         on_event(StreamEvent("delta", text=str(piece)))
 
                 if delta.get("tool_calls"):
+                    last_useful = time.time()
                     if not ttft:
                         ttft = time.time() - t0
                     touched = acc.merge_tool_delta(delta["tool_calls"])
