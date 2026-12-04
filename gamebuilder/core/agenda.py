@@ -373,7 +373,8 @@ class Agenda:
             if spent >= 2:
                 self.notes.append(
                     f"re-ask of {qid} refused twice already at the same bytes — the box would not "
-                    f"answer it twice; that is a fault to read, not a boot to buy (.gamebuilder/NEEDS_OPERATOR.md)")
+                    f"answer it twice, so no boot is bought for it; the gauge fault is booked in "
+                    f".gamebuilder/causal_gauge.json and the question stays open for fresh bytes")
                 continue
             answers = int(row.get("runs") or 0)
             # gain: converting "nobody has asked it twice" into a measured fact is worth one unit; the

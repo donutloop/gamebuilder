@@ -59,7 +59,11 @@ class ArchTools:
             return None
 
     def _livelock(self) -> Any:
-        """The single writer of `.gamebuilder/NEEDS_OPERATOR.md`, borrowed rather than duplicated."""
+        """The ledger of refusals this loop has not resolved yet — borrowed, not duplicated.
+
+        It is a *record*, not an inbox: nothing waits on it and no file is written for somebody to
+        open later. The lanes read it, the feed says it, and the next feature boundary acts on it.
+        """
         if self._liv is None:
             try:
                 from ..core.livelock import LivelockLedger
@@ -134,17 +138,30 @@ class ArchTools:
             spent = self.ledger.for_feature(feature)
             if len(spent) >= budget:
                 last = str(spent[-1].get("refusal") or spent[-1].get("why") or "")[:200]
-                arch_lane.escalate_to_operator(
-                    self._livelock(), feature,
-                    [f"{len(spent)} of {budget} amendments already proposed for this feature; "
-                     f"the last one ended: {last}"])
+                # The bound is on *this session's* amendments, never on the work. The design lane
+                # re-drafts the document at every feature boundary with the gates' own words as its
+                # brief, so an exhausted amendment budget here is a hand-off to that loop — not a
+                # stop, not a pass, and not a note for a human to open tomorrow.
+                try:
+                    liv = self._livelock()
+                    if liv is not None:
+                        liv.note_unresolved(
+                            lane="architecture", target=feature,
+                            reason=(f"{len(spent)} of {budget} amendments spent on this feature; the "
+                                    f"last one ended: {last} — the design lane re-drafts it at the "
+                                    f"next feature boundary while this one builds to the document "
+                                    f"that is on disk"))
+                except Exception:                                    # noqa: BLE001 - a record never costs a call
+                    pass
                 raise ToolError(
                     f"architecture amendments for this feature are spent ({len(spent)} of {budget})",
                     kind="refused",
-                    hint=f"the bound is autopilot.arch_amend_per_feature; the reason is written to "
-                         f".gamebuilder/NEEDS_OPERATOR.md for a person. Build to the contract that "
-                         f"is on disk — an amendment loop that never converges is the loop arguing "
-                         f"with its own document while the feature goes unbuilt")
+                    hint=f"the bound is autopilot.arch_amend_per_feature, and it is spent on this "
+                         f"feature only — the design lane re-drafts the contract with these defects "
+                         f"at the next feature boundary. Build to the contract that is on disk now "
+                         f"(arch_status(action=\"drift\") names what actually disagrees with it); an "
+                         f"amendment loop that argues with its own document is how the feature goes "
+                         f"unbuilt")
         evidence = [str(e) for e in (evidence or []) if str(e).strip()]
         amendment = arch_lane.Amendment(why=str(why or ""), actor=str(actor or "agent"),
                                        adds=[a for a in (adds or []) if isinstance(a, dict)],

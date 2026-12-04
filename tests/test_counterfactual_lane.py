@@ -1017,7 +1017,8 @@ class FactoryCausalLaneTests(_FactoryCase):
         self.assertIn("godot_cli_perturb", staffed[0].detail)
         self.assertIn("seed 7", staffed[0].detail)
 
-    def test_a_set_that_spent_its_repair_budget_tells_a_person_instead_of_paying_again(self):
+    def test_a_set_that_spent_its_repair_budget_changes_the_move_instead_of_paying_again(self):
+        """Not a fifth boot, not a note: the loop staffs the measurement it is missing (rule 30/32)."""
         f = self.feature()
         self._capture([self._refuted()], [claim_stub("speed-raises-score")])
         self.gf._causal_lane(f, self.out(f))
@@ -1027,9 +1028,13 @@ class FactoryCausalLaneTests(_FactoryCase):
             store.note_repair(f.id, fp)
         blockers = self.gf._causal_lane(f, self.out(f))
         self.assertIn("repair pass", blockers[0])
-        self.assertIn("NEEDS_OPERATOR", blockers[0])
-        self.assertTrue((self.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").is_file(),
-                        "an escalation is for a person, so it must be a file a person can find")
+        self.assertIn("staffed", blockers[0])
+        self.assertNotIn("NEEDS_OPERATOR", blockers[0])
+        self.assertFalse((self.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").exists(),
+                         "there is no ask-a-human file any more, in the code or in the vocabulary")
+        staffed = [x for x in self.ledger.features if "measurable by the instrument" in x.title]
+        self.assertTrue(staffed, "the bound stopped the loop instead of changing its approach")
+        self.assertEqual(staffed[0].priority, 0)
 
     def test_no_capture_refuses_nothing_but_says_loudly_that_nothing_was_measured(self):
         f = self.feature()

@@ -1919,7 +1919,7 @@ class CausalLedger:
         Counting `count` here (the first draft) made the repair budget unreachable: every re-observation
         bumps a count, which moves the fingerprint, which resets the count of repairs bought against it,
         so the loop could buy a repair pass forever and still say it had bought none. "Same set" has to
-        mean the same claims are still broken, which is what a person reading NEEDS_OPERATOR means by it.
+        mean the same claims are still broken, which is what the ledger's own repeat count means by it.
         """
         items = self.open(feature)
         if not items:

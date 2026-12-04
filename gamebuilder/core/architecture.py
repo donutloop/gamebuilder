@@ -64,9 +64,11 @@ re-draft fixes listed things rather than re-rolling a paragraph and hoping:
 gets there without ever ending the run.** `unevidenced` is never ready (rule 21: a game that goes
 quiet has not passed), and a gate that is not ready costs *another draft of the document*, not an
 exit — `core/stuck.py`'s "the loop does not stop itself", applied here. Rounds are bounded per
-attempt (`autopilot.arch_review_rounds`) and the escalation writes `.gamebuilder/NEEDS_OPERATOR.md`;
-what never happens is quitting, and what never happens either is falling back to a blank document
-and calling the gap a pass.
+attempt (`autopilot.arch_review_rounds`); what never happens is quitting, what never happens is
+filing a note for a human to open later, and what never happens either is falling back to a blank
+document and calling the gap a pass. When the drafts run out the loop keeps the best draft, keeps
+building against it, records the open defects as its own unresolved work, and tries again — with
+those exact defects as the brief — at every feature boundary.
 
 Stored as `.gamebuilder/architecture.json` (machine truth, fingerprinted, with the review verdicts
 and the bytes they were earned against) and rendered to `docs/ARCHITECTURE.md` (human truth,
@@ -673,11 +675,23 @@ def validate(raw: dict[str, Any], *, description: str = "", source: str = "model
     if not isinstance(araw, dict):
         raise bad("autoloads", "must be an object of name → res:// script")
     autoloads: dict[str, str] = {}
+    autoload_receipts: list[str] = []
     for name, target in list(araw.items())[:MAX_AUTOLOADS]:
         key = _clean(name, 40)
         if not AUTOLOAD_RE.match(key):
             raise bad(f"autoloads.{key or '?'}", "not an autoload name",
                       "letters, digits and underscore, starting with a letter")
+        # An instrument's autoload is normalised to the file the install ships it at (rule 42), with a
+        # receipt. Naming a location wrong is notation; refusing the document over it cost the live run
+        # its whole architecture, because the model wrote `scripts/GBSpec.gd` for the recorder and every
+        # draft died on "which has no contract" — a contract no session is permitted to write.
+        fixed = _instrument_autoload(key, str(target or ""))
+        if fixed and str(target) != fixed:
+            autoload_receipts.append(
+                f"autoload `{key}` pointed at {str(target)[:70]!r}: moved to {fixed}, the file the "
+                f"install ships and `godot_cli_new_project` registers — no project module may own it "
+                f"(the instrument gate refuses writing it), so it needs no contract and takes no owner")
+            target = fixed
         autoloads[key] = _path(target, f"autoloads.{key}")
 
     iraw = raw.get("input_map") or {}
@@ -718,6 +732,11 @@ def validate(raw: dict[str, Any], *, description: str = "", source: str = "model
 
     arch = Architecture(title=title, summary=summary,
                         description=_clean(description, 300),
+                        # Whoever produced the raw document may have left receipts on it (the fallback
+                        # records what it had to derive); the validator's own (an instrument autoload
+                        # moved) join them here, because this is the one place the document is built.
+                        problems=_unique([str(x) for x in (raw.get("problems") or [])],
+                                         autoload_receipts),
                         contracts=contracts, scenes=scenes, autoloads=autoloads,
                         input_map=imap, state_owners=owners, data_owners=downers,
                         decisions=_strs(raw.get("decisions"), 16, field_="decisions"),
@@ -777,9 +796,16 @@ def validate(raw: dict[str, Any], *, description: str = "", source: str = "model
             raise ArchError("arch-invalid",
                             f"scene {s.path} is driven by {s.script}, which has no contract")
     for name, target in autoloads.items():
-        if target not in declared:
-            raise ArchError("arch-invalid",
-                            f"autoload {name} → {target}, which has no contract")
+        if target in declared:
+            continue
+        # The install's own gauge is not the author's module: refusing the document for the absence of
+        # a contract nobody is allowed to write was killing whole runs (`scripts/GBSpec.gd`).
+        if _instrument_autoload(name, target) == target:
+            continue
+        raise ArchError("arch-invalid",
+                        f"autoload {name} → {target}, which has no contract",
+                        "declare the module under `contracts`, or point the autoload at the "
+                        "install's own instrument (res://tools/gb_spec.gd) if this is the recorder")
     return arch
 
 
@@ -835,7 +861,9 @@ def _r_coverage(arch: Architecture, ctx: ReviewContext) -> ReviewVerdict:
     checks = 0
     plan, declared = ctx.plan, arch.paths
 
-    owned = {s for c in arch.contracts for s in c.systems}
+    # Falsy entries are dropped, not matched: `"" in key` is True, so one module that declared an empty
+    # system silently "covered" every promise the design made and the gate passed on nothing.
+    owned = {s for c in arch.contracts for s in c.systems if str(s).strip()}
     if plan is not None:
         tech = getattr(plan, "tech", None)
         for system in list(getattr(tech, "systems", []) or []):
@@ -1551,6 +1579,14 @@ def ask(client: Any, *, description: str, plan: Any = None,
         return None, [f"the architecture came back as prose, not JSON: {text[:120]!r}"], cost
     problems: list[str] = []
     receipts: list[str] = []
+    # The coverage gate's `system-unowned` used to be the most expensive refusal in the lane: the model
+    # named its four systems in the plan, drew four modules that never echoed them, and three drafts
+    # died on "name it in some module's `systems`" — a defect the author kept "fixing" by retyping a
+    # sentence, while the loop already knew which system each module was for. The design's systems are
+    # the plan's own list, so carrying them into the module that obviously implements them is notation
+    # (rule 41), and where no module could implement one the harness adds the module the fallback would
+    # have added (`defaults()` does exactly this for an undesigned game) — with a receipt either way.
+    _carry_systems(data, plan, receipts)
     for _ in range(5):
         try:
             arch = validate(data, description=description, source="model")
@@ -1760,6 +1796,147 @@ def _rewrite_path_refs(raw: dict[str, Any], old: str, new: str) -> int:
         if isinstance(sc, dict) and "script" in sc:
             sc["script"] = sub(sc["script"])
     return moved
+
+
+#: The autoloads the **install** owns. A design may name `GBSpec` (the fact recorder, rule 42) or
+#: `GBFeel`; it may not own them — writing `tools/gb_spec.gd` is refused by the instrument gate, so a
+#: contract for one would describe a file the author is forbidden to create, and the four gates would
+#: refuse the document for something no session can lift. That is exactly what happened on
+#: `Workspace/snake_03122026`: the model declared `GBSpec → res://scripts/GBSpec.gd`, `validate`
+#: answered "which has no contract", all three drafts died, and the run built a game against no
+#: architecture at all while printing `NOT ready after 3 draft(s)`.
+#:
+#: The answer is not a special case in prose, it is the install's own file list: `gb_spec.gd` →
+#: `GBSpec`, `gb_feel.gd` → `GBFeel`, read from the shipped template directory through
+#: `godot_cli.shipped_instruments()` so a template added to the install is recognised here in the same
+#: commit and there is no second list to forget.
+def _instrument_autoload(name: str, target: str) -> str:
+    """The install's own path for an instrument autoload, or "" when this is somebody's module.
+
+    The name and the file are matched on the same normalised key (case, underscores and separators
+    stripped), which is how `GBSpec`, `GB_Spec`, `gbspec.gd` and `GBSpec.gd` all land on
+    `res://tools/gb_spec.gd`. Nothing is invented: the path returned is the one the scaffold installs
+    the file at and registers the autoload under, so a repaired entry is a claim the box can check.
+    """
+    want = "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+    tgt = str(target or "").replace("\\", "/").lower()
+    stem = tgt.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    stem_key = "".join(ch for ch in stem if ch.isalnum())
+    if not want and not stem_key:
+        return ""
+    try:
+        from ..tools.godot_cli import shipped_instruments
+        files = sorted(shipped_instruments())
+    except Exception:                                       # noqa: BLE001 - a broken install says so
+        return ""
+    for fname in files:
+        base = fname[:-3] if fname.endswith(".gd") else fname
+        key = "".join(ch for ch in base if ch.isalnum())
+        if not key.startswith("gb"):
+            continue
+        if (want and want == key) or (stem_key and stem_key == key):
+            return f"res://tools/{fname}"
+    return ""
+
+
+def _system_covers(declared: list[str], system: str) -> bool:
+    """Does one of these declared `systems` answer for that design system?
+
+    The one matching rule the coverage gate and this repair share (one judge, one spelling): token
+    collapse, then substring either way, so `Grid & Movement Core` and `grid movement` are one thing
+    and `Audio` is not `Score`.
+    """
+    key = " ".join(str(system).lower().split())
+    if not key:
+        return True
+    for o in declared:
+        have = " ".join(str(o).lower().split())
+        if not have:
+            continue
+        if key == have or key in have or have in key:
+            return True
+    return False
+
+
+def _carry_systems(raw: dict[str, Any], plan: Any, receipts: list[str]) -> None:
+    """Give every system the design promised an owner, instead of refusing the draft for not having one.
+
+    `system-unowned` was the most expensive refusal in this lane on the live run: the model wrote four
+    contracts, never echoed the plan's `systems` list into them, and all three drafts died while the
+    terminal printed the same four sentences. The loop already *knows* the answers — the plan named
+    the systems, the modules name themselves — so this is a carry, not a choice: a system whose words
+    already appear in a module's path, class name or purpose is assigned to that module; a system
+    nothing resembles gets the module `defaults()` would have written for it. Both cases leave a receipt
+    in `problems` and reach `docs/ARCHITECTURE.md`, because a silent normalisation is the coercion this
+    repository refuses everywhere else.
+    """
+    tech = getattr(plan, "tech", None)
+    wanted = [str(x) for x in (list(getattr(tech, "systems", []) or []) if tech is not None else [])]
+    wanted = [w for w in wanted if w.strip()]
+    contracts = raw.get("contracts")
+    if not wanted or not isinstance(contracts, list) or not contracts:
+        return
+    declared = [str(x) for c in contracts if isinstance(c, dict)
+                for x in (c.get("systems") or [])]
+
+    def tokens(text: str) -> set[str]:
+        return {t for t in re.findall(r"[a-z0-9]{3,}", str(text or "").lower())}
+
+    for system in wanted[:12]:
+        if _system_covers(declared, system):
+            continue
+        st = tokens(system)
+        best, best_score = None, 0
+        for c in contracts:
+            if not isinstance(c, dict):
+                continue
+            ct = tokens(" ".join([str(c.get("path") or ""), str(c.get("class_name") or ""),
+                                  str(c.get("purpose") or ""),
+                                  " ".join(str(x) for x in (c.get("owns_state") or [])),
+                                  " ".join(str(x) for x in (c.get("api") or []))]))
+            score = len(st & ct)
+            if score > best_score:
+                best, best_score = c, score
+        if best is not None and best_score >= 1:
+            got = best.get("systems")
+            best["systems"] = ([x for x in got if isinstance(x, str)] if isinstance(got, list) else [])
+            if system not in best["systems"]:
+                best["systems"].append(system)
+            receipts.append(
+                f"the design's {system!r} had no owner: carried onto {best.get('path')} (the module "
+                f"whose own name, purpose or state already speaks it) — the coverage gate refuses a "
+                f"promise with nobody to blame for it, and the promise was the design's, not ours")
+        else:
+            slug = _slug_name(system, f"system{len(contracts) + 1}")
+            path = f"res://scripts/{slug}.gd"
+            contracts.append({
+                "path": path, "systems": [system],
+                "purpose": (f"Implements {system}: holds its state and answers to the scene that "
+                            f"owns it, so nobody else writes those values."),
+                "extends": "Node",
+                "class_name": "".join(x.capitalize() for x in slug.split("_")) + "Module",
+                "api": ["setup", "reset", "process"], "signals": [], "depends_on": [],
+                "forbidden_deps": [], "owns_state": [slug], "reports": [], "reads": [],
+                "writes": [], "handles": [],
+                "cases": [
+                    {"kind": "happy", "when": f"{system} is set up and driven for 60 frames",
+                     "then": "it reports its own values and no error is printed",
+                     "oracle": "godot_cli_test"},
+                    {"kind": "edge", "when": f"{system} is asked to act on empty state (zero, one, max)",
+                     "then": "it does nothing harmful and reports the same value back",
+                     "oracle": "godot_cli_test"},
+                    {"kind": "race", "when": f"{system} receives two writes in the same frame",
+                     "then": "the last write wins and the value is never read mid-update",
+                     "oracle": "godot_cli_test"},
+                ],
+                "verify": "godot_cli_test",
+            })
+            receipts.append(
+                f"the design's {system!r} was implemented by no module and nothing in the document "
+                f"resembled it, so the harness added {path} (the same module shape the enforceable "
+                f"fallback writes for an undesigned system) — review it, or amend it with the "
+                f"measurement that says it should not exist")
+        declared.append(system)
 
 
 #: Where the whole text of a cut refusal lives. Said on every cut, because a drop that names no
@@ -2169,7 +2346,66 @@ def _drop_blamed(raw: dict[str, Any], message: str, receipts: list[str]) -> bool
     return bool(items)
 
 
-def _fallback_document(description: str, plan: Any) -> tuple["Architecture | None", list[str]]:
+
+def minimal_document(subject: str, *, verify: str = "") -> dict[str, Any]:
+    """The contract the loop can always write, from the one thing that is guaranteed to exist.
+
+    `Agent._arch_gate` refuses a code write while the project has no module contract (rule 37), so a
+    state where nothing could be produced is not an honest gap, it is a wall the loop built against
+    itself — the engineer sits at 26 reads and 1 write, and the run ships nothing. The model may fail,
+    the plan may be missing, `defaults()` may be refused field by field, and still there is something
+    to build against, because a feature is itself a statement about shape: it names a deliverable, and
+    a deliverable has a file, an owner, an api and the command that decides it.
+
+    Nothing is invented that an instrument cannot fail. It is stamped `source="minimal"`, printed as
+    the derivation it is, and put through the **same four gates** as a designed document; `ready` is
+    earned, never assumed. Dropping to it is a receipt, and the receipt is what the feed prints.
+    """
+    subject = str(subject or "").strip() or "the game"
+    slug = _slug_name(subject, "feature") or "feature"
+    path = f"res://scripts/{slug}.gd"
+    tool = str(verify or "").strip().split("(")[0].split()[0].strip("`") if verify else ""
+    oracle = tool if tool in VERIFY_COMMANDS else "godot_cli_test"
+    return {
+        "title": f"{subject[:60]} — working contract",
+        "summary": (f"The minimum the loop can build against: one module owning {subject[:60]!r}, "
+                    f"one owner per state value, and the command that decides whether it works."),
+        "contracts": [{
+            "path": path, "systems": [subject[:60]],
+            "purpose": (f"Implements {subject[:80]}: owns the state this feature moves and answers "
+                        f"to the scene that runs it, so a write has one address."),
+            "extends": "Node",
+            "class_name": "".join(x.capitalize() for x in slug.split("_")) + "Feature",
+            "api": ["setup", "reset", "process"],
+            "signals": [], "depends_on": [], "forbidden_deps": [],
+            "owns_state": [f"{slug}_state"] if IDENT_RE.match(f"{slug}_state") else [],
+            "reports": [], "reads": [], "writes": [], "handles": [],
+            "cases": [
+                {"kind": "happy", "when": f"{subject[:60]} is running and is driven normally",
+                 "then": "it does the thing the feature says and reports the fact the rules need",
+                 "oracle": oracle},
+                {"kind": "edge", "when": "it is asked to act on empty state (zero, one, max)",
+                 "then": "it does nothing harmful and the value it reports is unchanged",
+                 "oracle": oracle},
+                {"kind": "fault", "when": "a thing it reads is missing, empty or corrupt",
+                 "then": "it starts from defaults, says so once, and never crashes the scene",
+                 "oracle": oracle},
+                {"kind": "race", "when": "two writes land in the same frame",
+                 "then": "the last write wins and the value is never read mid-update",
+                 "oracle": oracle},
+            ],
+            "verify": oracle,
+        }],
+        "scenes": [{"path": "res://scenes/main.tscn", "root": "Node", "script": path,
+                    "purpose": "the scene the player is in", "milestones": []}],
+        "autoloads": {}, "input_map": {}, "state_owners": {}, "data_owners": {}, "decisions": [],
+        "problems": [f"nobody designed this module map: it is derived from the feature's own "
+                     f"deliverable ({subject[:60]!r}), so it is buildable and checkable but thin — "
+                     f"the four gates will say what is missing and the next feature boundary re-drafts"],
+    }
+
+
+def _fallback_document(description: str, plan: Any, *, feature: str = "") -> tuple["Architecture | None", list[str]]:
     """The enforceable fallback, with a bounded repair loop in front of the validator.
 
     Returning `None` here used to mean "the team improvises", which is not an acceptable state for a lane
@@ -2182,14 +2418,30 @@ def _fallback_document(description: str, plan: Any) -> tuple["Architecture | Non
     for _ in range(5):
         try:
             arch = validate(raw, description=description, source="default")
-            arch.problems = list(receipts) + [str(x) for x in (raw.get("problems") or [])]
+            # `validate` already put its own receipts here (an instrument autoload moved, say); they
+            # are facts too, and dropping them would make the repair invisible.
+            arch.problems = _unique(arch.problems, receipts, [str(x) for x in (raw.get("problems") or [])])
             return arch, receipts
         except ArchError as exc:
             if not _drop_blamed(raw, str(exc), receipts):
                 receipts.append(f"{exc.kind}: {exc}")
                 return None, receipts
-    receipts.append("the fallback contract could not be repaired within 4 dropped items")
-    return None, receipts
+    receipts.append("the enforceable fallback could not be validated within 4 dropped items, so the "
+                    "contract the loop builds against is the minimal one derived from this feature")
+    # The wall this closes: no contract → `_arch_gate` refuses every code write → the engineer can
+    # only read, the feature ships nothing, and the run has refused itself with its own paperwork.
+    raw = minimal_document(feature or description)
+    try:
+        arch = validate(raw, description=description, source="minimal")
+        arch.problems = _unique(arch.problems, receipts, [str(x) for x in (raw.get("problems") or [])])
+        return arch, receipts
+    except ArchError as exc:
+        # Even our own last resort can only be refused by a bug in this file. Say so, with the field,
+        # rather than handing the team nothing and letting the code gate swallow the reason.
+        receipts.append(f"the minimal contract was refused too ({exc.kind}: {exc}) — the team is "
+                        f"building with no contract, which will show up as refused code writes")
+        log.error("the minimal architecture document was refused: %s", exc)
+        return None, receipts
 
 
 def defaults(description: str, plan: Any = None) -> dict[str, Any]:
@@ -2411,7 +2663,7 @@ class ArchStore:
             report = ReviewReport.from_dict(rdata)
             # Trust it only while it is about these exact bytes.
             arch.review = report if report.fingerprint == arch.fingerprint() else None
-        arch.problems = [str(p) for p in (raw.get("problems") or [])]
+        arch.problems = _unique(arch.problems, [str(p) for p in (raw.get("problems") or [])])
         return arch
 
     def save(self, arch: Architecture) -> Path:
@@ -2588,7 +2840,9 @@ class ArchOutcome:
     #: equivalent (`source: "default"`); it is a note, not a refusal and not a repair receipt, and
     #: the screen says which.
     notes: list[str] = field(default_factory=list)
-    escalated: bool = False
+    #: The four gates still refuse this document. Not an exit, not a request for help: the loop
+    #: keeps building against the best draft and re-drafts at every feature boundary.
+    unresolved: bool = False
     cost: dict[str, Any] = field(default_factory=dict)
     reused: bool = False
 
@@ -2601,7 +2855,9 @@ class ArchOutcome:
             return f"architecture: nothing was produced — {why} — the team is improvising"
         return (f"{summarise(self.report)} after {self.rounds} draft(s)"
                 + (" (reused from this session)" if self.reused else "")
-                + (" — escalated to NEEDS_OPERATOR.md" if self.escalated else ""))
+                + ("" if not self.unresolved else
+                   " — re-drafting continues at every feature boundary; the gates' own words are in "
+                   "docs/ARCHITECTURE.md"))
 
     def headline(self) -> list[str]:
         """What the terminal gets before any role is convened: the verdict, whose document it is, and
@@ -2652,7 +2908,7 @@ def _score(report: ReviewReport) -> tuple[int, int]:
 def refine(workspace: Path | str, description: str, *, plan: Any = None, client: Any = None,
            scan: Any = None, store: ArchStore | None = None, rounds: int = 3,
            force: bool = False, livelock: Any = None, allowed_licences: list[str] | None = None,
-           subject_fp: str = "", max_tokens: int = 0,
+           subject_fp: str = "", max_tokens: int = 0, feature: str = "",
            clock: Callable[[], float] = time.time) -> ArchOutcome:
     """Design the document, review it four ways, and **re-draft until it is ready** — without ever
     ending the run.
@@ -2660,10 +2916,12 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
     This is the operator's motto implemented: *redefine till arch is ready, without stopping*. Two
     failure modes were available and both are refused by the shape of this function:
 
-    * **stopping** — the loop does not quit on an unready document (rule 18: a human stops the run).
-      When the rounds run out it escalates to a person through the livelock ledger's single writer,
-      keeps the best draft on disk with its defects attached, and the build goes on with the gap
-      named in every role's brief.
+    * **stopping** — the loop does not quit on an unready document (rule 18: only a person's own
+      keystroke ends a run). When the rounds run out it keeps the best draft on disk with its defects
+      attached, records the open defects as *its own* unresolved work (`unresolved`, read back by
+      `status()` and the closing cost block), and the build goes on with the gap named in every role's
+      brief. Nothing is written to a "somebody must decide this" file, because that file was the loop
+      outsourcing its own job and then idling.
     * **shrugging** — an unready document is never recorded as ready, and `unevidenced` is never
       `pass`. A gate that could not run says `gate-fault`, which costs another draft.
 
@@ -2777,31 +3035,25 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
         # Nobody produced anything: neither the model nor a previous session. The fallback is still
         # an enforceable document that must pass the same four gates — a fallback that dodged the
         # review would be the confident gap this repository refuses everywhere else.
-        fallback, receipts = _fallback_document(description, plan)
+        fallback, receipts = _fallback_document(description, plan, feature=feature)
         if fallback is None:
-            # The one remaining way to hand the team nothing. It is still not an exit (rule 18), but it
-            # must never be a shrug either: the reasons go to the run log, to the ledger's note, to the
-            # terminal through the caller's own line, and to a person through the single
-            # NEEDS_OPERATOR.md writer.
+            # The one remaining way to hand the team nothing — after the model, the plan-derived
+            # fallback *and* the feature-derived minimal contract have all been refused. It is not an
+            # exit (rule 18) and it is not a request for help either: nothing is filed for a person to
+            # open later and nobody is waited for. The reasons go to the run log at DEBUG (the feed
+            # owns the WARNING stream, and this sentence used to reach the screen three times in two
+            # wordings), to the caller's own line, and to the ledger as an unresolved fact that the
+            # next feature boundary picks up again — `refine` is called every boundary and keeps trying.
             out.problems = _unique(problems, receipts, [
-                # The `or "no reason reported"` below was the code admitting it could reach here with
-                # nothing to say. A run with no contract has a reason, and saying it is the whole job
-                # of this branch: the caller's line, the ledger note and NEEDS_OPERATOR.md all read it.
-                "nothing to build against: neither the model nor the enforceable fallback produced "
-                "a document, so no module contract exists for this feature"])
+                "nothing to build against: neither the model, the plan-derived fallback nor the "
+                "feature-derived minimal contract produced a document, so this feature has no module "
+                "contract and the code gate will refuse writes until one exists"])
             out.refusals = list(refused_drafts)
             out.cost = cost_total
-            # DEBUG, not WARNING, and the reason is the terminal. The feed owns the logger's WARNING
-            # stream (`feed.attach()` puts every `log.warning` on the volatile line), so a WARNING here
-            # arrived as a second, unclocked copy of the sentence the caller was about to print — the
-            # `log.warning` + `!` + `arch` triple the live run's log shows for one fact (rule 9: one
-            # voice per fact; `client.note_wait` obeys the same rule). The bridge still writes the
-            # record to the run log, traceback-and-all fidelity, so nothing is silenced — the screen
-            # just stops saying it twice in two wordings.
             log.debug("the architecture lane produced no document at all: %s",
                       "; ".join(out.problems[:4]) or "no reason reported")
-            _escalate(livelock, description, out.problems)
-            out.escalated = True
+            _record_unresolved(livelock, description, out.problems)
+            out.unresolved = True
             return out
         report = review(fallback, scan=scan, plan=plan, subject_fp=subject_fp, clock=clock)
         fallback.review = report
@@ -2827,39 +3079,41 @@ def refine(workspace: Path | str, description: str, *, plan: Any = None, client:
     out.notes = list(notes_out)
     store.save(best_arch)
     if not out.ready:
-        # A person's decision, not the loop's. Routed through the livelock ledger so there is still
-        # exactly ONE writer of NEEDS_OPERATOR.md.
-        _escalate(livelock, description, best_report.refusals() if best_report else out.problems)
-        out.escalated = True
+        # Not a person's decision and not an exit: the best draft is kept, the build goes on against
+        # it, and this same call runs again at the next feature boundary with the gates' own words as
+        # its brief. "Redefine till the architecture is ready, without stopping."
+        _record_unresolved(livelock, description,
+                           best_report.refusals() if best_report else out.problems)
+        out.unresolved = True
     return out
 
 
-def escalate_to_operator(livelock: Any, description: str, defects: list[str]) -> None:
-    """Public door onto the single writer of `.gamebuilder/NEEDS_OPERATOR.md` (rule 15).
+def record_unresolved(livelock: Any, description: str, defects: list[str]) -> None:
+    """Record what the four gates still refuse, as the loop's own open work. Public door.
 
-    The architecture lane does not own that file and must not grow its own writer: the livelock
-    ledger is the one place that speaks it, precisely so two lanes cannot produce two answers to
-    "what is the loop stuck on?". Exposed so the tool lane can escalate a spent amendment budget
-    through the same mouth rather than inventing a second one.
+    There is deliberately no "escalate to operator" door any more. This lane does not stop, does not
+    block a feature on its own paperwork, and does not file a request for help: it records the facts
+    (which `status()` and the closing cost block can say out loud) and keeps re-drafting at every
+    feature boundary. Exposed so the tool lane records a spent amendment budget through the same mouth
+    rather than inventing a second one.
     """
-    _escalate(livelock, description, defects)
+    _record_unresolved(livelock, description, defects)
 
 
-def _escalate(livelock: Any, description: str, defects: list[str]) -> None:
-    """Ask for the decision the loop is not allowed to make. Never raises, never halts."""
+def _record_unresolved(livelock: Any, description: str, defects: list[str]) -> None:
+    """Say what is still open, in the loop's own voice. Never raises, never halts, never asks."""
     if livelock is None:
         return
     try:
         note = ("; ".join(d[:140] for d in defects[:4])
                 or "the four gates could not reach a verdict")
-        livelock.note_operator(
+        livelock.note_unresolved(
             lane="architecture", target=(description or "the game")[:80],
-            reason=f"the architecture has not passed its four reviews: {note} — the loop keeps "
-                   "building and keeps re-drafting at each feature boundary; it has stopped asking "
-                   "the model for new drafts until somebody reads this")
-        livelock.write_escalation()
-    except Exception as exc:                                       # noqa: BLE001 - escalation never costs a feature
-        log.warning("architecture escalation could not be written: %s", exc)
+            reason=(f"the contract has not passed its four reviews yet: {note} — the loop keeps "
+                    "building against this draft, re-drafts with these exact defects at the next "
+                    "feature boundary, and adopts whichever draft passes"))
+    except Exception as exc:                                       # noqa: BLE001 - never costs a feature
+        log.debug("the unresolved-architecture record could not be written: %s", exc)
 
 
 def apply_amendment(arch: Architecture, amendment: Amendment, *, scan: Any = None,

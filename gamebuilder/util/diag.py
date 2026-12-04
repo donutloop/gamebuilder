@@ -82,6 +82,37 @@ _LEVELS = {"critical": logging.CRITICAL, "error": logging.ERROR, "warning": logg
            "info": logging.INFO, "debug": logging.DEBUG}
 
 
+#: Is something else already painting this terminal? Set by `feed.attach()` / `feed.detach()`.
+#: The stderr handler is a *fallback* voice: it exists for `gamebuilder --help`, for a crash before
+#: the feed is built, and for a test process with no UI. Once the feed is live it must not write, or
+#: the operator gets every warning twice — once formatted by the feed and once raw, in the middle of
+#: whatever they were typing.
+_UI_DEPTH = 0
+
+
+def ui_listening(delta: int | None = None) -> bool:
+    """Is a UI owning the terminal right now? Counted, not booleaned.
+
+    A feed that attaches and detaches inside another feed (a nested run, a test that builds two) must
+    not silence the fallback handler while the outer one is still painting, so each attach takes the
+    reference and each detach drops it. The **sign** is the instruction — positive (or `True`) takes
+    one, negative (`False`, or any value ≤ 0) releases one — and the count never goes below zero, so a
+    stray detach cannot leave the terminal permanently silent. Read the sign, not the truthiness:
+    `ui_listening(-1)` used to *increment* (a truthy delta meant attach), and a caller that released
+    in a `while ui_listening()` loop therefore spun the counter up forever and hung the run — which is
+    the exact shape this counter exists to keep honest.
+    """
+    global _UI_DEPTH
+    if delta is not None:
+        _UI_DEPTH = max(0, _UI_DEPTH + (1 if delta > 0 else -1))
+    return _UI_DEPTH > 0
+
+
+def ui_voice_filter(record: logging.LogRecord) -> bool:
+    """Filter: drop the record for the stderr handler while the feed is the one voice."""
+    return not ui_listening()
+
+
 def configure_logging(*, force_level: str = "") -> int:
     """Make the package's own diagnostics reachable, which until now they were not.
 
@@ -114,6 +145,13 @@ def configure_logging(*, force_level: str = "") -> int:
             handler = logging.StreamHandler(sys.stderr)
             handler.setFormatter(logging.Formatter("%(levelname).1s %(name)s: %(message)s"))
             handler._gb_handler = True       # noqa: SLF001 - ours, so the setup stays idempotent
+            # While a UI is listening this handler writes nothing at all. `feed.attach()` owns the
+            # screen — it stamps, aligns, clears the volatile line and repaints the prompt — and a
+            # second writer to the same descriptor is how the live run printed
+            # `! planner item refused: …` and, one line below it over the half-painted `steer› `
+            # prompt, `W gamebuilder.autopilot: planner item refused: …`. One fact, one voice, and
+            # the one that knows how to paint wins. The run log still gets the full bytes.
+            handler.addFilter(ui_voice_filter)
             root.addHandler(handler)
             mine = [handler]
         # The *handler* decides the terminal's volume, and it has to be re-set on every call: an
@@ -179,7 +217,13 @@ def install_log_bridge(runlog: object, *, levels: tuple[int, ...] = BRIDGE_LEVEL
                     lines = [ln for ln in logging.Formatter().formatException(
                         record.exc_info).splitlines() if ln.strip()]
                     text += "  |  " + " ⏎ ".join(lines)
-                runlog.event("log", level=logging.getLevelName(record.levelno).lower(),
+                # The event *name* is where the line came from (`log.autopilot`, `log.godot_cli`),
+                # not the literal "log": the closing block quotes the first record the floor hid, and
+                # the live run therefore printed `the first was \`log\`` — six hidden explanations,
+                # named by the verb that wrote them. Identity in the name, content in `text`.
+                short = str(record.name or "").rsplit(".", 1)[-1] or "log"
+                runlog.event(f"log.{short}",
+                             level=logging.getLevelName(record.levelno).lower(),
                              text=f"{record.name}: {text}",
                              extra={"module": record.module, "line": record.lineno})
             except Exception:                                       # noqa: BLE001 - a log is not a fault

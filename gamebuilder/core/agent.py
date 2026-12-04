@@ -469,11 +469,13 @@ class Agent:
         return ("instrument-read-only",
                 f"{name} refused: {raw} is the install's instrument, not project code — "
                 f"{base} is what the test lane, the lint pass and the invariant lane read",
-                f"do not edit it. Run the pass you need (godot_cli_test / godot_cli_validate / "
-                f"godot_cli_check_script) and fix **your** script or scene; if the gauge itself is "
-                f"wrong, write it up in .gamebuilder/NEEDS_OPERATOR.md for a human. A deliberate, "
-                f"human-authored patch must carry `{INSTRUMENT_PATCH_MARK}` on its first lines, and "
-                f"the lane will then keep it and say so")
+                f"do not edit it — the lane restores it on the next pass anyway. Run the pass you "
+                f"need (godot_cli_test / godot_cli_validate / godot_cli_check_script) and fix **your** "
+                f"script or scene. If the evidence says the gauge itself is wrong, say so in your "
+                f"report with the captured line that proves it: the lane re-installs the instrument "
+                f"from the build, so a wrong gauge is a fact the loop repairs, not a file to leave "
+                f"a note in. (A patch a person wrote on purpose carries "
+                f"`{INSTRUMENT_PATCH_MARK}` on its first lines, and the lane keeps it and says so.)")
 
 
     #: Who is expected to write the project. A judge's session has no inner loop to budget.

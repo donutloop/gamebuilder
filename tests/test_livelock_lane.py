@@ -77,12 +77,36 @@ class LedgerTests(unittest.TestCase):
         cycle = self.led.deadlock()
         self.assertEqual(cycle[:2], ["reviewer", "release"])
         self.assertEqual(cycle[-1], cycle[0], "a cycle must close, or it is only a dependency")
-        self.assertIn("deadlock", self.led.escalation())
+        line = self.led.diagnosis()
+        self.assertIn("reviewer", line)
+        self.assertIn("release", line)
+        self.assertIn("staffed", line,
+                      "the line names what the loop does about it, not who it is waiting for")
 
-    def test_a_lone_refusal_writes_no_note_for_the_operator(self):
+    def test_a_lone_refusal_says_nothing_and_writes_nothing(self):
         self.led.note_verdict("reviewer", "review-changes", "f1", inputs={"tree": "a"})
-        self.assertEqual(self.led.escalation(), "")
-        self.assertIsNone(self.led.write_escalation())
+        self.assertEqual(self.led.unresolved(), [])
+        self.assertEqual(self.led.diagnosis(), "")
+
+    def test_the_loop_never_leaves_a_request_for_help_on_disk(self):
+        """`NEEDS_OPERATOR.md` is deleted, and a file like it must not come back.
+
+        Every lane that ran out of ideas used to write a bullet into it and carry on, which read as
+        diligence and behaved as an idle wait for a human who is never there. The facts stay on the
+        machine plane (`unresolved()`, `status()`), and the *action* is a staffed feature or a changed
+        approach — never a note.
+        """
+        for _ in range(4):
+            self.led.note_verdict("reviewer", "review-changes", "f1", inputs={"tree": "a"})
+            self.led.note_verdict("release", "no-commit", "f1", inputs={"tree": "a"})
+        self.led.note_unresolved(lane="architecture", target="f1", reason="four gates refuse it")
+        self.assertTrue(self.led.unresolved(), "the fact is kept")
+        self.assertTrue(self.led.diagnosis(), "and it can be said")
+        for name in ("NEEDS_OPERATOR.md", "BLOCKERS.md", "NEEDS_HUMAN.md"):
+            self.assertFalse((self.tmp / name).exists(),
+                             f"{name} is the asking-for-help file again")
+        for attr in ("write_escalation", "escalation", "note_operator", "clear_operator_notes"):
+            self.assertFalse(hasattr(self.led, attr), f"the API may not grow the old door back: {attr}")
 
     def test_an_unmeasured_session_is_never_read_as_wrote_nothing(self):
         """The fixed-point skip must be earned by measurements; `None` is unknown, not guilty."""
@@ -276,16 +300,46 @@ class ReprintGuardTests(unittest.TestCase):
         self.assertTrue("review blocked the commit" in errs or "review withheld" in errs,
                         f"neither the review nor its standing refusal stopped it: {errs[:200]}")
 
-    def test_it_leaves_a_note_a_person_can_act_on(self):
+    def test_a_repeated_refusal_becomes_a_different_approach_not_a_note(self):
+        """CrashLoop's lesson kept (the reason is persisted, not painted); the person's inbox deleted.
+
+        What the loop may not do with a refusal that will not move is write "a person has to decide
+        this" into a file and carry on as if it had been handled. Here the ladder decomposed the
+        feature into the sub-tasks that were actually missing (`author the files`, `wire it in`,
+        `prove it`) — a changed approach, taken by the loop, from the machine facts.
+        """
         g = _Guarded()
         g.attempt(3)
-        note = g.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md"
-        self.assertTrue(note.is_file(), "CrashLoopBackOff's lesson: the reason is persisted, not painted")
-        text = note.read_text(encoding="utf-8")
-        self.assertIn("add-neon-materials", text)
-        self.assertIn("reviewer", text)
-        self.assertIn("no gate", text.lower(),
-                      "the note must say what it is not: a lane that could lift a gate is the hole again")
+        self.assertFalse((g.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").exists(),
+                         "there is no ask-a-human file to write into")
+        titles = [str(getattr(f, "title", "")) for f in g.ledger.features]
+        self.assertTrue(any(t != "Add neon materials" for t in titles),
+                        f"nothing changed about how the work is approached: {titles}")
+        self.assertTrue(any("the reviewer refused these exact bytes" in f
+                            for f in [g.flags]),
+                        "the refusal is still said out loud, with the count and the bytes")
+
+    def test_a_wait_for_cycle_becomes_a_p0_task_the_loop_can_do(self):
+        """Both lanes stuck waiting on each other → one priority-0 feature naming the refusal.
+
+        The classical cure for a wait-for cycle is to change what one of the lanes is given, and every
+        lane in this graph belongs to the loop — so the block is staffed, not announced.
+        """
+        g = _Guarded()
+        for _ in range(3):
+            g.gf.livelock.note_verdict("release", "no-commit", "add-neon-materials",
+                                       inputs={"tree": "unborn"})
+        g.attempt(3)
+        item = next((f for f in g.ledger.features
+                     if "Unblock" in str(getattr(f, "title", ""))), None)
+        self.assertIsNotNone(item, "the cycle became no work the loop can do: %s"
+                                    % [str(getattr(f, "title", "")) for f in g.ledger.features])
+        self.assertEqual(getattr(item, "priority", None), 0)
+        detail = str(getattr(item, "detail", ""))
+        self.assertIn("byte-identical", detail)
+        self.assertIn("reviewer", detail,
+                      "the task quotes which lane refused, about which bytes")
+        self.assertFalse((g.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").exists())
 
     def test_an_edit_reattracts_the_reviewer(self):
         g = _Guarded()
@@ -391,13 +445,14 @@ class NoProgressGateTests(unittest.TestCase):
         self.assertNotIn("byte-identical", g.flags)
 
 
-class OperatorNoteTests(unittest.TestCase):
-    """One blocker is one bullet, however many features tripped over it (rule 9, one voice per fact).
+class UnresolvedRecordTests(unittest.TestCase):
+    """One unresolved refusal is one record, however many features tripped over it (rule 9).
 
-    The live project's `NEEDS_OPERATOR.md` held four identical bullets, one per feature, for one
-    architecture that would not validate — a file whose whole job is to answer "what is it stuck on?"
-    without a transcript became a wall of the same sentence, which reads like four problems and is a
-    reason for a person to stop reading it.
+    The live project's deleted `NEEDS_OPERATOR.md` held four identical bullets, one per feature, for
+    one architecture that would not validate. The duplication was the bug the first version of this
+    class guarded; the *file* was the bigger one — an inbox for a human is how a lane files paperwork
+    instead of solving, so the record now lives on the machine plane and the action lives in the
+    roadmap.
     """
 
     def setUp(self):
@@ -407,41 +462,49 @@ class OperatorNoteTests(unittest.TestCase):
         self.ledger = LivelockLedger(self.dir)
 
     def _bullets(self) -> list[str]:
-        self.ledger.write_escalation()
-        text = (self.dir / "NEEDS_OPERATOR.md").read_text(encoding="utf-8")
-        return [line for line in text.splitlines() if line.startswith("- ")]
+        """One rendered line per distinct unresolved refusal."""
+        return [f"{r['lane']}/{r['kind']} {r['target']} {r['reason']}"
+                for r in self.ledger.unresolved()]
 
-    def test_the_same_refusal_about_one_lane_is_one_bullet(self):
+    def test_the_same_refusal_about_one_lane_is_one_record(self):
         for feature in ("bootstrapping", "grid-locked", "food spawning", "game-over screen"):
-            self.ledger.note_operator(lane="architecture", target=feature,
-                                      reason="no module contract exists for this project")
-        bullets = self._bullets()
-        self.assertEqual(len(bullets), 1, f"one refusal printed {len(bullets)} times:\n{bullets}")
-        self.assertIn("**bootstrapping**", bullets[0])
-        self.assertIn("**grid-locked**", bullets[0])
-        self.assertIn("(+1 more)", bullets[0], "the count is a fact a person can check")
-        self.assertIn("said 4×", bullets[0], "the repetition is the CrashLoop half of the receipt")
-        # Every target is *kept*, even the ones the line folds into a count: the file answers
-        # "what is it stuck on?" and the answer must be checkable against the features.
-        self.assertEqual([n.get("targets") for n in self.ledger.status()["notes"]][0],
-                         ["bootstrapping", "grid-locked", "food spawning", "game-over screen"])
+            self.ledger.note_unresolved(lane="architecture", target=feature,
+                                        reason="no module contract exists for this project")
+        rows = [r for r in self.ledger.unresolved() if r["lane"] == "architecture"]
+        self.assertEqual(len(rows), 1,
+                         f"one refusal recorded {len(rows)} times: {rows}")
+        self.assertEqual(rows[0]["repeat"], 4,
+                         "the repetition is the CrashLoop half of the receipt, kept as a number")
+        # Every target is *kept*: the record answers "what is this loop stuck on?" and the answer has
+        # to be checkable against the features, not folded away into a count.
+        kept = [n for n in self.ledger.status()["unresolved"] if n["lane"] == "architecture"]
+        self.assertTrue(kept and all("bootstrapping" in r["target"] for r in kept))
+        for feature in ("grid-locked", "food spawning", "game-over screen"):
+            self.assertIn(feature, kept[0]["target"],
+                          "a folded target is a lost fact, not a shorter line")
 
-    def test_a_different_blocker_still_gets_its_own_line(self):
-        # Deduping may not become a cap: two blockers are two things to fix.
-        self.ledger.note_operator(lane="architecture", target="a",
-                                  reason="no module contract exists for this project")
-        self.ledger.note_operator(lane="adr", target="a",
-                                  reason="no accepted decision covers scripts/player.gd")
+    def test_a_different_refusal_still_gets_its_own_record(self):
+        # Deduping may not become a cap: two refusals are two things to fix.
+        self.ledger.note_unresolved(lane="architecture", target="a",
+                                    reason="no module contract exists for this project")
+        self.ledger.note_unresolved(lane="adr", target="a",
+                                    reason="no accepted decision covers scripts/player.gd")
         self.assertEqual(len(self._bullets()), 2)
 
     def test_a_repeat_of_the_same_target_is_not_a_second_target(self):
         for _ in range(5):
-            self.ledger.note_operator(lane="architecture", target="the same feature",
-                                      reason="no module contract exists for this project")
-        bullets = self._bullets()
-        self.assertEqual(len(bullets), 1)
-        self.assertNotIn("(+1 more)", bullets[0])
-        self.assertIn("**the same feature**", bullets[0])
+            self.ledger.note_unresolved(lane="architecture", target="the same feature",
+                                        reason="no module contract exists for this project")
+        rows = [r for r in self.ledger.unresolved() if r["lane"] == "architecture"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "the same feature")
+        self.assertEqual(rows[0]["repeat"], 5)
+
+    def test_clearing_happens_when_the_thing_moves(self):
+        self.ledger.note_unresolved(lane="architecture", target="f9", reason="gate refuses it")
+        self.assertTrue([r for r in self.ledger.unresolved() if r["target"] == "f9"])
+        self.assertEqual(self.ledger.clear_unresolved(lane="architecture", target="f9"), 1)
+        self.assertEqual([r for r in self.ledger.unresolved() if r["target"] == "f9"], [])
 
 
 if __name__ == "__main__":

@@ -97,8 +97,13 @@ class ProposeTests(_Case):
         items = [i for i in ag.propose() if i.kind == "reask-cause"]
         self.assertEqual([], items, "it already repeated; a third sample is an invoice, not information")
 
-    def test_a_question_asked_twice_without_an_answer_is_a_note_for_a_person_not_a_third_boot(self):
-        # CrashLoopBackOff's lesson: bounded repetition *and* a persisted, human-readable reason.
+    def test_a_question_asked_twice_without_an_answer_is_a_persisted_reason_not_a_third_boot(self):
+        """CrashLoopBackOff's lesson: bounded repetition *and* a persisted, readable reason.
+
+        The reason used to name `.gamebuilder/NEEDS_OPERATOR.md`, which made the loop's own budget
+        decision into a human errand; it is now a record the next session and the operator's console
+        both read, and the assertion refuses the old wording so the file cannot creep back.
+        """
         self.capture()
         ag = Agenda(self.tmp, clock=_clock)
         item = next(i for i in ag.propose() if i.kind == "reask-cause")
@@ -107,8 +112,11 @@ class ProposeTests(_Case):
         again = Agenda(self.tmp, clock=_clock)
         items = [i for i in again.propose() if i.kind == "reask-cause"]
         self.assertEqual([], items)
-        self.assertTrue(any("NEEDS_OPERATOR" in n or "would not answer it twice" in n
-                            for n in again.notes), again.notes)
+        self.assertTrue(any("would not answer it twice" in n for n in again.notes), again.notes)
+        self.assertFalse([n for n in again.notes if "NEEDS_OPERATOR" in n],
+                         "a budget refusal is a record, not an errand for a person: "
+                         + repr(again.notes))
+        self.assertFalse((self.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").exists())
 
     def test_an_answer_that_was_never_held_buys_no_boot(self):
         # Nothing is believed, so nothing is at risk: re-running a game that never reported the fact is

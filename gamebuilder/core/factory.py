@@ -185,7 +185,15 @@ ROLES: dict[str, Role] = {
         "files you are about to change with `godot_cli_inspect` first, then batch all your edits "
         "(`fs_write`/`fs_edit`) and run ONE `godot_cli_validate` (plus `godot_cli_import` first if "
         "you added assets or a `class_name`). Use `godot_cli_eval` instead of guessing what a "
-        "function returns at runtime, and `godot_cli_scene` instead of writing `.tscn` text. After "
+        "function returns at runtime, and `godot_cli_scene` instead of writing `.tscn` text. Before "
+        "you call an engine API you have not already used in this file, ask **the build** for its "
+        "real signature: `godot_cli_api(class_name=\"Node\", members=[\"create_timer\"])` answers "
+        "from this build's own `ClassDB` — argument names and types, which trailing arguments are "
+        "optional, the return type, and the `hint_string` an enum index is arithmetic on. An invented "
+        "arity, an enum index by taste, or a method borrowed from a class that is not your parent is "
+        "what the test lane then charges a rework round for; the tool is `Tier.READ` precisely so it "
+        "costs no ceremony, and a class you invented comes back refused with the nearest real names. "
+        "After "
         "you author or change a scene the player sees, run `godot_cli_environment(apply=true)` once: "
         "it writes the bible's tonemapper, glow/SSAO/sky and a key/fill/rim rig, then re-reads the "
         "saved file and names any property the engine would not hold — believe that report over your "
@@ -414,7 +422,11 @@ class RoleRun:
     tool_calls: int = 0
     #: what the endpoint billed for this session. `None` means it reported no usage at all: an
     #: unmeasured figure is recorded as unknown, never as the zero a reader would read as "free".
-    tokens: int | None = 0
+    #: Unknown until the endpoint answers. `0` here used to be the default, so a session that
+    #: never reached the model — killed at the seam by a hard stop, as QA was on the live run —
+    #: was billed a *free* session in the ledger and in the closing block (`qa 1 session · 0 tok`).
+    #: An unmeasured figure is not a free one (rule 15; `metrics.role` says the same).
+    tokens: int | None = None
     reasoning_tokens: int = 0
     verdict: str = ""
     verify_tool: str = ""
@@ -1506,8 +1518,8 @@ class GameFactory:
                 except Exception:                            # noqa: BLE001 - a planless fallback is a
                     plan = None                              # named absence, printed by the document
                 # The *game* is the subject of a module contract, not the feature that happened to be
-                # first: the fallback's title and its escalation target both come out of this string,
-                # and asking per feature produced one NEEDS_OPERATOR.md bullet per feature for one fact.
+                # first: the fallback's title and its unresolved record both come out of this string,
+                # and asking per feature produced one record per feature for one fact.
                 made = arch_refine(self.workspace,
                                    str(getattr(self.roadmap, "seed", "") or feature.title),
                                    plan=plan, client=None, rounds=0, livelock=self.livelock)
@@ -1550,9 +1562,20 @@ class GameFactory:
         if line in getattr(self, "_contract_said", set()):
             return
         self._contract_said.add(line)
-        log.warning("no module contract could be produced for %s: %s", feature.id, line)
+        # DEBUG, not WARNING: the feed already has the line below, and the logger's WARNING stream is
+        # the feed's own — printing both was one fact in two voices, the raw one landing over the
+        # operator's half-typed sentence. The reason is still journalled in full, and the next feature
+        # boundary calls the lane again. Nobody is asked, nothing waits.
+        log.debug("no module contract could be produced for %s: %s", feature.id, line)
+        try:
+            self.livelock.note_unresolved(
+                lane="architecture", target=feature.id,
+                reason=(f"the contract could not be written ({line}); the code gate will refuse "
+                        f"writes until one exists, and the lane re-drafts at the next boundary"))
+        except Exception:                                       # noqa: BLE001 - a ledger never wedges
+            log.debug("unresolved-contract record failed", exc_info=True)
         self.progress.line(f"  {getattr(self, 'glyph_arch', '◇')} contract: NONE — {line} — the team "
-                           "is improvising, and the reason is in .gamebuilder/NEEDS_OPERATOR.md")
+                           "is improvising; the lane re-drafts at the next feature boundary")
 
     def _architecture_lane(self, feature: Feature, out: FeatureOutcome) -> None:
         """Say, at the feature boundary, whether the contract exists, is reviewed, and still fits.
@@ -1939,9 +1962,9 @@ class GameFactory:
             out.flags.append(f"attribution: {note}")
         if not open_items:
             try:
-                self.livelock.clear_operator_notes(lane="causal", target=feature.id)
+                self.livelock.clear_unresolved(lane="causal", target=feature.id)
             except Exception:                                          # noqa: BLE001
-                log.debug("could not clear the operator note", exc_info=True)
+                log.debug("could not clear the unresolved record", exc_info=True)
             if report.get("unmeasured"):
                 out.flags.append("causal lane: " + ", ".join(str(x) for x in report["unmeasured"][:4])
                                  + " — the lever could not be moved or the fact was never reported, so "
@@ -1966,18 +1989,25 @@ class GameFactory:
             lines.append(f"+{len(open_items) - 3} more falsified explanation(s) in "
                          f".gamebuilder/causal_claims.jsonl")
         if limit > 0 and bought >= limit:
+            # The bound is on *this boot*, never on the work. Re-buying the identical experiment is a
+            # reprint, so the loop takes a different move it owns instead: staff the measurement the
+            # claim is missing (an unreported fact is why a refutation cannot be lifted), let the
+            # allocator re-ask it under fresh bytes or a fresh seed (rule 33), and rotate. Nothing here
+            # waits for a person — there is no note to write and nothing to wait on.
             lines.append(f"this same set has already bought {bought} repair pass(es) and has not "
-                         f"moved — the loop will not pay for it again; a person decides "
-                         f"(.gamebuilder/NEEDS_OPERATOR.md)")
+                         f"moved — the loop is not paying for the identical boot again; the "
+                         f"measurement it is missing is staffed instead and the allocator re-asks it "
+                         f"under fresh bytes")
+            self._staff_measurement_fix(open_items)
             try:
-                self.livelock.note_operator(
+                self.livelock.note_unresolved(
                     lane="causal", target=feature.id,
                     reason=(f"{len(open_items)} causal claim(s) the design depends on are still "
                             f"falsified after {bought} repair pass(es) against the identical set "
-                            f"(set {set_fp}). Worst claim: {open_items[0].brief()[:240]}"))
-                self.livelock.write_escalation()
+                            f"(set {set_fp}); the repair pass is not what was missing. Worst claim: "
+                            f"{open_items[0].brief()[:240]}"))
             except Exception:                                          # noqa: BLE001
-                log.debug("escalation write failed", exc_info=True)
+                log.debug("unresolved-refusal record failed", exc_info=True)
         return [f"{len(open_items)} explanation(s) the design relies on were falsified by a "
                 f"controlled perturbation: " + "; ".join(diag.clip(x, 300) for x in lines)]
 
@@ -2007,6 +2037,53 @@ class GameFactory:
         except Exception:                                              # noqa: BLE001 - staffing
             log.debug("could not staff the causal fix", exc_info=True)
 
+    def _staff_measurement_fix(self, open_items: list) -> None:
+        """When a repair pass bought nothing, the missing thing is a *measurement*, so staff that.
+
+        A falsified claim or rule that survives N repair passes is almost never a model that needs
+        asking again; it is an experiment that cannot see what it is judging. The three named causes
+        (rule 30/32) all live in the loop's own hands: a lever that will not move is fixed in the
+        scene, a fact the game never reports is fixed in the **recorder call**, a rise cut short by the
+        frame budget is fixed by asking for more frames. So this queues the instrumenting feature,
+        deduped on the fact rather than on the repro — which is what lets it be queued twice for two
+        different reasons and never for the same one.
+
+        It is data and a task, never a permission: `Agent.allow_only` is untouched, no gate reads it,
+        and the falsification stays open until a capture stops reporting it (rule 21/26).
+        """
+        rm = getattr(self, "roadmap", None)
+        if rm is None or not hasattr(rm, "add"):
+            return
+        try:
+            existing = " ".join(str(getattr(f, "title", "")) + " " + str(getattr(f, "id", ""))
+                                for f in (getattr(rm, "features", None) or []))
+            for c in open_items[:3]:
+                facts = [str(getattr(c, "observable", "") or "").strip(),
+                         str(getattr(c, "subject", "") or "").strip(),
+                         str(getattr(c, "rule", "") or "").strip(),
+                         str(getattr(c, "claim", "") or "").strip()]
+                fact = next((f for f in facts if f), "")
+                if not fact:
+                    continue
+                from .counterfactual import report_hint
+                marker = f"measure-{fact.strip().lower().replace(' ', '_')[:48]}"
+                if marker in existing:
+                    continue                                     # already staffed; do not spam
+                rm.add(
+                    title=f"make `{fact}` measurable by the instrument {marker}",
+                    detail=(f"An experiment keeps re-running against this fact and the repair "
+                            f"passes have not moved it, so what is missing is not another attempt but "
+                            f"a reading. {diag.clip(getattr(c, 'brief', lambda: '')(), 220)}\n"
+                            f"Make the game report `{fact}` from the game loop, or wire the lever "
+                            f"that is supposed to move it, so the instrument can see the mechanism "
+                            f"instead of guessing at it.\n{report_hint(fact)}\n"
+                            f"Verify with the lane's own command (`godot_cli_spec` / "
+                            f"`godot_cli_perturb`): the open falsification must stop being reported "
+                            f"by a capture, not by an explanation."),
+                    priority=0, origin="lane:measurement")
+        except Exception:                                       # noqa: BLE001 - staffing, never a gate
+            log.debug("could not staff the measurement fix", exc_info=True)
+
     def _spec_lane(self, feature: Feature, out: FeatureOutcome) -> list[str]:
         """Rules the design promised, that an instrument broke. Refuses the commit and staffs the fix.
 
@@ -2018,7 +2095,7 @@ class GameFactory:
         Two bounded behaviours worth naming, both asserted in `tests/test_spec_lane.py`:
 
         * **no reprint of a repair pass.** The open set has a fingerprint; when that same set has
-          already bought the repair budget, the loop says so and escalates to a person instead of
+          already bought the repair budget, the loop says so and takes a different move instead of
           paying a third time for the same unchanged answer;
         * **the named blocker becomes the next feature**, priority 0, carrying the seeded sequence and
           the command that will stop reporting it — the `REPAIRS` rule from `core/stuck.py`, applied to
@@ -2048,11 +2125,11 @@ class GameFactory:
             return []
         if not open_items:
             try:
-                # The set closed (a later capture stopped reporting it): the operator note about it is
-                # stale the moment the instrument disagrees, and a stale note is a false alarm.
-                self.livelock.clear_operator_notes(lane="spec", target=feature.id)
+                # The set closed (a later capture stopped reporting it): the unresolved record about
+                # it is stale the moment the instrument disagrees, and a stale record is a false alarm.
+                self.livelock.clear_unresolved(lane="spec", target=feature.id)
             except Exception:                                     # noqa: BLE001
-                log.debug("could not clear the operator note", exc_info=True)
+                log.debug("could not clear the unresolved record", exc_info=True)
             if report.get("unmeasured"):
                 out.flags.append("spec lane: " + ", ".join(
                     str(x) for x in report["unmeasured"][:4])
@@ -2079,20 +2156,23 @@ class GameFactory:
             lines.append(f"+{len(open_items) - 3} more falsified rule(s) in "
                          f".gamebuilder/counterexamples.jsonl")
         if limit > 0 and bought >= limit:
+            # Same rule as the causal lane: the bound stops a *reprint*, not the work. The loop takes a
+            # move it owns — staff the missing instrumentation, let the ladder rotate, re-run the rule
+            # when the bytes actually move — and keeps building. It never hands this to a person,
+            # because a lane that files a note instead of a solution is how the 26-hour run sat still.
             lines.append(f"this same set has already bought {bought} repair pass(es) and has not "
-                         f"moved — the loop will not pay for it again; a person decides "
-                         f"(.gamebuilder/NEEDS_OPERATOR.md)")
+                         f"moved — the loop is not paying for the identical boot again; the missing "
+                         f"instrumentation is staffed and the rule is re-run when the bytes move")
+            self._staff_measurement_fix(open_items)
             try:
-                # One writer for `.gamebuilder/NEEDS_OPERATOR.md` (core/livelock.py). The lane supplies
-                # the reason; the ledger decides what the note says and when it is worth writing.
-                self.livelock.note_operator(
+                self.livelock.note_unresolved(
                     lane="spec", target=feature.id,
                     reason=(f"{len(open_items)} rule(s) the design promised are still falsified after "
                             f"{bought} repair pass(es) bought against the identical counterexample set "
-                            f"(set {set_fp}). Repro: {open_items[0].brief()[:240]}"))
-                self.livelock.write_escalation()
+                            f"(set {set_fp}); a repair pass is not what was missing. "
+                            f"Repro: {open_items[0].brief()[:240]}"))
             except Exception:                                     # noqa: BLE001
-                log.debug("escalation write failed", exc_info=True)
+                log.debug("unresolved-refusal record failed", exc_info=True)
         return [f"{len(open_items)} rule(s) the design promised are falsified: "
                 + "; ".join(diag.clip(x, 300) for x in lines)]
 
@@ -2164,7 +2244,7 @@ class GameFactory:
         (10–19 turns, 20–30 calls, ~250k tokens, minutes on the one GPU seat), and when the same refusal
         lands on byte-identical inputs the second answer is not information, it is the same invoice. The
         classical cure for a wait-for cycle is to *name* it and hand it to somebody outside it, which is
-        what `_escalate` does; the feature stays unshipped either way.
+        what `_resolve_block` does; the feature stays unshipped either way.
 
         What this is **not**: not a pass. With no reviewer record the commit gate below still refuses and
         the stuck ladder still takes a move. And a verdict about *different* bytes is history, not a
@@ -2182,52 +2262,78 @@ class GameFactory:
             return ""
         self._review_withheld = (f"{v.lane} refused `{v.kind}` about {v.target} {v.since_inputs}× on "
                                  f"byte-identical inputs (verdict `{v.inputs}`): {diag.clip(v.detail, 500)}")
-        self._escalate(v, feature)
+        self._resolve_block(v, feature)
         return (f"the reviewer refused these exact bytes {v.since_inputs}× (verdict `{v.inputs}`) — the "
                 f"next session reprints the same sentence, so the block became named work instead of "
                 f"another round of the team")
 
-    def _escalate(self, v: Any, feature: Feature) -> None:
-        """Turn a proven-unsatisfiable refusal into work or a person's decision — never into a pass.
+    def _resolve_block(self, v: Any, feature: Feature) -> None:
+        """Turn a proven-unsatisfiable refusal into the loop's **own** next move — never a pass,
+        never a stop, and never a request for help.
 
-        Two outcomes, decided by *who owns the block*:
+        The old name for this was `_escalate`, and its last branch wrote a bullet into
+        `.gamebuilder/NEEDS_OPERATOR.md` reading "what a person has to decide". That was the loop
+        filing paperwork instead of working: the run carried on, the file grew, nobody was there, and
+        the blocker stayed. Every lane in the wait-for graph (`author`, `qa`, `reviewer`, `release`)
+        is a lane *of this loop*, so "nobody inside the run can break this" was never true — what
+        breaks a wait-for cycle is changing what one of them is given, and the loop is the only thing
+        that gives it. Three moves, all in its own hands:
 
-        * every lane in the cycle is one the team contains (`author`, `qa`) → the missing work is
-          buildable, so it becomes a priority-0 feature naming the instrument that must stop failing;
-        * the cycle needs something only the harness or the operator can do (a consent; an evidence path
-          the tool cannot produce) → inventing a feature for it would be the same failure wearing a
-          productive costume, so the run says who must act, once, in `.gamebuilder/NEEDS_OPERATOR.md`.
+        * **staff it.** When a lane the team contains is in the cycle, the missing work is buildable:
+          it becomes one priority-0 feature quoting the refusal and naming the instrument that must
+          stop failing (queued once, never once per feature — a p0 per attempt would starve the
+          backlog and re-shuffle the very fixed-point detection that spared the reprint).
+        * **change the instrument, not the ask.** When the refusal is about evidence a lane was
+          handed (a diff of bookkeeping, a capture that never happened, a fact the game never
+          reports), the thing to repair is the gauge. Rule 19's 26-hour run was fixed by one offline
+          scanner, not by a fourth opinion.
+        * **rotate.** The feature goes back through the stuck ladder (rule 18) and the run takes the
+          next item while the fact sits in the ledger, where `status()` and the closing block say it.
+
+        It never writes "a person must decide this", and it never waits on an answer.
         """
         try:
             cycle = self.livelock.deadlock()
-            seen = getattr(self, "_escalated_cycles", None) or []
-            if cycle and cycle not in seen:
-                self._escalated_cycles = seen + [cycle]
-                self.progress.line(f"  ■ wait-for cycle {' → '.join(cycle)}: the lanes need each other, "
-                                   f"not another attempt — nobody inside the run can break this")
+            seen = getattr(self, "_resolved_blocks", None) or []
+            key = str(v.key()) if hasattr(v, "key") else str(v)
+            marker = " → ".join(cycle) if cycle else key
             team_lanes = set(self.roles or {}) | {"author", "qa"}
-            if cycle and any(lane in team_lanes for lane in cycle):
+            buildable = bool(cycle) and any(lane in team_lanes for lane in cycle)
+            if marker not in seen:
+                self._resolved_blocks = seen + [marker]
+                self.progress.line(
+                    f"  ■ {marker}: asking again cannot move it — "
+                    + ("the block became a p0 task the loop can actually do"
+                       if buildable else
+                       "the lane's input is what changes now, not the number of attempts"))
+            if buildable:
                 fid = f"unblock-{feature.id}"
                 if self.roadmap is not None and self.roadmap.get(fid) is None:
                     self.roadmap.add(
                         title=f"Unblock: {feature.title}", priority=0, origin="harness",
                         id_hint=fid, verify="godot_cli_validate",
-                        detail=(f"`{v.lane}` has refused `{v.kind}` about this feature {v.since_inputs}× "
-                                f"against byte-identical inputs (digest `{v.inputs}`). Do not re-attempt "
-                                f"the feature; change the thing it is refusing. Its own words: "
-                                f"{diag.clip(v.detail, 700)}"))
+                        detail=(f"`{v.lane}` has refused `{v.kind}` about this feature "
+                                f"{getattr(v, 'since_inputs', 0)}× against byte-identical inputs "
+                                f"(digest `{getattr(v, 'inputs', '')}`). Do not re-attempt the "
+                                f"feature as it stands: change the thing it is refusing, or the "
+                                f"evidence it is given. Its own words: "
+                                f"{diag.clip(getattr(v, 'detail', ''), 700)}\n"
+                                f"If the refusal is about evidence the lane could not see, fix the "
+                                f"gauge (the offline scan, the capture, the diff) — a lane that "
+                                f"keeps refusing the same bytes is telling you its instrument is "
+                                f"blind, not that the work is impossible."))
                     self.progress.line(f"  ▸ blocking work queued as `{fid}` (p0)")
                 return
-            if not cycle and v.since_inputs >= self.livelock.stall_threshold:
-                note = self.livelock.write_escalation()
-                if note and str(v.key()) not in seen:
-                    self._escalated_cycles = seen + [str(v.key())]
-                    self.progress.line(f"  ■ the same refusal {v.since_inputs}× on identical bytes — "
-                                       f"{note.name} names what a person has to decide")
-            elif cycle:
-                self.livelock.write_escalation()
-        except Exception:                                       # noqa: BLE001 - escalating never wedges
-            log.debug("escalation lane failed", exc_info=True)
+            try:
+                self.livelock.note_unresolved(
+                    lane=str(getattr(v, "lane", "") or "loop"), target=feature.id,
+                    reason=(f"{key}: {diag.clip(getattr(v, 'detail', ''), 400)} — not another "
+                            f"attempt; the ladder rotates, the feature is re-offered when the bytes "
+                            f"move, and the measurement lanes stay spared until then"))
+            except Exception:                                   # noqa: BLE001 - a ledger never wedges
+                log.debug("unresolved-refusal record failed", exc_info=True)
+        except Exception:                                       # noqa: BLE001 - resolving never wedges
+            log.debug("self-resolution lane failed", exc_info=True)
 
     def _note_attempt(self, feature: Feature, out: FeatureOutcome) -> None:
         """Record how this attempt ended, for the fixed-point rule: the same bytes, nothing shipped and
@@ -2257,17 +2363,26 @@ class GameFactory:
         writes = getattr(self, "_writes", []) or []
         return bool(writes) and all(w is False for w in writes)
 
-    def _escalate_no_progress(self, feature: Feature, out: FeatureOutcome, reason: str) -> None:
-        """Say it, once, and hand it over: the team is not the missing ingredient for this feature."""
+    def _resolve_no_progress(self, feature: Feature, out: FeatureOutcome, reason: str) -> None:
+        """Two identical empty attempts: stop re-running *this* team on *this* shape, and change it.
+
+        The team is not the missing ingredient, so the loop does not convene a third one — but it also
+        does not stop and does not look for a person. The feature goes back through the stuck ladder
+        (retry → repair → decompose → rotate → breakout, rule 18), which is the loop's own set of
+        different approaches, and the fact is recorded where the feed and the closing block can say it.
+        """
         try:
             if reason not in (out.flags or []):
-                note = self.livelock.write_escalation()
-                if note:
-                    self.progress.line(f"  ■ {feature.id} has been attempted on identical bytes with "
-                                       f"nothing written and nothing shipped — {note.name} names what a "
-                                       f"person has to decide")
+                out.flags.append(reason)
+            self.progress.line(f"  ■ {feature.id} attempted on identical bytes, nothing written and "
+                               f"nothing shipped — not a third team; the ladder takes a different move "
+                               f"and the feature rotates")
+            try:
+                self.livelock.note_unresolved(lane="loop", target=feature.id, reason=reason)
+            except Exception:                                   # noqa: BLE001 - a ledger never wedges
+                log.debug("unresolved record failed", exc_info=True)
         except Exception:                                       # noqa: BLE001 - a note never wedges a run
-            log.debug("no-progress escalation failed", exc_info=True)
+            log.debug("no-progress self-resolution failed", exc_info=True)
 
     def _state_dir(self) -> Path:
         try:
@@ -2705,7 +2820,7 @@ class GameFactory:
                     # team would be a reprint, and a reprint of a refusal is not evidence.
                     reason = self.livelock.no_progress(feature.id, self._feature_inputs(feature))
                     if reason:
-                        self._escalate_no_progress(feature, out, reason)
+                        self._resolve_no_progress(feature, out, reason)
                         out.flags.append(f"{name} not convened: {reason}")
                         self._skips[name] = reason
                         self.progress.role_skipped(name, f"not convened — {reason}")
@@ -3498,6 +3613,13 @@ class GameFactory:
                 timer = threading.Timer(limit, ev.set)
                 timer.daemon = True
                 timer.start()
+            # Publish the session's clock where the operator's console can read it
+            # (`gamebuilder/console.py`'s `session clock …` row). A capability that exists but is
+            # never named is a rumour, and a display line that reads attributes nobody sets is worse:
+            # it silently never fires. `left` is derived from the deadline, so it is the loop's own
+            # arithmetic and not a second measurement of it.
+            ap._role_minutes = float(limit) / 60.0 if limit else None
+            ap._role_deadline_left = (float(limit) - float(self.clock() - t_role)) if limit else None
             res = agent.run(brief, max_turns=budget, abort=ev,
                             steering=ap.steer_turn(role.name))
             run.turns, run.tool_calls = res.turns, res.tool_calls
@@ -3640,6 +3762,10 @@ class GameFactory:
             if timer is not None:
                 timer.cancel()
             ap._current = None
+            # The clock is this session's, and the beat is a claim about *now*: a stale deadline left
+            # on the autopilot would be printed as the next role's remaining time.
+            ap._role_minutes = None
+            ap._role_deadline_left = None
             self.progress.stop_role()
             if harness is not None:
                 try:
