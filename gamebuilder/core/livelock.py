@@ -1,4 +1,4 @@
-"""`livelock` — the loop must notice a refusal that cannot be satisfied, and tell a person.
+"""`livelock` — the loop must notice a refusal that cannot be satisfied, and work around it itself.
 
 The measurement that produced this module: a 26-hour unattended run on this box, 26 features, ~40M
 tokens, several hundred engine boots, **zero commits and zero tracebacks**. Nothing crashed. Every
@@ -24,8 +24,8 @@ Four ideas, each borrowed from a place that already had to solve it:
   to name a victim and abort with a diagnostic — never to wait. Reviewer waits for the first commit;
   the commit waits for the reviewer. That cycle is the whole 26 hours.
 * **CrashLoopBackOff** (Kubernetes): repeated identical failure gets a bounded backoff **and a loud,
-  persisted, human-readable reason** — because the point of the counter is not to stop, it is to let a
-  person answer "what is this thing stuck on?" without reading a transcript.
+  persisted reason** — because the point of the counter is not to stop, it is to answer "what is this
+  thing stuck on?" without a transcript, so the *next* move can be taken without one.
 * **The up-to-date check** (Gradle's build cache; a pass manager's fixed-point rule in LLVM): do not run
   a pass whose inputs are byte-identical to the last run. If the reviewer said it about these exact
   bytes, another session will say the same sentence, and it is not information, it is an invoice.
@@ -34,7 +34,12 @@ What this module deliberately never does — the line AGENTS.md draws around eve
 
 * It is **not a gate and never a pass**. Nothing here can make a feature succeed, lower a quality bar,
   or widen a role. Its only powers are *do not buy another session that will say the same thing*,
-  *queue the work that would actually unblock it*, and *tell the operator*.
+  *queue the work that would actually unblock it*, and *say what the loop is doing about it instead*.
+* **It never asks for help, and it never stops.** There is no `NEEDS_OPERATOR.md` and there must never
+  be one: a file that says "a person must decide" is the loop handing its own job to somebody else and
+  then idling until they come back. An unresolved refusal is kept here as a *fact with a plan* — the
+  callers (`core/factory.py`, `core/architecture.py`) turn it into staffed work, a changed approach or a
+  rotated feature. The only thing that ends this run is the operator's own keystroke.
 * **A refusal is never laundered.** "The reviewer keeps refusing" is not "the reviewer is satisfied".
   The feature stays unshipped, and the run says why.
 * **Absence is unknown, not progress.** A session that recorded no calls proves nothing, so no skip is
@@ -57,8 +62,12 @@ from typing import Any, Callable, Iterable
 log = logging.getLogger("gamebuilder.livelock")
 
 LIVELOCK_FILE = "livelock.json"
-#: Where a stuck loop leaves its note for the human, next to the run's other receipts.
-ESCALATION_FILE = "NEEDS_OPERATOR.md"
+#: The file that used to live here was `NEEDS_OPERATOR.md`, and it was the worst file in this
+#: repository: every lane that ran out of ideas wrote a bullet into it and then carried on as if the
+#: problem had been handled, while the actual behaviour was "wait for a human who is not there". Its
+#: replacements are facts, not requests: `unresolved()` on the machine plane (what a feed or a script
+#: asks "what is it stuck on?" reads) and, for anything the loop *can* act on, a priority-0 feature
+#: queued by the caller. Deleted, not deprecated.
 
 #: How many times one lane may say the same thing about the same bytes before the repetition is
 #: evidence about the harness rather than about the work. Three: once is a review, twice is a pattern,
@@ -184,8 +193,8 @@ class LivelockLedger:
     """Cross-session memory of refusals, so a verdict can be recognised as a repeat.
 
     Injected into the factory and into tests with a fake clock; it owns no thread, no process and no
-    opinion about correctness. It counts, it draws the wait-for graph, and it writes the note a human
-    reads.
+    opinion about correctness. It counts, it draws the wait-for graph, and it remembers what is still
+    unresolved so the next move is taken from data rather than from a transcript.
     """
 
     def __init__(self, artifacts_dir: Path | str, *, clock: Callable[[], float] | None = None,
@@ -201,12 +210,10 @@ class LivelockLedger:
         self.max_verdicts = max(20, int(max_verdicts))
         self._verdicts: dict[str, Verdict] = {}
         self._attempts: dict[str, list[dict[str, Any]]] = {}
-        self._escalated: list[dict[str, Any]] = []
-        #: Things only a person can decide, queued for the operator note. The counterexample ledger and
-        #: the ladder both have reasons to call a human that this ledger has never seen; routing them
-        #: through here keeps ONE writer of `.gamebuilder/NEEDS_OPERATOR.md` instead of three authors of
-        #: one file (the two-voices-one-fact bug, in a markdown file).
-        self._escalated: list[dict[str, Any]] = []
+        #: Refusals the loop has not resolved yet. The consumers are `status()` (a feed or a script
+        #: asking "what is it stuck on?"), the closing cost block, and the caller that turns the fact
+        #: into staffed work. It is *not* an inbox and there is no markdown file: nothing here may be
+        #: read as "the run is waiting for somebody", because nothing here waits for anybody.
         self._notes: list[dict[str, Any]] = []
         self._corrupt: Path | None = None
         self._load()
@@ -244,16 +251,22 @@ class LivelockLedger:
                 self._verdicts[v.key()] = v
         self._attempts = {str(k): [d for d in (rows or []) if isinstance(d, dict)]
                           for k, rows in (raw.get("attempts") or {}).items()}
-        self._escalated = [d for d in (raw.get("escalations") or []) if isinstance(d, dict)]
+        # `escalations` is the ledger's log of the deleted `NEEDS_OPERATOR.md` writes. Old files still
+        # load (a torn memory is not a reason to lose the verdicts); nothing reads it and nothing
+        # writes it, and the key is dropped on the next save.
+        raw.get("escalations")
 
-    def note_operator(self, *, lane: str, target: str, reason: str) -> None:
-        """Queue a decision the loop is not allowed to make. Facts in, verdicts untouched.
+    def note_unresolved(self, *, lane: str, target: str, reason: str) -> None:
+        """Record a refusal the loop has not resolved yet — a fact with a plan, never a request.
 
         The identity of a note is the **lane and the reason**, not what the lane happened to be
-        working on: the architecture escalation fired once for the session's sentence and once for the
-        feature title, so NEEDS_OPERATOR.md carried two bullets for one fact and a person reading it at
-        04:00 counted two problems. Every target the same refusal was seen against is kept (bounded,
-        newest last) and printed on the one line — the fact survives, the duplication does not.
+        working on: the architecture note used to fire once for the session's sentence and once for the
+        feature title, so the old markdown carried two bullets for one fact and a reader at 04:00
+        counted two problems. Every target the same refusal was seen against is kept (bounded, newest
+        last) and printed on the one line — the fact survives, the duplication does not.
+
+        Nothing waits on this list. Its consumers are `unresolved()`, `status()`, and the caller that
+        turns it into staffed work; the only thing that ends a run is the operator's own keystroke.
         """
         reason = (reason or "")[:600]
         existing = next((n for n in self._notes
@@ -273,7 +286,7 @@ class LivelockLedger:
                                 "reason": reason, "seen": 1, "ts": self.clock()})
         self._save()
 
-    def clear_operator_notes(self, *, lane: str = "", target: str = "") -> int:
+    def clear_unresolved(self, *, lane: str = "", target: str = "") -> int:
         """Forget queued notes when the thing they were about genuinely moved."""
         before = len(self._notes)
         self._notes = [n for n in self._notes
@@ -288,7 +301,6 @@ class LivelockLedger:
         payload = {
             "verdicts": [v.__dict__ for v in keep],
             "attempts": {k: rows[-6:] for k, rows in self._attempts.items()},
-            "escalations": self._escalated[-25:],
             "notes": self._notes[-25:],
         }
         try:
@@ -448,8 +460,8 @@ class LivelockLedger:
 
         Only lanes the ledger has actually seen stuck participate, so an ordinary review (one verdict,
         inputs moving) is not a deadlock. `reviewer → release → reviewer` with both stuck is: nobody in
-        the cycle can break it, which is precisely why the classical cure picks a victim and reports,
-        rather than waiting.
+        the cycle can unblock anybody by asking again, so the move is to change what one of them is
+        given — which is something the loop does, not something it waits for.
         """
         for v in sorted(self._verdicts.values(), key=lambda v: -v.since_inputs):
             if v.since_inputs < self.stall_threshold:
@@ -459,60 +471,48 @@ class LivelockLedger:
                 return cycle
         return []
 
-    # ------------------------------------------------------------------ escalation (a person's job)
-    def escalation(self) -> str:
-        """The operator-facing diagnosis. Facts the ledger holds, and the one move it cannot make."""
-        lines: list[str] = ["# The loop needs a decision it is not allowed to make", ""]
-        cycle = self.deadlock()
-        if cycle:
-            lines.append(f"**deadlock**: {' → '.join(cycle)} — every lane in the cycle can only be "
-                         f"unblocked by another lane in it. No retry inside the run can break this.")
-            lines.append("")
-        stuck = [v for v in self._verdicts.values() if v.since_inputs >= self.stall_threshold]
-        for v in sorted(stuck, key=lambda v: -v.since_inputs)[:5]:
-            lines.append(f"- `{v.lane}` refused `{v.kind}` about **{v.target}** {v.since_inputs}× "
-                         f"with the same inputs (bytes it judged: `{v.inputs}`)")
-            if v.detail:
-                lines.append(f"  its own words: {v.detail[:240]}")
-            if len(v.seen_inputs) > 1:
-                lines.append(f"  inputs it has seen change: {len(v.seen_inputs)} — the last "
-                             f"{len(v.seen_inputs) - 1} did not change its answer")
+    # ------------------------------------------------------------- unresolved (the loop's own)
+    def unresolved(self) -> list[dict[str, Any]]:
+        """What is still unresolved, as data: the stalled verdicts plus the recorded refusals.
+
+        One renderer for both halves, because "what is it stuck on?" has one answer and the feed, the
+        run log and `status()` must not each compose their own. Never writes a file, never raises: a
+        lane that cannot say what it is doing still does what it is doing.
+        """
+        rows: list[dict[str, Any]] = []
+        for v in sorted((v for v in self._verdicts.values()
+                         if v.since_inputs >= self.stall_threshold),
+                        key=lambda v: -v.since_inputs)[:8]:
+            rows.append({"lane": v.lane, "kind": v.kind, "target": v.target,
+                         "repeat": v.since_inputs, "inputs": v.inputs,
+                         "reason": v.detail or v.kind, "seen_inputs": len(v.seen_inputs)})
         for n in self._notes[-8:]:
             targets = [str(t) for t in (n.get("targets") or []) if t] or [n.get("target") or ""]
-            who = ", ".join(f"**{t}**" for t in targets[:3])
-            if len(targets) > 3:
-                who += f" (+{len(targets) - 3} more)"
-            times = f" (said {n.get('seen')}×)" if int(n.get("seen") or 1) > 1 else ""
-            lines.append(f"- `{n.get('lane')}` needs a decision on {who}: "
-                         f"{n.get('reason')}{times}")
-        if not stuck and not cycle and not self._notes:
-            return ""
-        lines += ["", "The run keeps working on other backlog; it has stopped paying for the lane "
-                      "above until its inputs change.",
-                  "This file is written by `core/livelock.py`. It changes no verdict, no gate and no "
-                  "role's permissions: `Agent.allow_only` is untouched and nothing shipped because of it.",
-                  ""]
-        return "\n".join(lines)
+            rows.append({"lane": str(n.get("lane") or ""), "kind": "unresolved",
+                         "target": ", ".join(t for t in targets if t) or "the run",
+                         "repeat": int(n.get("seen") or 1), "inputs": "",
+                         "reason": str(n.get("reason") or ""), "seen_inputs": 0})
+        return rows
 
-    def write_escalation(self) -> Path | None:
-        """Persist the note beside the run's other receipts. Never raises; None when nothing to say."""
-        text = self.escalation()
-        if not text:
-            return None
-        try:
-            self.dir.mkdir(parents=True, exist_ok=True)
-            out = self.dir / ESCALATION_FILE
-            tmp = out.with_name(out.name + ".tmp")
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, out)
-            self._escalated.append({"ts": self.clock(), "lanes": sorted(
-                {v.lane for v in self._verdicts.values()
-                 if v.since_inputs >= self.stall_threshold})})
-            self._save()
-            return out
-        except OSError as exc:
-            log.debug("escalation note unwritable: %s", exc)
-            return None
+    def diagnosis(self) -> str:
+        """One line naming what is unresolved **and what the loop is doing about it instead**.
+
+        The sentence is in the loop's own voice. The old rendering ended "…needs a decision" and
+        pointed at a markdown file, which was two failures at once: a second voice for a fact the feed
+        already had, and an invitation to idle waiting for somebody who is not coming.
+        """
+        rows = self.unresolved()
+        if not rows:
+            return ""
+        cycle = self.deadlock()
+        joined = " → ".join(cycle)
+        head = (f"wait-for cycle {joined}: asking again cannot break it, so the block became "
+                f"staffed work" if cycle else f"{len(rows)} refusal(s) this loop has not resolved yet")
+        bits = [f"{r['lane']}/{r['kind']} on {r['target']} ×{r['repeat']}" for r in rows[:3]]
+        out = head + ": " + "; ".join(bits)
+        if len(rows) > 3:
+            out += f" (+{len(rows) - 3} more)"
+        return out + " — building continues, this is the loop's own work queue"
 
     def status(self) -> dict[str, Any]:
         return {
@@ -520,13 +520,10 @@ class LivelockLedger:
                              "target": v.target, "inputs": v.inputs}
                          for k, v in self._verdicts.items() if v.since_inputs > 1},
             "deadlock": " → ".join(self.deadlock()) or "none",
-            # The queued "only a person can decide this" notes, on the machine plane too. The markdown
-            # file is for a human at 04:00; a reader of `status()` is a feed or a script asking the
-            # same question ("what is it stuck on?") and used to get nothing back about a blocker the
-            # loop had already given up on paying for.
-            "notes": [{"lane": n.get("lane"), "target": n.get("target"),
-                       "targets": list(n.get("targets") or []), "reason": n.get("reason"),
-                       "seen": int(n.get("seen") or 1)} for n in self._notes],
+            # What the loop has not resolved, on the machine plane: the same facts `unresolved()`
+            # renders, for a feed or a script that asks "what is it stuck on?" and must not be handed
+            # a markdown file to go and read.
+            "unresolved": self.unresolved(),
             "corrupt_kept": str(self._corrupt) if self._corrupt else "",
         }
 

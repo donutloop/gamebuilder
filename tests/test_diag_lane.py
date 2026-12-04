@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import logging
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -23,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "gamebuilder"))
 
+from gamebuilder.runlog import RunLog                                      # noqa: E402
 from gamebuilder.util import diag                                          # noqa: E402
 from gamebuilder.tools.godot_log import (GodotError, GodotTestTally,        # noqa: E402
                                         GodotVerdict)
@@ -493,6 +496,114 @@ class LaneIntegrityTests(unittest.TestCase):
             src = f.read_text(encoding="utf-8")
             self.assertNotIn("import diag", src, f"{name} may not read an excerpt to decide")
             self.assertNotIn("util.diag", src, f"{name} may not read an excerpt to decide")
+
+def _rows(path):
+    import json
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+class SingleTerminalVoiceTests(unittest.TestCase):
+    """One fact, one voice — including *who* is allowed to say it out loud.
+
+    The live run printed the same planner refusal twice in the same second, two column widths, one
+    with a clock and one without, both in red, straight over the `steer› ` prompt (07:33:02). The
+    client already learned this lesson (`llm/client.py` logs its retry at WARNING **only when no UI
+    is listening**); the module-wide fallback stderr handler had not, so every `log.warning` this
+    package owns — the planner's drops, the missing contract, the unreadable queue — reached the
+    terminal twice while the feed was doing its job.
+    """
+
+    def _record(self, level: int = logging.WARNING):
+        return logging.LogRecord("gamebuilder.planner", level, __file__, 1,
+                                 "planner refused: %s", ("x",), None)
+
+    def test_the_fallback_handler_is_the_voice_only_while_no_ui_is_listening(self):
+        h = logging.StreamHandler(io.StringIO())
+        h.addFilter(diag.ui_voice_filter)
+        before = diag.ui_listening()
+        try:
+            diag.ui_listening(True)                    # a feed owns the terminal
+            self.assertFalse(h.filter(self._record()),
+                             "the screen printed the sentence and the fallback printed it again")
+            diag.ui_listening(False)
+            self.assertTrue(h.filter(self._record()),
+                            "with no feed attached, the fallback is the only voice and must speak")
+        finally:
+            while diag.ui_listening():
+                diag.ui_listening(-1)
+
+    def test_the_attaching_is_counted_not_booleaned(self):
+        # A feed that detaches inside another feed must not hand the terminal back to stderr while
+        # the outer one is still painting.
+        before = diag.ui_listening()
+        try:
+            while diag.ui_listening():
+                diag.ui_listening(-1)
+            diag.ui_listening(True)
+            diag.ui_listening(True)
+            diag.ui_listening(-1)
+            self.assertTrue(diag.ui_listening(), "one feed left standing, and the fallback went quiet")
+            diag.ui_listening(-1)
+            self.assertFalse(diag.ui_listening())
+            diag.ui_listening(-1)                      # cannot go negative and un-silence forever
+            self.assertFalse(diag.ui_listening())
+        finally:
+            while diag.ui_listening():
+                diag.ui_listening(-1)
+            diag.ui_listening(before if before else None)
+
+    def test_a_run_that_reconfigures_logging_twice_still_has_exactly_one_stderr_voice(self):
+        # The CLI configures logging, and a nested/resumed run configures it again. Without the
+        # per-handler guard the second call stacks a second voice and every warning doubles — the
+        # bug this class exists to keep shut, in its original shape.
+        root = logging.getLogger()
+        n0 = sum(1 for h in root.handlers
+                 if type(h).__name__ == "StreamHandler"
+                 and getattr(h, "_gb_diag_stderr", None) is True)
+        diag.configure_logging(force_level="warning")
+        diag.configure_logging(force_level="warning")
+        n1 = sum(1 for h in root.handlers
+                 if type(h).__name__ == "StreamHandler"
+                 and getattr(h, "_gb_diag_stderr", None) is True)
+        self.assertEqual(n0, n1, "configure_logging stacked a second fallback handler")
+        for h in root.handlers:
+            if getattr(h, "_gb_diag_stderr", None) is True:
+                self.assertEqual(sum(1 for f in h.filters
+                                     if getattr(f, "_ui_voice_filter", None) is diag.ui_voice_filter),
+                                 1, "the same handler got the voice filter twice")
+
+    def test_the_bridge_names_the_line_it_captured_not_the_verb(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gb-diag-bridge-"))
+        # The bridge carries the records below the feed's own stream (DEBUG); the log must be open
+        # at that floor or the row is swallowed on the way in, which is the other half of rule 44.
+        rl = RunLog(tmp, session="bridge", enabled=True, min_level="debug")
+        handlers = logging.getLogger("gamebuilder").handlers
+        added = [h for h in handlers if getattr(h, "_gb_bridge", False)]
+        try:
+            diag.install_log_bridge(rl)
+            logging.getLogger("gamebuilder.autopilot").debug("planner refused: %s", "an item")
+            events = _rows(rl.paths.machine)
+        finally:
+            for h in [h for h in logging.getLogger("gamebuilder").handlers
+                      if getattr(h, "_gb_bridge", False) and h not in added]:
+                logging.getLogger("gamebuilder").removeHandler(h)
+            rl.close()
+        row = [e for e in events if str(e.get("text", "")).startswith("gamebuilder.autopilot")]
+        self.assertTrue(row, f"the bridge wrote nothing: {events}")
+        # `event` is an identity (which module spoke), not the sentence and not the literal "log":
+        # the closing block quotes the first row the floor hid, and every bridged line used to be
+        # named `log`, which told a reader nothing.
+        self.assertEqual(row[0]["event"], "log.autopilot", row[0])
+        self.assertIn("planner refused: an item", row[0]["text"])
+        self.assertEqual(row[0]["level"], "debug", row[0])
 
     def test_the_module_needs_nothing_beyond_the_standard_library(self):
         src = (ROOT / "gamebuilder" / "util" / "diag.py").read_text(encoding="utf-8")

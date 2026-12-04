@@ -39,7 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .planner import refuse_unverifiable as _refuse_unverifiable
+from .planner import (CARRIED as _CARRIED, is_carried as _is_carried,
+                       refuse_unverifiable as _refuse_unverifiable)
 from .roadmap import BLOCKED, Feature, Roadmap
 from .metrics import billed
 from .stuck import (BREAKOUT, DECOMPOSE, PRODUCE, QUEUE_KEY, REPAIR, REST, ROTATE, REVIVE,
@@ -599,6 +600,12 @@ class Autopilot:
             else:
                 outcome = self._run_feature(seq, seed, feature, push_enabled)
             self.publish_outcome(outcome)
+            # The clock is published with the outcome, not only when the loop returns. A hard stop
+            # unwinds `_run_cycle` mid-feature, and the closing block then printed
+            # `in 15m34s (0s of it in the feature loop…)` over a feature row that said `712s` — the
+            # frame survived rule 40's publish fix while its clock did not, so the run answered "how
+            # long was I in the loop?" with a zero it had never measured.
+            rep.wall_s = max(0.0, self.clock() - t0)
             self._line(outcome)
             # An honest skip is not a failure: blocked features are never re-picked, so the loop
             # drains on its own. Counting declines as failures would train sessions to fake a
@@ -1189,8 +1196,18 @@ class Autopilot:
             # Said, not swallowed. A dropped item nobody hears is the same failure as an empty
             # ledger, and the operator watching the terminal needs to know the loop *refused* an
             # idea rather than that the model never had it.
-            self.reporter(f"  ⛌ planner refused: {said[:200]}")
-            log.warning("planner item refused: %s", said)
+            if _is_carried(said):
+                # A repair, said as one: the item stayed in the queue and its `verify` was carried
+                # onto the audited pass. Printing it under `planner refused` would be two facts in
+                # one label — and the reader would count a dropped feature that was never dropped.
+                self.reporter(f"  ↻ planner carried: {said[len(_CARRIED):][:200]}")
+            else:
+                self.reporter(f"  ⛌ planner refused: {said[:200]}")
+            # DEBUG, not WARNING: the feed owns the WARNING stream (`feed.attach()`), so the logger
+            # call was printing the same sentence a second time, unclocked and unaligned, directly
+            # over the `steer› ` prompt. The screen gets the cut line; the run log gets every byte
+            # of the refusal through the bridge (rule 20: shortened for the screen, never silenced).
+            log.debug("planner note: %s", said)
         for it in kept:
             if isinstance(it, dict):
                 self.roadmap.add(str(it.get("title") or ""), detail=str(it.get("detail") or ""),

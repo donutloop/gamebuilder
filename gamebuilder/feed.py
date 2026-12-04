@@ -687,8 +687,14 @@ class FactoryFeed:
             self._attach_logging(name, level)
         from .llm.client import attach_wait_hook
         attach_wait_hook(self.waiting)
+        # From this instant the feed is the only thing that may write a warning to the terminal;
+        # `diag`'s fallback stderr handler stands down (see `diag.ui_listening`).
+        from .util import diag
+        diag.ui_listening(1)
 
     def detach(self) -> None:
+        from .util import diag as _diag
+        _diag.ui_listening(-1)
         self._detach_logging()
         try:
             from .llm.client import detach_wait_hook

@@ -875,6 +875,98 @@ class StoreTests(unittest.TestCase):
         self.assertIn("godot_cli", text, "the oracles must be visible in the human doc")
 
 
+class SelfHealTests(unittest.TestCase):
+    """The lane fixes what it can fix and keeps building — it does not stop and does not ask.
+
+    All four cases come from one screenful of the live `snake_03122026` run: the model's plan was
+    real, the draft named its four systems and never echoed them into a module, it declared the
+    recorder's autoload at a path the scaffold does not ship, and every draft died. The terminal
+    printed `NOT ready after 3 draft(s)` plus `arch-invalid: autoload GBSpec →
+    res://scripts/GBSpec.gd, which has no contract`, and the engineer then wrote a feature against no
+    contract at all — 19 calls, 18 of them reads.
+    """
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="gb-arch-heal-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.ws = Path(tmp)
+        self.plan = plan_of()
+
+    def test_a_design_system_with_no_owner_is_carried_onto_a_module_not_refused(self):
+        raw = healthy_raw()
+        for c in raw["contracts"]:
+            c["systems"] = []
+        client = _Client([json_answer(raw)])
+        out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=1)
+        self.assertIsNotNone(out.arch)
+        owned = {s for c in out.arch.contracts for s in c.systems}
+        for system in list(self.plan.tech.systems):
+            key = " ".join(str(system).lower().split())
+            self.assertTrue(any(key == o.lower() or key in o.lower() or o.lower() in key
+                                for o in owned),
+                            f"{system!r} is still ownerless — the gate refuses this and no author "
+                            f"can lift it: {sorted(owned)}")
+        self.assertTrue(any("had no owner" in p or "was implemented by no module" in p
+                            for p in out.problems),
+                        "a carry nobody can see is a coercion: " + str(out.problems[:4]))
+        self.assertFalse(any("system-unowned" in d for d in (out.report.defects if out.report else [])),
+                         "the coverage gate still blames the author for what the loop could fix")
+
+    def test_the_recorders_autoload_is_moved_to_the_instrument_not_refused(self):
+        raw = healthy_raw(autoloads={"GBSpec": "res://scripts/GBSpec.gd"})
+        arch = A.validate(raw, description=DESC, source="model")
+        self.assertEqual(arch.autoloads["GBSpec"], "res://tools/gb_spec.gd",
+                         "the recorder ships with the install and the scaffold registers it there")
+        self.assertTrue(any("GBSpec" in p and "install ships" in p for p in arch.problems),
+                        "a silent normalisation is the coercion this repository refuses: "
+                        + str(arch.problems[:3]))
+        # …and a *project* autoload still owes a contract, or the check is decorative.
+        with self.assertRaises(A.ArchError) as ctx:
+            A.validate(healthy_raw(autoloads={"GameEvents": "res://scripts/events.gd"}),
+                       description=DESC, source="model")
+        self.assertIn("no contract", str(ctx.exception))
+
+    def test_a_module_named_by_the_instrument_autoload_needs_no_contract(self):
+        arch = A.validate(healthy_raw(autoloads={"GBSpec": "res://tools/gb_spec.gd"}),
+                          description=DESC, source="model")
+        self.assertEqual(arch.autoloads["GBSpec"], "res://tools/gb_spec.gd")
+
+    def test_a_blank_declared_system_does_not_cover_every_promise(self):
+        """`"" in key` is True: one empty `systems` entry used to satisfy coverage about everything."""
+        raw = healthy_raw()
+        raw["contracts"][0]["systems"] = [""]
+        report = A.review(A.validate(raw, description=DESC, source="model"), plan=plan_of())
+        coverage = next(v for v in report.verdicts if v.reviewer == "coverage")
+        self.assertTrue(any("system-unowned" in d for d in coverage.defects),
+                        "the gate passed every promise in the design on the strength of one empty string")
+
+    def test_the_contract_is_always_satisfiable_so_the_code_gate_is_never_a_wall(self):
+        """No model, no plan, nothing: there is still a document, because `Agent._arch_gate` refuses
+        code writes without one and a gate with no door is a wall, not a gate (rule 36's argument)."""
+        raw = A.minimal_document("Implement Snake Movement Grid")
+        arch = A.validate(raw, description="make a snake", source="minimal")
+        self.assertTrue(arch.contracts and arch.scenes)
+        self.assertEqual(arch.contracts[0].verify, "godot_cli_test")
+        self.assertTrue(any("nobody designed" in p for p in arch.problems))
+        for bad_plan in (None, pr.defaults("x")):
+            made, receipts = A._fallback_document("make a snake", bad_plan,
+                                                  feature="implement the arena")
+            self.assertIsNotNone(made, f"the loop was left with no contract at all ({bad_plan})")
+            self.assertIn(made.source, ("default", "minimal"),
+                          "a derived document must say who derived it (rule 35's `source` stamp)")
+            if made.source == "minimal":
+                self.assertTrue(receipts or made.problems,
+                                "dropping to the last-resort contract is a fact the run reads back")
+
+    def test_refine_never_returns_no_document_when_a_feature_is_named(self):
+        class _Dead:
+            def complete(self, *a, **kw):
+                raise RuntimeError("endpoint down")
+        out = A.refine(self.ws, DESC, plan=None, client=_Dead(), rounds=2, feature="boot the arena")
+        self.assertIsNotNone(out.arch, "no contract means every code write is refused; the loop would "
+                                       "be blocking itself with its own paperwork")
+
+
 # -------------------------------------------------------------------- refine ---
 class _Usage:
     def __init__(self, tin=120, tout=60):
@@ -904,16 +996,18 @@ def json_answer(raw: dict) -> dict:
 
 
 class _Livelock:
+    """The ledger, doubled: it records what is unresolved and writes no ask-a-human file."""
+
     def __init__(self):
         self.notes: list[dict] = []
         self.written = 0
 
-    def note_operator(self, **kw):
+    def note_unresolved(self, **kw):
         self.notes.append(kw)
 
     def write_escalation(self):
         self.written += 1
-        return None
+        raise AssertionError("the loop may not write an ask-a-human file from this lane")
 
 
 class RefineTests(unittest.TestCase):
@@ -1013,7 +1107,7 @@ class RefineTests(unittest.TestCase):
         self.assertTrue(any("prose, not JSON" in p for p in out.problems), out.problems)
         self.assertTrue(out.ready, "an outage-shaped answer must not end the attempt sequence")
 
-    def test_an_unready_document_never_ends_the_run_and_escalates_instead(self):
+    def test_an_unready_document_never_ends_the_run_and_keeps_its_own_work(self):
         broken = self._raw()
         for c in broken["contracts"]:
             c["cases"] = [k for k in c["cases"] if k["kind"] == "happy"]
@@ -1023,10 +1117,12 @@ class RefineTests(unittest.TestCase):
         out = A.refine(self.ws, DESC, plan=self.plan, client=client, rounds=3, livelock=lock)
         self.assertFalse(out.ready)
         self.assertEqual(3, out.rounds, "it kept drafting to the bound")
-        self.assertTrue(out.escalated)
+        self.assertTrue(out.unresolved)
         self.assertEqual(1, len(lock.notes))
         self.assertEqual("architecture", lock.notes[0]["lane"])
-        self.assertEqual(1, lock.written, "NEEDS_OPERATOR.md has one writer")
+        self.assertEqual(0, lock.written, "no ask-a-human file is ever written")
+        self.assertIn("re-draft", lock.notes[0]["reason"],
+                      "the record says what the loop does next, not who it is waiting for")
         self.assertIsNotNone(out.arch, "the best draft survives on disk with its defects attached")
 
     def test_no_endpoint_still_leaves_an_enforceable_document_and_says_who_wrote_it(self):
@@ -1310,7 +1406,7 @@ class ToolLaneTests(unittest.TestCase):
         self.assertNotIn("Traceback", r.error)
         self.assertIn("drift", r.hint)
 
-    def test_the_amendment_budget_bites_and_calls_a_person(self):
+    def test_the_amendment_budget_bites_and_points_at_the_loops_own_next_move(self):
         self._document()
         self.h.cfg.autopilot.arch_amend_per_feature = 1
         why = ("the score is owned by two modules and the scan proves only one writes it, so one of "
@@ -1323,7 +1419,10 @@ class ToolLaneTests(unittest.TestCase):
         self.assertFalse(second.ok)
         self.assertEqual("refused", second.kind)
         self.assertIn("arch_amend_per_feature", second.hint)
-        self.assertIn("NEEDS_OPERATOR", second.hint + second.error)
+        self.assertNotIn("NEEDS_OPERATOR", second.hint + second.error)
+        self.assertIn("re-drafts", second.hint,
+                      "the hint names the loop\'s own next move, not a person\'s inbox")
+        self.assertFalse((self.ws / ".gamebuilder" / "NEEDS_OPERATOR.md").exists())
 
     def test_the_amendment_prose_can_never_widen_a_role(self):
         # Data, not permission (rule 15's lesson, borrowed from the library lane): an evidence string

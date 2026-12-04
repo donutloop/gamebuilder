@@ -37,9 +37,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    modules;
    (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
    2286 then,
-   **2318 now** at
-   **250s serial / 228s wall /
-   271 worker-seconds**, box peak 1 — the newest thirty-two are rule 44's debug lane (seven in
+   **2356 now** at
+   **246s serial / 224s wall /
+   269 worker-seconds** across **67 modules**, box peak 1 (the newest thirty-eight are rule 45's self-heal lane: the livelock ledger's unresolved records and the factory's staffed measurement fixes, the architecture's autoload/system/contract carries with their receipts, the planner carrying a hand-written `godot --path . --quit` onto `godot_cli_validate` rather than refusing the work, the client's idle-stream ceiling (`kind=stalled`, retryable) with its chatty-stream mutation pair, the counted single-voice stderr filter, the named suppressed run-log floor, and `tests/test_console_lane.py` — fifteen offline tests measuring the operator's console as `light` (seat=0, engine=0, live=0, 0.6s), added to `tests/lanes.json` by subset calibration, not by editing).
+   The thirty-two before them were rule 44's debug lane (seven in
    `tests/test_architecture_lane.py` and `tests/test_factory.py`: the bridged run log must hold a
    refused draft's whole validator sentence with its round number, a not-ready review its gate count and
    defects, and which of the contract's three doors opened; five in `tests/test_diag_lane.py`: the drop
@@ -2835,6 +2836,87 @@ the feed already uses for `not convening qa: the operator asked the run to stop`
 that rule 41 spends a whole paragraph on, and `skipped` gets `·`: one mark per kind of ending, so the
 timeline cannot accuse a person of the box's failures. Held by `tests/test_autopilot.py` (both),
 `tests/test_runlog.py::DebugFloorTests` and `tests/test_factory.py::ContractDoorLoggingTests`.
+
+### 45. The self-heal lane: the loop owns every block, and the screen is the only voice
+
+The 2026-12-04 `snake_03122026` run (`make a 3D neon snake: 60fps, grid-locked AI food spawning,
+game-over screen`, session `20261204-cb19ac`) shipped nothing and left a screen full of sentences that
+each described the loop waiting for somebody. None of them was a fact about the game. Nine things are
+now true, each asserted where it lives; the governing rule is AGENTS rule 18 (*the loop does not stop
+itself; a human stops it*) read to its conclusion — **a block is work, and work is staffed**.
+
+* **There is no operator inbox.** `core/livelock.py` no longer writes `NEEDS_OPERATOR.md`, exports no
+  `write_escalation`/`note_operator`/`clear_operator_notes`/`escalation`, and its `status()` carries
+  `unresolved` — machine data with `lane`/`kind`/`target`/`why`/`since_inputs`. An old ledger with an
+  `escalations` key still loads (the key is dropped on save, nothing is destroyed): `.gamebuilder/**`
+  is never deletion material. `tests/test_livelock_lane.py` asserts the absence structurally, so the
+  file cannot come back as a side effect of a refactor.
+* **A block buys a move, then the loop continues.** `GameFactory._resolve_block` classifies a
+  `wait_for` cycle (`harness` / `role` / `unknown`), staffs p0 work naming the file, the fix and the
+  verify command, records the block with its receipts, and *keeps building*. `stall_after_attempts`
+  stops paying for a lane that has already measured the same bytes; it does not bench the feature,
+  and the next feature boundary re-arms it.
+* **A measurement that cannot be taken is staffed as instrumentation.** When a falsified rule or claim
+  has spent its repair budget, `_staff_measurement_fix` queues a priority-0 feature whose deliverable
+  is the missing report (`report it from the game loop with the `GBSpec` recorder — the node under
+  `/root`, fetched in `_ready()``). Nobody is asked to notice.
+* **The contract may not be a wall, and GDScript is not vandalism.** `architecture` repairs what its
+  own vocabulary makes unambiguous and refuses what it cannot verify (rule 41's line, held at the new
+  edges): an instrument autoload (`GBSpec` → a path that is not the shipped recorder) is carried onto
+  `tools/gb_spec.gd` with a receipt, and an instrument autoload needs no project contract;
+  `_carry_systems()` assigns a design system that no module names — a module that owns its name, or
+  one whose `systems` claim matches, or a **generated** `<slug>.gd` contract, receipted — so
+  `system-unowned` is now only ever said about a system too garbled to *name*. `minimal_document()`
+  is the same argument for `Agent._arch_gate`: an unreadable plan may not make writing code impossible,
+  and the document says `source: "minimal"` rather than pretending somebody designed it.
+* **A hand-written engine command is carried onto the audited door.** `planner.refuse_unverifiable`
+  used to compare the *first word* of `verify` against `"godot "` — which can never match once the
+  string has been split — so the planner's own `Initialize Godot Project · verify: godot --path . --quit`
+  was refused as a wish and nobody was assigned to scaffold the project. The check now matches the
+  whole command (the architecture lane's `_oracle_ok` rule, one definition) and `_shipped_door()`
+  carries it onto `godot_cli_validate`/`_test`/`_smoke`/`_import`/`_profile`, saying so: the note is
+  prefixed `planner.CARRIED`, `planner.is_carried()` distinguishes it, and the feed prints `↻ planner
+  carried:` for a repair and `⛌ planner refused:` for a rejection. A genuine wish is still refused,
+  and `test_a_wish_is_still_a_refusal_and_never_a_receipt` is the mutation pair.
+* **A session that never reached the endpoint is unbilled, not free.** `RoleRun.tokens` defaults to
+  `None`, so QA's killed session reads `tokens unknown — the endpoint reported no usage` in the ledger
+  and the closing block instead of `0 tok` (rule 15's confident zero, one field over).
+* **An unwound run still knows how long it ran.** `rep.wall_s` is published with each outcome, not
+  only when `_run_cycle` returns: a hard stop used to print `in 15m34s (0s of it in the feature loop…)`
+  above a feature row that said `712s`.
+* **A warm stream that answers nothing is a transport fault.** `LLMConfig.idle_event_timeout_s` bounds
+  the silence between *useful* SSE events (content, reasoning, tool arguments — keep-alive comments do
+  not count), and a breach is `kind=stalled, retryable=True`, which the existing ladder re-asks. The
+  socket timeout could not see this shape: bytes keep arriving, and two sessions on that run sat 742 s
+  and 900 s in it while the terminal said only `… waiting for first token`. `0` turns the ceiling off
+  and leaves the socket timeout as the only governor; `first_token_timeout_s` is the pre-token bound.
+* **The screen has one voice, and the hidden lines are named.** `diag.ui_listening()` is a counted
+  reference held by `feed.attach`/`detach`, and the fallback stderr handler carries
+  `diag.ui_voice_filter`, so a `log.warning` cannot print the same sentence the feed already printed
+  (the client learned this lesson first; the module-wide handler had not). Attach is counted, not
+  booleaned, and the **sign** is the instruction — `ui_listening(-1)` used to *increment*, and a caller
+  releasing in a `while ui_listening()` loop spun the counter up and hung the run. The bridge writes
+  `event="log.<module>"` with the record's words in `text`, and `RunLog` remembers the first row the
+  floor hid (`suppressed_first` + `suppressed_head`), so the closing block says which line you missed
+  rather than quoting the verb that wrote it.
+* **The operator's console is a reader, not a second control plane.** `gamebuilder/console.py` answers
+  `/status` — what the loop claims to be doing (`core/activity.py`'s beat, checked against `/proc` and
+  its own age: a dead beat reads as *went quiet*, never as *working*), its role/phase/tool, the session
+  clock in the seconds the loop computed it from, the box (`host.dgx.HostProbe` + `safety.gpu.GATE`'s
+  holder and in-flight completions), the team's bill (unknown tokens stay unknown), the queue and what
+  is next, the loop's own unresolved blocks, and the last refusals from the run log. It is injected
+  into the input lane as a zero-arg `status=` callable, so `input_lane.py` still imports no toolkit and
+  names no scope, and `NeverGates`-style **ast** scans (not substring scans — the docstring names the
+  things it promises not to touch) hold both modules to that. A console that raises is said with its
+  exception and degrades to the queue; a display line may not cost a run.
+* **The brief teaches the doors that exist.** The engineer's brief now names `godot_cli_api` as the
+  answer for an engine signature (`Tier.READ`, granted to engineer + QA in rule 38) — an unmentioned
+  door is a door nobody walks through, and the coder was guessing arities and enum indices.
+
+**What is deliberately not claimed:** the loop still *reports* refusals — that is instrumentation, not
+a human queue. `tests/lanes.json` was re-measured (`make calibrate`), not edited, and
+`tests.test_console_lane` is in the table by measurement (`light`, no seat, no boot, no completion).
+
 
 ## Godot gotchas already paid for (do not re-learn them)
 

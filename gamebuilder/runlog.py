@@ -169,6 +169,9 @@ class RunLog:
         # sayable, which is what the closing block needs to name the switch without guessing.
         self.suppressed = 0
         self._suppressed_first = ""
+        #: The first swallowed record's own words, so the closing block can name the hidden line
+        #: rather than only the count. Kept clipped: this is a pointer into the file, not a copy of it.
+        self._suppressed_head = ""
         self._ends_newline: bool | None = None      # asked once per file, not once per record
         if self._enabled:
             try:
@@ -222,7 +225,8 @@ class RunLog:
                 "rotations": self._rotated, "dropped": self.dropped,
                 "level": self.min_level, "suppressed": self.suppressed,
                 **({"drop_reason": self._drop_first} if self._drop_first else {}),
-                **({"suppressed_first": self._suppressed_first} if self._suppressed_first else {})}
+                **({"suppressed_first": self._suppressed_first} if self._suppressed_first else {}),
+                **({"suppressed_head": self._suppressed_head} if self._suppressed_head else {})}
 
     # ------------------------------------------------------------------- write
     def event(self, event: str, *, level: Any = None, role: str = "", tool: str = "",
@@ -240,7 +244,14 @@ class RunLog:
         if LEVELS.index(lvl) < LEVELS.index(self.min_level):
             self.suppressed += 1
             if not self._suppressed_first:
-                self._suppressed_first = _clean(event) or "log"
+                # What the floor hid, named by *which line it was* — the module for a bridged record
+                # (`log.autopilot`), the tool for a tool row. A placeholder is the flattering zero in
+                # a different costume: `the first was \`log\`` told a reader nothing.
+                self._suppressed_first = (_clean(event) or _clean(tool) or _clean(role)
+                                          or "unnamed record")
+                head = _clean(text) or _clean(str(fields.get("msg") or ""))
+                if head:
+                    self._suppressed_head = head[:120]
             return
         self._counts[lvl] = self._counts.get(lvl, 0) + 1
         rec: dict[str, Any] = {

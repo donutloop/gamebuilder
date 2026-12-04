@@ -235,7 +235,20 @@ def run(args) -> int:                                            # noqa: ANN001 
                        max_note_chars=int(getattr(cfg.autopilot, "steer_note_chars", 2000)))
     gf = None                                                          # bound before the handler can fire
 
-    lane = SteerPrompt(ws, inbox, feed=feed, theme=t, author="operator")
+    # The operator's live view (`gamebuilder/console.py`), handed to the lane as a *reader*. The
+    # getters are lazy because the factory and its team are built after the prompt opens, and the
+    # console is allowed to read nothing it cannot print: no registry, no gate, no scope.
+    from .console import Console as _Console
+
+    def _ap():
+        return getattr(gf, "autopilot", None) if gf is not None else None
+
+    def _metrics():
+        return getattr(gf, "metrics", None) if gf is not None else None
+
+    console = _Console(workspace=ws, runlog=runlog, autopilot=_ap, metrics=_metrics)
+    lane = SteerPrompt(ws, inbox, feed=feed, theme=t, author="operator",
+                       status=console.render)
 
     def request_stop(why: str = "Ctrl-C") -> None:
         """One path for Ctrl-C, `/stop` and the AUTOSTOP file: ask the loop to finish and stop."""
@@ -291,10 +304,10 @@ def run(args) -> int:                                            # noqa: ANN001 
         allowed = [str(x) for x in (getattr(getattr(cfg, "library", None), "licenses", []) or [])]
         return arch_lane.refine(ws, decision.description, plan=design_holder["plan"],
                                 client=arch_client, rounds=1, allowed_licences=allowed,
-                                # Not None. An escalation that goes nowhere is a gate that never fires:
-                                # the livelock ledger is the ONE writer of NEEDS_OPERATOR.md, and on the
-                                # live run the phase died with no file, no line, nobody told — because
-                                # this argument was never passed at all.
+                                # Not None: an unresolved record that goes nowhere is a fact nobody can
+                                # read back. The ledger is the single place refusals are counted, and on
+                                # the live run this argument was never passed at all, so the phase died
+                                # with no line and nothing on the machine plane to show for it.
                                 livelock=getattr(gf, "livelock", None))
 
     gf = GameFactory(cfg, ledger, planner=parts["planner"], workspace=ws,
@@ -532,7 +545,7 @@ def _arch_reason(arch: Any, workspace: Any = None) -> str:           # noqa: ANN
     # `.gamebuilder/architecture.json` to go and read — the live run printed `+3 more in
     # .gamebuilder/architecture.json` about a file that had never been written, which sends an
     # operator to a path that is not there (rule 8: a display line states facts; rule 20: a drop
-    # names its remedy). The reasons live in the escalation the lane just wrote, so name that.
+    # names its remedy). The reasons live in the refusal lines the lane printed, so name that.
     where = "the reasons are in the refusal lines above"
     try:
         from pathlib import Path as _P
@@ -540,9 +553,9 @@ def _arch_reason(arch: Any, workspace: Any = None) -> str:           # noqa: ANN
         ws_path = _P(str(workspace)) if workspace is not None else None
         if ws_path is not None and (ws_path / _APATH).is_file():
             where = f"+{len(defects) - 1} more in {_APATH}"
-        elif getattr(arch, "escalated", False):
-            where = (f"+{len(defects) - 1} more, with the reason written to "
-                     ".gamebuilder/NEEDS_OPERATOR.md — no document was saved")
+        elif getattr(arch, "unresolved", False):
+            where = (f"+{len(defects) - 1} more, and the loop is re-drafting them with the gates' "
+                     "own words at every feature boundary")
     except Exception:                                               # noqa: BLE001 - a display line
         pass
     return f" — {defects[0][:120]}" + (f", {where}" if len(defects) > 1 else "")

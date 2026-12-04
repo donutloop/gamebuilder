@@ -1279,6 +1279,8 @@ class PlannerRefusalTests(unittest.TestCase):
     """
 
     LIVE = [
+        {"title": "Initialize Godot Project", "detail": "Create the project and its main scene",
+         "verify": "godot --path . --quit", "priority": 5},
         {"title": "Install Godot templates", "detail": "Download and install the export templates",
          "verify": "godot_cli_validate", "priority": 10},
         {"title": "Neon material for snake", "detail": "emissive PBR",
@@ -1310,8 +1312,50 @@ class PlannerRefusalTests(unittest.TestCase):
 
     def test_the_items_that_name_a_real_instrument_are_kept(self):
         kept, refusals = self._kept_titles(self.LIVE)
-        self.assertEqual(kept, ["Neon material for snake", "Self collision game over"], refusals)
-        self.assertEqual(refusals, [r for r in refusals if "Install" in r or "vibes" in r])
+        self.assertEqual(kept, ["Initialize Godot Project", "Neon material for snake",
+                                "Self collision game over"], refusals)
+        self.assertEqual(refusals, [r for r in refusals if "Install" in r or "vibes" in r
+                                    or "Initialize Godot Project" in r])
+
+    def test_a_hand_written_engine_command_is_carried_onto_the_audited_door_not_refused(self):
+        """`godot --path . --quit` is the engine's own spelling of a pass this loop already ships.
+
+        The live run refused it — the check compared the *first word* against `"godot "`, which can
+        never be true once the string has been split — and the project spent its first feature with
+        nobody assigned to scaffolding it while the terminal said `names no instrument that can
+        decide it`. Two wrongs in one line: the item was real work, and the raw command is also not
+        the door the loop should run (the registry pass is the one with the guard, the jail, the
+        capability probe, the memory admission and the one GPU seat behind it). So: carry it, and say
+        that you carried it.
+        """
+        from gamebuilder.core.planner import is_carried
+        kept, refusals = refuse_unverifiable(
+            [{"title": "Initialize Godot Project", "detail": "create the project",
+              "verify": "godot --path . --quit", "priority": 5}])
+        self.assertEqual(len(kept), 1, "real, decidable work may not be dropped over spelling")
+        self.assertEqual(kept[0]["verify"], "godot_cli_validate")
+        receipts = [r for r in refusals if is_carried(r)]
+        self.assertEqual(len(receipts), 1, refusals)
+        self.assertIn("godot --path . --quit", receipts[0])
+        self.assertIn("godot_cli_validate", receipts[0])
+        self.assertEqual([r for r in refusals if not is_carried(r)], [])
+
+    def test_a_test_command_written_by_hand_becomes_the_test_lane(self):
+        kept, _ = refuse_unverifiable(
+            [{"title": "Collision suite", "detail": "x", "verify": "godot --headless tests/",
+              "priority": 1}])
+        self.assertEqual(kept[0]["verify"], "godot_cli_test")
+
+    def test_a_wish_is_still_a_refusal_and_never_a_receipt(self):
+        # The mutation direction: if everything became a "carried" receipt, the planner would queue
+        # undecidable work again and the ladder would pay for it forever.
+        from gamebuilder.core.planner import is_carried
+        kept, refusals = refuse_unverifiable(
+            [{"title": "Check the vibes", "detail": "x", "verify": "visually inspect the game",
+              "priority": 1}])
+        self.assertEqual(kept, [])
+        self.assertEqual([r for r in refusals if not is_carried(r)], refusals)
+        self.assertFalse(any(is_carried(r) for r in refusals))
 
     def test_every_instrument_the_planner_accepts_is_a_shipped_tool(self):
         # The parity discipline `VERIFY_COMMANDS` and `HARNESS_ARGS` obey. A verify naming a tool that
@@ -1331,12 +1375,19 @@ class PlannerRefusalTests(unittest.TestCase):
                          reporter=lines.append, sleep=lambda s: None,
                          planner=lambda seed, rm: [dict(i) for i in self.LIVE])
         added = loop._plan_more("3d neon snake")
-        self.assertEqual(added, 2)
+        self.assertEqual(added, 3)
         self.assertEqual([f.title for f in ledger.features],
-                         ["Neon material for snake", "Self collision game over"],
+                         ["Initialize Godot Project", "Neon material for snake",
+                          "Self collision game over"],
                          "the refused items must not be in the queue at all")
         self.assertTrue(any("planner refused" in l and "Install Godot templates" in l for l in lines),
                         f"a dropped item nobody hears is the same failure as an empty ledger: {lines}")
+        self.assertTrue(
+            any("planner carried" in l and "Initialize Godot Project" in l for l in lines),
+            "a repair printed under `refused` is a fact about the loop mistaken for a fact about "
+            f"the plan: {lines}")
+        self.assertEqual([f.verify for f in ledger.features if f.title == "Initialize Godot Project"],
+                         ["godot_cli_validate"], "the queue must hold the audited door")
 
 
 class OperatorStopIsNotAFailureTests(unittest.TestCase):

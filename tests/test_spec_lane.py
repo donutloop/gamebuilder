@@ -583,7 +583,13 @@ class FactorySpecLaneTests(unittest.TestCase):
         self.assertEqual(staffed[0].priority, 0, "a known-broken rule outranks new features")
         self.assertIn("seed 7", staffed[0].detail)
 
-    def test_a_set_that_spent_its_repair_budget_tells_a_person_instead_of_paying_again(self):
+    def test_a_set_that_spent_its_repair_budget_changes_the_move_instead_of_paying_again(self):
+        """The bound stops a *reprint*, never the work: the loop staffs what it cannot yet measure.
+
+        A falsified rule that survives N repair passes is almost always an experiment that cannot see
+        the fact it is judging, so the next move is the missing instrumentation, not a fifth pass and
+        emphatically not a note for a human to open tomorrow (`NEEDS_OPERATOR.md` is deleted).
+        """
         self._capture([self._fail()])
         self.gf._spec_lane(self.feature, self.out)
         store = self.gf.counterexamples
@@ -592,9 +598,16 @@ class FactorySpecLaneTests(unittest.TestCase):
             store.note_repair(self.feature.id, fp)
         blockers = self.gf._spec_lane(self.feature, self.out)
         self.assertIn("repair pass", blockers[0])
-        self.assertIn("NEEDS_OPERATOR", blockers[0])
-        self.assertTrue((self.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").is_file(),
-                        "the escalation has to be a file a human can find, not a log line")
+        self.assertIn("staffed", blockers[0])
+        self.assertNotIn("NEEDS_OPERATOR", blockers[0])
+        self.assertFalse((self.tmp / ".gamebuilder" / "NEEDS_OPERATOR.md").exists(),
+                         "an unresolved refusal is a record the loop acts on, not a request for help")
+        staffed = [f for f in self.ledger.features if "measurable by the instrument" in f.title]
+        self.assertTrue(staffed, "the bound bought nothing at all — the loop stopped instead of "
+                                 "changing the approach: %s" % [f.title for f in self.ledger.features])
+        self.assertEqual(staffed[0].priority, 0)
+        self.assertIn("GBSpec", staffed[0].detail,
+                      "the task names the recorder call that makes the fact visible")
 
     def test_no_capture_refuses_nothing_but_says_loudly_that_nothing_was_measured(self):
         blockers = self.gf._spec_lane(self.feature, self.out)

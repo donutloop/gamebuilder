@@ -65,7 +65,8 @@ class SteerPrompt:
                  stdin: Any = None, stdout: Any = None,
                  theme: Any = None, author: str = "", prompt: str = "steer› ",
                  clock: Callable[[], float] = time.time, on_stop: Callable[[], Any] | None = None,
-                 enabled: bool | None = None, poll_s: float = 0.05) -> None:
+                 enabled: bool | None = None, poll_s: float = 0.05,
+                 status: Callable[[], str] | None = None) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.inbox = inbox
         self.feed = feed
@@ -77,6 +78,11 @@ class SteerPrompt:
         self.prompt = prompt
         self.clock = clock
         self.on_stop = on_stop
+        #: The operator's console (`gamebuilder/console.py`), injected as a *reader*.
+        #: This lane imports no toolkit and holds no scope: `/status` asks somebody else
+        #: to describe the run and prints the answer, so the lane's own rule — data, never
+        #: permission — survives a richer screen.
+        self.status = status
         self.poll_s = poll_s
 
         self._buf = ""
@@ -316,6 +322,21 @@ class SteerPrompt:
         self._receipt(kind, text)
 
     def _status(self) -> None:
+        # The operator's console. When the run handed this lane a `status` callable
+        # (`gamebuilder/console.py`) it answers the whole question — what the loop is doing, on
+        # which feature, with how much of its clock and how much of the box left, what it has spent,
+        # what it could not settle, what it last refused. Without one it still answers the one fact
+        # this lane owns: its own queue.
+        if self.status is not None:
+            try:
+                text = self.status()
+            except Exception as exc:                            # noqa: BLE001 - never into the loop
+                # The reason rides on the line (rule 20): a console that goes quiet because of a
+                # bug is indistinguishable from a console with nothing to say.
+                text = (f"  console unreadable ({type(exc).__name__}: {exc}) — reporting the "
+                        f"queue alone\n")
+            if text:
+                self._write(text if text.endswith("\n") else text + "\n")
         state = {}
         try:
             state = self.inbox.queue_state() if hasattr(self.inbox, "queue_state") else {}

@@ -1693,3 +1693,13 @@ asserted (AGENTS rule 40 is the rule these became), and the log is kept in
       `godot_cli_project_setting` called twice by whoever remembers both keys. The fix is one door — a
       `renderer=` argument on `godot_cli_new_project`/a small `godot_cli_renderer` that writes the pair and
       reads it back, the way the lighting lane refuses to believe a property it did not re-read.
+
+- [ ] **The console reports; it does not schedule.** `gamebuilder/console.py` answers `/status` from the
+      beat, the ledger, the roadmap, the host probe and the run log. It has no agenda term and buys
+      nothing, on rule 29's argument: "you have not looked at the rest of the game" is not a feature with
+      an instrument. If a diversity term ever becomes justified it belongs in `core/agenda.py`'s tie-break,
+      not here.
+- [ ] **`/status` is pull-only.** The feed's heartbeat carries the material changes; a periodic console
+      repaint would be a second voice for facts the heartbeat already owns (rule 20). An operator who
+      wants the snapshot every N seconds is asking for the run log tailed, which is what
+      `.gamebuilder/runlog/<session>.jsonl` is for.

@@ -545,6 +545,70 @@ class ContractDoorLoggingTests(_TeamCase):
                       "the door this call took is the first thing a debugging reader asks")
         self.assertIn("source default", body, "and the answer names who designed it")
 
+class SessionClockPublishedTests(_TeamCase):
+    """The session's own budget is *published*, so the operator's console can state it.
+
+    `gamebuilder/console.py` prints `session clock 240s of 700s`. A display line that reads
+    attributes nobody sets is worse than no line: it silently never fires, and the reader learns to
+    distrust the screen. Rule 15's denominator — the division that killed eighteen engineer sessions
+    at exactly 420 s — had never been readable anywhere but the debug log.
+    """
+
+    def test_the_running_sessions_clock_is_published_and_cleared(self):
+        cfg, ledger, gf = make(self.tmp)
+        cfg.autopilot.minutes_per_feature = 12.0            # 720 s over the team
+        ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board",
+                   acceptance="advances one cell per tick", verify="godot_cli_test")
+        seen = {}
+
+        class Team(TeamFactory):
+            def __call__(self, **kw):
+                h = super().__call__(**kw)
+                agent = h.agent
+                original = agent.run
+
+                def run(*a, **k):
+                    ap = getattr(gf, "autopilot", None)
+                    seen[h.role] = (getattr(ap, "_role_minutes", "MISSING"),
+                                    getattr(ap, "_role_deadline_left", "MISSING"))
+                    return original(*a, **k)
+
+                agent.run = run
+                return h
+
+        team = Team(behaviour={"qa": GOOD_QA}, verdicts=["approve"])
+        gf.harness_factory = team
+        gf.run("neon snake", max_features=1)
+
+        engineer = seen.get("engineer")
+        self.assertIsNotNone(engineer, f"the engineer never ran: {sorted(seen)}")
+        minutes, left = engineer
+        self.assertNotEqual(minutes, "MISSING",
+                            "the console asks for a clock the factory never publishes")
+        self.assertTrue(minutes and minutes > 0, f"published budget is not a number: {engineer}")
+        self.assertTrue(left and left > 0, f"the remaining time is not counting down: {engineer}")
+        self.assertLessEqual(left, minutes * 60.0)
+        ap = gf.autopilot
+        self.assertIsNone(getattr(ap, "_role_minutes", "MISSING"),
+                          "a stale clock left on the autopilot would be printed as the next role's")
+        self.assertIsNone(getattr(ap, "_role_deadline_left", "MISSING"))
+
+    def test_the_console_renders_that_clock_from_the_autopilot(self):
+        """The two sides of one fact, joined: the console reads what `_run_role` publishes."""
+        from gamebuilder.console import Console
+
+        class Ap:
+            _role_minutes = 12.0
+            _role_deadline_left = 400.0
+            outcomes: list = []
+            ledger = None
+
+        con = Console(workspace=self.tmp, autopilot=lambda: Ap(), metrics=lambda: None)
+        blob = "\n".join(con.lines())
+        self.assertIn("session clock 400s of 720s", blob, blob)
+
+
+
 class BudgetShareTests(_TeamCase):
     """The feature's wall clock belongs to the sessions that **run**, not to the roster.
 

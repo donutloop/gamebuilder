@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -126,6 +127,32 @@ class _Handler(BaseHTTPRequestHandler):
             ])
         elif mode == "empty":
             payload = sse([chunk({"content": ""})], done=True)
+        elif mode == "heartbeat":
+            # The wedge the live run actually hit: the connection stays warm — keep-alive comments
+            # keep arriving, so the socket read never times out — and *no token ever lands*. Two
+            # sessions on `snake_03122026` sat 742 s and 900 s in this state with the terminal
+            # saying only `… waiting for first token`.
+            for _ in range(int(_Handler.behaviour.get("beats", 40))):
+                try:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(float(_Handler.behaviour.get("beat_s", 0.02)))
+            return                                     # never finishes, never answers
+        elif mode == "chatty":
+            # The mutation pair: a slow stream that *is* producing is not a wedge, however long it
+            # takes. A ceiling that accused an honest 20-second generation would be a new way to
+            # lose a healthy run.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for i in range(int(_Handler.behaviour.get("beats", 20))):
+                self.wfile.write(sse([chunk({"content": f"w{i} "})], done=False))
+                self.wfile.flush()
+                time.sleep(float(_Handler.behaviour.get("beat_s", 0.02)))
+            self.wfile.write(sse([chunk({}, finish="stop"), chunk(usage=usage)]))
+            return
         elif mode == "slow-finish":
             self.wfile.write(sse([chunk({"content": "partial"})]))
             self.wfile.flush()
@@ -150,9 +177,14 @@ def make_client(**over) -> tuple[LLMClient, ThreadingHTTPServer]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     serve_forever_in_thread(srv, name="gb-stub-llm")
     model = over.pop("model", "qwen3.8-flash-next")
+    # Defaults the whole file relies on, applied *under* the caller's overrides: a test that asks
+    # for its own `max_retries` or `request_timeout_s` means it, and used to die with
+    # "multiple values for keyword argument" instead.
+    kwargs = dict(max_retries=2, retry_base_delay_s=0.05, retry_max_delay_s=0.2,
+                  request_timeout_s=8.0)
+    kwargs.update(over)
     cfg = LLMConfig(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
-                    model=model, max_retries=2, retry_base_delay_s=0.05,
-                    retry_max_delay_s=0.2, request_timeout_s=8.0, **over)
+                    model=model, **kwargs)
     return LLMClient(cfg, TokenEstimator()), srv
 
 
@@ -350,6 +382,65 @@ class ToolArgumentRepairTest(unittest.TestCase):
     def test_salvaged_names_the_keys_the_model_was_reaching_for(self):
         call = ToolCall(id="c", name="godot_cli_scene", arguments='{"op": "add", "scene": "scenes/main.tscn", "node":')
         self.assertEqual(call.salvaged(), ["node", "op", "scene"])
+
+
+class IdleStreamTest(unittest.TestCase):
+    """A stream that answers nothing is a transport fault, not a reason to wait.
+
+    `core/feed.py` may print a proof-of-life line, but a session that never receives a token is not
+    iterating — it is *blocked*, and rule 18 says the loop must not hang on an unbounded wait. The
+    socket timeout cannot catch this shape (bytes keep arriving), so the client measures the silence
+    between *useful* events and hands the breach to the retry ladder it already has.
+    """
+
+    def _client(self, mode, **over):
+        # `beats`/`beat_s` steer the stub; everything else is a real client config field.
+        _Handler.behaviour = {"mode": mode}
+        for k in ("beats", "beat_s"):
+            if k in over:
+                _Handler.behaviour[k] = over.pop(k)
+        cfg = dict(idle_event_timeout_s=0.3, first_token_timeout_s=0.3,
+                   max_retries=0, request_timeout_s=30.0)
+        cfg.update(over)
+        return make_client(**cfg)
+
+    def test_a_warm_stream_that_never_answers_is_a_retryable_stall(self):
+        c, srv = self._client("heartbeat", beats=400, beat_s=0.02)
+        self.addCleanup(srv.shutdown); self.addCleanup(srv.server_close)
+        with self.assertRaises(LLMError) as cm:
+            c.chat([Message.user("hi")])
+        self.assertEqual(cm.exception.kind, "stalled", cm.exception)
+        self.assertTrue(cm.exception.retryable,
+                        "a stall the ladder may not retry is a run that stops on a grumpy server")
+        self.assertIn("waiting for the first token", str(cm.exception),
+                       "the sentence has to say which half of the run went quiet")
+
+    def test_a_slow_stream_that_is_answering_is_never_accused(self):
+        c, srv = self._client("chatty", beats=20, beat_s=0.05)   # ~1s > the 0.3s bound
+        self.addCleanup(srv.shutdown); self.addCleanup(srv.server_close)
+        res = c.chat([Message.user("hi")])
+        self.assertIn("w0", res.text)
+        self.assertEqual(res.finish_reason, "stop")
+
+    def test_the_bound_is_a_knob_and_zero_means_the_socket_timeout_is_the_only_governor(self):
+        c, srv = self._client("heartbeat", beats=5, beat_s=0.02,
+                              idle_event_timeout_s=0.0, first_token_timeout_s=0.0)
+        self.addCleanup(srv.shutdown); self.addCleanup(srv.server_close)
+        # Five keep-alives then silence: with the ceiling off, the client returns what it has
+        # (nothing) and the empty-response path is the one that speaks, not the stall path.
+        try:
+            c.chat([Message.user("hi")])
+            self.fail("an unanswered stream must not be returned as an answer")
+        except LLMError as exc:
+            self.assertNotEqual(exc.kind, "stalled", exc)
+
+    def test_the_config_reaches_the_client_by_name(self):
+        # Rule 18's documented-override lesson: a field nobody reads is a switch that does not work.
+        from gamebuilder.config import LLMConfig
+        self.assertIn("idle_event_timeout_s", {f.name for f in __import__("dataclasses").fields(LLMConfig)})
+        c, srv = make_client(idle_event_timeout_s=7.5)
+        self.addCleanup(srv.shutdown); self.addCleanup(srv.server_close)
+        self.assertEqual(c.cfg.idle_event_timeout_s, 7.5)
 
 
 class FailurePathTest(unittest.TestCase):
