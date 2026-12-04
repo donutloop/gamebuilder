@@ -46,7 +46,7 @@ def _contract(path: str, owns: list[str], *, forbidden: list[str] | None = None,
     return SimpleNamespace(
         path=path, systems=["move"], api=["setup", "reset"], signals=["changed"],
         owns_state=owns, depends_on=[], forbidden_deps=forbidden or [],
-        reports=["score"], reads=[], cases=[_case(k) for k in kinds],
+        reports=list(owns), reads=[], cases=[_case(k) for k in kinds],
         verify="godot_cli_test",
     )
 
@@ -227,6 +227,100 @@ class MarkupTests(_Ws):
         doc = P.PaperStore(self.ws).build(description="a game", plan=plan, arch=_arch()).render()
         self.assertIn("cells/second?", doc)
         self.assertNotIn("second.?", doc)
+
+
+    def test_a_reporter_that_is_not_the_owner_is_said_rather_than_printed_twice(self):
+        """Definition 2 owns a value; Definition 6 may not silently hand the same value to a module.
+
+        The fixture used to give every module `reports=["score"]`, and the generated document printed
+        `score ↦ food.gd` two paragraphs after `score ↦ move.gd`. The renderer may not smooth that over
+        (the contract is what it is) and may not print it as though it were unremarkable: the reader is
+        shown the disagreement, with the owner named.
+        """
+        self._midrun()
+        honest = _arch()                      # reports == owns_state: the healthy shape
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                           plan=self._plan_with_rules(), arch=honest)
+        assert paper is not None
+        doc = paper.render()
+        self.assertNotIn("reports a value it does not own", doc,
+                         "a contract that agrees with itself must not be accused")
+        strayed = _arch()
+        strayed.contracts[1].reports = ["score"]        # food.gd claims to report move.gd's value
+        paper2 = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                            plan=self._plan_with_rules(), arch=strayed)
+        assert paper2 is not None
+        line = [ln for ln in paper2.render().splitlines() if "↦" in ln and "score" in ln]
+        self.assertTrue(any("does not own" in ln and "move.gd" in ln for ln in line),
+                        f"the disagreement is invisible:\n{line}")
+
+    def test_a_shortened_line_names_what_it_dropped_and_where_the_rest_lives(self):
+        """Rule 20, applied to the paper: five `[:200]` cuts, one bare sentence ending mid-word.
+
+        The operator's `docs/RESEARCH.md` carried
+        `architecture lane: arch-invalid: … the same names the invariant lan` — the cut was invisible,
+        and the complete refusal was sitting in `.gamebuilder/architecture.json` two directories away.
+        """
+        self._midrun()
+        long_problem = ("arch-invalid: contracts[1].reports: 'input_mapped(move_up)' is not a valid "
+                        "name — hint: a fact the game reports: `score`, `SnakeHead.position` or "
+                        "`Arena/Snake/score` — the same names the invariant lane takes as a rule "
+                        "subject, and the gate refuses anything else " + ("detail " * 40))
+        arch = _arch(); arch.problems = [long_problem]
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                           plan=self._plan_with_rules(), arch=arch)
+        assert paper is not None
+        doc = paper.render()
+        hits = [ln for ln in doc.splitlines() if "architecture lane:" in ln]
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn(long_problem[:60], hits[0], "the head of the refusal survives")
+        self.assertIn(long_problem[-20:], hits[0],
+                      "and so does the tail — a head-only cut hides the consequence of the refusal")
+        self.assertNotIn("and the gate refuses anything else", hits[0], "the middle is what got cut")
+        self.assertIn("chars", hits[0], "the drop must name itself (rule 20: no bare `…`)")
+        self.assertIn("+", hits[0])
+        self.assertIn(".gamebuilder/architecture.json", hits[0],
+                      "and name where the whole bytes are, or the reader cannot go and look")
+        self.assertEqual(P.clip("a short refusal that needs no cutting", 200),
+                         "a short refusal that needs no cutting",
+                         "shortening is a bound, not a rewrite of everything that passes through it")
+
+    def test_registered_rules_are_not_reported_as_unregistered_when_only_the_capture_is_missing(self):
+        """§1 asks the questions the design registered; §6.2 may not then say none exist.
+
+        The two sections used to contradict each other on the operator's own artefacts: §1 listed the
+        design's rules and §6.2 answered "No rules were registered". What is missing is the *capture*,
+        and that is a different fact — with a different fix (`godot_cli_spec`).
+        """
+        self._midrun()
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake",
+                                            plan=self._plan_with_rules(), arch=_arch())
+        assert paper is not None
+        doc = paper.render()
+        self.assertNotIn("No rules were registered", doc,
+                         "§1 lists four registered rules; §6.2 contradicts the paper's own §1")
+        self.assertIn("4 rule(s) are registered in the design", doc)
+        self.assertIn("none has been captured", doc)
+        self.assertIn("godot_cli_spec", doc, "the absence must come with the instrument that lifts it")
+        # The other direction: a project with no registered rules keeps the original sentence.
+        bare = _plan()
+        bare.invariants = []
+        paper2 = P.PaperStore(self.ws).build(description="a 3d neon snake", plan=bare, arch=_arch())
+        assert paper2 is not None
+        self.assertIn("No rules were registered", paper2.render())
+
+    def test_a_rule_whose_id_is_its_kind_is_named_once(self):
+        """A harness-registered rule arrives with `id == kind`; printing both is caption stutter."""
+        self._midrun()
+        plan = _plan()
+        plan.invariants = [{"id": "input_mapped", "kind": "input_mapped",
+                            "args": {"actions": ["move_up"]}}]
+        paper = P.PaperStore(self.ws).build(description="a 3d neon snake", plan=plan, arch=_arch())
+        assert paper is not None
+        line = [ln for ln in paper.render().splitlines() if ln.lstrip().startswith("- RQ(rule")][0]
+        self.assertIn("`input_mapped`", line)
+        self.assertNotIn("`input_mapped` · input_mapped", line,
+                         f"the same word twice is the caption voice, not a fact: {line}")
 
 
 class AssemblyTests(_Ws):

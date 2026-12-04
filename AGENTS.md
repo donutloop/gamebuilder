@@ -35,10 +35,16 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, **2282 now** at
-   **248s serial / 213s wall /
-   256 worker-seconds**, box peak 1 — the newest twenty-seven are rules 42–44, the paper lane and the
-   pre-flight: five in `tests/test_godot_project.py` (`ScenePreflightTests`: six heavy passes refusing
+   (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
+   **2286 now** at
+   **253s serial / 220s wall /
+   263 worker-seconds**, box peak 1 — the newest thirty-one are rules 42–44, the paper lane and the
+   pre-flight: nine in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render
+   three cells, a planted `a | b\nc` in a results row may not grow a column or a line, §1's research
+   questions must carry the design's own sentence plus the mapped actions and the transition's
+   states/guard, a cut line must name its dropped count and the file holding the rest, §6.2 may not
+   contradict §1 about registered rules, and a reporter that is not the owner is said with the owner
+   named — every one mutation-checked), five in `tests/test_godot_project.py` (`ScenePreflightTests`: six heavy passes refusing
    a sceneless project with **zero boots recorded**, a traversal refused as `sandbox` before its bytes
    are asked about, a project with a real scene still reaching the engine, an unreadable scan never
    refusing, and the four main-scene regexes gone), five in `tests/test_paper_lane.py` (`MarkupTests`: the shipped vocabulary row must render three
@@ -2338,8 +2344,16 @@ no completion**, which is exactly why it can afford to run every time. These hol
   `?` — a `?` in a results row is a value the reader has to go and decode. Held by
   `tests/test_paper_lane.py::MarkupTests` (the shipped vocabulary row asserts four unescaped pipes =
   three cells; a planted `a | b\nc` in a claims row must not grow a column or a line; the RQ lines are
-  distinct per rule, name the mapped actions, the states and the guard, and contain no `(?)` — all three
+  distinct per rule, name the mapped actions, the states and the guard, and contain no `(?)`; a 430-char
+  architecture refusal must keep its head **and** its tail and name the dropped count and the file that
+  holds the rest; §6.2 may not say "no rules were registered" two sections after §1 listed four; and a
+  reporter that is not the owner of the value it reports is *said*, with the owner named — every one
   mutation-checked: unescape `cell()` or restore the old `subject`-only renderer and the run fails).
+  Four naive `[:200]` cuts in the renderer were the same failure in the same document: `paper.clip()`
+  keeps head **and** tail, counts lines *before* collapsing them (a number in the accounting must be
+  measured, not estimated) and names the artefact holding the whole bytes; and
+  `RQ(rule \`input_mapped\` · input_mapped)` printed one word twice whenever a harness-registered rule
+  used its own kind as its id.
 
 * **A paper over an unstarted project is fiction with a title page.** With no plan, no contract, no
   capture and no ledger line, `build()` returns `None` and writes nothing (rule 8, one level up).
