@@ -252,16 +252,34 @@ def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = F
     # is the one `cli` accepts, and the first suppressed event is quoted so the sentence can be
     # checked against the file it describes (rule 20: a hint names a door that opens).
     ls = log_status if isinstance(log_status, dict) else {}
-    hidden = int(ls.get("suppressed") or 0)
-    if hidden and str(ls.get("state") or "") != "off":
-        first = str(ls.get("suppressed_first") or "")
-        said = (f"  {t.muted}log{t.reset} {hidden} line(s) sat below the "
-                f"{t.yellow}{ls.get('level') or 'info'}{t.reset}{t.muted} floor and were not written")
-        if first:
-            said += f"{t.reset}{t.muted}; the first was `{first}`"
-        said += (f"{t.reset}{t.muted} — {t.cyan}--log-level debug{t.reset}{t.muted} "
-                 f"(or GB_LOG_LEVEL=debug) keeps what the loop knows and the screen does not show"
-                 f"{t.reset}")
+    state = str(ls.get("state") or "")
+    if state == "off":
+        # A missing log is a named absence (rule 6 of the one-command lane), and the reason is the
+        # one the writer recorded — not a guess about the filesystem.
+        out.append(f"  {t.muted}log{t.reset} {t.yellow}off{t.reset}{t.muted} — "
+                   f"{ls.get('reason') or 'not writable'}: the run kept no records of its own{t.reset}")
+    elif state:
+        counts = ls.get("counts")
+        written = (sum(int(v or 0) for v in counts.values()) if isinstance(counts, dict) else 0)
+        path = str(ls.get("jsonl") or ls.get("path") or "")
+        where = path if path else f"{t.muted}(path unknown){t.reset}"
+        said = f"  {t.muted}log{t.reset} {where}"
+        if written:
+            said += f"{t.muted} · {written} record(s){t.reset}"
+        hidden = int(ls.get("suppressed") or 0)
+        if hidden:
+            # …and what the floor swallowed. `log.debug("why we dropped it")` has lived in this
+            # package since the beginning and was unreachable twice over — no handler, then a floor
+            # that hid it without saying how much — so a debugging reader had no reason to suspect a
+            # whole class of explanation existed. The count is measured at the floor and the first
+            # suppressed event is quoted, so the sentence can be checked against the file above it.
+            first = str(ls.get("suppressed_first") or "")
+            said += (f"{t.muted} · {hidden} line(s) sat below the "
+                     f"{t.yellow}{ls.get('level') or 'info'}{t.reset}{t.muted} floor and were not written")
+            if first:
+                said += f"; the first was `{first}`"
+            said += (f" — {t.cyan}--log-level debug{t.reset}{t.muted} (or GB_LOG_LEVEL=debug) keeps "
+                     f"what the loop knows and the screen does not show{t.reset}")
         out.append(said)
     return out
 

@@ -121,6 +121,43 @@ class DebugFloorTests(unittest.TestCase):
                          "a count with no example cannot be checked against the file")
         self.assertEqual(st["level"], "info", "and the reader has to see which floor was in force")
 
+    def test_the_closing_block_tells_a_reader_where_the_records_are(self):
+        """Debugging a run starts with opening its file, and the closing block never said where it was.
+
+        One row carries the path, how much was written, and what the floor hid — one fact per clause,
+        and nothing said when the log never opened (a `0 records` line about a log that was off is the
+        flattering zero this repository refuses everywhere else).
+        """
+        from gamebuilder.report import summary_lines
+        from gamebuilder.util.term import strip_ansi
+
+        class R:
+            seed, wall_s, stop_reason, outcomes, done, failed, turns, tool_calls = \
+                "s", 10.0, "", [], 0, 0, 0, 0
+
+        class L:
+            def stats(self):
+                return {"open": 0}
+
+            def next(self):
+                return None
+
+        rows = [strip_ansi(l) for l in summary_lines(R(), L(), log_status={
+            "state": "writing", "jsonl": "/p/.gamebuilder/runlog/s.jsonl",
+            "counts": {"info": 90, "warning": 4}, "level": "info", "suppressed": 12,
+            "suppressed_first": "agenda gains"})]
+        row = [r for r in rows if r.startswith("  log")]
+        self.assertEqual(len(row), 1, "one row for the log, not one per fact about it")
+        self.assertIn("/p/.gamebuilder/runlog/s.jsonl", row[0], "the door has to be openable")
+        self.assertIn("94 record(s)", row[0], "what was written, summed from the counts")
+        self.assertIn("12 line(s)", row[0], "and what the floor hid, in the same sentence")
+        off = [strip_ansi(l) for l in summary_lines(R(), L(), log_status={
+            "state": "off", "reason": "PermissionError: denied", "suppressed": 90})]
+        said = [r for r in off if r.startswith("  log")]
+        self.assertEqual(len(said), 1)
+        self.assertIn("PermissionError", said[0], "the writer's own reason, not a guess")
+        self.assertNotIn("90", said[0], "a log that never opened has no counts to report")
+
     def test_the_same_run_at_debug_writes_them_and_reports_no_suppression(self):
         log = self._log("debug")
         log.event("architecture draft refused", level="debug", text="state_owners.score")

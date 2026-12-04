@@ -37,9 +37,9 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    modules;
    (1902 tests then, 1926 then, 1940 then, 2160 then, 2255 then, 2272 then, 2277 then, 2282 then,
    2286 then,
-   **2316 now** at
-   **257s serial / 215s wall /
-   258 worker-seconds**, box peak 1 — the newest thirty are rule 44's debug lane (seven in
+   **2317 now** at
+   **247s serial / 222s wall /
+   265 worker-seconds**, box peak 1 — the newest thirty-one are rule 44's debug lane (seven in
    `tests/test_architecture_lane.py` and `tests/test_factory.py`: the bridged run log must hold a
    refused draft's whole validator sentence with its round number, a not-ready review its gate count and
    defects, and which of the contract's three doors opened; five in `tests/test_diag_lane.py`: the drop
@@ -2791,11 +2791,14 @@ Six things are now true, each asserted where it lives:
   The terminal keeps the cut form; the log keeps the bytes, so "which gate, and on what field?" has an
   answer without re-running the feature. `tests/test_architecture_lane.py` reads the bridged JSONL back
   and asserts the text, the round number and the gate count.
-* **A filtered level is counted, not merely obeyed.** `RunLog.suppressed`/`suppressed_first` tally what
-  the floor swallowed, `status()` carries them, and the closing block says `log 412 line(s) sat below
-  the info floor and were not written; the first was `agenda gains` — --log-level debug keeps …`,
-  printed only when the count is non-zero and the log is not `off`. An uncounted filter is this
-  repository's confident zero again — `counts()` alone cannot tell "the loop had nothing to say at
+* **A filtered level is counted, not merely obeyed, and the file is named.** One closing row carries
+  the log's path, how many records it holds and what the floor hid — `log
+  .gamebuilder/runlog/<session>.jsonl · 94 record(s) · 412 line(s) sat below the info floor and were
+  not written; the first was `agenda gains` — --log-level debug keeps …` — and when the log never
+  opened it says `log off — PermissionError: denied` with the writer's own reason and **no counts**, because
+  a `0 records` line about a log that was off is the flattering zero again. Debugging a run starts with
+  opening its file, and until this row the closing block never said where it was. An uncounted filter is
+  this repository's confident zero too — `counts()` alone cannot tell "the loop had nothing to say at
   debug" from "you filtered it out" — and the flag the line names is checked against the real parser,
   because a hint that sends a reader to a flag which exits 2 is rule 43's broken door.
 * **A claim and a measurement may not share a name.** The journal's pre-call row now says
