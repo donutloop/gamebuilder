@@ -32,7 +32,8 @@ sys.path.insert(0, str(ROOT))
 from gamebuilder.config import load_config                                  # noqa: E402
 from gamebuilder.core.agent import TurnResult                                 # noqa: E402
 from gamebuilder.core.autopilot import Autopilot, FeatureOutcome              # noqa: E402
-from gamebuilder.core.planner import _extract_json, plan_features             # noqa: E402
+from gamebuilder.core.planner import (_extract_json, plan_features, refuse_unverifiable,
+                                      INSTRUMENTS)             # noqa: E402
 from gamebuilder.core.roadmap import ACTIVE, BLOCKED, DONE, FAILED, Roadmap   # noqa: E402
 from gamebuilder.core.metrics import RunMetrics                                # noqa: E402
 from gamebuilder.core.session import Session                                  # noqa: E402
@@ -1224,6 +1225,123 @@ class LivePlannerTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertTrue(seen[0].strip())
         self.assertEqual(seen[0], seen[1], "volatile facts must go in the user turn, not the system prompt")
+
+
+class PlannerRefusalTests(unittest.TestCase):
+    """Two refusals the live run paid for: toolchain work as a feature, and an item with no instrument.
+
+    `Workspace/snake_03122026` (2026-12-03) planned, from the model:
+    `Install Godot templates · verify: godot_cli_validate`. The loop convened a whole team on it — an
+    engineer session, QA's engine boot, a reviewer — burned an attempt, and when it failed the ladder
+    staffed `fix-no-captured-verdict-blocking-i` as a *repair* of it. An agent session cannot install
+    an engine component: that is the installer's job, which checks SHA256, magic bytes and the ELF
+    machine before executing anything. So the only honest ending for that feature was red — forever —
+    and the ladder kept paying for it. `core/generate.py` already refuses to queue an item with no
+    instrument; the planner, which is the lane that actually queued this one, did not.
+    """
+
+    LIVE = [
+        {"title": "Install Godot templates", "detail": "Download and install the export templates",
+         "verify": "godot_cli_validate", "priority": 10},
+        {"title": "Neon material for snake", "detail": "emissive PBR",
+         "verify": "godot_cli_screenshot", "priority": 20},
+        {"title": "Check the vibes", "detail": "make sure it feels good",
+         "verify": "visually inspect the game", "priority": 30},
+        {"title": "Self collision game over", "detail": "die on self-hit",
+         "verify": "tests/test_collision.gd", "priority": 40},
+    ]
+
+    def _kept_titles(self, items):
+        kept, refusals = refuse_unverifiable(items)
+        return [i["title"] for i in kept], refusals
+
+    def test_toolchain_work_is_refused_and_the_door_is_named(self):
+        from gamebuilder.toolchain import INSTALL_DOOR
+        kept, refusals = self._kept_titles(self.LIVE)
+        self.assertNotIn("Install Godot templates", kept,
+                         "a role session may not be convened to download an engine component")
+        said = next(r for r in refusals if "Install Godot templates" in r)
+        self.assertIn(INSTALL_DOOR, said,
+                      "the refusal must name the door that can do it — a bare no sends the loop "
+                      "back to the same call (and a hint naming a command that exits 2 is worse)")
+
+    def test_an_item_with_no_instrument_is_refused(self):
+        kept, refusals = self._kept_titles(self.LIVE)
+        self.assertNotIn("Check the vibes", kept)
+        self.assertTrue(any("Check the vibes" in r for r in refusals))
+
+    def test_the_items_that_name_a_real_instrument_are_kept(self):
+        kept, refusals = self._kept_titles(self.LIVE)
+        self.assertEqual(kept, ["Neon material for snake", "Self collision game over"], refusals)
+        self.assertEqual(refusals, [r for r in refusals if "Install" in r or "vibes" in r])
+
+    def test_every_instrument_the_planner_accepts_is_a_shipped_tool(self):
+        # The parity discipline `VERIFY_COMMANDS` and `HARNESS_ARGS` obey. A verify naming a tool that
+        # does not exist is an instruction nobody can follow, and the loop would pay a team for it.
+        from tests.test_tool_scope import universe
+        have = set(universe().names())
+        missing = {n for n in INSTRUMENTS if not n.startswith(("godot ", "make "))} - have
+        self.assertFalse(missing, f"planner INSTRUMENTS names tools the registry does not ship: {missing}")
+
+    def test_refusals_are_said_and_never_reach_the_roadmap(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gb-ap-plan-"))
+        cfg = make_cfg(tmp)
+        ledger = make_ledger(tmp)
+        ledger.set_seed("3d neon snake", "3d-neon-snake")
+        lines: list[str] = []
+        loop = Autopilot(cfg, ledger, harness_factory=lambda *a, **k: None,
+                         reporter=lines.append, sleep=lambda s: None,
+                         planner=lambda seed, rm: [dict(i) for i in self.LIVE])
+        added = loop._plan_more("3d neon snake")
+        self.assertEqual(added, 2)
+        self.assertEqual([f.title for f in ledger.features],
+                         ["Neon material for snake", "Self collision game over"],
+                         "the refused items must not be in the queue at all")
+        self.assertTrue(any("planner refused" in l and "Install Godot templates" in l for l in lines),
+                        f"a dropped item nobody hears is the same failure as an empty ledger: {lines}")
+
+
+class OperatorStopIsNotAFailureTests(unittest.TestCase):
+    """A person's Ctrl-C may not spend a feature's attempts or feed the escalation ladder.
+
+    The same run, one second later: the operator stopped the loop while QA was still queued. The
+    feature was booked `unverified — QA produced no machine-captured verdict`, which is both untrue
+    (nobody was asked for a verdict) and, worse, **the trigger string** the ladder's `REPAIRS` table
+    matches. The next thing the loop did was queue `fix-no-captured-verdict-blocking-i` at priority 0
+    and prepare to convene another team — work invented out of somebody pressing a key.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-ap-stop-"))
+        self.cfg = make_cfg(self.tmp)
+        self.ledger = make_ledger(self.tmp)
+        self.ledger.set_seed("3d neon snake", "3d-neon-snake")
+        self.ledger.add("Game over UI screen", priority=10)
+
+    def _stopped_pipeline(self, loop, feature, seed):
+        from gamebuilder.core.autopilot import INTERRUPTED
+        out = FeatureOutcome(seq=feature.seq if hasattr(feature, "seq") else 1,
+                             feature_id=feature.id, title=feature.title)
+        out.status, out.error = INTERRUPTED, "the operator asked the run to stop"
+        return out
+
+    def test_a_stopped_feature_keeps_its_attempts_and_asks_the_ladder_nothing(self):
+        lines: list[str] = []
+        stuck_calls: list[Any] = []
+        loop = Autopilot(self.cfg, self.ledger, harness_factory=lambda *a, **k: None,
+                         reporter=lines.append, sleep=lambda s: None,
+                         pipeline=self._stopped_pipeline)
+        loop.cabinet.decide = lambda *a, **k: stuck_calls.append(a) or type(
+            "Mv", (), {"name": "retry", "sleep_s": 0.0, "new_features": [], "hint": ""})()
+        rep = loop.run("3d neon snake", max_features=1)
+        feat = self.ledger.features[0]
+        self.assertEqual(feat.attempts, 0,
+                         f"a person's stop spent a feature attempt: {feat.attempts}")
+        self.assertEqual(feat.status, "planned")
+        self.assertEqual(rep.done, 0)
+        self.assertEqual(rep.failed, 0, "an interrupted feature is not a failed one")
+        self.assertTrue(any("ladder is not asked" in l for l in lines),
+                        f"the ladder was consulted about a stop: {lines}")
 
 
 if __name__ == "__main__":

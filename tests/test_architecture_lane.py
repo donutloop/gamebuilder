@@ -22,6 +22,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1502,3 +1503,230 @@ class ContractGateTests(unittest.TestCase):
         a = self._agent()
         a.cfg.safety.arch_required = False
         self.assertTrue(a.execute_tool("fs_write", {"path": "scripts/s.gd", "content": "x"}).ok)
+
+
+# ------------------------------------------------------- the dialect the model speaks --
+# Everything in this class was read out of one live run (`Workspace/snake_03122026`, 2026-12-03,
+# 21:27:28 → 21:31:25): three completions, 14 134 tokens, 236.78 s of wall clock, and **no document at
+# all**. Every draft died on `arch-invalid` about a *name* — `'get_state() -> StringName'`,
+# `'func get_next_position(current_pos: Vector2i, action: StringName) -> Vector2i'`, `'start_game()'`,
+# and `contracts[5].reports: 'snakehead.position'` — and the enforceable fallback died on the same
+# four refusals, because it copies the design's own rule subjects into `reports`. So the engineer
+# called `arch_status`, was told `missing`, and improvised a feature nobody had designed, while the
+# boot line printed `+3 more in .gamebuilder/architecture.json` about a file that had never existed.
+#
+# The rule these tests hold: the model gets the benefit of the doubt on **dialect** and none at all on
+# **claims**. Stripping `func`, a parameter list and a return type off a member name is GDScript's own
+# notation and changes no claim; `snakehead.position` is a name the *invariant lane* had already
+# accepted from the same answer, so the architecture may not refuse what the rule lane believed.
+class ModelDialectTests(unittest.TestCase):
+    """A naming fact is repaired with a receipt; an uncheckable claim is still refused."""
+
+    def _raw(self, **overrides) -> dict:
+        raw = healthy_raw()
+        raw.update(overrides)
+        return raw
+
+    def _contract(self, raw: dict, i: int = 0) -> dict:
+        return raw["contracts"][i]
+
+    def test_the_signatures_the_model_wrote_are_repaired_not_fatal(self):
+        # The three refusals the live run died on, verbatim, in one document.
+        raw = self._raw()
+        c = self._contract(raw)
+        c["api"] = ["start_game()", "get_state() -> StringName",
+                    "func get_next_position(current_pos: Vector2i, action: StringName) -> Vector2i"]
+        c["signals"] = ["state_changed(what: String)"]
+        receipts: list[str] = []
+        for _ in range(8):
+            try:
+                arch = A.validate(raw, description=DESC, source="model")
+            except A.ArchError as exc:
+                said = f"{exc.kind}: {exc}"
+                if A._repair_field(raw, said, receipts):
+                    continue
+                self.fail(f"a GDScript declaration was fatal, not repaired: {said}")
+            self.assertEqual(arch.contracts[0].api[:3],
+                             ["start_game", "get_state", "get_next_position"],
+                             "the member names survive; the signature lives in the file")
+            self.assertEqual(arch.contracts[0].signals[:1], ["state_changed"])
+            self.assertEqual(len(receipts), 4,
+                             "every repair is a receipt — a silent normalisation is the coercion "
+                             "this repository refuses everywhere else")
+            self.assertTrue(all("kept as" in r for r in receipts), receipts)
+            return
+        self.fail("the document never validated")
+
+    def test_a_name_that_is_not_a_name_is_still_fatal(self):
+        # The other direction: this is a dialect repair, not a way to push junk through. `Score!` is
+        # not a GDScript spelling of anything, and no harness may invent the name the author omitted.
+        raw = self._raw()
+        self._contract(raw)["api"] = ["Score!"]
+        with self.assertRaises(A.ArchError) as cm:
+            A.validate(raw, description=DESC, source="model")
+        self.assertIn("contracts[1].api", str(cm.exception))
+        self.assertFalse(A._repair_field(raw, f"arch-invalid: {cm.exception}", []),
+                         "a repair that would have to guess is a refusal")
+
+    def test_a_name_the_author_chose_is_never_relowercased(self):
+        # Lowercasing `GetState` would make the document disagree with the file that four gates read.
+        self.assertEqual(A._member_name("GetState"), (None, None))
+
+    def test_reports_accepts_the_names_the_rule_lane_already_accepted(self):
+        # `core/invariants.py` accepts any subject; `core/counterfactual.py` matches whole keys and
+        # trailing property names. One fact, one vocabulary — the live run proved what happens when a
+        # third lane refuses what the first two believed.
+        raw = self._raw()
+        c = self._contract(raw)
+        c["reports"] = ["snakehead.position", "Arena/Snake.score", "score"]
+        arch = A.validate(raw, description=DESC, source="model")
+        self.assertEqual(arch.contracts[0].reports,
+                         ["snakehead.position", "Arena/Snake.score", "score"])
+
+    def test_a_report_that_is_prose_is_refused_naming_the_shape_that_would_work(self):
+        raw = self._raw()
+        self._contract(raw)["reports"] = ["the score over time"]
+        with self.assertRaises(A.ArchError) as cm:
+            A.validate(raw, description=DESC, source="model")
+        self.assertIn("Arena/Snake/score", cm.exception.hint or "")
+        self.assertIn("invariant lane", cm.exception.hint or "")
+
+    def test_the_coverage_gate_compares_one_canonical_name(self):
+        # Case and separator are spelling, not meaning: the rule says `SnakeHead.position`, a module
+        # may name it `snakehead/position`, and that is the same promise. Both directions asserted.
+        plan = plan_of()
+        plan.invariants = [{"kind": "monotonic", "text": "x", "args": {"subject": "SnakeHead.position"}}]
+        raw = self._raw()
+        self._contract(raw)["reports"] = ["SnakeHead/position"]
+        report = A.review(A.validate(raw, description=DESC, source="model"), plan=plan)
+        self.assertFalse(any(d.startswith("rule-unreported") for d in gate(report, "coverage").defects),
+                         gate(report, "coverage").defects)
+        self._contract(raw)["reports"] = ["somethingelse.position"]
+        report = A.review(A.validate(raw, description=DESC, source="model"), plan=plan)
+        self.assertTrue(any(d.startswith("rule-unreported") for d in gate(report, "coverage").defects),
+                        "a canonical form that matches everything is a gate that cannot fail")
+
+    def test_an_event_rule_owes_an_event_not_a_subject(self):
+        # `event_after_input` reports its `event`; asking it for a `subject` produced
+        # `rule-subjectless` on the live run — a defect the author could not lift, because the rule
+        # lane requires `event` and never reads a `subject` for that kind. Refusal AND acquittal.
+        plan = plan_of()
+        plan.invariants = [{"kind": "event_after_input", "text": "game over follows restart",
+                            "args": {"event": "game_over", "actions": "restart"}}]
+        raw = self._raw()
+        raw["contracts"][0]["reports"] = []
+        for c in raw["contracts"]:
+            c["reports"] = []
+        report = A.review(A.validate(raw, description=DESC, source="model"), plan=plan)
+        defects = gate(report, "coverage").defects
+        self.assertTrue(any(d.startswith("rule-unreported") and "game_over" in d for d in defects),
+                        defects)
+        self.assertFalse(any("rule-subjectless" in d for d in defects),
+                         f"an event rule was asked for a subject: {defects}")
+        raw["contracts"][0]["reports"] = ["game_over"]
+        report = A.review(A.validate(raw, description=DESC, source="model"), plan=plan)
+        self.assertFalse(any(d.startswith("rule-unreported") for d in gate(report, "coverage").defects),
+                         gate(report, "coverage").defects)
+
+    def test_conservation_owes_both_sides(self):
+        plan = plan_of()
+        plan.invariants = [{"kind": "conservation", "text": "energy becomes shots",
+                            "args": {"lhs": "energy", "rhs": "shots"}}]
+        raw = self._raw()
+        for c in raw["contracts"]:
+            c["reports"] = []
+        report = A.review(A.validate(raw, description=DESC, source="model"), plan=plan)
+        defects = gate(report, "coverage").defects
+        self.assertTrue(any("energy" in d and d.startswith("rule-unreported") for d in defects), defects)
+
+
+# ------------------------------------------------------------ the fallback that must exist --
+class FallbackAlwaysExistsTests(unittest.TestCase):
+    """"There is nothing to build against" may not be a state the loop can be in (rule 37).
+
+    `Agent._arch_gate` refuses a code write while the project has no contract, so the enforceable
+    fallback is the *only* thing that keeps that gate a gate. On the live run it returned `None` —
+    it copies the design's own rule subjects into `reports`, and those subjects were refused. Every
+    test here takes the plan that actually ran and demands a document out of it.
+    """
+
+    def _live_plan(self):
+        raw = pr.defaults("make a 3D neon snake with grid-locked food")
+        raw["tech"]["systems"] = ["GridMovement", "3D Renderer", "FoodSpawnLogic"]
+        raw["tech"]["input_actions"] = ["move_up", "move_right", "restart", "pause"]
+        raw["invariants"] = [
+            {"kind": "forbidden_value", "text": "the head stays on the grid",
+             "subject": "SnakeHead.position", "forbidden": "x < 0"},
+            {"kind": "monotonic", "text": "the score never falls", "subject": "SnakeBody.length"},
+            {"kind": "event_after_input", "text": "game over follows a self-hit",
+             "event": "game_over", "actions": "restart"},
+        ]
+        return pr.validate(raw, description="make a 3D neon snake", source="default")
+
+    def test_the_plan_that_killed_the_live_run_produces_a_ready_document(self):
+        plan = self._live_plan()
+        arch, receipts = A._fallback_document("make a 3D neon snake", plan)
+        self.assertIsNotNone(arch, "the enforceable fallback died — every author session after this "
+                                   "one improvises, and the code gate refuses their writes")
+        report = A.review(arch, scan=None, plan=plan)
+        self.assertTrue(report.ready, report.defects)
+        self.assertEqual({v.verdict for v in report.verdicts}, {"pass"})
+        flat = {r for c in arch.contracts for r in c.reports}
+        self.assertIn("SnakeHead.position", flat, "the reporter keeps the plan's own spelling")
+        self.assertIn("game_over", flat, "an event rule is reported by its event")
+
+    def test_a_system_name_that_is_not_an_identifier_does_not_kill_the_document(self):
+        # `3D Renderer` → `3d_renderer` failed IDENT_RE, `_drop_blamed` may only drop an unnammable
+        # *file*, and the whole fallback used to die with it.
+        plan = self._live_plan()
+        arch, _ = A._fallback_document("x", plan)
+        self.assertTrue(any("3d_renderer" in c.path or "m_3d_renderer" in c.path
+                            for c in arch.contracts),
+                        [c.path for c in arch.contracts])
+
+    def test_a_prose_rule_subject_is_left_out_and_said_not_fatal(self):
+        raw = pr.defaults("a game")
+        raw["invariants"] = [{"kind": "monotonic", "text": "x",
+                              "subject": "the player's overall progress"}]
+        plan = pr.validate(raw, description="a game", source="default")
+        arch, receipts = A._fallback_document("a game", plan)
+        self.assertIsNotNone(arch, "one prose subject may not take the document down")
+        self.assertTrue(any("overall progress" in p for p in (arch.problems + list(receipts))),
+                        "the thing the harness left out has to be readable by a person")
+
+    def test_one_refusal_is_listed_once_however_many_paths_joined_it(self):
+        # The scratch check that found it: a dead client made `out.problems` carry
+        # `no model available to design the architecture with` **twice** — once from the draft, once
+        # from the fallback assembly. `headline()` renders a repeat as `(×N)`, which is a lie about a
+        # list that holds the same string twice, and these lines are printed into
+        # `docs/ARCHITECTURE.md` for a person to act on.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            out = A.refine(ws, DESC, plan=plan_of(), client=object(), rounds=1)
+            self.assertEqual(len(out.problems), len(set(out.problems)), out.problems)
+            self.assertEqual(len(out.refusals), len(set(out.refusals)), out.refusals)
+            if out.arch is not None:
+                self.assertEqual(len(out.arch.problems), len(set(out.arch.problems)),
+                                 out.arch.problems)
+
+    def test_the_fallback_never_shouts_what_its_caller_is_about_to_say(self):
+        # The feed (`GameFactory._architecture_lane`) is the WARNING voice for this lane. A logger line
+        # beside it is the two-voices-one-fact bug, and it is the one the live terminal showed: the
+        # same sentence as a red line and as a `logging.warning`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with self.assertNoLogs("gamebuilder.architecture", level="WARNING"):
+                out = A.refine(ws, DESC, plan=plan_of(), client=lambda **kw: "prose", rounds=1)
+            self.assertIsNotNone(out.arch, "the enforceable fallback is what this run ships")
+            self.assertTrue(any("fallback" in p for p in out.problems), out.problems)
+
+    def test_a_fallback_that_cannot_be_built_is_still_said_once(self):
+        # The path where even the enforceable document is impossible: the *caller* says it (the feed
+        # line, the escalation), so the lane stays quiet and the reason survives in `problems`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with mock.patch.object(A, "_fallback_document", return_value=(None, [])):
+                with self.assertNoLogs("gamebuilder.architecture", level="WARNING"):
+                    out = A.refine(ws, DESC, plan=plan_of(), client=lambda **kw: "prose", rounds=0)
+            self.assertIsNone(out.arch)
+            self.assertTrue(any("nothing to build against" in p for p in out.problems), out.problems)

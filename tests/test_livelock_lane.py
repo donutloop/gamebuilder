@@ -391,5 +391,58 @@ class NoProgressGateTests(unittest.TestCase):
         self.assertNotIn("byte-identical", g.flags)
 
 
+class OperatorNoteTests(unittest.TestCase):
+    """One blocker is one bullet, however many features tripped over it (rule 9, one voice per fact).
+
+    The live project's `NEEDS_OPERATOR.md` held four identical bullets, one per feature, for one
+    architecture that would not validate — a file whose whole job is to answer "what is it stuck on?"
+    without a transcript became a wall of the same sentence, which reads like four problems and is a
+    reason for a person to stop reading it.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / ".gamebuilder"
+        self.ledger = LivelockLedger(self.dir)
+
+    def _bullets(self) -> list[str]:
+        self.ledger.write_escalation()
+        text = (self.dir / "NEEDS_OPERATOR.md").read_text(encoding="utf-8")
+        return [line for line in text.splitlines() if line.startswith("- ")]
+
+    def test_the_same_refusal_about_one_lane_is_one_bullet(self):
+        for feature in ("bootstrapping", "grid-locked", "food spawning", "game-over screen"):
+            self.ledger.note_operator(lane="architecture", target=feature,
+                                      reason="no module contract exists for this project")
+        bullets = self._bullets()
+        self.assertEqual(len(bullets), 1, f"one refusal printed {len(bullets)} times:\n{bullets}")
+        self.assertIn("**bootstrapping**", bullets[0])
+        self.assertIn("**grid-locked**", bullets[0])
+        self.assertIn("(+1 more)", bullets[0], "the count is a fact a person can check")
+        self.assertIn("said 4×", bullets[0], "the repetition is the CrashLoop half of the receipt")
+        # Every target is *kept*, even the ones the line folds into a count: the file answers
+        # "what is it stuck on?" and the answer must be checkable against the features.
+        self.assertEqual([n.get("targets") for n in self.ledger.status()["notes"]][0],
+                         ["bootstrapping", "grid-locked", "food spawning", "game-over screen"])
+
+    def test_a_different_blocker_still_gets_its_own_line(self):
+        # Deduping may not become a cap: two blockers are two things to fix.
+        self.ledger.note_operator(lane="architecture", target="a",
+                                  reason="no module contract exists for this project")
+        self.ledger.note_operator(lane="adr", target="a",
+                                  reason="no accepted decision covers scripts/player.gd")
+        self.assertEqual(len(self._bullets()), 2)
+
+    def test_a_repeat_of_the_same_target_is_not_a_second_target(self):
+        for _ in range(5):
+            self.ledger.note_operator(lane="architecture", target="the same feature",
+                                      reason="no module contract exists for this project")
+        bullets = self._bullets()
+        self.assertEqual(len(bullets), 1)
+        self.assertNotIn("(+1 more)", bullets[0])
+        self.assertIn("**the same feature**", bullets[0])
+
+
 if __name__ == "__main__":
     unittest.main()

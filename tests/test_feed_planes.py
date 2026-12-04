@@ -205,6 +205,31 @@ class ChipTests(unittest.TestCase):
         self.assertEqual(chips.chip_data(Nothing()), {})
         self.assertTrue(chips.chip("godot_cli_test", data=None).startswith("tests ?/0"))
 
+    def test_the_shell_reports_the_exit_code_it_measured(self):
+        # In the live run's log every one of the engineer's eleven commands rendered `exit=?` — green
+        # and red alike. The chip regexed `exit=` out of the content, and the shell lane writes
+        # `(exit 0, 0.0s)` with no `=`, so the pattern never matched anything. The tool had *measured*
+        # the code and put it in `data`; the renderer was looking in the prose instead.
+        red = chips.chip("shell_run", ok=False, data={"exit": 2, "timed_out": False})
+        green = chips.chip("shell_run", ok=True, data={"exit": 0, "timed_out": False})
+        self.assertEqual(red, "exit=2")
+        self.assertEqual(green, "exit=0")
+        self.assertNotEqual(red, green, "a red command may not render like a green one")
+        self.assertEqual(chips.chip("shell_run", ok=False, data={"exit": None, "timed_out": True}),
+                         "exit=timeout", "a killed command says it was killed, not that it returned")
+        self.assertEqual(chips.chip("shell_run", ok=True, data=None), "exit=?",
+                         "`?` is reserved for nobody measured it — the live run's only rendering")
+
+    def test_the_exit_code_survives_the_chip_whitelist(self):
+        # The renderer is only half of it. `chip_data` keeps the keys in `CHIP_KEYS`, and `exit` was
+        # not one of them, so the machine plane and the journal never carried the measurement at all.
+        from gamebuilder.tools.base import ToolResult
+
+        res = ToolResult(ok=False, content="$ ls missing", data={
+            "exit": 2, "timed_out": False, "stdout": "4 KB of build output"})
+        self.assertEqual(chips.chip_data(res), {"exit": 2, "timed_out": False},
+                         "the measured code has to be allowed to travel to the screen")
+
 
 # ---------------------------------------------------------------- live chips + no double print
 class ToolEndCarriesEvidenceTests(unittest.TestCase):

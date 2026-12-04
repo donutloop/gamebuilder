@@ -42,6 +42,11 @@ CHIP_KEYS = frozenset({"png", "sha", "log", "frame", "width", "height", "tests_p
                        "cached", "lint", "problems", "nodes", "value", "type", "errors",
                        "warnings", "narrowed", "frame_ms", "gl", "op", "target", "bound",
                        "referenced_by", "actions",
+                       # the shell lane's measured exit code and timeout flag. Without `exit` in this
+                       # whitelist the chip can only regex the content, and the shell lane writes
+                       # `(exit 0, 0.0s)` — no `=` — so a red command rendered `exit=?` exactly like a
+                       # green one. A measured fact has to be allowed to travel to the screen.
+                       "exit", "timed_out",
                        # the AAA lane (core/assets.py + core/art_direction.py): measured art facts,
                        # so a chip can say "tris 41,200" only when something actually counted them
                        # the lighting read-back: what the engine says the scene holds, not what

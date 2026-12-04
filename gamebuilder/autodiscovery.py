@@ -329,7 +329,7 @@ def run(args) -> int:                                            # noqa: ANN001 
     if arch is None:
         boot("architecture: the phase failed, so the team builds without a contract")
     else:
-        _why = "" if arch.ready else _arch_reason(arch)
+        _why = "" if arch.ready else _arch_reason(arch, ws)
         boot(f"architecture: {'ready' if arch.ready else 'NOT ready'} after {arch.rounds} "
              f"draft(s){_why}")
 
@@ -375,17 +375,30 @@ def run(args) -> int:                                            # noqa: ANN001 
                      max_minutes=float(getattr(args, "minutes", 0) or 0.0),
                      push=True if getattr(args, "push", False) else None)
         code = rep.exit_code()
-    except KeyboardInterrupt:                                        # pragma: no cover - racing Ctrl-C
-        # The hard stop (second Ctrl-C) unwinds the cycle from under its own report. Read the one
-        # the autopilot published as it went, or `run.json` closes saying `done 0 failed 0` about a
-        # run that shipped nothing *and* lost a feature — two different facts, both worth keeping.
+    except (KeyboardInterrupt, SystemExit) as exc:                   # pragma: no cover - racing Ctrl-C
+        # The hard stop — a second Ctrl-C — unwinds the cycle from under its own report, and it does
+        # so as **two different exceptions**: `KeyboardInterrupt` if the terminal got through to the
+        # interpreter, `SystemExit(130)` from `on_sigint`, which is what actually happens in raw mode
+        # with the steering lane owning the keyboard. Only the first was ever caught, so the second
+        # sailed past this `try`, the `finally` ran with `rep = None`, and `run.json` closed a run that
+        # had attempted a feature as `done 0 failed 0 attempted 0` with `stop_reason: "the run ended"`
+        # — a person's stop reported as a run that finished having done nothing (rule 18: every stop is
+        # a person's, and the record has to say whose; rule 40: the ledger bills what actually ran).
         live = getattr(getattr(gf, "autopilot", None), "report", None)
-        rep = live if live is not None else type("R", (), {
-            "stop_reason": "interrupted", "done": 0, "failed": 0, "outcomes": [],
-            "seed": decision.description, "wall_s": 0.0})()
+        if live is None:
+            from .core.autopilot import AutopilotReport
+            rep = AutopilotReport(seed=decision.description)
+        else:
+            rep = live
+        code = exc.code if isinstance(getattr(exc, "code", None), int) else 130
+        if code == 0:
+            code = 130                                               # a stop is never a success exit
         if getattr(rep, "stop_reason", "") == "":
-            rep.stop_reason = "interrupted"
-        code = 130
+            rep.stop_reason = ("hard stop by the operator (Ctrl-C)"
+                               if isinstance(exc, SystemExit) else "interrupted")
+        # The features that were mid-flight when the stop landed are in `rep.outcomes` — published by
+        # `Autopilot.publish_outcome` before anything could go wrong — so `attempted` below is the
+        # count of what the run swung at, not a zero it never earned.
     finally:
         lane.stop()
         feed.detach()
@@ -497,7 +510,7 @@ def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
     return plan
 
 
-def _arch_reason(arch: Any) -> str:                                    # noqa: ANN001 - ArchOutcome
+def _arch_reason(arch: Any, workspace: Any = None) -> str:           # noqa: ANN001 - ArchOutcome
     """The first thing the four gates blamed, in the boot line itself.
 
     `NOT ready after 1 draft(s)` is a verdict with no address: on the live run the whole architecture
@@ -514,8 +527,24 @@ def _arch_reason(arch: Any) -> str:                                    # noqa: A
             defects = []
     if not defects:
         return ""
-    extra = f", +{len(defects) - 1} more in .gamebuilder/architecture.json" if len(defects) > 1 else ""
-    return f" — {defects[0][:120]}{extra}"
+    # The pointer must be a door that exists. When the lane produced no document there is no
+    # `.gamebuilder/architecture.json` to go and read — the live run printed `+3 more in
+    # .gamebuilder/architecture.json` about a file that had never been written, which sends an
+    # operator to a path that is not there (rule 8: a display line states facts; rule 20: a drop
+    # names its remedy). The reasons live in the escalation the lane just wrote, so name that.
+    where = "the reasons are in the refusal lines above"
+    try:
+        from pathlib import Path as _P
+        from .core.architecture import PATH as _APATH
+        ws_path = _P(str(workspace)) if workspace is not None else None
+        if ws_path is not None and (ws_path / _APATH).is_file():
+            where = f"+{len(defects) - 1} more in {_APATH}"
+        elif getattr(arch, "escalated", False):
+            where = (f"+{len(defects) - 1} more, with the reason written to "
+                     ".gamebuilder/NEEDS_OPERATOR.md — no document was saved")
+    except Exception:                                               # noqa: BLE001 - a display line
+        pass
+    return f" — {defects[0][:120]}" + (f", {where}" if len(defects) > 1 else "")
 
 
 def _architecture_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,

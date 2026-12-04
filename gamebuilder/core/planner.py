@@ -9,6 +9,13 @@ planner is a narrow, structured request — not a chat about game design:
   plans the frontier instead of re-pitching milestone 1 for the ninth time.
 * **Every item must name the command that decides it.** "Make it look better" is not a feature;
   "`godot_cli_validate` green + a frame where the player is visibly lit" is.
+* **The queue is not the installer.** A model asked for features will happily queue "Install Godot
+  templates" — and on the live `snake_03122026` run that item was priority 1, so the loop spent its
+  first feature (277 s, 14 turns, 232k tokens, eleven `shell_run` calls, two guard refusals, one
+  `curl` of a 100 MB `.tpz` with no checksum and no magic-byte check) building the *toolchain*
+  instead of the game. `refuse_unverifiable` is the policy that keeps that work out of the agent
+  queue and names the door that owns it (`make install`), which is where downloads get SHA256,
+  magic bytes and an ELF `e_machine` check — the discipline `toolchain.py` exists to enforce.
 * **It fails closed.** Bad JSON, an empty plan, a dead endpoint: returns `[]` and the caller falls
   back to the deterministic backlog. An unusable planner is a speed bump, not an outage.
 """
@@ -19,6 +26,8 @@ import json
 import logging
 import re
 from typing import Any
+
+from .architecture import VERIFY_COMMANDS
 
 log = logging.getLogger("gamebuilder.planner")
 
@@ -188,6 +197,103 @@ def plan_features(client, seed: str, done_titles: list[str] | None = None,
                     "verify": str(it.get("verify") or "").strip()[:120],
                     "priority": max(1, min(priority, 999))})
     return out
+
+
+#: Words that mean "this item is the installer's job, not a session's". The check is on the
+#: title+detail text because these items are the model's own prose, and every one of them describes
+#: work whose artifacts live *outside* the project: an engine binary, an export-template catalogue,
+#: a Blender package, a driver. `toolchain.py` installs those with a checksum, a magic-byte check and
+#: an arch check; a role session with `shell_run` has none of that, and the evidence gate cannot
+#: re-measure a download it was never given a receipt for.
+TOOLCHAIN_WORK = (
+    "export template", "export_templates", ".tpz", "install godot", "download godot",
+    "install godot engine", "godot binary", "install blender", "download blender",
+    "install the engine", "install engine", "install driver", "install sdk", "download sdk",
+    "install export", "setup export", "apt install", "pip install", "install make",
+    "install vulkan", "install nvidia", "install mesa",
+)
+
+#: The installer's own door, imported rather than restated: a hint must name a command that exists
+#: (AGENTS: "any new hint naming a command must name one `cli.main()` actually accepts").
+_INSTALL_DOOR = ""
+try:                                            # pragma: no cover - the constant is module-level
+    from ..toolchain import INSTALL_DOOR as _INSTALL_DOOR
+except Exception:                               # noqa: BLE001 - a hint, not a dependency
+    _INSTALL_DOOR = ""
+
+
+#: What a `verify:` may name for a queued feature to be staffable at all: the commands that decide
+#: something, imported from the architecture lane's table rather than restated, plus the three
+#: measured-report tools a feature is legitimately gated on (a frame the vision lane has looked at,
+#: an audit the scan can reproduce, the build's own API table). Parity with the shipped registry is
+#: asserted in `tests/test_autopilot.py`, the same discipline `VERIFY_COMMANDS` and `HARNESS_ARGS`
+#: obey — a hint or a verify naming a tool that does not exist is an instruction nobody can follow.
+INSTRUMENTS = frozenset(VERIFY_COMMANDS | {
+    "godot_cli_screenshot", "godot_cli_status", "godot_cli_api", "vision_inspect",
+    "assets_audit", "arch_status", "adr_status",
+})
+
+
+def instrument_names() -> frozenset[str]:
+    """The vocabulary a feature's `verify:` is checked against (one place, for the lane and its test)."""
+    return INSTRUMENTS
+
+
+def _looks_like_installer_work(text: str) -> str:
+    low = " ".join(str(text or "").lower().split())
+    for needle in TOOLCHAIN_WORK:
+        if needle in low:
+            return needle
+    return ""
+
+
+def refuse_unverifiable(items: list[dict[str, Any]], *,
+                        instruments: set[str] | frozenset[str] | None = None
+                        ) -> tuple[list[dict[str, Any]], list[str]]:
+    """Split a proposed plan into what the loop may staff and what it must refuse. `(kept, refusals)`.
+
+    Two refusals, both aimed at a bug the live run showed paying for itself:
+
+    1. **toolchain work is the installer's.** See `TOOLCHAIN_WORK` — an item that downloads an engine
+       component is dropped, with the door named, rather than run as a session.
+    2. **an item with no instrument is not an item.** `verify` must name a shipped tool or a
+       `tests/*.gd` file. The planner's own promise is "every item names the command that decides
+       it"; until now nothing checked it, so `verify: godot_cli_validate` against the criterion
+       "Godot templates installed successfully" — a command that cannot possibly decide that — was
+       queued, run, and could only ever end unverified.
+
+    The refusals are returned, not swallowed: a dropped item that is not *said* is the same failure
+    as an empty ledger, and `core/generate.py` already refuses on this rule for the same reason.
+    """
+    names = set(instruments if instruments is not None else INSTRUMENTS)
+    kept: list[dict[str, Any]] = []
+    refusals: list[str] = []
+    for it in items:
+        title = str((it or {}).get("title") or "").strip()
+        text = f"{title} {(it or {}).get('detail') or ''}"
+        needle = _looks_like_installer_work(text)
+        if needle:
+            door = _INSTALL_DOOR or "make install"
+            refusals.append(
+                f"{title!r} is toolchain work (it says {needle!r}): the loop does not install "
+                f"engine components in a role session — that is `{door}`'s job, which verifies "
+                "SHA256, magic bytes and the ELF machine before executing anything. Queue the "
+                "feature that needs the component, not the download.")
+            continue
+        verify = str((it or {}).get("verify") or "").strip()
+        head = verify.split("(")[0].split()[0].strip("`",).strip(",") if verify else ""
+        head = head.rstrip(":")
+        if not verify or not (head in names or verify.startswith("tests/")
+                              or verify.startswith("res://tests/")
+                              or head.startswith("godot ") or head.startswith("make ")):
+            refusals.append(
+                f"{title!r} names no instrument that can decide it (verify: {verify!r}). Name a "
+                "shipped tool (`godot_cli_test`, `godot_cli_validate`, `godot_cli_screenshot`, "
+                "`assets_audit`, …) or a `tests/test_*.gd` file, or the item is a wish — and a wish "
+                "buys sessions that can only end unverified.")
+            continue
+        kept.append(it)
+    return kept, refusals
 
 
 def caps_note_for(caps) -> str:

@@ -40,7 +40,7 @@ from .adr import ADRStore as ADRStore, is_code_path as adr_is_code_path         
 from .acceptance import (
     ask as ask_acceptance, criteria_from, fingerprint as criteria_fingerprint, is_current,
     load_report, path_for, summarise as summarise_acceptance, write_report)
-from .autopilot import Autopilot, FeatureOutcome, Progress
+from .autopilot import Autopilot, FeatureOutcome, INTERRUPTED, Progress
 from .blackboard import Blackboard
 from .counterexamples import CounterexampleStore
 from .counterexamples import harvest as harvest_counterexamples
@@ -546,6 +546,10 @@ class GameFactory:
         #: document is re-drafted, not escalated into an exit.
         self._arch_said: set[str] = set()
         self._arch_redrafts = 0
+        #: The one line saying "the contract the code gate enforces could not be produced", per
+        #: distinct reason per run. The lane's own WARNING used to reach the terminal as a second,
+        #: unclocked copy of the caller's line; now the caller speaks it, once.
+        self._contract_said: set[str] = set()
         #: What the decision register said about the files this run changed. Spoken once per finding,
         #: like every other lane's line: the same sentence twice per feature is wallpaper, and the
         #: operator stops reading the line that carries a finding.
@@ -1477,14 +1481,24 @@ class GameFactory:
                     plan = PlanStore(self.workspace).load()
                 except Exception:                            # noqa: BLE001 - a planless fallback is a
                     plan = None                              # named absence, printed by the document
-                made = arch_refine(self.workspace, feature.title, plan=plan, client=None, rounds=0,
-                                   livelock=self.livelock)
-            except Exception:                                # noqa: BLE001 - never stops a feature
+                # The *game* is the subject of a module contract, not the feature that happened to be
+                # first: the fallback's title and its escalation target both come out of this string,
+                # and asking per feature produced one NEEDS_OPERATOR.md bullet per feature for one fact.
+                made = arch_refine(self.workspace,
+                                   str(getattr(self.roadmap, "seed", "") or feature.title),
+                                   plan=plan, client=None, rounds=0, livelock=self.livelock)
+            except Exception as exc:                         # noqa: BLE001 - never stops a feature
                 log.warning("the enforceable fallback contract could not be written; the team will "
                             "be told to improvise, and the bar will score it as unmeasured",
                             exc_info=True)
+                self._contract_absent(feature, f"the enforceable fallback could not be written "
+                                               f"({type(exc).__name__}: {exc})")
                 return {"arch_ran": False}
         if getattr(made, "arch", None) is None:
+            # The lane's own `refine` no longer shouts this on the logger — the feed owns that voice and
+            # was printing the same sentence twice — so the caller that asked for the contract says it.
+            why = "; ".join(str(p)[:160] for p in (getattr(made, "problems", None) or []))[:300]
+            self._contract_absent(feature, why or "nothing was produced")
             return {"arch_ran": False}
         # Said once, plainly: whoever reads the terminal knows the contract they are about to build
         # against was derived, not designed — and the gates that verdict came from are in the file.
@@ -1493,6 +1507,22 @@ class GameFactory:
                            f"({'ready' if getattr(made, 'ready', False) else 'not ready'}) before any "
                            "code was written")
         return {"arch_ran": True, "arch_ready": bool(getattr(made, "ready", False))}
+
+    def _contract_absent(self, feature: Feature, why: str) -> None:
+        """Say, once per run, that the precondition the code gate enforces could not be met.
+
+        `Agent._arch_gate` refuses a code write while the project has no contract, so this state is the
+        one place where the loop has built a gate it cannot open — the reason has to reach the terminal
+        and the log, not only the escalation file nobody opens until the run is over (rule 20). One line
+        per distinct reason, because every feature boundary would otherwise reprint it.
+        """
+        line = diag.clip(why or "nothing was produced", 220)
+        if line in getattr(self, "_contract_said", set()):
+            return
+        self._contract_said.add(line)
+        log.warning("no module contract could be produced for %s: %s", feature.id, line)
+        self.progress.line(f"  {getattr(self, 'glyph_arch', '◇')} contract: NONE — {line} — the team "
+                           "is improvising, and the reason is in .gamebuilder/NEEDS_OPERATOR.md")
 
     def _architecture_lane(self, feature: Feature, out: FeatureOutcome) -> None:
         """Say, at the feature boundary, whether the contract exists, is reviewed, and still fits.
@@ -2269,6 +2299,7 @@ class GameFactory:
         self._arch_said = set()
         self._arch_redrafts = 0
         self._adr_said = set()
+        self._contract_said = set()
         return ap.run(seed, max_features=max_features, max_minutes=max_minutes, push=push)
 
     def roles_for(self, feature: Feature) -> list[str]:
@@ -2382,7 +2413,7 @@ class GameFactory:
             # as a blank column in a row that otherwise looks like a measured answer. Say what it is:
             # interrupted, by whom, and whether the tree was left alone.
             if not out.status:
-                out.status = "interrupted"
+                out.status = INTERRUPTED
                 out.error = out.error or ("the run was stopped before this feature reached a verdict"
                                           + (f" ({unwound})" if unwound else ""))
                 if out.turns or out.tool_calls:
@@ -2568,6 +2599,9 @@ class GameFactory:
         self._prepare_contract(feature)
         self._ran: list[str] = []
         self._writes: list[bool | None] = []
+        #: Which role the operator's stop interrupted, if any. The commit gate reads it so a QA that
+        #: was never convened is not reported as a QA that found nothing.
+        self._stopped_at_seam = ""
         # How many sessions this feature will *actually* run. The feature's wall clock is shared by
         # the sessions that exist, so this is the denominator — not `len(self.roles)`, the five-role
         # roster. When the designer and the artist were both skipped (which is the normal shape: the
@@ -2601,6 +2635,9 @@ class GameFactory:
                     # start. Nothing here commits, and nothing here pretends the feature finished.
                     out.flags.append(f"stopped at the role seam before {name}: "
                                      f"{self._why_stopping(ap)}")
+                    # Remembered for the commit gate below: a QA that was never convened because a
+                    # person stopped the run is not a feature that failed to be verified.
+                    self._stopped_at_seam = name
                     self.progress.line(f"  \u25a0 not convening {name}: the operator asked the run to stop "
                                        f"({self._why_stopping(ap)})")
                     break
@@ -2741,6 +2778,25 @@ class GameFactory:
         if self._shoot_note:
             out.flags.append(self._shoot_note[:200])
         if qa is None or not qa.verify_tool:
+            if getattr(self, "_stopped_at_seam", "") and self._operator_stopping(ap):
+                # **A person's stop is not a defect.** The session that would have measured this was
+                # not convened because a human pressed Ctrl-C, and reporting that as
+                # `unverified — QA produced no machine-captured verdict` did three harmful things: it
+                # blamed the author for a measurement nobody was allowed to take, it fed that sentence
+                # to the stuck ladder (which staffed a priority-0 *repair feature* for the operator's
+                # own gesture — seen live on `snake_03122026`: `fix-no-captured-verdict-blocking-i`),
+                # and it spent one of the feature's three attempts. The ladder belongs to failures of
+                # the box, and this is not one.
+                who = str(self._stopped_at_seam)
+                out.status = INTERRUPTED
+                out.error = (f"the operator stopped the run ({self._why_stopping(ap)}), so {who} was "
+                             "never convened — no measurement was taken, so nothing is claimed either "
+                             "way")
+                out.flags.append("the feature is left planned: a person's stop does not spend its "
+                                 "attempts")
+                self.progress.line(f"  \u25a0 {feature.id} interrupted by the operator — not counted as a "
+                                   "failure, and nothing was committed")
+                return out
             out.status, out.error = "unverified", "QA produced no machine-captured verdict"
             self.progress.refused(out.status, out.error)
             return out

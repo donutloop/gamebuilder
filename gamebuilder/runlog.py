@@ -66,9 +66,26 @@ def normalise_level(level: Any) -> str:
     return alias.get(text, "info")
 
 
-#: A refusal is not an outage. The guard saying "no" and a test run going red are different facts, and
-#: the shell's own `ToolError` kinds are the vocabulary here.
-REFUSAL_KINDS = ("refused", "role-scope", "jail", "guard", "memory", "seat-busy")
+#: A refusal is not an outage. The guard saying "no" and a test run going red are different facts.
+#: This is *imported*, not restated: `core/circuit.py` owns the vocabulary of refusals, and the two
+#: lists had already drifted — the live run's two `kind=guard-blocked` refusals (the jail refusing a
+#: whole-filesystem `find`, the deny rule refusing `rm -rf ~`) were logged at **error**, because this
+#: file listed `"guard"` while the authority says `"guard-blocked"`. A guard working correctly read as
+#: a broken box to anyone filtering the log, and every newer refusal kind (`arch-missing`,
+#: `adr-missing`, `read-first`, `instrument-read-only`, `test-budget`, `bad-arguments`) would have
+#: joined it. Parity is asserted in tests/test_runlog.py, the same discipline `feed.REFUSAL_KINDS`
+#: follows.
+from .core.circuit import REFUSAL_KINDS as _CONTROL_REFUSALS
+
+REFUSAL_KINDS = frozenset(_CONTROL_REFUSALS) | {
+    # The guard/jail/seat/memory refusals the registry stamps before a tool ever runs.
+    "guard", "guard-blocked", "jail", "memory", "seat-busy", "no-gl", "unknown-tool", "missing",
+}
+
+#: Kinds the feed journals as a *warning* rather than an error: a fact the loop states about itself
+#: that is neither a failure nor routine (`feed.warning`, `feed.refused`). Without this the run log
+#: recorded them at `info`, which is precisely what `level_for` exists to prevent.
+_WARNING_KINDS = frozenset({"warning", "note", "notice"})
 
 
 def level_for(event: str, *, ok: Any = None, kind: str = "") -> str:
@@ -76,10 +93,17 @@ def level_for(event: str, *, ok: Any = None, kind: str = "") -> str:
 
     It used to live in the feed, which meant anything that wrote the log directly — a lane, a tool, a
     future second command — got `info` for a red test run. A failure recorded at `info` is a failure
-    that a filtering reader never sees.
+    that a filtering reader never sees. The mirror-image bug was the one the live run showed: a
+    `feed.warning(...)` journalled as `note kind=warning` and stored at `info`, so the only record of
+    "the architecture lane produced nothing" sat below the default filter.
     """
+    k = str(kind or "")
     if ok is False:
-        return "warning" if str(kind or "") in REFUSAL_KINDS else "error"
+        return "warning" if k in REFUSAL_KINDS else "error"
+    if k in REFUSAL_KINDS or k in _WARNING_KINDS:
+        # A refusal journalled without an `ok` flag (the feed's own `refused()`/`warning()` rows) is
+        # still a refusal: a decision, never an outage, and never routine `info` either.
+        return "warning"
     name = str(event or "")
     if name.endswith("_skipped"):
         return "notice"

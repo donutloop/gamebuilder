@@ -35,7 +35,22 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    endpoint answers and skip themselves when it does not; +2 more with `GAMERBUILDER_LIVE=1`).
    Measured on this box: **258s serial** and **211s wall / 263 worker-seconds** at that shape (62
    modules;
-   (1902 tests then, 1926 then, 1940 then, 2160 now — the newest twenty-four are the paper lane
+   (1902 tests then, 1926 then, 1940 then, 2160 then, **2255 now** at **257s serial / 226s wall /
+   281 worker-seconds**, box peak 1 — the newest thirty-four are rule 41's, all of them offline:
+   fourteen in `tests/test_architecture_lane.py` (`ModelDialectTests` on the GDScript spellings the
+   validator used to die on, `FallbackAlwaysExistsTests` on the live plan producing a four-gate-ready
+   fallback, the event-rule-owes-an-event pair, and the one-voice halves), six in
+   `tests/test_autopilot.py` (the planner's two refusals, the instrument/registry parity, and a stopped
+   feature keeping its attempts), five in `tests/test_runlog.py` (the refusal-kind parity with
+   `core/circuit.py`, a `feed.warning` not filed as routine), three in `tests/test_livelock_lane.py`,
+   two in `tests/test_factory.py` (the seam stop, both directions), two in `tests/test_cli_lane.py` (the
+   `SystemExit(130)` hard stop closing `run.json` honestly — in-process, no extra boot), two in
+   `tests/test_feed_planes.py` (the shell exit chip and its whitelist key). None boots an engine, takes
+   the seat or holds a completion, so `tests/lanes.json` needed no re-measurement — and the headline
+   fixes are mutation-checked, so a neutered repair, a neutered observable vocabulary, a `reported_names`
+   that only reads `subject`, a disabled seam-stop exemption and an uncaught `SystemExit` each fail the
+   run rather than passing quietly.
+   Before them, the newest twenty-four were the paper lane
    and the architecture token-cap fix: twenty offline tests in `tests/test_paper_lane.py`
    (`rule 39`; measured `light` with `seat=0, engine=0, live=0` — `tests/lanes.json` was
    re-measured with a subset calibration, not edited) and four in
@@ -2385,6 +2400,111 @@ start-order left the *second* fake installed for the rest of the process — eve
 module "ran Godot" against a Python function and died with a Vulkan error nothing had caused.
 `tearDown` unwinds `reversed(self._patches)` now. When a module passes test-by-test and fails as a
 whole, suspect state that outlives the test before suspecting the product.
+
+### 41. The dialect is not the claim: a contract repairs what GDScript spells, and a stop is not a defect
+
+The same operator, the same box, one hour later (`Workspace/snake_03122026`, 2026-12-03, 21:27:28 →
+21:37:05). The design phase wrote a real plan — 4 systems, 4 actions, 3 invariants, 3 scenes, 3 causal
+claims — and the run produced **no architecture at all**, then built on top of nothing, then reported
+the operator's own Ctrl-C as a defect. Three completions, 14 134 tokens, 236.78 s, and every one of
+the failures below is the loop refusing to believe a fact because of how it was spelled. All asserted
+in `tests/test_architecture_lane.py` (`ModelDialectTests`, `FallbackAlwaysExistsTests`),
+`tests/test_autopilot.py`, `tests/test_factory.py`, `tests/test_livelock_lane.py`,
+`tests/test_runlog.py`, `tests/test_feed_planes.py`, `tests/test_cli_lane.py`. Six of them were
+mutation-checked by neutering the fix and watching the run fail: `_repair_member`, the observable
+vocabulary in `reports`, a `reported_names` that reads only `subject`, the fallback's reporter
+staffing, the seam-stop exemption, and the `SystemExit` half of the hard-stop handler.
+
+* **A naming fact is repaired with a receipt; an uncheckable claim is refused.** The model wrote
+  GDScript and the validator read it as vandalism: `'get_state() -> StringName'`,
+  `'func get_next_position(current_pos: Vector2i, action: StringName) -> Vector2i'`, `'start_game()'`,
+  `reports: 'snakehead.position'` — four `arch-invalid` refusals that killed all three drafts *and*
+  the enforceable fallback, because the fallback copies the design's own rule subjects into `reports`.
+  Stripping `func`, a parameter list and a return type is notation, not a claim, so
+  `architecture._repair_member` repairs **every** bad entry in the blamed list at once (`_blamed` finds
+  a list item by its quoted value, not just by index) and each repair lands in `problems` and
+  `docs/ARCHITECTURE.md`. What it will not do is invent: `_member_name` returns `(None, None)` for
+  `Score!`/`GetState`, and the draft dies naming the field — and a repair that lowercases a name the
+  author chose is forbidden, because the four gates then read a document that disagrees with the file.
+* **One fact, one vocabulary across three lanes.** `contracts[].reports` takes an *observable*, in the
+  shape `core/counterfactual.py`'s matcher already accepts (`score`, `SnakeHead.position`,
+  `Arena/Snake/score`, `snakehead/position`) — `invariants.validate` accepted all four from the same
+  model answer one turn earlier, so the architecture was refusing what the rule lane believed.
+  Comparison goes through `observable_key()` (case and separator are spelling), and the other half is
+  asserted: prose (`"the score over time"`) is refused, and a canonical form that matched everything
+  would be a gate that cannot fail.
+* **A rule owes the report its own kind names.** Coverage used to ask every invariant for a `subject`,
+  so `event_after_input` — whose required field is `event` — produced `rule-subjectless`, a defect the
+  author could not lift because the rule lane never reads a `subject` for that kind. `invariants.REPORTED`
+  is the one table of what each kind reports (`monotonic`→`subject`, `event_after_input`→`event`,
+  `conservation`→`lhs`+`rhs`, and the offline kinds → nothing), read by coverage **and** by the
+  fallback's reporter staffing, both directions asserted.
+* **A precondition must be satisfiable by construction** (rule 37's rule, applied to the thing that
+  made it concrete). `Agent._arch_gate` refuses code writes without a contract, so `_fallback_document`
+  is the only thing keeping that a gate instead of a wall — and it died on the live plan. It now
+  survives a system called `3D Renderer` (`_slug_name` produces an identifier; the validator may drop
+  an item it cannot *name* a file for, nothing else), staffs a reporter for every observable and event
+  the design's rules name, and rewrites the happy-case `then` to say which fact the module reports.
+  The live plan is the fixture: fallback → four gates → `ready`.
+* **Absence is said once, with an address.** `refine` logged its no-document reason at WARNING while
+  the feed owns the WARNING stream — the live terminal showed `!` and `arch` lines plus a run-log
+  record for one fact — and `autodiscovery`'s `_arch_reason` pointed the operator at
+  `.gamebuilder/architecture.json` **on a run that had never written one**. Now: the reason is the
+  refusal text when there is one, `NEEDS_OPERATOR.md` when the drafts are gone, and the fallback's own
+  admission (`NOBODY — this is the enforceable FALLBACK design`, rule 35's precedent) when the loop
+  shipped the default. `refine`'s no-document path also *states* a problem now
+  (`nothing to build against: …`) where the code used to carry an `or "no reason reported"` branch.
+* **`NEEDS_OPERATOR.md` is one bullet per refusal.** Four identical bullets for one architecture —
+  the note's whole job is answering "what is it stuck on?" without a transcript, and four clones of a
+  sentence read as four problems. `note_operator` keys on **(lane, reason)** and keeps every target
+  (bounded, newest last); `escalation()` prints one line naming them with a `(+N more)` count and a
+  `said N×` CrashLoop receipt, and `status()` carries the queue on the machine plane so a reader that
+  is not a human at 04:00 sees the same fact.
+* **A person's stop is not a defect, and the ladder must not be asked.** One Ctrl-C, and the feature
+  was booked `unverified — QA produced no machine-captured verdict` — a sentence that is both untrue
+  (the reviewer had approved, the *measurement* was never convened) and **the exact string**
+  `stuck.REPAIRS` matches, so the loop queued `fix-no-captured-verdict-blocking-i` at priority 0 and
+  prepared to pay another team for a keypress. The factory now remembers *which seam* the stop landed
+  at (`_stopped_at_seam`), the commit gate issues `INTERRUPTED` naming the operator and the role that
+  was never convened, `Roadmap.mark_planned` keeps the attempts unspent (an attempt ceiling is a box
+  budget, and Ctrl-C must not be able to spend it), and `_run_cycle` neither books a failure nor
+  consults the escalation ladder. Asserted both ways: a not-stopping autopilot with a capture-less QA
+  is still refused with the machine-captured-verdict sentence.
+* **A feature the loop refused is better than a feature it cannot staff.** The model's plan contained
+  `Install Godot templates · verify: godot_cli_validate`; the loop convened a team, burned an attempt,
+  and staffed a repair of the failure. Toolchain work is the installer's (`toolchain.INSTALL_DOOR`,
+  which checks SHA256, magic bytes and the ELF `e_machine` before executing anything), and an item
+  whose `verify` names no shipped instrument is a wish — `planner.refuse_unverifiable` drops both,
+  **says** each drop on the feed and the log, and its instrument vocabulary is imported from the
+  architecture lane's `VERIFY_COMMANDS` with a parity test against the real registry, so the loop can
+  never queue a gate with no door (rule 19's wall, in the planner's own voice).
+* **The record of a hard stop has to say whose stop it was.** The handler caught `KeyboardInterrupt`,
+  but in raw mode the product translates 0x03 itself, so what arrived was `SystemExit(130)`; it sailed
+  past, the `finally` ran with `rep` unassigned, and `run.json` closed `done 0 · failed 0 · attempted
+  0 · "the run ended"` on a run that had attempted a feature. Both are caught now, the code is never 0
+  for a stop, and `attempted` comes from the outcome `publish_outcome` already placed in the report.
+  `AutopilotReport.failed` stopped counting `skipped` and `interrupted` as failures — a decline and a
+  person's gesture are not the box losing — with `interrupted`/`skipped` counted separately.
+* **A machine-captured refusal is a decision, and the log has to file it that way.** The two guard
+  refusals in that log (`kind=guard-blocked` for a whole-filesystem `find`, for `rm -rf ~`) were
+  journalled at **ERROR**, because `runlog.REFUSAL_KINDS` listed `"guard"` while `core/circuit.py` —
+  the authority — says `"guard-blocked"`; every refusal kind added since (`arch-missing`,
+  `adr-missing`, `read-first`, `instrument-read-only`, `test-budget`, `bad-arguments`) would have
+  joined the pile, and `feed.warning(...)` rows (`the architecture lane produced nothing`) were stored
+  at `info`, below the filter a reader would use. `runlog` now *imports* `circuit.REFUSAL_KINDS` (the
+  parity is the test) and files refusals and warnings at `warning`; a red pass is still `error`.
+* **A measured fact has to be allowed to travel to the screen.** Eleven shell commands, every one
+  rendered `exit=?` — green and red alike — because the chip regexed `exit=` from the content while the
+  shell lane writes `(exit 0, 0.0s)`, and `exit` was not in `CHIP_KEYS`, so the tool's own measurement
+  never reached the event plane either. Now `data["exit"]` is the source, `timed_out` renders
+  `exit=timeout`, and `?` is reserved for what it now means: nobody measured it.
+
+**The lesson this lane keeps from its own testing:** two of the fixes in this batch were *remembered*
+as landed when they were not — a drafts loop that never existed, a `note_operator` signature that was
+never its shape. The rule that caught them is the one AGENTS has always stated for the product and
+never for the agent's own account of it: **read the file before describing it**. Every claim in this
+rule was checked against the source or the artefact it names; every claim that was not is the reason
+rule 1 exists.
 
 
 ## Godot gotchas already paid for (do not re-learn them)

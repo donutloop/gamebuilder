@@ -22,7 +22,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gamebuilder.feed import FactoryFeed                          # noqa: E402
-from gamebuilder.runlog import LEVELS, RunLog, normalise_level     # noqa: E402
+from gamebuilder.runlog import LEVELS, RunLog, normalise_level, level_for   # noqa: E402
+from gamebuilder import runlog as RUNLOG                                  # noqa: E402
+from gamebuilder.core import circuit                                      # noqa: E402
 
 
 def _ws() -> Path:
@@ -225,6 +227,60 @@ class LoggerOrWriterTests(unittest.TestCase):
         """The test above must not be satisfiable by deleting the class's API."""
         for own in ("event", "close", "status", "record_drop", "exists"):
             self.assertTrue(callable(getattr(RunLog, own, None)), f"RunLog.{own} went missing")
+
+
+class LevelOwnershipTests(unittest.TestCase):
+    """`level_for` owns the level, and the vocabulary of refusals is *imported*, not restated.
+
+    Two lies from one live run log (`Workspace/snake_03122026`, 2026-12-03, 4 761 lines):
+
+    * the guard working correctly was filed as an **outage** — the jail refusing a whole-filesystem
+      `find` and the deny rule refusing `rm -rf ~` were both logged `ERROR`, because this file listed
+      `"guard"` while `core/circuit.py` (the authority) says `"guard-blocked"`. Every newer refusal
+      kind would have joined the pile: `arch-missing`, `adr-missing`, `read-first`,
+      `instrument-read-only`, `test-budget`, `bad-arguments`.
+    * a fact the loop stated about itself was filed as **routine**: `feed.warning("the architecture
+      lane produced nothing")` journalled `note kind=warning` and was stored at `info`, so the only
+      record of "nobody designed the architecture" sat below the filter a reader would use.
+    """
+
+    def _feed(self, ws: Path):
+        rl = RunLog(ws, "live")
+        f = FactoryFeed(stream=io.StringIO(), enabled=False, journal=False, runlog=rl)
+        f._live = True
+        return f, rl
+
+    def test_a_guard_refusal_is_a_decision_however_the_kind_is_spelled(self):
+        for kind in ("guard", "guard-blocked", "jail", "role-scope", "memory", "seat-busy"):
+            self.assertEqual(level_for("tool_finished", ok=False, kind=kind), "warning",
+                             f"refusal kind {kind!r} was filed as an outage")
+
+    def test_a_red_verification_is_still_an_error(self):
+        # The other direction: softening refusals may not soften failures.
+        self.assertEqual(level_for("tool_finished", ok=False, kind=""), "error")
+        self.assertEqual(level_for("tool_finished", ok=False, kind="no-capture"), "error")
+
+    def test_a_warning_the_feed_states_is_not_routine(self):
+        ws = _ws()
+        f, rl = self._feed(ws)
+        f.warning("the architecture lane produced nothing to build against")
+        rows = [r for r in _machine(rl.paths.machine) if r["event"] == "note"]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["level"], "warning",
+                         "the run log said `info` about the only record of a lane producing nothing")
+
+    def test_the_refusal_vocabulary_is_imported_from_the_authority(self):
+        # Drift here is what made the live log lie, so the parity itself is the assertion.
+        self.assertTrue(set(circuit.REFUSAL_KINDS) <= set(RUNLOG.REFUSAL_KINDS),
+                        f"runlog does not know: "
+                        f"{set(circuit.REFUSAL_KINDS) - set(RUNLOG.REFUSAL_KINDS)}")
+        for kind in circuit.REFUSAL_KINDS:
+            self.assertEqual(level_for("tool_finished", ok=False, kind=kind), "warning",
+                             f"{kind} is a decision in the breaker and an outage in the log")
+
+    def test_an_absence_is_never_an_outage(self):
+        # `[missing] docs/STATE.md is empty or missing` was logged at ERROR twice in the live run.
+        self.assertEqual(level_for("tool_finished", ok=False, kind="missing"), "warning")
 
 
 if __name__ == "__main__":                                              # pragma: no cover

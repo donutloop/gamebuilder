@@ -67,6 +67,49 @@ VOCAB: dict[str, tuple[str, tuple[str, ...], dict[str, Any], str]] = {
 #: Args whose values must be lists of strings, so a typo is caught here rather than in the engine.
 _LIST_ARGS = ("forbidden", "actions", "nodes")
 
+#: Which argument of each kind names the fact the game must **report** for the rule to be measurable.
+#: This is the vocabulary's own statement of "what does this rule need somebody to report", and it is
+#: exported because the architecture's `coverage` gate asks exactly that question of every rule the
+#: design wrote. It used to ask only for `subject`, which refused a well-written `event_after_input`
+#: (whose reported fact is its `event`) with `rule-subjectless` — a defect the author could not lift,
+#: since the rule lane requires `event` and *never* reads a `subject` for that kind. Two lanes, two
+#: answers to "what is reported here?": the table now has one owner (the same argument as
+#: `chips.WRITE_TOOLS` being imported by the factory rather than restated).
+REPORTED: dict[str, tuple[str, ...]] = {
+    "monotonic": ("subject",),
+    "conservation": ("lhs", "rhs"),
+    "forbidden_value": ("subject",),
+    "distinct_members": ("subject",),
+    "guarded_transition": ("subject",),
+    "event_after_input": ("event",),
+    "reachable": ("event",),
+    # Offline kinds: the scan and the engine log report these, the game does not.
+    "input_mapped": (),
+    "nodes_exist": (),
+    "no_project_errors": (),
+}
+
+
+def reported_names(rule: dict[str, Any] | Any) -> list[str]:
+    """The facts a rule obliges some module to report, in the order the rule names them.
+
+    Reads both spellings (nested `args`, or the flat strict-schema object) and skips empty ones, so
+    "nobody named it" is distinguishable from "this kind needs no reporter" — the first is a defect
+    somebody can fix, the second is nothing to check.
+    """
+    raw = rule if isinstance(rule, dict) else getattr(rule, "args", None) or {}
+    args = dict(raw.get("args") or {}) if isinstance(raw, dict) else {}
+    kind = str((raw.get("kind") if isinstance(raw, dict) else getattr(rule, "kind", "")) or "")
+    out: list[str] = []
+    for name in REPORTED.get(kind, ()):
+        val = args.get(name) if name in args else (raw.get(name) if isinstance(raw, dict) else None)
+        if val in (None, "", [], {}, ()):
+            val = getattr(rule, name, None) if not isinstance(rule, dict) else None
+        text = " ".join(str(val if val is not None else "").split())
+        if text and text not in out:
+            out.append(text)
+    return out
+
 #: Every field name any kind uses. The design phase asks the model for a **flat** rule object (a
 #: strict json_schema needs a closed shape, and the closed shape is this union), while hand-written
 #: and file-loaded rules use a nested `args`. Both arrive here; the vocabulary decides what is needed.
