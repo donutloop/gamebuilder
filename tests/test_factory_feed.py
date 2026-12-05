@@ -542,6 +542,94 @@ class RoleCloseLineTallyTests(unittest.TestCase):
                       "disagreeing about whether a session wrote anything")
 
 
+class RoleCloseLineHonestyTests(unittest.TestCase):
+    """The role's close line may be cut. It may not cut off the part that was the point.
+
+    Two silences the 2026-12-04 `snake_03122026` terminal proved, both on the same line:
+
+        ✗ engineer 16t 26c 11m40s godot_cli_new_project ✓ 0s · … · fs_ls×2 ✓ 0s · ran out of its
+          700s budget mid-session at 16 turns / 26 calls (24 reads, 2 writ…
+
+    * The note was taken with `truncate_to(note, 80)`, so the sentence ended in a bare `…` and the
+      clause that decides the feature — `nothing was written, so this feature is NOT implemented`
+      (rule 9's whole truncation fix) — never reached the operator. AGENTS rule 20: a diagnostic may
+      be shortened, never silenced, and `…` is not an accounting.
+    * The tally lists six distinct tools and dropped the rest without a word: 26 calls were billed
+      above it and nine were accounted for, `fs_read×14` among the missing — the one number that
+      says the session read instead of building.
+    """
+
+    LONG = ("ran out of its 700s budget mid-session at 16 turns / 26 calls (14 reads, 2 writes, "
+            "10 neither) — nothing was written, so this feature is NOT implemented")
+
+    def _close(self, tools, note=""):
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=False)
+        feed.role_start("engineer", "implements the feature", limit_s=700.0)
+        for name in tools:
+            feed.event(StreamEvent("tool_start", tool_name=name, args={}))
+            feed.event(StreamEvent("tool_end", tool_name=name, ok=True, dur=0.1,
+                                   reason="", text="ok", data={}))
+        feed.role_end("engineer", turns=16, tool_calls=len(tools), note=note, ok=False)
+        return stream.getvalue()
+
+    def test_the_verdict_clause_survives_the_budget(self):
+        out = strip(self._close(["fs_read"] * 8 + ["fs_write"] * 2, note=self.LONG))
+        self.assertIn("NOT implemented", out,
+                      "the clause that says whether the feature exists was the one the cut took")
+        self.assertIn("ran out of its 700s budget", out, "and so is the fact that it was a cut")
+
+    def test_a_cut_note_says_how_much_it_dropped(self):
+        plain = strip(self._close(["fs_read"], note=self.LONG * 4))
+        self.assertNotIn("writ…", plain, "a bare ellipsis asking the reader to guess")
+        self.assertRegex(plain, r"\[\+\d+", f"no drop accounting anywhere: {plain[-160:]!r}")
+
+    def test_the_tally_counts_what_it_did_not_show(self):
+        """Six tools is a budget; the other twenty calls are still the session's.
+
+        Eight distinct tools, fourteen calls: the six shown are the two writes and the first four
+        reads, and the line has to say what fell off the end rather than leave the operator adding up
+        `14c` against a tally that accounts for ten.
+        """
+        shown = {"fs_write": 2, "fs_edit": 1, "godot_cli_status": 1, "docs_read": 3,
+                 "fs_ls": 2, "roadmap_status": 1}
+        hidden = {"shell_run": 3, "godot_cli_inspect": 1}
+        tools = [n for n, k in list(shown.items()) + list(hidden.items()) for _ in range(k)]
+        out = strip(self._close(tools))
+        m = re.search(r"\[\+(\d+) tools?, (\d+) calls? not shown\]", out)
+        self.assertIsNotNone(m, f"the tally dropped two tools in silence: {out!r}")
+        self.assertEqual((int(m.group(1)), int(m.group(2))), (len(hidden), sum(hidden.values())))
+        shown_calls = sum(k for n, k in shown.items() if n in out)
+        self.assertEqual(shown_calls + int(m.group(2)), len(tools),
+                         f"shown {shown_calls} + hidden {m.group(2)} != {len(tools)} calls: {out!r}")
+
+    def test_one_hidden_tool_says_tool_not_tools(self):
+        """The accounting is a sentence an operator reads; `+1 tools` is not one."""
+        tools = (["fs_write"] + ["fs_read"] * 3 + ["fs_ls", "docs_read", "art_status",
+                                                  "roadmap_status", "godot_cli_inspect"])
+        out = strip(self._close(tools))
+        self.assertIn("[+1 tool,", out)
+        self.assertNotIn("[+1 tools,", out)
+
+    def test_a_session_that_fits_gets_no_accounting(self):
+        """The other direction: a small session stays a small line — noise reads as wallpaper."""
+        out = strip(self._close(["fs_read", "fs_write"]))
+        self.assertNotIn("not shown", out)
+        self.assertIn("fs_write", out)
+
+    def test_the_machine_plane_notes_are_clipped_not_sliced(self):
+        """`note[:200]` on the JSON plane was the same lie with a bigger budget."""
+        stream = io.StringIO()
+        feed = make_feed(stream, enabled=False)      # no colour, no repaint: the rows are whole lines
+        feed.machine = True                           # the JSON plane is a separate door
+        feed.role_start("engineer", "implements the feature", limit_s=700.0)
+        feed.role_end("engineer", turns=16, tool_calls=26, note=self.LONG * 4, ok=False)
+        rows = [json.loads(l) for l in stream.getvalue().splitlines() if l.strip().startswith("{")]
+        end = [r for r in rows if r.get("ev") == "role_end"][0]
+        self.assertRegex(end["note"], r"\[\+\d+",
+                         "a record that hides that it is an excerpt is what rule 20 is for")
+
+
 class ToolEndEventTests(unittest.TestCase):
     """`tool_end` is the root cause of the silence.
 

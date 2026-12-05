@@ -697,13 +697,14 @@ class TruncatedSessionTests(_TeamCase):
 
     READS_ONLY = ["fs_read"] * 14 + ["fs_ls", "art_status", "roadmap_status", "docs_read"]
 
-    def _run(self, behaviour):
+    def _run(self, behaviour, acceptance="the snake advances one cell per tick"):
         git = FakeGit({})
         team = TeamFactory(behaviour=behaviour, git=git, verdicts=["approve"])
         cfg, ledger, gf = make(self.tmp)
+        self._gf = gf                                # so a test can press the operator's stop
         ledger.add("Make the snake move", detail="grid-locked movement over a 24x24 board, one cell "
                                                  "per tick, four directions",
-                   acceptance="the snake advances one cell per tick", verify="godot_cli_test")
+                   acceptance=acceptance, verify="godot_cli_test")
         gf.harness_factory = team
         rec = _RecordingProgress()
         gf.progress = rec
@@ -730,6 +731,92 @@ class TruncatedSessionTests(_TeamCase):
         self.assertFalse(row["ok"], "the cost ledger called a truncated session a success")
         self.assertIn("ran out of its", row["note"])
         self.assertEqual(git.commits, [], "a truncated authoring pass may not ship anything")
+
+    #: 26 calls: 19 read the project, 2 changed it, 5 (four `shell_run`, one `godot_cli_api`) did neither
+    MIXED = (["fs_read"] * 14 + ["fs_ls", "docs_read", "art_status", "roadmap_status",
+                                  "vision_status"]
+             + ["fs_write", "fs_write"] + ["shell_run"] * 4 + ["godot_cli_api"])
+
+    def test_the_reads_figure_means_one_thing_on_the_screen_and_in_the_ledger(self):
+        """One session, one number: the close line and the ledger may not keep two vocabularies.
+
+        The same 26-call session, twenty lines apart on the 2026-12-04 terminal:
+
+            ✗ engineer 16t 26c 11m40s … (24 reads, 2 writ…      ← close line: not-a-write == a read
+            team: engineer 26c 14 reads                          ← the ledger: `OBSERVE_CALLS`
+
+        `shell_run`, `godot_cli_api` and `adr_status` are neither, and an operator comparing the two to
+        decide "was it reading, or was it doing something?" gets two answers. Both figures come from
+        `metrics.call_tally` now, and a call that is neither is said as neither.
+        """
+        rep, gf, team, rec, git = self._run({"qa": GOOD_QA,
+                                             "engineer": {"aborted": True, "turns": 16,
+                                                          "calls": len(self.MIXED),
+                                                          "tool_calls": self.MIXED}})
+        note = rec.closes["engineer"]["note"]
+        row = [r for r in self._rows() if r.get("role") == "engineer"][0]
+        self.assertIn("19 reads", note, f"the screen called 24 of these calls reads: {note!r}")
+        self.assertIn("2 writes", note)
+        self.assertIn("5 neither", note,
+                      "a call that neither read the project nor changed it must not be folded into "
+                      "either bucket, or the tally cannot say what the session spent its time on")
+        self.assertEqual(row["reads"], 19,
+                         "the ledger's `reads` and the screen's `reads` are different numbers about "
+                         "the same session — the two-voices-one-fact bug AGENTS rule 15 names")
+        self.assertIn(f"{row['reads']} reads", note)
+
+    def test_a_reads_only_session_is_still_called_reads_only(self):
+        """The other direction: the shared tally may not go soft on the case that started this."""
+        rep, gf, team, rec, git = self._run({"qa": GOOD_QA,
+                                             "engineer": {"aborted": True, "turns": 10,
+                                                          "calls": len(self.READS_ONLY),
+                                                          "tool_calls": self.READS_ONLY}})
+        note = rec.closes["engineer"]["note"]
+        self.assertIn("18 reads", note)
+        self.assertIn("0 writes", note)
+        self.assertIn("nothing was written", note)
+
+    def test_a_measurement_lane_stopped_before_it_ran_is_not_billed_a_pass(self):
+        """A measurement that never started is not a measurement that found nothing.
+
+        The 2026-12-04 run's own ledger row, one second after the engineer died:
+
+            {"role": "qa", "ok": true, "turns": 1, "tool_calls": 0, "note": ""}
+
+        The operator's second Ctrl-C arrived while QA was convening. Nothing was read, no pass was
+        captured, and the row that survives the terminal — the one the closing cost block and any
+        later audit read — says the measurement happened and was content. This is not the timer's
+        truncation (a person stopped it, rule 41), so the marker has to say the true thing *and* name
+        who ended it.
+        """
+        def stopped():
+            self._gf.autopilot.stop("operator")
+
+        rep, gf, team, rec, git = self._run({
+            "qa": {"turns": 1, "calls": 0, "on_run": stopped},
+            "engineer": {"writes": {"scripts/main.gd": "extends Node\n"}}})
+        self.assertTrue(gf.autopilot.abort.is_set(), "the operator's stop never fired")
+        close = rec.closes.get("qa", {})
+        self.assertFalse(close.get("ok"),
+                         "QA closed ✓ having made no tool call and captured nothing")
+        self.assertIn("no measurement was taken", close.get("note", ""))
+        self.assertIn("operator", close.get("note", ""),
+                      "a person stopped this run; the line must not blame the box")
+        row = [r for r in self._rows() if r.get("role") == "qa"][0]
+        self.assertFalse(row["ok"], "the cost ledger called an un-run measurement a success")
+        self.assertIn("no measurement was taken", row["note"])
+        self.assertEqual(git.commits, [])
+
+    def test_a_measurement_lane_that_captured_a_verdict_still_closes_green(self):
+        """The other direction: the marker may not go red on the lane that did its job."""
+        rep, gf, team, rec, git = self._run({
+            "qa": dict(GOOD_QA, turns=1, calls=0),
+            "engineer": {"writes": {"scripts/main.gd": "extends Node\n"}}}, acceptance="")
+        self.assertTrue(rec.closes.get("qa", {}).get("ok"),
+                        "a QA that captured its pass is not the same fact as one that never ran")
+        row = [r for r in self._rows() if r.get("role") == "qa"][0]
+        self.assertTrue(row["ok"])
+        self.assertNotIn("no measurement was taken", row["note"])
 
     def test_the_truncation_reaches_the_features_flags_and_the_memory(self):
         rep, gf, team, rec, git = self._run({

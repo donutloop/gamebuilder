@@ -1264,6 +1264,75 @@ class BarGateTests(unittest.TestCase):
 
 
 # ------------------------------------------------------------- the supervisor --
+class BootLineTests(unittest.TestCase):
+    """The line the operator reads before any role is convened has to name the thing that failed.
+
+    `NOT ready after 3 draft(s)` is a verdict with no address. When `_arch_reason` was added to give it
+    one, it read `problems` first — and `ArchOutcome` keeps **receipts** there (the carries the harness
+    made on the author's behalf, rule 35/41), so the boot line printed
+    `the design's 'GridManager' had no owner: carried onto grid_manager.gd` as the reason the four
+    gates refused the document. A carry is not a refusal: the same verdict was being said twice, by two
+    lines, about two different things — the one-fact-one-label rule rule 20 exists to hold.
+    """
+
+    REFUSAL = ("scenes[1].path: 'res://Main' is not a res://….tscn path — "
+               "hint: declare it with godot_cli_scene before promising it as the game's opening scene")
+    RECEIPT = ("the design's 'GridManager' had no owner: carried onto grid_manager.gd by the harness, "
+               "because refusing until a human retypes an already-declared owner is the loop making "
+               "work out of its own bookkeeping")
+
+    def _arch(self, **kw):
+        from gamebuilder.core.architecture import ArchOutcome
+        return ArchOutcome(arch=object(), ready=False, rounds=3, **kw)
+
+    def _why(self, arch, workspace=None):
+        from gamebuilder import autodiscovery as AD
+        return AD._arch_reason(arch, workspace)
+
+    def test_a_receipt_is_never_printed_as_the_reason_the_gates_refused(self):
+        arch = self._arch(refusals=[self.REFUSAL], problems=[self.RECEIPT])
+        why = self._why(arch)
+        self.assertIn("res://Main", why, f"the boot line named the receipt, not the refusal: {why!r}")
+        self.assertNotIn("had no owner", why,
+                         "one fact, one label, once: a carry is not a refusal, and printing it as one "
+                         "makes the reader go looking for a defect that the lane already fixed")
+
+    def test_the_scaffold_of_the_sentence_survives_the_cut(self):
+        """Rule 20 on the boot line: the live run printed `… hint: declare i, +5 more in …`.
+
+        A hard `[:120]` glued the counter onto the middle of the gate's own hint, so the orphaned
+        `declare i` read as a mangled instruction and nobody could tell where the sentence ended.
+        Either the whole hint arrives, or the drop names itself.
+        """
+        why = self._why(self._arch(refusals=[self.REFUSAL]))
+        self.assertNotIn("declare i,", why, f"a cut mid-word, presented as an instruction: {why!r}")
+        self.assertTrue("declare it with godot_cli_scene" in why or "[+" in why,
+                        f"neither the tail nor an accounting: {why!r}")
+
+    def test_a_pointer_is_a_door_that_exists(self):
+        """No document on disk ⇒ no `go and read .gamebuilder/architecture.json` about a file never written."""
+        tmp = Path(tempfile.mkdtemp(prefix="gb-arch-boot-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        why = self._why(self._arch(refusals=[self.REFUSAL] * 3), workspace=tmp)
+        self.assertNotIn("architecture.json", why,
+                         f"the line sends the operator to a path that is not there: {why!r}")
+        self.assertIn("refusal lines", why)
+
+    def test_a_document_on_disk_is_named_as_the_place_the_rest_lives(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gb-arch-boot-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        (tmp / ".gamebuilder").mkdir(parents=True)
+        (tmp / ".gamebuilder" / "architecture.json").write_text("{}", encoding="utf-8")
+        why = self._why(self._arch(refusals=[self.REFUSAL] * 3), workspace=tmp)
+        self.assertIn("architecture.json", why, f"the rest of the reasons have an address: {why!r}")
+
+    def test_a_lane_with_no_refusal_still_says_something(self):
+        """The fallback that keeps the boot line from being a verdict with no sentence at all."""
+        why = self._why(self._arch(problems=[self.RECEIPT]))
+        self.assertIn("had no owner", why)
+        self.assertEqual(self._why(self._arch()), "")
+
+
 class FactoryLaneTests(unittest.TestCase):
     """What the feature boundary says, and what it is *not* allowed to do about it."""
 

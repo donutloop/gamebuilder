@@ -435,13 +435,20 @@ class FactoryFeed:
         if tally:
             bits.append(f"{t.muted}{tally}{t.reset}")
         if verify:
-            bits.append(f"{t.muted}· {truncate_to(' '.join(verify.split()), 60)}{t.reset}")
+            # Head *and* tail, with the gap in words: a verify verdict ends in the thing it decided,
+            # and a head cut turned `… 0 failed RED` into nothing.
+            bits.append(f"{t.muted}· {diag.clip(' '.join(verify.split()), 60)}{t.reset}")
         if note:
-            bits.append(f"{t.yellow}· {truncate_to(' '.join(note.split()), 80)}{t.reset}")
+            # The note is the sentence the operator reads to learn whether the feature exists
+            # (`… nothing was written, so this feature is NOT implemented`), and it used to be taken
+            # with `truncate_to(..., 80)` — a bare `…` that cut the verdict off the end, which is
+            # exactly what AGENTS rule 20 forbids: shortened, never silenced. `diag.clip` keeps both
+            # ends and says how much went missing.
+            bits.append(f"{t.yellow}· {diag.clip(' '.join(note.split()), 80)}{t.reset}")
         self._commit(" ".join(bits))
         self._emit_json({"ev": "role_end", "role": role, "ok": bool(ok), "turns": int(turns),
                         "tool_calls": int(tool_calls), "wall_s": round(float(elapsed), 2),
-                        "verify": verify[:200], "note": note[:200]})
+                        "verify": diag.clip(verify, 200), "note": diag.clip(note, 200)})
         self._jr("role_closed", role=role, ok=bool(ok), turns=int(turns),
                  tool_calls=int(tool_calls), wall_s=float(elapsed), note=note, verify=verify)
         with self._lock:
@@ -1040,10 +1047,25 @@ class FactoryFeed:
         t = self.t
         order = list(self._tools.items())
         order.sort(key=lambda kv: (0 if kv[0] in chips.WRITE_TOOLS else 1))   # stable: writes first
+        shown = order[:6]
         parts = []
-        for name, (n, fails, secs) in order[:6]:
+        for name, (n, fails, secs) in shown:
             mark = f"{t.red}✗{fails}{t.reset}" if fails else f"{t.green}✓{t.reset}"
             parts.append(f"{name}{f'×{n}' if n > 1 else ''} {mark}{t.muted} {secs:.0f}s{t.reset}")
+        # Six rows is a budget; an uncounted omission is a lie. On the run below the operator read
+        # `26c` beside a tally that accounted for nine of those calls — the seventeen that fell off
+        # the cut (including `fs_read×14`, the one number that says the session was reading instead
+        # of building) left no trace, so the line reported itself as complete. Rule 20: every drop
+        # names itself.
+        rest = order[6:]
+        if rest:
+            hidden_calls = sum(int(n or 0) for _, (n, _f, _s) in rest)
+            hidden_fails = sum(int(f or 0) for _, (_n, f, _s) in rest)
+            said = (f"+{len(rest)} tool{'' if len(rest) == 1 else 's'}, "
+                    f"{hidden_calls} call{'' if hidden_calls == 1 else 's'} not shown")
+            if hidden_fails:
+                said += f", {hidden_fails} failed"
+            parts.append(f"{t.muted}[{said}]{t.reset}")
         return " · ".join(parts)
 
     def _fail(self, exc: BaseException) -> None:

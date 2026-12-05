@@ -60,7 +60,7 @@ from .livelock import LivelockLedger, content_fingerprint
 from .livelock import fingerprint as inputs_fingerprint                    # noqa: E402
 from ..util import diag                                                     # noqa: E402
 from ..chips import WRITE_TOOLS                                             # noqa: E402
-from .metrics import METRICS_FILE, RunMetrics, add_tokens, billed
+from .metrics import METRICS_FILE, RunMetrics, add_tokens, billed, call_phrase, call_tally
 from .prompts import named_in, scrub_names
 from .quality import Evidence, QualityBar, parse_metrics, parse_verdict
 from .art_direction import ArtBible, BibleStore, BibleError            # noqa: E402
@@ -444,6 +444,16 @@ class RoleRun:
     #: its refusal as a success (`Workspace/snake_03122026`, both QA sessions on
     #: `initialize-godot-project-and-scene`).
     acceptance_refusal: str = ""
+    #: A measurement lane that recorded **no tool call at all** has not measured anything, and may not
+    #: be billed a pass for it. On the 2026-12-04 run the operator's second Ctrl-C landed while QA was
+    #: convening: the ledger row closed `qa · ok: true · 1 turn · 0 calls · no note`, which reads — to
+    #: anything that reads that file, including the closing cost block — as a measurement that found
+    #: nothing wrong. Absence of a measurement is not agreement (rule 15), and this is the same hole
+    #: rule 9 closed for the truncated session, in the one shape the timer check could not see: this
+    #: session was not truncated by a clock, it was stopped by a person, so `truncated` was (correctly)
+    #: false and nothing said it. The sentence names whose ending it was, so a person's gesture is
+    #: never booked as the box losing (rule 41).
+    unmeasured: str = ""
     calls: list[str] = field(default_factory=list)      # tool ids actually called, in order (cost ledger)
     #: The session was cut off by its own wall clock rather than finishing. `ok` alone cannot say
     #: this: an aborted session has no `error`, so `ok=not run.note` used to print `✓ engineer …
@@ -3160,11 +3170,13 @@ class GameFactory:
             except Exception:                                  # noqa: BLE001 - a lane, not a gate
                 log.debug("insight harvest failed", exc_info=True)
             if run_made_change(run) is False:
-                reads = sum(1 for c in (run.calls or []) if str(c).split(".")[-1] in
-                            ("fs_read", "fs_ls", "docs_read", "godot_cli_inspect", "roadmap_status"))
+                # The same tally the cost ledger printed for this session — not a fourth private list
+                # of "what counts as a read" (`tests/test_process_lane.py` asserts this sentence's
+                # numbers against the ledger row for the same pass).
+                _t = call_tally(run.calls or [])
                 self._repair_was_hollow = True
-                out.flags.append(f"repair pass wrote nothing ({len(run.calls or [])} calls, "
-                                 f"{reads} of them reads) — the next pass is tasked, not told")
+                out.flags.append(f"repair pass wrote nothing ({_t['calls']} calls, "
+                                 f"{_t['reads']} of them reads) — the next pass is tasked, not told")
                 self.progress.line("  pre-QA gate: the repair pass read the project and changed no "
                                    "file; the next attempt names the tool and forbids the tour")
                 self.lessons.note(kind="precheck", tool="repair-pass", role="engineer",
@@ -3697,11 +3709,28 @@ class GameFactory:
                 # moment the criteria can be answered against that capture. Asking later would be
                 # asking a stranger to confirm a story.
                 run.acceptance = self._acceptance_review(harness, feature, run, out)
+            # **A measurement that never started is not a measurement that found nothing.** This is
+            # the case the timer check below cannot see: the session was not truncated by a clock, it
+            # was stopped — by a person, usually — before it reached for a single tool. On the
+            # 2026-12-04 run the operator's second Ctrl-C landed while QA was convening, and the ledger
+            # row closed `qa · ok: true · 1 turn · 0 calls · (no note)`, which every reader of that
+            # file — the closing cost block included — takes as a measurement that found nothing to
+            # report. Absence of a measurement is never agreement (rule 15), and the sentence names
+            # whose ending it was so a person's gesture is not booked as the box losing (rule 41).
+            if (role.name in ("qa", "reviewer") and not run.captures and not run.review
+                    and int(run.tool_calls or 0) == 0 and not run.truncated):
+                run.unmeasured = (
+                    "no measurement was taken — the operator stopped this session before it reached a "
+                    "single tool" if self._operator_stopping(ap) else
+                    "no measurement was taken — this session called no tool and captured no verdict")
             if run.truncated:
                 # Named, counted, and said in the role's own numbers: `✓` for a pass that never got to
-                # type its code is the confident-green this repo has refused everywhere else.
-                writes = sum(1 for c in run.calls if c in MUTATING_TOOLS)
-                reads = sum(1 for c in run.calls if c not in MUTATING_TOOLS)
+                # type its code is the confident-green this repo has refused everywhere else. The
+                # numbers are the ledger's numbers (`metrics.call_tally`): on the 2026-12-04 run the
+                # close line said `24 reads` for a session the cost block filed as `14 reads`, because
+                # one side counted "not a write" and the other counted observation calls.
+                _t = call_tally(run.calls)
+                writes, reads, neither = _t["writes"], _t["reads"], _t["neither"]
                 if role.name in AUTHOR_ROLES:
                     tail = ("nothing was written, so this feature is NOT implemented" if not writes
                             else "the work is incomplete")
@@ -3714,7 +3743,8 @@ class GameFactory:
                             else "the measurement stopped part-way through, with its capture taken")
                 run.truncation = (
                     f"ran out of its {limit:.0f}s budget mid-session at {run.turns} turns / "
-                    f"{run.tool_calls} calls ({reads} reads, {writes} writes) — {tail}")
+                    f"{run.tool_calls} calls ({reads} reads, {writes} writes"
+                    + (f", {neither} neither" if neither else "") + f") — {tail}")
                 out.flags.append(f"{role.name} session truncated: {run.truncation}")
                 # The next session of this role is told, as data: the same model with the same brief
                 # will spend its next seven minutes reading too unless something says otherwise.
@@ -3729,9 +3759,9 @@ class GameFactory:
                 except Exception:                                # noqa: BLE001 - a memory, never a gate
                     log.debug("could not record the truncated session", exc_info=True)
             self.progress.role_end(role.name, turns=run.turns, tool_calls=run.tool_calls,
-                                   ok=not (run.note or run.truncation
-                                           or run.review == "changes"
-                                           or run.acceptance_refusal),
+                                   ok=not (run.note or run.truncation or run.unmeasured
+                                          or run.review == "changes"
+                                          or run.acceptance_refusal),
                                    note=self._role_note(run),
                                    verify=self._role_verdict(run))
             return run
@@ -3752,9 +3782,11 @@ class GameFactory:
             # `ok` and `note` see the truncation too: the ledger is the only record that survives the
             # terminal, and a row saying `ok: true` for a session that wrote nothing is what let the
             # eight-hour run look healthy to everything that reads this file (rule 15).
-            _note = "; ".join(x for x in (run.note, run.truncation, run.acceptance_refusal) if x)
+            _note = "; ".join(x for x in (run.note, run.truncation, run.acceptance_refusal,
+                                          run.unmeasured) if x)
             self.metrics.role(feature=feature.id, role=role.name,
-                              ok=not (run.note or run.truncation or run.acceptance_refusal),
+                              ok=not (run.note or run.truncation or run.acceptance_refusal
+                                      or run.unmeasured),
                               turns=run.turns, tool_calls=run.tool_calls, calls=list(run.calls),
                               tokens=run.tokens, engine_passes=run.engine_passes,
                               box_tools=run.box_tools,
@@ -3856,6 +3888,10 @@ class GameFactory:
             bits.append(run.note)
         if run.truncation:
             bits.append(run.truncation)
+        if run.unmeasured:
+            # One label for one fact (rule 20): this is not the tally and not the truncation — the
+            # measurement lane never measured, which the marker now says too.
+            bits.append(run.unmeasured)
         return "; ".join(bits)
 
     @staticmethod

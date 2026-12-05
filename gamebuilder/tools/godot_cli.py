@@ -274,6 +274,8 @@ class GodotCLI:
                 created.append(rel + "/")
         #: what the caller has to do that this tool deliberately did not fake
         todo: list[str] = []
+        #: facts about the bootstrap that the author may check the tool's own claim against
+        info: dict[str, Any] = {}
         want = [str(a).strip() for a in (actions if actions is not None
                                          else self.DEFAULT_INPUT_ACTIONS)
                 if str(a).strip()]
@@ -326,11 +328,39 @@ class GodotCLI:
                 except Exception as exc:                            # noqa: BLE001 - a scaffold still
                     log.debug("input bind failed for %s: %s", k, exc)  # works with unbound actions
             created.append("project.godot")
-            if want:
-                todo.append(f"{len(want)} input action(s) are declared with no keys yet: bind them "
-                            f'with godot_cli_input_map(action="…", keys=[…]) — an unmapped action '
-                            f"hears nothing, so `is_action_just_pressed` is a promise that cannot be "
-                            f"kept")
+            # **Believed through its bytes, not through our own bookkeeping.** This line used to be
+            # `if want: todo.append(f"{len(want)} input action(s) are declared with no keys yet")`
+            # — unconditional, so a scaffold that had just bound every one of them told the author,
+            # the auditor and the operator that five actions were deaf. On the 2026-12-04 run the
+            # engineer believed it and spent `godot_cli_project_setting` (which answered *"action
+            # 'move_up' already had those bindings"*) plus two `godot_cli_inspect` calls proving the
+            # tool wrong — minutes of a 700 s session, on a defect that did not exist. AGENTS rule 8:
+            # a read may not manufacture its subject; here the *bootstrap* was inventing the very
+            # defect (`input-actions-unbound`) its own auditor was written to report.
+            #
+            # So the claim comes from the offline scan of the file as written — the same instrument
+            # that later grades the project — and an action that really is deaf is named, not counted.
+            unbound: list[str] = []
+            scanned = True
+            try:
+                bound = gp.scan_project(proj).input_actions or {}
+                unbound = [k for k in want if not list(bound.get(k) or [])]
+            except Exception as exc:                                # noqa: BLE001 - absence is unknown
+                log.debug("the scaffold could not re-read its own input map: %s", exc)
+                scanned = False
+                unbound = list(want)      # unknown, so nothing is claimed as bound
+            info["input_actions"] = len(want)
+            info["input_bound"] = (len(want) - len(unbound)) if scanned else None
+            if unbound:
+                todo.append((f"{len(unbound)} of {len(want)} input action(s) still have no keys — "
+                             if scanned else
+                             f"the scaffold could not confirm any of the {len(want)} action(s) "
+                             "it declared as bindable — ")
+                            + ", ".join(f"{k!r}" for k in unbound[:8])
+                            + (f" (+{len(unbound) - 8} more)" if len(unbound) > 8 else "")
+                            + ': bind them with godot_cli_input_map(action="…", keys=[…]) — an '
+                              "unmapped action hears nothing, so `is_action_just_pressed` is a "
+                              "promise that cannot be kept")
         icon = proj / "icon.svg"
         if not icon.is_file():
             # Not a placeholder to be believed — a real file so the project is valid, and the
@@ -360,7 +390,7 @@ class GodotCLI:
         return ToolResult(True, content=f"godot project at {self.jail.rel(proj)}\n"
                                         f"created: {', '.join(created) or '(all present)'}"
                                         + ("\n" + "\n".join(todo) if todo else ""),
-                          data={"project": str(proj), "created": created, "todo": todo})
+                          data={"project": str(proj), "created": created, "todo": todo, **info})
 
     def _ensure_imported(self) -> None:
         """Make the engine able to see this project's `class_name`s before any pass that needs them.

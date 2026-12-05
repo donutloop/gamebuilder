@@ -73,14 +73,30 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 #: argument keys the journal may copy. Everything else is dropped: an `fs_write` call carries the
 #: whole file body, and a screen that stored it would be a log file full of the project's source.
 ARG_KEYS = ("path", "target", "scene", "script", "name", "title", "query", "feature", "id",
-           "kind", "op", "signal", "to", "node", "parent", "type", "setting", "key", "value",
-           "message", "text_head", "scene_path", "file", "filename", "dir", "only", "command",
-           "asset", "url", "sha", "checkpoint", "role", "tool", "bar", "status", "verdict")
+           "kind", "op", "signal", "to", "node", "parent", "type", "setting", "key",
+           "value", "message", "text_head", "scene_path", "file", "filename", "dir", "only",
+           "command", "asset", "url", "sha", "checkpoint", "role", "tool", "bar", "status",
+           "verdict",
+           # The identity of a call is often a *list of names*, and dropping it turned the journal
+           # into a record that could not say what was asked. On the 2026-12-04 run:
+           #   godot_cli_api        tool_started  args={}          ← it asked about Camera3D
+           #   godot_cli_project_setting …  args={"op": "input_bind"}  ← which action? not recorded
+           #   fs_find              tool_started  args={"path": "."}   ← searched for what?
+           # An operator asking "why did that boot cost what it cost?" could not reconstruct the
+           # call from the file that exists to answer that question. Names are identity, not payload.
+           "classes", "pattern", "patterns", "action", "actions", "keys", "node_path",
+           "group", "extension", "op_target", "deep", "verbose", "force", "wait")
 #: never copied, whatever the key is called
 ARG_DROP = frozenset({"content", "code", "source", "patch", "diff", "html", "body", "data",
-                      "messages", "arguments", "prompt", "text", "system", "schema", "rows"})
+                      "messages", "arguments", "prompt", "text", "system", "schema", "rows",
+                      "cases", "claims", "invariants", "factors", "items", "rules"})
 ARG_MAX_CHARS = 110
 ARG_MAX_KEYS = 6
+#: how many items of a `classes=[…]`-style argument survive, and what they are cut to. A bound, not
+#: a taste: `godot_cli_api` may be asked about several classes at once, and the whole list is not
+#: the sentence the journal needs — the first few names plus an honest count is.
+ARG_MAX_ITEMS = 6
+ARG_ITEM_CHARS = 40
 
 
 def _flat(value: Any) -> str:
@@ -97,9 +113,14 @@ def brief_args(args: Any) -> dict[str, Any]:
     """A bounded, boring summary of a tool call's arguments — what it is *about*, not what it carries.
 
     The screen needs `script/player.gd`, not the 4 KB of GDScript being written into it. Scalars
-    only, whitelisted keys only, every value shortened, and anything that looks like a payload is
+    only (plus a *short list of scalars*, which is how a call names several things at once),
+    whitelisted keys only, every value shortened, and anything that looks like a payload is
     dropped by length as well as by name — because a whitelist of names is a list someone has to
     keep up with, and a length ceiling is a law.
+
+    A dropped key is a silent gap, and the run below shows what that costs: the two engine-seat
+    calls of the feature were journalled as `args={}` and `args={"op": "input_bind"}`, so nothing
+    on disk said which class the engine was asked about or which action was being bound.
     """
     if not isinstance(args, dict):
         return {}
@@ -115,11 +136,40 @@ def brief_args(args: Any) -> dict[str, Any]:
             if not text:
                 continue
             out[name] = diag.clip(text, ARG_MAX_CHARS, note="the whole argument went to the tool")
+        elif isinstance(val, (list, tuple, set, frozenset)):
+            said = _brief_list(val)
+            if said:
+                out[name] = said
         else:
-            continue                                    # dicts, lists, None: never on the wire
+            continue                                    # dicts, None: never on the wire
         if len(out) >= ARG_MAX_KEYS:
             break
     return out
+
+
+def _brief_list(val: Any) -> str:
+    """`["Camera3D", "SceneTree"]` → `Camera3D, SceneTree (+3)` — a list of names, bounded, counted.
+
+    Only an all-scalar list qualifies; one dict in there and it is a payload (`claims`, `cases`, the
+    thing `ARG_DROP` exists for`), and a payload does not belong in a journal line. The count of what
+    fell off the end is part of the value, so the reader knows the call was bigger than what they see
+    (rule 20: every drop names itself).
+    """
+    items: list[str] = []
+    for v in val:
+        if isinstance(v, (dict, list, tuple, set, frozenset)) or v is None:
+            return ""                                    # a payload, not a list of names
+        text = " ".join(str(v).split())
+        if text:
+            items.append(diag.clip(text, ARG_ITEM_CHARS))
+    if not items:
+        return ""
+    shown = items[:ARG_MAX_ITEMS]
+    rest = len(items) - len(shown)
+    said = ", ".join(shown)
+    if rest:
+        said += f" (+{rest} more)"
+    return diag.clip(said, ARG_MAX_CHARS, note="the rest of the names went to the tool")
 
 
 def _pid_alive(pid: Any) -> bool | None:

@@ -531,7 +531,12 @@ def _arch_reason(arch: Any, workspace: Any = None) -> str:           # noqa: ANN
     phase died on `scenes[1].path: 'res://Main' is not a res://….tscn path`, and that sentence existed
     only in a variable nobody printed. Rule 20: a diagnostic may be shortened, never silenced.
     """
-    defects = [str(p) for p in (getattr(arch, "problems", None) or []) if str(p).strip()]
+    # What to blame, in the order of what the sentence actually *is*. `ArchOutcome` keeps refusals,
+    # receipts and admissions apart for exactly this reason (rule 35/41: one fact, one label), and
+    # reading `problems` first printed a **receipt** — `the design's 'GridManager' had no owner:
+    # carried onto …` — as the reason the document was NOT ready. A carry is not a refusal, and on the
+    # live run the two lines the operator got about one verdict named two different things.
+    defects = [str(r) for r in (getattr(arch, "refusals", None) or []) if str(r).strip()]
     if not defects:
         report = getattr(arch, "report", None)
         try:
@@ -540,6 +545,8 @@ def _arch_reason(arch: Any, workspace: Any = None) -> str:           # noqa: ANN
         except Exception:                                           # noqa: BLE001 - a display line
             defects = []
     if not defects:
+        defects = [str(p) for p in (getattr(arch, "problems", None) or []) if str(p).strip()]
+    if not defects:
         return ""
     # The pointer must be a door that exists. When the lane produced no document there is no
     # `.gamebuilder/architecture.json` to go and read — the live run printed `+3 more in
@@ -547,18 +554,29 @@ def _arch_reason(arch: Any, workspace: Any = None) -> str:           # noqa: ANN
     # operator to a path that is not there (rule 8: a display line states facts; rule 20: a drop
     # names its remedy). The reasons live in the refusal lines the lane printed, so name that.
     where = "the reasons are in the refusal lines above"
+    remedy = ""
     try:
         from pathlib import Path as _P
         from .core.architecture import PATH as _APATH
         ws_path = _P(str(workspace)) if workspace is not None else None
         if ws_path is not None and (ws_path / _APATH).is_file():
             where = f"+{len(defects) - 1} more in {_APATH}"
+            remedy = f"{len(defects) - 1} more in {_APATH}"
         elif getattr(arch, "unresolved", False):
             where = (f"+{len(defects) - 1} more, and the loop is re-drafting them with the gates' "
                      "own words at every feature boundary")
     except Exception:                                               # noqa: BLE001 - a display line
         pass
-    return f" — {defects[0][:120]}" + (f", {where}" if len(defects) > 1 else "")
+    # One accounting, said once, and never a naked slice. This line used to be
+    # `f" — {defects[0][:120]}" + f", {where}"`, and on the live run the hard cut landed mid-word:
+    # `… depends on GridManager, which is not a declared module — hint: declare i, +5 more in
+    # .gamebuilder/architecture.json` — so the reader could not tell where the gate's sentence ended
+    # and the counter began, and the orphaned `declare i` read as a mangled instruction (rule 20: a
+    # drop names itself, and `diag.clip` keeps the head *and* the tail because a gate's sentence ends
+    # in its remedy).
+    from .util import diag
+    first = diag.clip(defects[0], 120, note=remedy) if remedy else defects[0][:120]
+    return f" — {first}" + ("" if remedy else (f", {where}" if len(defects) > 1 else ""))
 
 
 def _architecture_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,

@@ -45,6 +45,41 @@ REGRESSION_TOLERANCE = 0.25
 _PERF = (("fps", "min"), ("frame_ms", "max"), ("draw_calls", "max"))
 
 
+def call_tally(calls: Any) -> dict[str, int]:
+    """Split a session's tool calls into reads / writes / neither — **the one answer** to that question.
+
+    Three places used to answer it their own way, and the 2026-12-04 run printed two of them twenty
+    lines apart about the *same session*: the role's close line said
+    `ran out of its 700s budget … (24 reads, 2 writes)` (everything that is not a write, so a
+    `shell_run`, a `godot_cli_api` and an `adr_status` all counted as reading the project) while the
+    team cost block said `14 reads` for that same engineer (this module's `OBSERVE_CALLS`). One
+    number, two vocabularies, and an operator cannot tell which is the measurement — the
+    two-voices-one-fact bug this repository has now paid for repeatedly (`budget.spend`,
+    `metrics.role`, `feed`'s retry line).
+
+    So the counts come from here, and a call that is neither reading nor writing is named as what it
+    is rather than being folded into "reads": `26 calls — 14 reads, 2 writes, 10 neither` is a
+    sentence an operator can act on, `24 reads` is a guess.
+
+    `writes` is `chips.WRITE_TOOLS` — the same frozenset `core/factory.MUTATING_TOOLS` *is*, so the
+    screen, the ledger and the "did this session change the project?" test cannot drift apart. It is
+    imported inside the function to keep this module importable without the tool lanes.
+    """
+    from ..chips import WRITE_TOOLS                      # noqa: PLC0415 - import direction, see above
+    names = [str(c or "") for c in (calls or [])]
+    writes = sum(1 for c in names if c in WRITE_TOOLS)
+    reads = sum(1 for c in names if c in OBSERVE_CALLS)
+    return {"reads": reads, "writes": writes,
+            "neither": max(0, len(names) - reads - writes), "calls": len(names)}
+
+
+def call_phrase(calls: Any) -> str:
+    """`call_tally` as the sentence every lane prints, so no lane writes its own."""
+    t = call_tally(calls)
+    return f"{t['calls']} call{'' if t['calls'] == 1 else 's'} — {t['reads']} reads, " \
+           f"{t['writes']} writes, {t['neither']} neither"
+
+
 def billed(res: Any) -> int | None:
     """What the endpoint says one `TurnResult` cost, or `None` when it never said.
 

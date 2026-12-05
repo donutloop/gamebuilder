@@ -661,6 +661,47 @@ class ScaffoldHonestyTests(unittest.TestCase):
         self.assertIn("<svg", (proj / "icon.svg").read_text(encoding="utf-8"))
         self.assertNotIn("missing-icon", {p.code for p in gp.scan_project(proj).problems})
 
+    def test_the_scaffold_does_not_report_actions_it_has_just_bound(self):
+        """A bootstrap may not invent the defect its own auditor then reports (rule 8, again).
+
+        The line was `if want: todo.append(f"{len(want)} input action(s) are declared with no keys
+        yet")` — unconditional, so a scaffold that had *just* bound all five told the author, the
+        auditor and the operator that five actions were deaf. The engineer on the 2026-12-04 run
+        believed its own tool: `godot_cli_project_setting` answered *"action 'move_up' already had
+        those bindings"*, two `godot_cli_inspect` calls proved the tool wrong, and minutes of a 700 s
+        session went on a defect that did not exist.
+        """
+        cli, ws = self._cli()
+        res = cli.scaffold_project(name="Snake",
+                                   actions=["up", "down", "left", "right", "restart"])
+        self.assertTrue(res.ok, res.error)
+        self.assertNotIn("no keys", res.content,
+                         "the scaffold reported five deaf actions it had just written bindings for")
+        self.assertNotIn("input-actions-unbound", res.content)
+        self.assertEqual(res.data["input_actions"], 5)
+        self.assertEqual(res.data["input_bound"], 5,
+                         "the count is the scan's answer about the bytes on disk, not the ask")
+        # the same instrument the auditor uses agrees — this is not the tool grading its own claim
+        bound = gp.scan_project(Path(res.data["project"])).input_actions or {}
+        self.assertEqual([k for k, evs in bound.items() if not list(evs or [])], [],
+                         "the scaffold said nothing was deaf while the scanner could press none of them")
+
+    def test_an_action_that_really_is_deaf_is_named_and_not_merely_counted(self):
+        """The other direction: honesty about the case the fix must not paper over.
+
+        An action whose name says nothing (`comboshot`) gets no key from the scaffold's table, stays
+        `"events": []`, and `is_action_just_pressed("comboshot")` is false forever. The scanner files
+        that as `input-actions-unbound`; the scaffold that created it has to say so *and say which*.
+        """
+        cli, ws = self._cli()
+        res = cli.scaffold_project(name="Snake", actions=["up", "down", "comboshot"])
+        self.assertIn("1 of 3", res.content, f"the count is wrong: {res.content!r}")
+        self.assertIn("comboshot", res.content, "naming the count without naming the action sends "
+                                                "the author to go and find it")
+        self.assertNotIn("'up'", res.content)
+        self.assertIn("godot_cli_input_map", res.content, "a refusal names the door that opens it")
+        self.assertEqual(res.data["input_bound"], 2)
+
     def test_the_designs_actions_survive_into_the_input_map(self):
         cli, ws = self._cli()
         res = cli.scaffold_project(name="Snake", actions=["up", "down", "left", "right", "restart"])
