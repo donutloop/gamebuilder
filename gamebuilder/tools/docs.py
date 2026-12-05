@@ -102,10 +102,22 @@ class DocTools:
 
     def status(self) -> ToolResult:
         s = self.journal.status()
+        # Three states, not two. `ERRORS: clean` used to be the answer for a project whose error log
+        # had never been written at all — the 2026-12-05 run's designer read that word about a folder
+        # in which nothing had ever failed *because nothing had ever run*, and planned around a box it
+        # believed had reported nothing. Absence is `unknown`, never zero: the line now says which of
+        # the three it is looking at (`STATE` above has always done this, `ERRORS` is the outlier).
+        if not s.get("errors_written", False):
+            errors_line = ("ERRORS: not written yet (no error record has ever been written; "
+                           "absence, not 'none')")
+        elif not s.get("errors_chars", 0):
+            errors_line = "ERRORS: written, empty"
+        else:
+            errors_line = f"ERRORS: has entries ({s['errors_chars']} chars)"
         lines = [
             f"GDD: {'present' if s['gdd'] else 'MISSING'} ({s['gdd_chars']} chars)",
             f"STATE: {'present' if s['state'] else 'not yet written'} ({s['state_chars']} chars)",
-            f"ERRORS: {'has entries' if s['errors'] else 'clean'}",
+            errors_line,
             f"assets logged: {s['assets_logged']}",
             f"edits pending since last green compile: {s['pending_edits']}",
             "recent files: " + (", ".join(s["touched"][:8]) or "-"),

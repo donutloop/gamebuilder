@@ -944,6 +944,44 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     (a gate that reads a shortened diagnostic can be fooled by the shortening), which the same test
     enforces by import scan over `quality/acceptance/circuit/livelock/evidence/insights/lessons`.
 
+21. **A name a producer emits is checked against the producer, and a field is read under the key it
+    was written with.** Two bugs in the same closing block of the 2026-12-05 `snake_03122026` run came
+    from one shortcut: a table that maps names to something is hand-typed and never compared to the
+    names the code actually emits. `core/cycle.py` kept a phase per billed role and had no entry for
+    `designer`, so the run's largest session — 420.04 s, 81k tokens, 64% of its wall clock — fell out
+    of the phase totals and into `unattributed_s`, while the very next line told the operator `the loop
+    spends most of its time *hypothesise*` (the phase was 625 s; the screen reported 205 s). The same
+    reporter read `boots` under `box_tools` while `core/metrics.py` had always written it under `heavy`,
+    so the per-tool split it advertises had never been taken by any run. Three rules follow, and
+    `tests/test_cycle_lane.py` holds them:
+    * **Tables of names are scanned, not remembered.** A test walks the source for every `metrics.role(
+      role=…)` call plus the role registry and asserts both that nothing billed is unattributed and
+      that nothing in the table is unbilled — a stale entry reads as a measured phase that nobody pays.
+    * **A writer and a reader of one field share one constant.** When a rename is unavoidable, read both
+      keys (`row.get("box_tools") or row.get("heavy")`) so an old ledger still reads; do not "migrate"
+      the claim by changing the reader and leaving the writer.
+    * **A displayed split must be a measured split.** If the report cannot attribute a part of a
+      measurement, the line says so — a note under a table that promises a breakdown nobody took is the
+      same lie as a `clean` for a file that was never opened (rule 15).
+
+22. **A stopped run hands back the door, and whoever paints a row owns clearing it.** The operator ended
+    the 2026-12-05 run with Ctrl-C at 79% of an unfinished feature. The closing block answered *what
+    happened* (`0 feature(s) shipped … stopped interrupted`) and never answered *what now* — the backlog
+    still held ten features, the one command that resumes this exact run appeared nowhere in what the run
+    printed, and the terminal was left holding a live-looking `steer› ` prompt with no process behind it.
+    Two duties, both asserted in `tests/test_input_lane.py` and `tests/test_autopilot.py`:
+    * **The close says why, once, in the lane's own words.** A reason written by the key loop ("Ctrl-D —
+      the build continues") belongs to whoever typed it; a teardown may not replace it with a generic
+      one, and a close that invents a reason for an ordinary stop puts words on the screen nobody said.
+      The block then names the way back: the exact command (`gamebuilder autodiscovery --resume`, spelled
+      from `cli.COMMAND`, not from memory — a door that does not open is worse than no door) and how much
+      work is still queued.
+    * **One row, one writer per write.** The heartbeat and the prompt share the last line, so a keystroke
+      asks the feed to compose that row (`feed.repaint_input()`) instead of appending a character to
+      whatever the beat last painted — that is how an operator ended up reading `steer› [10:40:42] backlog:
+      10 open features`, a line no lane printed. The same rule holds vertically: the volatile region is
+      cleared for **every row** it took, and anything painted into it is fitted to the width first.
+
 ## The scheduler lane (`gaps` / `objective` / `broker`) — invariants not to break
 
 The team pipeline schedules *people*; this lane schedules **claims** (`core/gaps.py`), because a role

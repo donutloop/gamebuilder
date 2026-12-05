@@ -198,7 +198,13 @@ class RunMetrics:
                "engine_passes": (None if engine_passes is None else int(engine_passes)),
                "wall_s": round(float(wall_s), 2), "note": (note or "")[:200]}
         if box_tools:
-            rec["heavy"] = {str(k): int(v) for k, v in box_tools.items()}
+            # One fact, one key, spelled the same by the writer and the reader. This row used to be
+            # filed under `heavy` while `core/cycle.py` asked for `box_tools` — the same sentence
+            # written under one name and read under another, which is how the run log could claim a
+            # per-tool boot attribution that no report ever performed. `heavy` is still written, so
+            # a ledger read by an older build loses nothing; `box_tools` is the name both sides use.
+            rec["box_tools"] = {str(k): int(v) for k, v in box_tools.items()}
+            rec["heavy"] = rec["box_tools"]
         self._append(rec)
         return rec
 

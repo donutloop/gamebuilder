@@ -695,6 +695,50 @@ class GeneratedDocsIgnoredTests(unittest.TestCase):
             self.assertIn("main.gd", staged)   # control: the probe is not blind
 
 
+class DocsStatusHonestyTests(unittest.TestCase):
+    """`docs_status` is a read of the project that roles plan around, so an absent file read as
+    `clean` is not a summary, it is a story.
+
+    Measured on the 2026-12-05 `snake_03122026` run, the designer's second call:
+
+        docs_status → "GDD: present (1783 chars) … ERRORS: clean …"
+
+    in a project where `docs/ERRORS.md` had never existed. The word `clean` is the answer to a
+    different question ("a log was written and holds nothing"); the answer to this one is that no
+    error record has ever been written, which is not evidence of anything (`STATE` above has always
+    said `not yet written`, which is exactly why `ERRORS` is the outlier — AGENTS rule 15: absence
+    is `unknown`, never zero).
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = make_fixture(Path(self._tmp.name))
+        self.cfg = load_config(workspace=self.root)
+        self.j = Journal(self.cfg, WorkspaceJail(self.root))
+        self.addCleanup(self._tmp.cleanup)
+
+    def _line(self) -> str:
+        from gamebuilder.tools.docs import DocTools
+        return DocTools(self.j, None, None, self.cfg).status().content.splitlines()[2]
+
+    def test_an_error_log_that_was_never_written_says_so_instead_of_clean(self):
+        line = self._line()
+        self.assertNotIn("clean", line, line)
+        self.assertIn("not written", line, line)
+
+    def test_written_and_empty_is_a_third_state_and_is_said_as_one(self):
+        (self.root / "docs" / "ERRORS.md").write_text("", encoding="utf-8")
+        self.assertIn("empty", self._line(), "a log with nothing in it is clean — the file says so")
+
+    def test_a_log_with_an_entry_is_neither_of_the_other_two(self):
+        self.j.append_error(tool="godot_cli_test", fingerprint="fp1", detail="boom", occurrences=1,
+                            suggestion="", context="")
+        line = self._line()
+        self.assertIn("has entries", line, line)
+        self.assertNotIn("clean", line, line)
+        self.assertGreater(self.j.status()["errors_chars"], 0)
+
+
 class JournalTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

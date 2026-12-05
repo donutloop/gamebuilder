@@ -1100,5 +1100,74 @@ class BeatIsAPulseNotATranscript(unittest.TestCase):
 
 
 
+class VolatileRegionTests(unittest.TestCase):
+    """One row, two writers — and an erase that only ever cleared one row.
+
+    The 2026-12-05 `snake_03122026` run left this sitting in the operator's terminal, printed by no
+    lane that anybody could name::
+
+        [19:07 the table does not know: designer) — said, not folded in
+
+    It is the tail of an older volatile write. `_clear_volatile_locked` emitted `\\r\\x1b[2K` —
+    which erases **one** row — whatever the last paint had actually taken, and a heartbeat or a
+    prompt that wrapped takes more than one. The first row stayed glued above the next committed
+    line, so the screen kept showing a fragment of a run that had already moved on. A status line
+    that cannot be trusted to be current is worse than no status line (AGENTS rule 15, on the
+    terminal plane).
+    """
+
+    def test_a_painted_row_never_costs_more_rows_than_the_terminal_has(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, width=40)
+        feed.role_start("engineer", "implements the player controller and the enemy spawn table "
+                                   "for the whole feature, with an extremely long clause",
+                        turns=18, limit_s=120.0,
+                        stats={"turns": 9, "prompt_tokens": 9000, "completion_tokens": 800})
+        NOW[0] += 31.0
+        feed.beat()
+        from gamebuilder.util.term import display_width
+        painted = last_paint(stream.getvalue())
+        self.assertLessEqual(display_width(painted), 40,
+                             f"a heartbeat that wraps leaves a row nothing can clear: {painted!r}")
+        self.assertEqual(1, feed._volatile_rows)
+
+    def test_a_region_that_took_three_rows_is_cleared_in_all_three(self):
+        """The clear is written for the region the painter actually made, not for the common case."""
+        stream = io.StringIO()
+        feed = make_feed(stream, width=40)
+        feed._live = True
+        feed._note_volatile_locked("x" * 100)                       # 40 columns → three rows
+        self.assertEqual(3, feed._volatile_rows)
+        feed._clear_volatile_locked()
+        raw = stream.getvalue()
+        self.assertEqual(2, raw.count("\x1b[1A\x1b[2K"),
+                         "rows two and three erased")
+        self.assertIn("\x1b[2B", raw, "and the cursor walked back down before anything was written")
+        self.assertIn("\x1b[J", raw, "nothing below the cursor may survive a clear")
+        self.assertEqual(1, feed._volatile_rows, "the region is one row again")
+
+    def test_a_committed_line_does_not_inherit_the_row_above_it(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, width=40)
+        feed.role_start("qa", "judging the acceptance criteria")
+        NOW[0] += 3.0
+        feed.beat()
+        stream.truncate(0); stream.seek(0)
+        feed.line("feature 1 done — commit verified")
+        raw = stream.getvalue()
+        self.assertIn("\x1b[J", raw.split("feature 1 done")[0],
+                      "the whole volatile region is erased before the committed line is written")
+
+    def test_a_quiet_screen_is_not_spattered_with_escapes_for_a_row_that_was_never_painted(self):
+        """The clear is for the region that exists. Emitting it when nothing was painted would put
+        control bytes in front of an ordinary log line — which is what `tee` and the run log read."""
+        stream = io.StringIO()
+        feed = make_feed(stream, width=40)
+        feed.line("design: agreed 6 acceptance criteria")
+        self.assertNotIn("\x1b[2K", stream.getvalue(), "no volatile row was ever painted here")
+        self.assertIn("agreed 6 acceptance criteria", strip(stream.getvalue()))
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

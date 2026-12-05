@@ -1185,6 +1185,44 @@ class CliSurfaceTests(unittest.TestCase):
         plain = "\n".join(summary_lines(rep, ledger))
         self.assertIn("51s", plain, "without the figure it says what it always said — no zero, no lie")
 
+    def test_a_run_that_ends_with_the_backlog_open_names_the_door_back_in(self):
+        """The 2026-12-05 `snake_03122026` run quit 72 s into a 420 s designer session with **ten
+        features still queued**, and its closing block read::
+
+            0 feature(s) shipped, 0 without a verified commit in 9m31s · 9 turns · 19 tool calls
+            ■  1  —          9t  19c   444s  Project Setup and Godot Configuration
+            backlog 10 open · next Neon Snake Body Implementation
+            stopped interrupted
+
+        Four lines answering "what happened", and nothing answering "what now". The one command that
+        resumes this exact run — same session, same backlog — appears nowhere in what the run printed,
+        and the screen still held a live-looking `steer› ` prompt. A run is allowed to stop; it is not
+        allowed to stop somewhere the operator cannot find their way back from."""
+        from gamebuilder.cli import COMMAND, PROGRAM
+        from gamebuilder.report import summary_lines
+
+        def block(tmp_name: str, *, queue: bool) -> str:
+            tmp = Path(tempfile.mkdtemp(prefix=tmp_name))
+            ledger = make_ledger(tmp)
+            ledger.set_seed("s")
+            if queue:
+                ledger.add("Neon Snake Body Implementation", origin="agent")
+            rep = type("R", (), {})()
+            rep.seed, rep.wall_s, rep.stop_reason = "s", 571.0, "interrupted"
+            rep.outcomes, rep.done, rep.failed = [], 0, 0
+            return "\n".join(summary_lines(rep, ledger))
+
+        out = block("gb-ap-door-", queue=True)
+        self.assertIn("still queued", out, "the unfinished backlog is a fact the block owes them")
+        self.assertIn("continue", out.lower())
+        self.assertIn(f"{PROGRAM} {COMMAND} --resume", out,
+                      "the exact command, not a description of one: `continue gamebuilder` is not a "
+                      "command anybody can run — the program is `gamebuilder`, the one subcommand is "
+                      "autodiscovery, and resuming is a flag")
+        self.assertIn("run.json", out, "and it says what a resumption reads, so it can be checked")
+        self.assertNotIn("still queued", block("gb-ap-door-empty-", queue=False),
+                         "an empty backlog is not given a door either — the line is earned")
+
     def test_summary_lines_report_ship_versus_unverified_and_the_next_feature(self):
         from gamebuilder.report import summary_lines
 

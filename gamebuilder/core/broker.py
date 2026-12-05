@@ -47,6 +47,7 @@ from typing import Any, Callable, Iterable
 from .gaps import (COST_ENGINE, COST_FREE, COST_RANK, COST_SESSION, Gap, GapLedger,
                    ORACLES, Attempt, RETIRED, SETTLED)
 from .objective import ORACLE_COST, GameIndex, ObjectiveBook, Spine
+from ..util import diag  # noqa: E402 - the sanctioned clipper (rule 20); broker is not a scorer of excerpts
 from ..safety.gpu import GATE
 
 log = logging.getLogger("gamebuilder.broker")
@@ -543,8 +544,14 @@ class Broker:
         if self.lessons is None:
             return
         try:
+            # Bounded, and saying so. `[:240]` used to do the bounding, which cut an oracle's
+            # sentence wherever the bound happened to fall — usually through the middle of the clause
+            # that explains the refusal — and left nothing on the record to say a piece was missing
+            # (AGENTS rule 20). `diag.clip` keeps both ends and names the gap; the store keeps what it
+            # is given, whole, and the brief is shortened by whoever renders it.
             self.lessons.note(kind=f"gap-{oracle}", tool=oracle, role="broker",
-                              summary=(why or g.note or "no answer")[:240], feature=g.feature or g.kind)
+                              summary=diag.clip(why or g.note or "no answer", 400),
+                              feature=g.feature or g.kind)
         except Exception:                                   # noqa: BLE001 - memory is an optimisation
             log.debug("lesson note failed", exc_info=True)
 

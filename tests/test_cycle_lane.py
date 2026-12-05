@@ -213,3 +213,80 @@ class NeverGatesTests(unittest.TestCase):
         lines = rp.cost_lines(GF(), cycle=filled)
         self.assertTrue(any(line.startswith("cycle ") for line in lines), lines)
         time.sleep(0)   # keep `time` meaningful to the interpreter; the lane must never sleep
+
+
+class RoleTableParityTests(_Case):
+    """The phase table is checked against the roles the loop actually bills, both ways.
+
+    It used to be a hand-typed dict with no such check, and the 2026-12-05 `snake_03122026` run
+    showed what that costs. The ledger recorded:
+
+        {"ev": "role", "role": "designer", "turns": 7, "tool_calls": 15, "reads": 8,
+         "wall_s": 420.04, "tokens": 80983}
+
+    — the largest single session of the run, 64% of its wall clock — and `ROLE_PHASE` did not know
+    the word `designer`, so those minutes went to `unattributed_s` while the same screen reported
+    `cycle hypothesise 205s · construct 24s` and `the loop spends most of its time *hypothesise*`.
+    The phase was 625 s. The line even named the missing role, and the note under it still claimed
+    the accounting split the session across the phases it had paid for.
+    """
+
+    def test_the_role_the_run_billed_is_attributed_not_left_unattributed(self):
+        self.write([self.role("design", wall_s=36.32), self.role("architecture", wall_s=150.48),
+                    self.role("planner", wall_s=17.82),
+                    self.role("designer", wall_s=420.04, tokens=80983, reads=8, tool_calls=15),
+                    self.role("engineer", wall_s=23.76)])
+        rep = cy.report(self.tmp)
+        self.assertIsNone(rep.unattributed_s,
+                          "a session nobody attributed must not be quietly missing from the totals")
+        self.assertEqual([], rep.unattributed_names)
+        self.assertEqual(624.66, round(rep.phases["hypothesise"].wall_s, 2),
+                         "the designer's spec-writing is the loop hypothesising about the feature")
+        self.assertEqual("hypothesise", rep.dominant)
+
+    def test_every_role_the_loop_can_bill_is_in_the_table(self):
+        """Scanned from the source, not from this file's opinion of what the loop bills."""
+        import re
+        import gamebuilder
+        from gamebuilder.core.factory import ROLES
+
+        root = str(__import__("pathlib").Path(gamebuilder.__file__).parent)
+        src = "".join(p.read_text(encoding="utf-8")
+                      for p in __import__("pathlib").Path(root).rglob("*.py"))
+        billed = set(ROLES)
+        for call in re.finditer(r"metrics\s*\.\s*role\s*\(([^)]{0,400})", src, re.S):
+            got = re.search(r"role\s*=\s*(?:f?)['\"]([A-Za-z_:*][^'\"]*)['\"]", call.group(1))
+            if got and "{" not in got.group(1):
+                billed.add(got.group(1))
+        self.assertTrue(len(billed) >= 8, f"the scan found too little to be a scan: {sorted(billed)}")
+        missing = sorted(r for r in billed
+                         if r not in cy.ROLE_PHASE and not r.startswith(cy._ORACLE_PREFIX))
+        self.assertEqual([], missing,
+                         f"billed roles the phase table does not know: {missing} — they would land "
+                         f"in `unattributed_s` and the cost block would blame the table's absence")
+
+    def test_a_stale_entry_in_the_table_is_as_bad_as_a_missing_one(self):
+        from gamebuilder.core.factory import ROLES
+        known = set(ROLES) | {"design", "planner", "architecture"} | {
+            k for k in cy.ROLE_PHASE if k.startswith("supervisor:")}
+        stale = sorted(k for k in cy.ROLE_PHASE if k not in known)
+        self.assertEqual([], stale, f"roles nobody bills any more: {stale} — a phase nobody pays for "
+                                    f"is a phase that will quietly read as measured")
+
+    def test_a_sessions_boots_are_attributed_under_the_key_the_ledger_writes(self):
+        """`metrics.role` filed them as `heavy`; the report asked for `box_tools`. Neither side was
+        wrong on its own, and together they made the split-per-tool that this lane advertises
+        impossible for every run ever recorded — the note promised a measurement nobody took."""
+        from gamebuilder.core.metrics import RunMetrics
+
+        path = self.tmp / cy.PATH
+        RunMetrics(path, clock=lambda: 5.0).role(feature="f", role="qa", ok=True, turns=1,
+                                                 tool_calls=3, wall_s=30.0, tokens=10, reads=0,
+                                                 box_tools={"godot_cli_screenshot": 2})
+        self.assertEqual(2, cy.report(self.tmp).phases["observe"].boots,
+                         "a QA run that took two screenshots paid for two observations")
+        legacy = [{"ev": "role", "role": "qa", "wall_s": 30.0, "tokens": 1, "reads": 0,
+                   "heavy": {"godot_cli_perturb": 1}}]
+        self.assertEqual(1, cy.report(self.tmp, records=legacy).phases["experiment"].boots,
+                         "a ledger written by an older build still reads — the rename is a read "
+                         "both ways, not a migration that loses the run")

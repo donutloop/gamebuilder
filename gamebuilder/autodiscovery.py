@@ -413,7 +413,24 @@ def run(args) -> int:                                            # noqa: ANN001 
         # `Autopilot.publish_outcome` before anything could go wrong — so `attempted` below is the
         # count of what the run swung at, not a zero it never earned.
     finally:
-        lane.stop()
+        # Closed with a reason, not torn down in silence. The last thing this lane painted is the
+        # `steer› ` prompt; leaving it on screen while the process walks out leaves a prompt nobody is
+        # reading, which is the terminal shape of a status line that says `clean` about a check that
+        # never ran. The sentence also names the way back in, because the run below the line may well
+        # have stopped with the whole backlog still open.
+        try:
+            _open_left = 0
+            try:
+                _roadmap = getattr(gf, "roadmap", None)
+                if _roadmap is not None and hasattr(_roadmap, "stats"):
+                    _open_left = int((getattr(_roadmap, "stats")() or {}).get("open") or 0)
+            except Exception:                                    # noqa: BLE001 - a sentence, not a gate
+                _open_left = 0
+            lane.close("input closed — the run ended"
+                       + (f"; {_open_left} feature(s) still open, and the loop stops only for a person"
+                          if _open_left else ""))
+        except Exception:                                        # noqa: BLE001 - a screen never exits for
+            lane.stop()
         feed.detach()
         feed.stop_role()
         reason = str(getattr(rep, "stop_reason", "") or "the run ended")

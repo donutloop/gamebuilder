@@ -243,11 +243,19 @@ class Journal:
 
     # ------------------------------------------------------------- status
     def status(self) -> dict[str, Any]:
+        errors_written = self.errors.is_file()
         return {"gdd": self.gdd.is_file(),
                 "gdd_chars": self.gdd.stat().st_size if self.gdd.is_file() else 0,
                 "state": self.state.is_file(),
                 "state_chars": self.state.stat().st_size if self.state.is_file() else 0,
-                "errors": self.errors.is_file(),
+                "errors": errors_written,
+                # A file that was never written and a file that was written and holds nothing are two
+                # facts, and `docs_status` used to print both of them as `ERRORS: clean`. The
+                # 2026-12-05 run's designer read that word about a project whose error log had never
+                # existed, and went on to plan around a box it believed had reported nothing: absence
+                # is `unknown`, never zero (AGENTS rule 15, the same sentence one row further out).
+                "errors_written": errors_written,
+                "errors_chars": self.errors.stat().st_size if errors_written else 0,
                 "assets_logged": self.asset_count(),
                 "pending_edits": self.edits_since_compile,
                 "touched": self.touched_files(8)}
