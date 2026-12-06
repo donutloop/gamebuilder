@@ -28,7 +28,8 @@ import threading
 import time
 from typing import Any, Callable
 
-from .util.term import Theme, display_width, human_dur, is_tty, make_theme, pad, term_width, truncate_to
+from .util.term import (Theme, display_width, human_dur, is_tty, make_theme, pad, strip_ansi,
+                        term_width, truncate_to)
 from . import chips
 from .core.circuit import REFUSAL_KINDS as CONTROL_REFUSALS
 from .util import diag
@@ -302,6 +303,24 @@ class FactoryFeed:
     def attach_input(self, lane: Any) -> None:
         """Tell the feed who is typing, so a committed line does not eat their sentence."""
         self._input = lane
+
+    @_fenced
+    def repaint_input(self) -> bool:
+        """Repaint the operator's line — the *only* correct way to write that row twice.
+
+        The heartbeat and the prompt share one row, and each used to write it whenever it liked: a
+        keystroke appended its character to whatever the beat had last painted, so the row could
+        hold a beat tail, a prompt and half a sentence at once. The lane asks instead of writing,
+        and the feed — which alone knows what is on the row, how wide the terminal is and how many
+        rows the last write took — clears and composes it. Returns False when there is no lane to
+        paint for, so a caller with no feed can still echo the character itself.
+        """
+        lane = self._input
+        if lane is None or not self.enabled:
+            return False
+        with self._lock:
+            self._repaint_input_locked()
+        return True
 
     # ------------------------------------------------------------- entry points
     @_fenced
@@ -774,11 +793,13 @@ class FactoryFeed:
             th.join(timeout=2.0)
         with self._lock:
             if self._live:
-                self._live = False
                 self._painted = ""
                 if self.enabled and not self._broken:
-                    self.stream.write("\r\x1b[2K")
-                    self.stream.flush()
+                    # Through the one clear that knows how many rows the region took: a beat that
+                    # wrapped left its first row behind at the end of every role, which is where an
+                    # operator looks last and remembers longest.
+                    self._clear_volatile_locked()
+                self._live = False              # the beat is over; nothing here will repaint again
 
     def stop_role(self) -> None:
         """Idempotent. The loop calls it from `finally`, so a dead role cannot leak a spinner."""
@@ -838,7 +859,7 @@ class FactoryFeed:
             # input lane has already painted its prompt by then — so the clear used to be skipped
             # for exactly the lines that appeared under the prompt.
             if self.enabled and (self._live or self._lane_is_open()):
-                self.stream.write("\r\x1b[2K")
+                self._clear_volatile_locked()
             t = self.t
             body = text if not stamp else f"{t.muted}[{self._stamp(self.clock())}]{t.reset} {text}"
             self.stream.write(body.rstrip("\n") + "\n")
@@ -879,8 +900,67 @@ class FactoryFeed:
             tail = lane.redraw()
         except Exception:                                          # noqa: BLE001
             return
-        if tail:
-            self.stream.write(tail)
+        if not tail:
+            return
+        # Two writes share one row — the heartbeat and the operator's prompt — and the second one
+        # used to be written without clearing: whatever stuck out past the prompt's end was the tail
+        # of the heartbeat that was there before it. It also used not to be measured, so a long typed
+        # sentence wrapped onto a second row and left its first row glued above the next committed
+        # line. One row is the contract; the text is fitted to it, keeping the end the cursor sits
+        # on, so what a person is typing stays visible instead of becoming litter.
+        self._clear_volatile_locked()
+        fitted = self._fit_prompt_locked(tail, lane)
+        self.stream.write(fitted)
+        self.stream.flush()
+        self._note_volatile_locked(fitted)
+
+    def _fit_prompt_locked(self, text: str, lane: Any) -> str:
+        """Fit the operator's line to one row — prompt in front, the end of their sentence under the
+        cursor, and the middle dropped with a mark. Losing the start of a typed sentence is
+        recoverable; losing the end, which is where the cursor is, is not.
+        """
+        width = max(20, self._fit_width())
+        if self._visible_len(text) <= width:
+            return text
+        plain = strip_ansi(str(text))
+        prompt = strip_ansi(str(getattr(lane, "prompt", "") or ""))
+        head = prompt if plain.startswith(prompt) else ""
+        room = max(8, width - len(head) - 1)
+        return f"{head}\u2026{plain[len(head) + (len(plain) - len(head) - room):]}"
+
+    # ------------------------------------------------------- the volatile region
+    #: How many terminal rows the last volatile write covered. 1 is the common case, not a promise.
+    _volatile_rows = 1
+
+    @staticmethod
+    def _visible_len(text: str) -> int:
+        """Printable characters, escapes excluded — what a row is actually made of."""
+        return display_width(str(text or ""))
+
+    def _note_volatile_locked(self, text: str) -> None:
+        """Remember how many rows this volatile write will have taken, so the next clear covers them."""
+        width = max(20, self._fit_width())
+        self._volatile_rows = max(1, -(-self._visible_len(text) // width))
+
+    def _clear_volatile_locked(self) -> None:
+        """Erase the volatile region — **every row** the last volatile write used.
+
+        One `\r\x1b[2K` clears one row, and the painter used to assume that was the whole region.
+        It is not: a heartbeat or a prompt that wrapped onto a second row left its first row glued
+        above whatever the feed committed next, and nothing else on the screen could remove it. The
+        2026-12-05 run's terminal ended up with
+        `[19:07 the table does not know: designer) — said, not folded in` — half of a `cycle` row
+        welded onto a timestamp — printed by no lane at all. A volatile region that can leak is a
+        region that lies about what is on the screen, so the clear walks the rows upward and then
+        erases to the bottom of the screen, which is all of it: nothing is ever written below.
+        """
+        rows = max(1, int(self._volatile_rows or 1))
+        self.stream.write("\r\x1b[2K")
+        if rows > 1:
+            self.stream.write("\x1b[1A\x1b[2K" * (rows - 1))
+            self.stream.write(f"\x1b[{rows - 1}B")
+        self.stream.write("\x1b[J")
+        self._volatile_rows = 1
 
     def _paint(self) -> None:
         with self._lock:
@@ -908,8 +988,10 @@ class FactoryFeed:
         self._painted = text
         # trailing reset: truncation can drop the closing escape, and a leaked colour outlives
         # this line — the next committed line would inherit it.
-        self.stream.write("\r\x1b[2K" + text + self.t.reset)
+        self._clear_volatile_locked()
+        self.stream.write(text + self.t.reset)
         self.stream.flush()
+        self._note_volatile_locked(text + self.t.reset)
 
     #: How often the volatile beat may become a *record*. The heartbeat is a repaint, and the run
     #: log has no use for one row every half second: `Workspace/snake_03122026`'s log was 4761 lines

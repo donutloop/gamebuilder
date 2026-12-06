@@ -377,6 +377,89 @@ class FeedCoexistenceTests(unittest.TestCase):
         f._paint_locked()
         self.assertEqual(s.getvalue(), "", "a repaint over a half-typed sentence loses their input")
 
+    def test_a_repaint_that_took_two_rows_is_cleared_in_all_of_them(self):
+        """The volatile row is cleared with `\r\x1b[2K`, which erases **one** row — and the painter
+        assumed that was the whole region.
+
+        The 2026-12-05 run's terminal ended up holding a line nobody printed:
+
+            [19:07 the table does not know: designer) — said, not folded in
+
+        — the tail of an earlier, longer volatile write, welded onto the head of a later one. A row
+        that survives its own erase is a row the operator cannot unsee, and the feed is the only
+        thing that knows how many rows it painted.
+        """
+        f, stream = self._feed()
+        f.width = 40
+        f._volatile_rows = 3                                  # what the last volatile write took
+        f._clear_volatile_locked()
+        raw = stream.getvalue()
+        self.assertIn("\r\x1b[2K", raw)
+        self.assertEqual(2, raw.count("\x1b[1A\x1b[2K"),
+                         "two extra rows were painted, so two extra rows must be erased")
+        self.assertIn("\x1b[2B", raw, "and the cursor must come back down before it writes")
+        self.assertIn("\x1b[J", raw, "everything below the cursor belongs to the volatile region too")
+        self.assertEqual(1, f._volatile_rows, "the region is one row again until something says otherwise")
+
+    class PromptingLane:
+        """The real `SteerPrompt` contract: it says what its prompt is, so the feed can keep it."""
+        active, prompt = True, "steer› "
+
+        def __init__(self, text):
+            self._text = text
+
+        def typing(self):
+            return bool(self._text)
+
+        def redraw(self):
+            return "" if not self._text else self.prompt + self._text
+
+    def test_the_operators_own_line_never_wraps_out_from_under_the_cursor(self):
+        """A long typed sentence used to be written unmeasured: it wrapped, its first row stayed
+        glued above the next log line, and the operator read a fragment of their own prompt as
+        though the terminal had printed something. The row is the feed's to compose and it fits."""
+        f, stream = self._feed()
+        f.width = 40
+        typed = "make the food glow cyan and keep the grid locked at twenty cells"
+        f._input = self.PromptingLane(typed)
+        f._repaint_input_locked()
+        painted = stream.getvalue().split("\x1b[J")[-1]
+        from gamebuilder.util.term import display_width
+        self.assertLessEqual(display_width(painted), 40, f"the row wrapped: {painted!r}")
+        self.assertIn("steer", painted, "the prompt stays: a bare tail says nobody what they type into")
+        self.assertIn("cells", painted, "and the end of their sentence survives, being under the cursor")
+
+    def test_a_keystroke_asks_the_whoever_owns_the_row_to_paint_it(self):
+        """Two writers, one row. A bare echoed character used to land on top of whatever the
+        heartbeat had painted between two commits, so the row could hold a beat tail, a prompt and
+        half a sentence at once. The lane asks the feed to compose the row now — and only echoes
+        itself when nobody owns it."""
+        asked = []
+
+        class Feed:
+            @staticmethod
+            def repaint_input():
+                asked.append(1)
+                return True
+
+        ws = _ws()
+        out = io.StringIO()
+        lane = _lane(ws, feed=Feed(), stdout=out)
+        lane._active = True
+        lane._buf = "g"
+        lane._repaint_line("g")
+        self.assertEqual(asked, [1], "the keystroke went through the feed that owns the row")
+        self.assertEqual(out.getvalue(), "",
+                         "nothing may be written to a row the feed holds — that is the whole leak")
+
+        out2 = io.StringIO()
+        bare = _lane(ws, feed=None, stdout=out2)
+        bare._active = True
+        bare._buf = "h"
+        bare._repaint_line("h")
+        self.assertIn("h", out2.getvalue(),
+                      "with no feed and nobody holding the row, the echo is still the echo")
+
     def test_logging_still_reaches_the_run_log_while_the_lane_is_open(self):
         from gamebuilder.runlog import RunLog
 
@@ -388,6 +471,46 @@ class FeedCoexistenceTests(unittest.TestCase):
         body = f.runlog.paths.human.read_text(encoding="utf-8")
         self.assertIn("importing assets", body)
 
+
+class ClosingTests(unittest.TestCase):
+    """The lane paints the last line of a live run. Tearing it down without a word leaves a prompt
+    nobody is reading — the terminal shape of a status line that says `clean` about a check that
+    never ran. The 2026-12-05 run ended its closing block under a live-looking `steer› ` and said
+    nothing about why, or about the ten features still in the backlog.
+    """
+
+    def _open(self, ws, out, keys=None):
+        lane = _lane(ws, keys=keys, stdout=out) if keys is not None else _lane(ws, stdout=out)
+        lane._active, lane._told = True, False
+        lane._stop.clear()
+        return lane
+
+    def test_the_close_names_its_reason_and_gives_the_line_back(self):
+        ws, out = _ws(), io.StringIO()
+        lane = self._open(ws, out)
+        lane.close("input closed — the run ended; 10 feature(s) still open")
+        self.assertFalse(lane.active)
+        self.assertEqual("", lane.redraw(), "a dead prompt must not be repainted as a live one")
+        self.assertIn("the run ended", out.getvalue())
+        self.assertIn("10 feature(s)", out.getvalue(), "the way back in is on the same line")
+        self.assertIn("10 feature(s)", lane.reason, "so the closing block can read what ended it")
+
+    def test_a_reason_is_told_once_however_many_ways_the_lane_ends(self):
+        ws, out = _ws(), io.StringIO()
+        lane = self._open(ws, out, keys=["\x04"])       # Ctrl-D: the operator detaches…
+        lane._loop()
+        lane.close("input closed — the run ended")        # …and then the teardown runs anyway
+        told = out.getvalue().count("input closed")
+        self.assertEqual(1, told, f"the operator was told twice: {out.getvalue()!r}")
+        self.assertIn("Ctrl-D", out.getvalue(), "the reason they gave is the one that survives")
+
+    def test_an_ordinary_stop_invents_no_reason(self):
+        """`stop()` is the loop finishing normally; `close(reason)` is the run telling anybody why it
+        stopped. A stop that manufactured a reason would put words on the screen that nobody said."""
+        ws, out = _ws(), io.StringIO()
+        lane = self._open(ws, out)
+        lane.stop()
+        self.assertNotIn("closed", out.getvalue(), out.getvalue())
 
 if __name__ == "__main__":                                              # pragma: no cover
     unittest.main(verbosity=2)

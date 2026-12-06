@@ -93,6 +93,7 @@ class SteerPrompt:
         self.posted = 0
         self.rejected = 0
         self.reason = ""                            # why the lane is not listening, when it is not
+        self._told = False                          # …and whether that reason has reached the screen
         self._enabled = enabled
         self._raw_state: Any = None
         self._raw = False
@@ -124,12 +125,33 @@ class SteerPrompt:
         return True
 
     def stop(self) -> None:
+        """Stop listening. Nothing is waiting on this, so it never needs the keyboard back."""
+        self._finish("")
+
+    def close(self, reason: str = "") -> None:
+        """Stop listening **and say so on the line the lane was painting**.
+
+        While a run lives, the last thing on the screen is usually this lane's `steer› `. Tearing the
+        lane down in silence left that prompt sitting in a dead process — a prompt nobody is reading,
+        which is the terminal shape of a log line saying `clean` about a check that never ran. The run
+        that ended this way printed its closing block under a live-looking prompt and asked nobody
+        anything. A close names itself, and names the door back in.
+        """
+        self._finish(reason or "input closed")
+
+    def _finish(self, reason: str = "") -> None:
         self._stop.set()
         thread = self._thread
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=1.0)
         self._restore_raw()
+        was_active = self._active
         self._active = False
+        text = " ".join(str(reason or self.reason or "").split())
+        if text and not self._told:
+            self._told = True
+            self.reason = text                      # the reason stays readable after the close
+            self._write(("\n" if was_active else "") + f"  {text}\n")
 
     # ------------------------------------------------------------------- redraw
     def typing(self) -> bool:
@@ -168,6 +190,25 @@ class SteerPrompt:
             self.stdout.flush()
         except Exception:                                    # noqa: BLE001 - a sink never raises
             pass
+
+    def _repaint_line(self, fallback: str) -> None:
+        """Echo one keystroke by repainting the whole line — when something owns that line.
+
+        The heartbeat and the prompt share the last row, and writing a bare character assumed the row
+        held nothing but the prompt. It often did not: the beat had painted over the prompt between
+        two commits, and the typed character landed on its tail. So the lane asks the feed to compose
+        the row (it is the only writer that knows what is on it and how wide the terminal is), and
+        falls back to the bare echo only when there is no feed to ask — which is what the unit tests,
+        and a lane standing alone, still get.
+        """
+        repaint = getattr(self.feed, "repaint_input", None)
+        if callable(repaint):
+            try:
+                if repaint():
+                    return
+            except Exception:                                # noqa: BLE001 - an echo never stops a run
+                pass
+        self._write(fallback)
 
     def _receipt(self, kind: str, text: str, *, to: str = "*") -> None:
         """Say what was *queued* — never "delivered", which is the loop's claim to make."""
@@ -215,7 +256,7 @@ class SteerPrompt:
                 with self._lock:
                     if self._buf:
                         self._buf = self._buf[:-1]
-                        self._write("\b \b")
+                        self._repaint_line("\b \b")
                 continue
             if ch == "\x1b":                                   # arrows/escape: swallow the sequence
                 self._drain_escape()
@@ -223,12 +264,9 @@ class SteerPrompt:
             if ch.isprintable():
                 with self._lock:
                     self._buf += ch
-                self._write(ch)
+                self._repaint_line(ch)
                 continue
-        self._restore_raw()
-        self._active = False
-        if self.reason:
-            self._write(f"\n  {self.reason}\n")
+        self._finish(self.reason)
 
     def _read_char(self) -> str | None:
         if self._reader is not None:

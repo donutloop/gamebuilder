@@ -856,8 +856,8 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 ## Tests
 
 ```bash
-make test                                              # 1700 tests, no endpoint needed, ~6 min
-make test-serial                                       # the same suite in one process, ~6¼ min
+make test                                              # 2400 tests, no endpoint needed, ~4 min
+make test-serial                                       # the same suite in one process, ~4½ min
 make calibrate                                         # re-measure which modules need the box (~9 min)
 make live                                              # against the real local model (+3 vision/LLM)
 python3 -m unittest discover -s tests -t .             # same suite, straight from a checkout

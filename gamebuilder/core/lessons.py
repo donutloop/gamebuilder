@@ -77,8 +77,12 @@ class Lesson:
     @staticmethod
     def from_dict(raw: dict[str, Any]) -> "Lesson":
         f = [str(x)[:120] for x in (raw.get("features") or []) if str(x).strip()][:5]
+        # Read back what was written, whole. A lesson stored by an older build under the old
+        # 240-character cap is already short; shortening it again on the way in would lose the second
+        # half a second time, and this time silently.
         return Lesson(kind=str(raw.get("kind") or ""), tool=str(raw.get("tool") or ""),
-                      role=str(raw.get("role") or ""), summary=str(raw.get("summary") or "")[:240],
+                      role=str(raw.get("role") or ""),
+                      summary=str(raw.get("summary") or ""),
                       count=max(1, int(raw.get("count") or 1)),
                       first_ts=float(raw.get("first_ts") or 0.0),
                       ts=float(raw.get("ts") or 0.0), features=f)
@@ -88,10 +92,23 @@ class LessonStore:
     """Append-by-aggregate store of the walls this project has already hit."""
 
     def __init__(self, path: Path | str, *, clock: Callable[[], float] = time.time,
-                 max_entries: int = 60, max_summary: int = 240):
+                 max_entries: int = 60, max_summary: int = 400):
         self.path = Path(path)
         self.clock = clock
         self.max_entries = max(5, int(max_entries))
+        #: A suggested **display** budget for one rendered lesson, in characters — 400 because the
+        #: sentence this store exists to keep measured 270, and the 240 that used to serve as both the
+        #: record's bound and the row's cut took out the middle of it, verdict included. The store never
+        #: applies it: `test_nothing_that_decides_anything_reads_an_excerpt` walls this module against
+        #: the sanctioned clipper, and rightly — `relevant()` scores on the summary's own words, and a
+        #: gate that scores a shortened diagnostic is a gate the shortening can fool. So the record
+        #: keeps what was said, whole, and whoever puts it in front of a model owns the shortening and
+        #: says how much it dropped (see `core/factory.py::_lessons_block`). The 2026-12-05 run is why
+        #: the two numbers are no longer allowed to be the same one: a single hard `[:240]` served both,
+        #: and `lessons.json` — the only memory that outlives a role session — was left holding
+        #: `… Write the files first with fs_write/fs_edit, then `, the rest of the instruction gone
+        #: mid-word with nothing on the face of the record to say a piece was missing. A display may
+        #: ellipsize; a record may not (AGENTS rule 20).
         self.max_summary = max(40, int(max_summary))
         self.lessons: list[Lesson] = []
         self.corrupt = False
@@ -134,7 +151,7 @@ class LessonStore:
         Returns None when the observation was too thin to be a lesson — an empty summary is not a
         memory, and storing "failed" would make retrieval useless.
         """
-        text = _WS.sub(" ", (summary or "").strip())[:self.max_summary]
+        text = _WS.sub(" ", (summary or "").strip())
         if len(text) < 4:
             return None
         now = self.clock()
@@ -231,5 +248,7 @@ class LessonStore:
             who = f"[{l.role}] " if l.role else ""
             tool = f"{l.tool} " if l.tool else ""
             where = f" (last seen on: {l.features[0]})" if l.features else ""
+            # Whole, and unmarked: this is the record speaking. The caller that puts it in front of a
+            # model does the shortening, with the sanctioned clipper, and says how much it dropped.
             out.append(f"- {who}{tool}{l.kind} ×{l.count}: {l.summary}{where}")
         return out

@@ -243,6 +243,33 @@ def summary_lines(rep: Any, ledger: Any, *, theme: Any = None, resumed: bool = F
     reason = str(getattr(rep, "stop_reason", "") or "")
     if reason:
         out.append(f"  {t.muted}stopped {t.reset}{t.yellow}{reason}{t.reset}")
+    # The door back, named. The loop does not stop itself (rule 18), so a stopped run is a run a
+    # person ended — and the person is therefore the only one who can un-stop it. The 2026-12-05 run
+    # ended with **0 shipped and 10 features still open**, printed `stopped interrupted`, and left the
+    # terminal holding a `steer› ` prompt nobody was reading while the process walked out; the work was
+    # sitting in the backlog and the command that resumes it was written nowhere the operator could
+    # read. Nothing here resumes anything: an operator's stop is their act, and only their next act is
+    # the un-stop. This line only stops the close from being a status report when it could be a handoff.
+    try:
+        open_left = int(stats.get("open"))
+    except (TypeError, ValueError):
+        open_left = None
+    if open_left:
+        out.append(f"  {t.muted}backlog open{t.reset} {open_left} feature(s) still queued · "
+                   f"{t.muted}the loop stops only for a person, and only a person starts it again"
+                   f"{t.reset}")
+        # The **exact** command, taken from the CLI's own vocabulary rather than from memory. Written
+        # first as `continue gamebuilder`, this line would have printed a command that does not exist:
+        # the program is `gamebuilder`, its one subcommand is `autodiscovery`, and resuming is a flag
+        # (`--resume`) — which `cli` already spells the same way. A door that does not open is worse
+        # than no door, because the operator tries it once and stops reading the block (rule 20).
+        try:
+            from .cli import COMMAND as _cmd, PROGRAM as _prog      # noqa: PLC0415 - cli owns the name
+        except Exception:                                       # noqa: BLE001 - a line, not a gate
+            _cmd, _prog = "autodiscovery", "gamebuilder"
+        out.append(f"  {t.cyan}continue{t.reset} {_prog} {_cmd} --resume {t.muted}— in this folder; "
+                   f"it reads .gamebuilder/run.json and takes up the same session and backlog"
+                   f"{t.reset}")
     if session:
         out.append(f"  {t.muted}session{t.reset} {session}")
     # The debug floor, said only when it actually swallowed something. `log.debug("why we dropped

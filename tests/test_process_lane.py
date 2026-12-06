@@ -687,6 +687,70 @@ class LessonStoreTests(unittest.TestCase):
         self.assertEqual(picked[0].tool, "godot_cli_test",
                          "what broke for THIS role's tools leads")
 
+    def test_the_one_memory_that_outlives_the_session_keeps_its_whole_sentence(self):
+        """The 2026-12-05 run's only lesson, as `lessons.json` stored it:
+
+            "… nothing was written, so this feature is NOT implemented. Write the files first
+             with fs_write/fs_edit, then "
+
+        — cut mid-word by a hard `[:240]`, with nothing on the face of the record to say a piece was
+        missing. This store is the only thing that survives a role session, and the second half of
+        that sentence is the half the next designer was supposed to be told. A record may be bounded;
+        it may not be bounded into silence (AGENTS rule 20), and the clause that made this lesson
+        worth keeping — `NOT implemented` — was the part that fell off the end.
+        """
+        sentence = ("Project Setup and Godot Configuration: ran out of its 420s budget mid-session "
+                    "at 7 turns / 15 calls (8 reads, 0 writes, 7 neither) — nothing was written, so "
+                    "this feature is NOT implemented. Write the files first with fs_write/fs_edit, "
+                    "then read only what a failure names")
+        LessonStore(self.path).note(kind="session-truncated", role="designer",
+                                    summary=sentence, feature="f1")
+        kept = LessonStore(self.path).lessons[0].summary
+        self.assertEqual(sentence, kept, "the record is not the display: it keeps what was said")
+        self.assertNotIn("dropped", kept, "nothing was dropped, so nothing may say it was")
+
+    def test_a_real_sized_lesson_reaches_the_role_whole_and_unmarked(self):
+        """The 2026-12-05 lesson, at the size it really was (270 characters), must arrive intact.
+
+        It used to be cut to 240 by the store — because one number served both the record's bound and
+        the brief's row — and the part that came off was the middle, where the verdict and the
+        instruction live. A budget that cuts the real case is not a budget, it is the bug."""
+        from gamebuilder.core.factory import ROLES
+
+        cfg, ledger, gf = make(self.tmp)
+        sentence = ("Project Setup and Godot Configuration: ran out of its 420s budget mid-session "
+                    "at 7 turns / 15 calls (8 reads, 0 writes, 7 neither) — nothing was written, so "
+                    "this feature is NOT implemented. Write the files first with fs_write/fs_edit, "
+                    "then read only what a failure names")
+        ledger.add("Project Setup and Godot Configuration", verify="godot_cli_test")
+        gf.lessons.note(kind="session-truncated", role="designer", summary=sentence, feature="f1")
+        block = gf._lessons_block(ROLES["designer"], ledger.next())
+        self.assertIn("NOT implemented", block, "the verdict reaches the role")
+        self.assertIn("then read only what a failure names", block, "and so does the instruction")
+        self.assertNotIn("dropped", block, "nothing was dropped, so nothing may say it was")
+
+    def test_a_row_too_long_for_the_brief_is_trimmed_by_the_renderer_with_the_accounting(self):
+        """Two bounds, two places. The store keeps the sentence whole (the record is what the next
+        session is told); only the row that goes in front of a model is trimmed, and it says how much
+        it dropped. `snake_03122026` had one bound, in the wrong one of the two (AGENTS rule 20)."""
+        from gamebuilder.core.factory import ROLES
+
+        cfg, ledger, gf = make(self.tmp)
+        sentence = ("Player can jump: nothing was written, so this feature is NOT implemented. "
+                    + "Write the files first with fs_write/fs_edit and read only what a failure "
+                      "names, never what a hope suggests, ") * 8
+        ledger.add("Player can jump", verify="godot_cli_test")
+        gf.lessons.note(kind="session-truncated", role="engineer", summary=sentence, feature="f1")
+        # `_WS.sub` is the store's whitespace normalisation, not an excerpt: the only thing that may
+        # change on the way in is how many spaces a gap has.
+        self.assertEqual(" ".join(sentence.split()), gf.lessons.lessons[0].summary,
+                         "the record kept all of it")
+        block = gf._lessons_block(ROLES["engineer"], ledger.next())
+        self.assertIn("NOT implemented", block, "the head — the verdict — is what the row keeps")
+        self.assertIn("dropped", block, "and the row admits it is an excerpt")
+        row = next(l for l in block.splitlines() if "session-truncated" in l)
+        self.assertLess(len(row), len(sentence), "the brief is bounded")
+
     def test_retrieval_is_capped_because_an_unbounded_memory_is_just_a_bigger_prompt(self):
         s = LessonStore(self.path)
         for i in range(20):

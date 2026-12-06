@@ -53,8 +53,19 @@ MIN_FEATURES = 5
 PHASES = ("observe", "hypothesise", "construct", "experiment", "evaluate", "integrate")
 
 #: Role sessions → phase. Anything else is unattributed (named), never guessed.
+#:
+#: **This table is checked against the roster the loop actually bills, in both directions**
+#: (`tests/test_cycle_lane.py::RoleTableParityTests`). It used to be a hand-typed list with no
+#: such check, and the gap was the run: the 2026-12-05 `snake_03122026` session billed
+#: `designer · 7 turns · 15 calls · 420.04 s · 80,983 tok` and the table did not know the word
+#: `designer`, so the largest single session of the run — 64% of its wall clock — sat in
+#: `unattributed_s` while `dominant` reported `hypothesise 205s` for a phase that had cost 625 s.
+#: The line the operator read named the one role the table was missing, and the note below it
+#: claimed the accounting was complete. A phase that was never observed and a phase nobody added
+#: to the table are the same absence, and both have to be impossible.
 ROLE_PHASE = {
     "design": "hypothesise",                  # the design completion, the plan
+    "designer": "hypothesise",                # the feature's spec: the claim QA later measures
     "planner": "hypothesise",
     # The module contract is a hypothesis about how the game is shaped, written before the code that
     # tests it — the paper's own ordering. It billed itself as `architecture` and the table did not
@@ -327,7 +338,14 @@ def report(workspace: Path | str, *, records: Iterable[dict[str, Any]] | None = 
             # because of the role name is the name-based billing bug of AGENTS.md rule 15, one layer up.
             # Only when the row names no tools at all does the undifferentiated count fall to the
             # session's own phase — and that is the recorded truth, not a guess about the tool.
-            box = row.get("box_tools") if isinstance(row.get("box_tools"), dict) else {}
+            # `box_tools` is the key; `heavy` is what `metrics.role` has always written, and a
+            # ledger written by an older build must still read. One name, read under both — the
+            # other way round (writer says `heavy`, reader asks for `box_tools`) is what made this
+            # whole branch dead for every run ever recorded.
+            raw_box = row.get("box_tools")
+            if not isinstance(raw_box, dict):
+                raw_box = row.get("heavy")
+            box = raw_box if isinstance(raw_box, dict) else {}
             if box:
                 for tool, count in sorted(box.items()):
                     n = int(count or 0)
