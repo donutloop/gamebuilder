@@ -471,6 +471,29 @@ class ContractDraftTests(unittest.TestCase):
         self.assertIn("architecture.json", cm2.exception.hint,
                       "with nothing to draft against, the author is told which absence they hit")
 
+    def test_a_promised_test_file_is_draftable_from_the_module_it_verifies(self):
+        """The 2026-12-07 dead-end: the contract's own verify commands name test files it does not own.
+
+        Every module's `verify` promised a test file (`tests/test_main.gd::…`), but a test file is not
+        a module, so `contract()` owned none of them — all nine promised test files were unowned, the
+        draft bridge returned `{}` for each, and the ADR gate refused every write to the very files the
+        contract itself promised. A test file is its module's deliverable, so it is attributed to it.
+        """
+        import copy
+        arch = copy.deepcopy(self.arch)
+        arch.contracts[0].verify = "tests/test_player.gd::test_player_moves"
+        draft = lane.draft_for(arch, ["tests/test_player.gd"])
+        self.assertTrue(draft, "a test file the contract's verify names must be draftable")
+        self.assertIn("test deliverable", draft["context"])
+        self.assertEqual(draft["affects"], ["tests/test_player.gd"])
+        self.assertTrue(any("verify" in e for e in draft["evidence"]),
+                        "the record says the draft came from the module's verify command")
+        rec, problems = lane.validate({**draft, "author": "engineer", "role": "engineer"}, now=1.0)
+        self.assertIsNone(problems or None, problems)
+        assert rec is not None
+        # …and a test file no verify names is still a named absence, not a padded record.
+        self.assertEqual(lane.draft_for(arch, ["tests/test_nobody_promises.gd"]), {})
+
     def test_the_author_wins_where_it_spoke_and_the_lane_fills_only_the_blanks(self):
         own = ("The HUD polls the score once per frame instead of subscribing, because the score "
                "changes at grid-step rate and a signal storm would reorder input.")

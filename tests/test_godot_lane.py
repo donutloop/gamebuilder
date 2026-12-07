@@ -558,6 +558,22 @@ class SceneAuthoringTests(unittest.TestCase):
         again = self.cli.scene_op("list", "res://scenes/hud.tscn")
         self.assertEqual([n["path"] for n in again.data["node_list"]], ["Hud", "Hud/Score"])
 
+    def test_a_same_basename_file_s_error_is_not_attributed_to_the_scene_written(self):
+        # The 2026-12-07 run billed a genuine PASS as a failure: the offline scan flagged a *nested*
+        # file (GodotProject/scenes/main.tscn, an empty node name), and scene_op matched scan errors
+        # to the target by **basename**, so the nested file's error was charged to the scene actually
+        # written (scenes/main.tscn). The fix matches the full project-relative path, so a broken
+        # sibling with the same basename cannot fail — or halt a session over — a healthy write.
+        nested = self.proj / "nested" / "scenes"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / "main.tscn").write_text(
+            '[gd_scene format=3]\n\n[node name="" type="Node3D"]\n', encoding="utf-8")
+        r = self.cli.scene_op("create", "res://scenes/main.tscn", type="Node3D", name="Main")
+        self.assertTrue(r.ok, "the nested file's error was attributed to the scene written:\n"
+                              + r.content)
+        self.assertTrue((self.proj / "scenes" / "main.tscn").is_file(),
+                        "the healthy scene was not written")
+
     def test_a_property_that_does_not_exist_names_the_real_ones(self):
         self.cli.scene_op("create", "res://scenes/lbl.tscn", type="Label", name="L")
         r = self.cli.scene_op("set", "res://scenes/lbl.tscn", node="L", props="textt:hello")

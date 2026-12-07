@@ -295,7 +295,16 @@ class ToolRegistry:
                 res = ToolResult(True, content=str(res))
             res.duration_s = time.time() - t0
             if not res.fingerprint:
-                res.fingerprint = fingerprint(name, res.error, res.kind) if not res.ok else ""
+                # `res.failure`, never `res.error`: the engine lanes build their diagnostics into
+                # `content` and leave `error` empty, so fingerprinting the empty field gave every
+                # failure of one tool+kind the *same* fingerprint — measured on the 2026-12-07 run,
+                # where a genuine `op=create needs --type` FAIL and a later PASS-billed-as-failed
+                # both hashed to `0fe9406317b9` and the breaker halted a healthy session for "the
+                # same error twice" when the two diagnoses had nothing in common. The circuit's own
+                # fallback (`result.fingerprint or fingerprint(tool, result.failure, …)`) was written
+                # for exactly this and was dead code: the registry always pre-set the field, so the
+                # fallback never ran. One string, both sides (AGENTS rule 3).
+                res.fingerprint = fingerprint(name, res.failure, res.kind) if not res.ok else ""
             if res.ok:
                 self.note_success()
             else:

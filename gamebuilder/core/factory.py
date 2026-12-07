@@ -1490,6 +1490,43 @@ class GameFactory:
             log.debug("the architecture lane could not be read for the bar", exc_info=True)
             return {**empty, "arch_summary": f"the document could not be read ({type(exc).__name__})"}
 
+    def _contract_delivery_failures(self, arch: Any) -> list[str]:
+        """Code paths the contract names as deliverables that the ADR lane cannot render a decision for.
+
+        The handoff to the engineering phase is only sound if every file the contract promises can
+        actually be written: the ADR write gate refuses a code write no accepted decision covers, and
+        the draft bridge (`adr.draft_for`) is the door that produces one. A promised file the bridge
+        cannot draft is a contract that failed to deliver — the team would be convened only to hit a
+        wall. That is exactly the 2026-12-07 dead-end: the contract's own `verify` commands named nine
+        test files, no module owned them, and the bridge returned nothing for each, so every write to
+        the files the contract itself promised was refused. Returns the undeliverable paths; an empty
+        list means the contract delivers.
+        """
+        from . import adr as adr_lane
+        if arch is None:
+            return []
+        promised: list[str] = []
+        for c in (getattr(arch, "contracts", None) or []):
+            path = str(getattr(c, "path", "") or "").strip()
+            if path:
+                promised.append(path)
+            for part in re.split(r"[,;\s]+", str(getattr(c, "verify", "") or "")):
+                f = part.split("::", 1)[0].strip()
+                if f and "/" in f and f.endswith((".gd", ".tscn", ".tres", ".gdshader")):
+                    promised.append(f)
+        seen: set[str] = set()
+        failures: list[str] = []
+        for p in promised:
+            if not adr_lane.is_code_path(p):
+                continue
+            key = adr_lane._norm(p)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if not adr_lane.draft_for(arch, [p]):
+                failures.append(p)
+        return failures
+
     def _prepare_contract(self, feature: Feature) -> dict[str, Any]:
         """Make sure a module contract exists on disk before anybody is asked to write code.
 
@@ -1529,6 +1566,17 @@ class GameFactory:
                       "ready %s", feature.id, arch.fingerprint()[:12] or "unknown", arch.source,
                       len(arch.contracts or []),
                       bool(getattr(arch, "review", None) and arch.review.ready))
+            # A contract that exists is not yet a contract that *delivers*: if it names files the ADR
+            # lane cannot render a decision for, the write gate will refuse them and the team is
+            # convened only to be blocked. That is a fatal handoff, not a reason to improvise.
+            fatal = self._contract_delivery_failures(arch)
+            if fatal:
+                return {"arch_ran": True,
+                        "arch_ready": bool(getattr(arch, "review", None) and arch.review.ready),
+                        "arch_fatal": ("the module contract promises file(s) no decision can be "
+                                       "drafted for, so the write gate would refuse them: "
+                                       + ", ".join(fatal[:6])
+                                       + (f" (+{len(fatal) - 6} more)" if len(fatal) > 6 else ""))}
             return {"arch_ran": True, "arch_ready": bool(getattr(arch, "review", None)
                                                          and arch.review.ready)}
         defects = [f"no module contract exists for {feature.title!r} yet"]
@@ -1565,13 +1613,17 @@ class GameFactory:
                             exc_info=True)
                 self._contract_absent(feature, f"the enforceable fallback could not be written "
                                                f"({type(exc).__name__}: {exc})")
-                return {"arch_ran": False}
+                return {"arch_ran": False,
+                        "arch_fatal": (f"no module contract could be produced — the enforceable "
+                                       f"fallback could not be written ({type(exc).__name__}: "
+                                       f"{exc})")}
         if getattr(made, "arch", None) is None:
             # The lane's own `refine` no longer shouts this on the logger — the feed owns that voice and
             # was printing the same sentence twice — so the caller that asked for the contract says it.
             why = "; ".join(str(p)[:160] for p in (getattr(made, "problems", None) or []))[:300]
             self._contract_absent(feature, why or "nothing was produced")
-            return {"arch_ran": False}
+            return {"arch_ran": False,
+                    "arch_fatal": f"no module contract could be produced — {why or 'nothing was produced'}"}
         # Said once, plainly: whoever reads the terminal knows the contract they are about to build
         # against was derived, not designed — and the gates that verdict came from are in the file.
         self.progress.line(f"  {getattr(self, 'glyph_arch', '◇')} contract: none existed — wrote the "
@@ -1584,6 +1636,11 @@ class GameFactory:
                   len(getattr(made, "arch", None).contracts or [])
                   if getattr(made, "arch", None) is not None else 0,
                   len(getattr(made, "problems", None) or []))
+        fatal = self._contract_delivery_failures(getattr(made, "arch", None))
+        if fatal:
+            return {"arch_ran": True, "arch_ready": bool(getattr(made, "ready", False)),
+                    "arch_fatal": ("the fallback contract still promises file(s) no decision can be "
+                                   "drafted for: " + ", ".join(fatal[:6]))}
         return {"arch_ran": True, "arch_ready": bool(getattr(made, "ready", False))}
 
     def _contract_absent(self, feature: Feature, why: str) -> None:
@@ -2835,7 +2892,25 @@ class GameFactory:
         # against it — `Agent._arch_gate` refuses a code write while the project has none, and refusing
         # without first doing everything this loop can do to produce one would be a wall, not a gate.
         # So this is the guarantee half, and it is offline-cheap when the document already exists.
-        self._prepare_contract(feature)
+        contract_state = self._prepare_contract(feature)
+        if contract_state.get("arch_fatal"):
+            # **A phase that cannot deliver is a fatal error, not a reason to convene a team.** The
+            # contract is the precondition every authoring session is held to; if it names files the
+            # write gate will refuse (or could not be produced at all), the engineer is convened only
+            # to be blocked — which is how the 2026-12-07 run burned two engineer and two QA sessions
+            # on a contract whose own verify commands named nine test files it could not draft. Halt
+            # with the reason named, so a person decides, instead of spending the box on a wall.
+            why = str(contract_state["arch_fatal"])
+            out.status = "blocked"
+            out.error = why
+            out.flags.append(f"fatal handoff: {why}")
+            self.progress.line(f"  \u25a0 FATAL — the module contract could not deliver: {why}")
+            log.error("fatal handoff for %s: %s", feature.id, why)
+            try:
+                ap.stop(f"contract delivery failure: {why}")
+            except Exception:                                    # a stop signal never wedges the run
+                log.debug("could not signal the fatal stop to the autopilot", exc_info=True)
+            return out
         self._ran: list[str] = []
         self._writes: list[bool | None] = []
         #: Which role the operator's stop interrupted, if any. The commit gate reads it so a QA that

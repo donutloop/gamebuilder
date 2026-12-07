@@ -962,6 +962,36 @@ class ScenePreflightTests(unittest.TestCase):
                 self.assertIn("godot_cli_scene", res.hint)
                 self.assertEqual(self.boots, [], f"{name} booted to be told the file is missing")
 
+    def test_create_without_a_name_is_refused_before_any_boot(self):
+        # The 2026-12-07 run: `op=create` with no --name wrote `[node name="" …]` — a broken .tscn the
+        # engine serialises happily and every later check inherited. ClassDB.instantiate() gives the
+        # root no name, so the refusal has to happen here, before the seat is taken.
+        self.boots.clear()
+        res = self.cli.scene_op("create", "res://scenes/main.tscn", type="Node3D")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "bad-arguments")
+        self.assertIn("name=", res.hint, "the hint must show the call that names the root")
+        self.assertIn("--name", res.error, "the short reason names the missing flag")
+        self.assertEqual(self.boots, [], "a broken scene was written by paying for a boot")
+
+    def test_a_workspace_relative_scene_path_is_refused_not_silently_rerooted(self):
+        # The same run grew a *nested* project: "GodotProject/scenes/main.tscn" typed from the
+        # workspace root was re-rooted to res://GodotProject/scenes/main.tscn, a second project
+        # directory inside this one, holding a broken scene. A path whose first segment is the
+        # project's own directory name is a workspace path, and is refused before the boot.
+        proj_name = Path(self.proj).name
+        self.boots.clear()
+        res = self.cli.scene_op("create", f"{proj_name}/scenes/main.tscn",
+                                type="Node3D", name="Main")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "bad-arguments")
+        self.assertIn("workspace-relative", res.error)
+        self.assertIn("res://scenes/main.tscn", res.hint,
+                      "the hint must name the project-root spelling that works")
+        self.assertEqual(self.boots, [], "a nested project was created by paying for a boot")
+        self.assertFalse((Path(self.proj) / proj_name).exists(),
+                         "the nested directory was created anyway")
+
     # ------------------------------------------------------------------ not a wall
     def test_a_project_with_a_scene_on_disk_still_boots(self):
         # The other direction, because a guard that fires on a healthy project is a new way to stop

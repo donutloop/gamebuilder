@@ -509,16 +509,51 @@ def _joined(items: Any, n: int = 6, tick: bool = True) -> str:
     got = [str(i) for i in (items or []) if str(i).strip()][:n]
     return ", ".join(f"`{g}`" if tick else g for g in got)
 
+def _module_via_verify(arch: Any, path: str) -> Any:
+    """The module whose `verify` command names `path` — a test file the contract *promises*.
+
+    The contract promises its test files through each module's `verify` (e.g. main.gd is verified by
+    `tests/test_main.gd::test_all_systems_connected`), but a test file is not itself a module, so
+    `Architecture.contract()` owns none of them and the draft bridge dead-ended on exactly the files
+    the contract itself promised — measured on 2026-12-07, where all nine promised test files were
+    unowned and the ADR gate refused every write to them. A test file is a deliverable of the module
+    it verifies, so it is attributed to that module.
+    """
+    if arch is None:
+        return None
+    want = _norm(path)
+    if not want:
+        return None
+    for c in (getattr(arch, "contracts", None) or []):
+        v = str(getattr(c, "verify", "") or "")
+        if not v:
+            continue
+        for part in re.split(r"[,;\s]+", v):
+            f = part.split("::", 1)[0].strip()
+            if not f:
+                continue
+            fn = _norm(f)
+            # A path-segment boundary, so `main.gd` never matches `test_main.gd`.
+            if fn and (fn == want or fn.endswith("/" + want) or want.endswith("/" + fn)):
+                return c
+    return None
+
+
 def draft_for(arch: Any, paths: list[str], *, feature: str = "") -> dict[str, Any]:
     """A submittable decision rendered from the module contract, or `{}` when there is nothing to draft.
 
     No contract, or no module claiming this file, is a named absence — the tool then refuses and says
-    which, instead of padding six sections with the author's name and a shrug.
+    which, instead of padding six sections with the author's name and a shrug. A file the contract
+    does not own but whose module's `verify` command names (a promised test file) is drafted from
+    that module, because it is the module's deliverable.
     """
     want = [_norm(p) for p in paths if str(p).strip()]
     if arch is None or not want:
         return {}
     module = _module_for(arch, want[0])
+    via_verify = module is None
+    if module is None:
+        module = _module_via_verify(arch, want[0])
     if module is None:
         return {}
     name = (str(getattr(module, "class_name", "") or "").strip()
@@ -536,9 +571,18 @@ def draft_for(arch: Any, paths: list[str], *, feature: str = "") -> dict[str, An
                              if _norm(str(v)) == _norm(str(getattr(module, "path", ""))) or k in owns)
     owns = owns or owned_elsewhere
 
+    mod_path = _norm(str(getattr(module, "path", "") or want[0]))
+    if via_verify:
+        first_clause = (f"{want[0]} is the test deliverable of {mod_path} (class `{name}`), which the "
+                        f"module contract names as the owner of "
+                        f"{_joined(owns, 6, False) or 'its own state'} and verifies with "
+                        f"`{verify or 'the command named in the contract'}`:")
+    else:
+        first_clause = (f"The module contract names {mod_path} "
+                        f"(class `{name}`) as the owner of "
+                        f"{_joined(owns, 6, False) or 'its own state'}:")
     context = " ".join(x for x in (
-        f"The module contract names {_norm(str(getattr(module, 'path', '') or want[0]))} "
-        f"(class `{name}`) as the owner of {_joined(owns, 6, False) or 'its own state'}:",
+        first_clause,
         purpose,
         (f"Systems: {_joined(getattr(module, 'systems', []) or [], 4, False)}."
          if getattr(module, "systems", None) else ""),
@@ -576,7 +620,8 @@ def draft_for(arch: Any, paths: list[str], *, feature: str = "") -> dict[str, An
         # a drafted decision is not a decision a person argued, and the reviewer is entitled to see
         # which it is without opening the JSON. `source` stays the role's: validate() admits
         # agent|model|operator, and inventing a fourth value here would have the record refused.
-        "evidence": ["drafted from .gamebuilder/architecture.json module " + name,
+        "evidence": [("drafted from .gamebuilder/architecture.json module " + name
+                      + (f" via its verify command ({verify})" if via_verify and verify else "")),
                      "sections rendered from the contract: context, decision, consequences"],
     }
 

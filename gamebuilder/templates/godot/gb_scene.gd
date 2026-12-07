@@ -160,6 +160,13 @@ func _op_create() -> Node:
 	if _type == "":
 		printerr("GB_SCENE: op=create needs --type=Node2D (or any ClassDB class)")
 		return null
+	# An unnamed root is a broken .tscn: ClassDB.instantiate() gives the root no name, and Godot
+	# serialises `[node name="" …]`, which the scanner and the engine both reject. Refuse it here too,
+	# so the instrument cannot write the broken file even if called directly (the Python lane refuses
+	# it before the boot; this is the second door).
+	if _name == "":
+		printerr("GB_SCENE: op=create needs --name=Main (the root node's name) — an unnamed root is a broken scene")
+		return null
 	if not ClassDB.class_exists(_type) or not ClassDB.is_parent_class(_type, "Node"):
 		printerr("GB_SCENE: " + _type + " is not a Node class, so no such node can be created")
 		return null
