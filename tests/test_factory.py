@@ -545,6 +545,74 @@ class ContractDoorLoggingTests(_TeamCase):
                       "the door this call took is the first thing a debugging reader asks")
         self.assertIn("source default", body, "and the answer names who designed it")
 
+class FatalHandoffTests(_TeamCase):
+    """A phase that cannot deliver is a fatal error, not a reason to convene a team.
+
+    The 2026-12-07 run convened an engineer and two QA sessions against a module contract whose own
+    `verify` commands named nine test files that no module owned and the ADR draft bridge could not
+    render a decision for — so every write to the very files the contract itself promised was
+    refused, and the team spun until the operator stopped it. The handoff is only sound if the
+    contract *delivers*: every code path it names must be draftable through the ADR lane, which is
+    the door the write gate requires. When it cannot — or when no contract could be produced at all
+    — the feature is blocked and the run halts with the reason named, instead of spending the box on
+    a wall it already knows is there.
+    """
+
+    def _arch(self, verify="tests/test_main.gd::test_all_systems_connected"):
+        from gamebuilder.core.architecture import Architecture, Contract
+        return Architecture(
+            title="Neon Serpent",
+            contracts=[Contract(path="res://scripts/main.gd", class_name="Main",
+                                purpose="Drives the game loop.", verify=verify)],
+        )
+
+    def test_a_contract_that_promises_its_test_files_delivers(self):
+        # The module owns its own path, and the verify-named test file is attributed to the module
+        # that verifies it (the B5 bridge), so the delivery check is empty: the contract can hand the
+        # engineer every file it promised. This is the regression guard for the bridge itself — if the
+        # attribution ever breaks, the promised test file becomes undraftable and this goes red.
+        _, _, gf = make(self.tmp)
+        self.assertEqual(gf._contract_delivery_failures(self._arch()), [])
+
+    def test_a_contract_that_could_not_be_produced_is_a_fatal_handoff(self):
+        # No contract, and the enforceable fallback cannot be written either: there is nothing to
+        # build against, and convening a team to discover that is the waste this gate exists to end.
+        import gamebuilder.core.factory as F
+        _, ledger, gf = make(self.tmp)
+        ledger.add("Player can jump", detail="x" * 60, acceptance="y" * 20, verify="godot_cli_test")
+        feat = ledger.next()
+        real = F.arch_refine
+
+        def boom(*a, **k):
+            raise RuntimeError("the disk is on fire")
+
+        F.arch_refine = boom
+        try:
+            state = gf._prepare_contract(feat)
+        finally:
+            F.arch_refine = real
+        self.assertIn("arch_fatal", state, state)
+        self.assertIn("no module contract could be produced", state["arch_fatal"])
+
+    def test_a_fatal_contract_blocks_the_feature_and_halts_the_run(self):
+        # The two halves joined: a fatal handoff blocks the feature (a human decides), stops the run,
+        # and — the whole point — never convenes the doomed team.
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA}, git=git)
+        _, ledger, gf = make(self.tmp)
+        ledger.add("Player can jump", detail="x" * 60, acceptance="y" * 20, verify="godot_cli_test")
+        gf.harness_factory = team
+        gf._prepare_contract = lambda feat: {
+            "arch_ran": False,
+            "arch_fatal": "the contract names a file no decision can be drafted for: tests/test_main.gd"}
+        rep = gf.run("neon snake", max_features=1)
+        out = rep.outcomes[0]
+        self.assertEqual(out.status, "blocked", out.error)
+        self.assertIn("no decision can be drafted", out.error)
+        self.assertNotIn("engineer", team.roles, "a doomed team was convened anyway")
+        self.assertNotIn("qa", team.roles)
+        self.assertNotIn("reviewer", team.roles)
+
 class SessionClockPublishedTests(_TeamCase):
     """The session's own budget is *published*, so the operator's console can state it.
 
