@@ -15,7 +15,7 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       (`tests/test_ui_lane.py::VisionCliTests.test_every_subcommand_is_reachable_without_becoming_a_shell_brief`
       walks the real parser), `tests/test_config_surface.py`, `tests/test_install_audit.py`.
 - [x] **M1** LLM client: stdlib SSE, delta tool_call reassembly, `reasoning` channel, `enable_thinking` toggle, backoff, 4-slot semaphore
-      → *verified*: 21 offline tests + 8 live tests against `qwen3.8-flash-next` (`tests/test_llm.py`, `tests/test_live_endpoint.py`)
+      → *verified*: 21 offline tests + 8 live tests against `Qwen4-35B-FP8` (`tests/test_llm.py`, `tests/test_live_endpoint.py`)
 - [x] **M4b** MCP lane (Blender addon / Unity AI Assistant bridge): stdlib JSON-RPC stdio + streamable-HTTP
       → *verified*: 21 tests vs `tests/fakes/mock_mcp_server.py`, incl. hang/dead-server/500/SSE paths
 - [x] **M2** Session + context: JSONL entry tree, `CompactionEntry`, 70% trigger, `docs/STATE.md` writer, cut-point/keep-recent
@@ -116,7 +116,7 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       invalidation, watchdog refusal costing no inference slot, jail refusal of an outside frame, and
       the quality gate at both bars; `tests/test_ui_lane.VisionCliTests` (6) run the shipped command in
       a subprocess (incl. the exit-code contract 0/1/2 and the artefact left on disk); and
-      `tests/test_live_endpoint.py::test_i` against the real `qwen3.8-flash-next` — captured verdict on
+      `tests/test_live_endpoint.py::test_i` against the real `Qwen4-35B-FP8` — captured verdict on
       a 160×160 pseudo-random card: "random multicolored static noise … no discernible shapes",
       `matches_brief=false`, severity `blocking`, 494 tokens in 4.4 s.
       *Still open:*

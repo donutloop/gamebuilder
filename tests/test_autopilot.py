@@ -1267,7 +1267,7 @@ class LivePlannerTests(unittest.TestCase):
         from gamebuilder.llm.tokens import TokenEstimator
         cfg = LLMConfig(base_url=os.environ.get("GAMERBUILDER_BASE_URL",
                                                 "http://127.0.0.1:8888/v1"),
-                        model=os.environ.get("GAMERBUILDER_MODEL", "qwen3.8-flash-next"))
+                        model=os.environ.get("GAMERBUILDER_MODEL", "Qwen4-35B-FP8"))
         client = LLMClient(cfg, TokenEstimator())
         plan = plan_features(client, "Cyber-snake: a neon 3D snake eats data packets on a grid, "
                                      "dies if it hits a firewall, three waves per run",
@@ -1286,7 +1286,7 @@ class LivePlannerTests(unittest.TestCase):
         from gamebuilder.llm.tokens import TokenEstimator
         cfg = LLMConfig(base_url=os.environ.get("GAMERBUILDER_BASE_URL",
                                                 "http://127.0.0.1:8888/v1"),
-                        model=os.environ.get("GAMERBUILDER_MODEL", "qwen3.8-flash-next"))
+                        model=os.environ.get("GAMERBUILDER_MODEL", "Qwen4-35B-FP8"))
         client = LLMClient(cfg, TokenEstimator())
         real = client.complete
         seen: list[str] = []

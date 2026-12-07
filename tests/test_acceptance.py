@@ -50,7 +50,7 @@ class FakeClient:
         # The shipped reply type, not a lookalike: `.text`, `.usage.total` and `.model` are what the
         # lane actually reads, and a fake with invented field names hides API drift.
         return ChatResult(message=Message.assistant(self.reply if isinstance(self.reply, str) else ""),
-                          model="qwen3.8-flash-next",
+                          model="Qwen4-35B-FP8",
                           usage=Usage(prompt_tokens=400, completion_tokens=112))
 
 
@@ -136,7 +136,7 @@ class AskTests(unittest.TestCase):
     def test_a_real_answer_carries_the_numbers_and_the_provenance(self):
         rep = A.ask(FakeClient(reply=ok_reply()), feature=F(), expected=A.criteria_from(F()))
         self.assertEqual((rep.met, rep.unmet, rep.unevaluated), (2, 0, 0))
-        self.assertEqual(rep.model, "qwen3.8-flash-next")
+        self.assertEqual(rep.model, "Qwen4-35B-FP8")
         self.assertEqual(rep.tokens, 512)
         self.assertEqual(rep.expected_fp, A.fingerprint(A.criteria_from(F())))
 

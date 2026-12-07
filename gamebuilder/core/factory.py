@@ -27,6 +27,7 @@ import json
 import logging
 import re
 import threading
+import traceback
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -486,8 +487,33 @@ def _is_repair_feature(feature: Feature) -> bool:
     return str(getattr(feature, "origin", "") or "").strip().lower() not in INTENT_ORIGINS
 
 
+def _at_frame(exc: BaseException) -> str:
+    """` at art_direction.py:258 in brief_block` — the one part of a traceback the screen can keep.
+
+    A clipped traceback is worse than no traceback, because it reads like a clipping of an ordinary
+    report. The 2026-12-06 run printed `! role qa crashed on initialize-godot-project-with-scen` over
+    `Traceback (most recent call last):` and `File "/h…` — clipped to the height of nothing, on the
+    screen and in the run log alike — while twenty-six sessions died of a `KeyError` raised on one line
+    of `art_direction.brief_block`. The last frame is two dozen characters and it is the whole finding,
+    so it goes on the close line, into the ledger and into the lesson; the frames above it stay in
+    `log.exception`, behind the debug floor (AGENTS rule 20).
+    """
+    try:
+        frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+        if not frames:
+            return ""
+        f = frames[-1]
+        return f" at {f.filename.rsplit('/', 1)[-1]}:{f.lineno} in {f.name}"
+    except Exception:                                           # noqa: BLE001 - a sentence, never a gate
+        return ""
+
+
 class GameFactory:
     """The team scheduler. Inject everything: it must be drivable with fake sessions in CI."""
+
+    #: Which brief degradations the operator has already been told about. A class default so that every
+    #: path that composes a brief — including `_dry_run`, which never enters `_run_feature` — has one.
+    _brief_said: set[str] = set()
 
     def __init__(self, cfg, roadmap: Roadmap, *,
                  harness_factory: Callable[..., Any] | None = None,
@@ -2452,6 +2478,11 @@ class GameFactory:
         # A second run in one process is a second run: the architecture lane's "one line per finding,
         # ever" and its draft budget are per run, like the camera's.
         self._arch_said = set()
+        # The look-target degradation line, once per distinct failure rather than once per role: the
+        # 2026-12-06 crash printed the same `KeyError` twenty-six times. A class default, because
+        # `_bible_block` is reachable from `_dry_run` and any other path that composes a brief, and a
+        # set created in `_run_feature` would not exist for those.
+        self._brief_said: set[str] = set()   # one line per unreadable brief part, not one per role
         self._arch_redrafts = 0
         self._adr_said = set()
         self._contract_said = set()
@@ -2726,6 +2757,55 @@ class GameFactory:
 
     def _run_feature_rounds(self, ap: Autopilot, feature: Feature, seed: str,
                             out: "FeatureOutcome | None" = None) -> FeatureOutcome:
+        """The feature's rounds, then its boundary lanes — on **every** exit path.
+
+        The wrapper exists because the lanes used to sit inline, below the early returns, and a run
+        whose every feature failed at QA never reached them: the architecture document stayed not
+        ready for seven features while its own promise said "re-drafts at the next feature
+        boundary", the paper kept reporting `0 decision(s)` beside an accepted ADR, and the
+        attention/abductive/agenda lanes were silent for the whole run. An exception (a hard stop)
+        propagates untouched — the lanes are not run on the way out of a Ctrl-C; a person's stop is
+        not a boundary the loop spends on. An INTERRUPTED outcome is the same fact stated as data.
+        """
+        result = self._run_feature_rounds_inner(ap, feature, seed, out)
+        if str(getattr(result, "status", "")) != INTERRUPTED:
+            self._boundary_lanes(feature, result)
+        return result
+
+    def _boundary_lanes(self, feature: Feature, out: FeatureOutcome) -> None:
+        """The six lanes that may never block a feature, in one place, on every exit path.
+
+        Deliberately outside `hard` (each one's own comment says why): the loop's next question, the
+        allocator, the attention report, the contract's re-draft, the write-up and the decision
+        register. None of them may halt the build, and all of them must still run when the build
+        failed — a failed feature is exactly when its paperwork matters.
+        """
+        # The loop's own next question is not a blocker: a lane that invents hypotheses must never be
+        # able to halt the build for having invented one — its powers are queueing, briefing and
+        # (bounded, billed) asking.
+        self._abduction_lane(feature, out)
+        # An allocator decides what the loop *pays to measure*; if it could halt a build, a bug in a
+        # ranking function would be a new way to stop shipping — and it would be the second allocator
+        # in the same feature, which is the failure §3.3 names.
+        self._agenda_lane(feature, out)
+        # This lane's whole output is a sentence about the run's own habits. §3.5's self-narrowing is
+        # invisible from inside the loop, so the one place it can be caught is a line the operator
+        # reads while the box is still busy.
+        self._diversity_lane(feature, out)
+        # Rule 30's reason: a module contract the loop has not finished writing, or has drifted away
+        # from, is the loop's own gap. It buys another draft at this boundary ("redefine till it is
+        # ready") and never an exit.
+        self._architecture_lane(feature, out)
+        # The write-up regenerates itself from the artefacts the other lanes wrote. A paper the loop
+        # failed to assemble is its own gap, never a blocker.
+        self._paper_lane(feature, out)
+        # A decision nobody wrote down is the loop's own paperwork gap, and the answer at this
+        # boundary is to say so and buy the record, never to stop. The commit-time bar is what
+        # refuses to ship an undecided change.
+        self._adr_lane(feature, out)
+
+    def _run_feature_rounds_inner(self, ap: Autopilot, feature: Feature, seed: str,
+                                  out: "FeatureOutcome | None" = None) -> FeatureOutcome:
         # The caller owns the outcome object so that an interrupt half-way through still leaves the
         # *costs* it accumulated (turns, calls, tokens) for the ledger to bill. Building a fresh one
         # here meant the `finally` in `_feature_pipeline` billed a pristine zero-row whenever a
@@ -3013,29 +3093,16 @@ class GameFactory:
                     # loop changed a variable on purpose and watched an explanation fail to move
                     # anything. That is a measurement, and an author's summary does not outvote it.
                     + self._causal_lane(feature, out))
-            # Deliberately outside `hard`: the loop's own next question is not a blocker. A lane that
-            # invents hypotheses must never be able to halt the build for having invented one — its
-            # powers are queueing, briefing and (bounded, billed) asking.
-            self._abduction_lane(feature, out)
-            # Also deliberately outside `hard`. An allocator decides what the loop *pays to measure*; if
-            # it could halt a build, a bug in a ranking function would be a new way to stop shipping —
-            # and it would be the second allocator in the same feature, which is the failure §3.3 names.
-            self._agenda_lane(feature, out)
-            # Also outside `hard`, and with good reason: this lane's whole output is a sentence about the
-            # run's own habits. §3.5's self-narrowing is invisible from inside the loop, so the one place
-            # it can be caught is a line the operator reads while the box is still busy.
-            self._diversity_lane(feature, out)
-            # Also outside `hard`, and for the reason rule 30 states: a module contract the loop has not
-            # finished writing, or has drifted away from, is the loop's own gap. It buys another draft at
-            # this boundary ("redefine till it is ready") and never an exit.
-            self._architecture_lane(feature, out)
-            # Also outside `hard`: the write-up regenerates itself from the artefacts the other
-            # lanes wrote. A paper the loop failed to assemble is its own gap, never a blocker.
-            self._paper_lane(feature, out)
-            # Also outside `hard`, for the same reason: a decision nobody wrote down is the loop's own
-            # paperwork gap, and the answer at this boundary is to say so and buy the record, never to
-            # stop. The commit-time bar is what refuses to ship an undecided change.
-            self._adr_lane(feature, out)
+            # The six non-veto boundary lanes (abduction, agenda, diversity, architecture, paper, adr)
+            # are NOT here any more: they run from the `_run_feature_rounds` wrapper on **every**
+            # exit path of the feature, because the 2026-12-06 `snake_03122026` run showed what the
+            # inline placement cost. Every feature died at "QA produced no machine-captured verdict"
+            # — an early return *above* these calls — so the architecture lane never got its
+            # "re-draft at the next feature boundary" (the document stayed not-ready for the whole
+            # run), the paper stayed stale at `0 decision(s)` while an ADR sat in the register, and
+            # the attention/abductive/agenda lanes never spoke at all. A boundary is a boundary:
+            # the lanes are outside `hard` precisely because they may never block a feature, and a
+            # feature that failed is the one whose paperwork most needs keeping current.
             if hard:
                 out.status = "unverified"
                 out.error = ("structural gate: " + "; ".join(diag.clip(h, 300) for h in hard)
@@ -3503,6 +3570,40 @@ class GameFactory:
         except Exception:                                       # noqa: BLE001 - evidence gathering
             return {}
 
+    def _bible_block(self, role: Role) -> str:
+        """The look target as brief text — a read, so it may not be able to end a session.
+
+        It used to be `self._bible().brief_block(role.name)`, inline in a brief concatenation. The
+        2026-12-06 run shows what that one-liner cost: the designer authored
+        `.gamebuilder/art_bible.json` with `post` as an object, `brief_block` does
+        `", ".join(self.post[:4])`, and the resulting `KeyError: slice(None, 4, None)` was raised
+        *inside every role's brief* — engineer, artist, QA and reviewer across seven features, about
+        twenty-six sessions, all dead before their first turn, while the loop queued `Fix: no captured
+        verdict` features to remedy a crash nobody could see.
+
+        A role's brief is assembled from reads onto other people's bytes — the roadmap, the scan, the
+        bible, the lessons — and each of them is entitled to be missing, stale or malformed. Missing is
+        a line in the brief; crashing is a bug in this file, and this file must say so rather than take
+        the team down with it.
+        """
+        bible = self._bible()
+        if bible is None:
+            return ""
+        try:
+            return bible.brief_block(role.name)
+        except Exception as exc:                                # noqa: BLE001 - a brief never kills a role
+            log.warning("the look target could not be rendered for %s (%s: %s) — the role runs "
+                        "without it, and the look gates stay closed until it is re-authored",
+                        role.name, type(exc).__name__, exc)
+            line = f"{type(exc).__name__}: {diag.clip(str(exc), 160)}" + _at_frame(exc)
+            if line not in self._brief_said:
+                self._brief_said.add(line)
+                self.progress.line(f"  look target unreadable — the role runs without it: {line}")
+            return ("\n\n## LOOK TARGET UNREADABLE\n"
+                    "this project has a look target that could not be shown to you "
+                    f"({line}). Judge the frame as well as you can and say so in your note; the "
+                    "absence of a target is not approval of the frame.\n")
+
     def _lessons_block(self, role: Role, feature: Feature) -> str:
         """What this project has already stuck on, retrieved for *this* role and no other.
 
@@ -3594,7 +3695,7 @@ class GameFactory:
             pack = self._pack_for(feature)
             brief = (self._role_brief(role, feature, seed, pack=pack, extra=extra,
                                       lessons=self._lessons_block(role, feature))
-                     + (self._bible().brief_block(role.name) if self._bible() else "")
+                     + self._bible_block(role)
                      + ap.guidance_block(role.name))
             budget = ap.turn_cap(turns if turns and turns > 0 else role.turns)
             if minutes and minutes > 0:
@@ -3782,9 +3883,20 @@ class GameFactory:
             return run
         except Exception as exc:                                # noqa: BLE001 - one role dies, team continues
             log.exception("role %s crashed on %s", role.name, feature.id)
-            run.note = f"{type(exc).__name__}: {exc}"
+            run.note = f"{type(exc).__name__}: {diag.clip(str(exc), 160)}" + _at_frame(exc)
             out.flags.append(f"{role.name} crashed: {diag.clip(run.note, 400)}")
             self.progress.role_end(role.name, ok=False, note=run.note)
+            # Learned, this time. `role-crash` is a kind the store has always accepted and nothing ever
+            # wrote, so the run that crashed every role of every feature closed its memory line at
+            # `memory 0 lesson(s), 0 of them repeats` while the same exception was on screen twenty-six
+            # times. The next session — and the next run, which is the whole point of the store — is
+            # told which line of the loop killed its predecessor.
+            try:
+                self.lessons.note(kind="role-crash", tool=role.name, role=role.name,
+                                  summary=f"{role.name} crashed on {feature.id}: {run.note}",
+                                  feature=feature.id)
+            except Exception:                                    # noqa: BLE001 - a memory, never a gate
+                log.debug("the role crash was not recorded as a lesson", exc_info=True)
             return run
         finally:
             # Billed here, not on the success path: a role that crashed after six turns still spent
@@ -4120,7 +4232,7 @@ class GameFactory:
         bar = QualityBar.from_cfg(self.cfg, self.bar)
         b = self._bible()
         if b is not None:
-            perf = b.perf or {}
+            perf = b.spec("perf")
             if perf.get("fps"):
                 bar.min_fps = float(perf["fps"])
             if perf.get("frame_ms_p95"):
@@ -4153,7 +4265,7 @@ class GameFactory:
     def _asset_state(self) -> dict[str, Any]:
         """The asset budget, read out of the bytes. Cheap, offline, and now part of the verdict."""
         b = self._bible()
-        budget = AssetBudget.from_dict(dict(b.assets or {})) if b is not None else AssetBudget()
+        budget = AssetBudget.from_dict(b.spec("assets")) if b is not None else AssetBudget()
         try:
             audit = audit_assets(self.workspace, budget=budget)
         except Exception as exc:                                # noqa: BLE001 - the gate stays closed

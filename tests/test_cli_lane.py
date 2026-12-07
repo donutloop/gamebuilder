@@ -238,7 +238,7 @@ class _StubVLM(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"data": [{"id": "qwen3.8-flash-next"}]}).encode())
+            self.wfile.write(json.dumps({"data": [{"id": "Qwen4-35B-FP8"}]}).encode())
             return
         self.send_error(404)
 
@@ -281,7 +281,7 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
     def _run(self, *argv: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
-                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_MODEL": "Qwen4-35B-FP8",
                     "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
                     # The loop's own waits, off. `AUTOPILOT_IDLE_S` below is an alias for
                     # `idle_replan_s` (the empty-backlog replan wait), so it never touched the
@@ -429,6 +429,15 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
                          f"for it: {rows}")
         self.assertEqual(design[0]["tokens"], 222, "the stub's own usage figure, billed")
         self.assertIn("model", design[0]["note"], "the line says who designed the game")
+        # The session record names the design it built to. `plan_fingerprint` was a field of
+        # `run.json` that nothing ever wrote, so the record answered "which design is this run
+        # building?" with a blank that reads like "none" (rule 15: absence is a fact, and a blank
+        # field is an absence pretending to be one).
+        run_json = self.root / ".gamebuilder" / "run.json"
+        self.assertTrue(run_json.is_file(), f"the run left no session record\n{r.stdout}")
+        rec = json.loads(run_json.read_text(encoding="utf-8"))
+        self.assertTrue(rec.get("plan_fingerprint"),
+                        "a model-designed run left the design fingerprint blank in run.json")
 
 
 class BootNarrationTests(unittest.TestCase):
@@ -463,7 +472,7 @@ class BootNarrationTests(unittest.TestCase):
                 outer.hits.append(self.path)
                 outer.entered.set()
                 outer.release.wait(20.0)
-                body = json.dumps({"data": [{"id": "qwen3.8-flash-next"}]}).encode()
+                body = json.dumps({"data": [{"id": "Qwen4-35B-FP8"}]}).encode()
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(body)))
@@ -483,7 +492,7 @@ class BootNarrationTests(unittest.TestCase):
     def _child(self, out_path: Path) -> subprocess.Popen:
         env = dict(os.environ, **LANE_HEADROOM)
         env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
-                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_MODEL": "Qwen4-35B-FP8",
                     "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
                     "NO_COLOR": "1", "COLUMNS": "140",
                     # The checkout, or the installed console script — the same two paths the rest of
@@ -579,7 +588,7 @@ class HardStopKeepsItsLedgerTests(unittest.TestCase):
         from gamebuilder.core import factory as F
         env = dict(LANE_HEADROOM)
         env.update({"GB_BASE_URL": f"http://127.0.0.1:{self.srv.server_address[1]}/v1",
-                    "GB_MODEL": "qwen3.8-flash-next",
+                    "GB_MODEL": "Qwen4-35B-FP8",
                     "GB_STATE_DIR": str(Path(self._tmp.name) / "state"),
                     "AUTOPILOT_IDLE_S": "0", "GB_AUTOPILOT_IDLE_SLEEP_S": "0",
                     "GB_AUTOPILOT_FAILURE_BACKOFF_BASE_S": "0",

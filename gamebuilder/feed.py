@@ -217,6 +217,7 @@ class FactoryFeed:
         self._broken = ""
         self._role = ""
         self._title = ""
+        self._opened_for = ""         # the role whose session is open; `role_end` may bill only this
         self._fid = ""            # correlation for the run log: which feature a line belongs to
         self._ftitle = ""
         self._turn_cap = 0
@@ -420,6 +421,7 @@ class FactoryFeed:
             self._stats_src = stats if callable(stats) else None
             self._stats = stats if isinstance(stats, dict) else {}
             self._t0, self._tool, self._tool_t0, self._chars = now, "", 0.0, 0
+            self._opened_for = role          # what `role_end` is allowed to bill, and only this role
             self._tools, self._last_beat = {}, now
             self._refusals = {}
         t = self.t
@@ -440,10 +442,21 @@ class FactoryFeed:
     @_fenced
     def role_end(self, role: str, *, turns: int = 0, tool_calls: int = 0, note: str = "",
                  ok: bool = True, verify: str = "") -> None:
-        """Close the volatile region and print the role's own numbers, timed."""
+        """Close the volatile region and print the role's own numbers, timed.
+
+        **Own numbers, or none.** The wall and the tool tally belong to the session that
+        `role_start` opened, and the close used to read them off the feed whatever had opened them.
+        In the 2026-12-06 run the engineer's session ran eight minutes and then every crashed role of
+        the next six features closed as `✗ qa 0t 0c 8m10s godot_cli_new_project ✓ 0s · …` — a
+        ten-line obituary for sessions that never began, billing each of them the *engineer's* tool
+        tally and the wall clock of a session that had ended minutes earlier. The ledger said
+        `wall_s: 0.01` on the same run, so the two planes answered "did QA run?" differently on the
+        same screen (AGENTS rule 15: an un-run measurement is not a measurement that found nothing).
+        """
         with self._lock:
-            elapsed = (self.clock() - self._t0) if self._t0 else 0.0
-            tally = self._tally_locked()
+            opened = self._opened_for == str(role) and bool(self._t0)
+            elapsed = (self.clock() - self._t0) if opened else 0.0
+            tally = self._tally_locked() if opened else ""
         self._end_beat()
         t = self.t
         mark = f"{t.green}✓{t.reset}" if ok else f"{t.red}✗{t.reset}"
@@ -451,6 +464,11 @@ class FactoryFeed:
         # sentence cannot push the measurement off the screen
         bits = [f"{mark} {pad(f'{t.bold}{role}{t.reset}', ROLE_W)}",
                 f"{t.muted}{turns}t {tool_calls}c {human_dur(elapsed)}{t.reset}"]
+        if not opened:
+            # Said, rather than left for the reader to infer from a suspicious `0t 0c`: a session that
+            # never opened is a different fact from one that opened and did nothing, and the loop's
+            # own crash path lands here (the brief raised before `role_start` could run).
+            bits.append(f"{t.yellow}· session never opened{t.reset}")
         if tally:
             bits.append(f"{t.muted}{tally}{t.reset}")
         if verify:
@@ -467,12 +485,14 @@ class FactoryFeed:
         self._commit(" ".join(bits))
         self._emit_json({"ev": "role_end", "role": role, "ok": bool(ok), "turns": int(turns),
                         "tool_calls": int(tool_calls), "wall_s": round(float(elapsed), 2),
+                        "opened": bool(opened),
                         "verify": diag.clip(verify, 200), "note": diag.clip(note, 200)})
         self._jr("role_closed", role=role, ok=bool(ok), turns=int(turns),
                  tool_calls=int(tool_calls), wall_s=float(elapsed), note=note, verify=verify)
         with self._lock:
             self._role, self._tool, self._stats = "", "", {}
             self._stats_src = None
+            self._opened_for = ""            # the next `role_end` is a different session or none
 
     @_fenced
     def role_skipped(self, role: str, reason: str) -> None:

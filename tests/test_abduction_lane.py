@@ -686,9 +686,18 @@ class LanePowerTests(unittest.TestCase):
 
     def test_the_factory_calls_the_lane_outside_the_veto_list(self):
         src = (ROOT / "gamebuilder" / "core" / "factory.py").read_text(encoding="utf-8")
-        self.assertIn("            self._abduction_lane(feature, out)", src)
+        self.assertIn("self._abduction_lane(feature, out)", src)
         self.assertNotIn("+ self._abduction_lane", src,
                          "an open question is not a blocker; a veto list is built from measurements")
+        # …and the call sits in the boundary-lane wrapper, which is itself outside `hard`: the
+        # wrapper may not set a verdict, an error or a veto — a lane that could stop the build
+        # would be a new way to stop shipping (the reason it is outside `hard` at all).
+        start = src.index("def _boundary_lanes")
+        body = src[start:start + src[start:].index("\n    def ")]
+        self.assertIn("self._abduction_lane(feature, out)", body)
+        for forbidden in ("out.status", "out.error", "hard.append", "allow_only"):
+            self.assertNotIn(forbidden, body,
+                             f"the boundary-lane wrapper decided nothing — {forbidden} in it")
 
     def test_the_probe_never_answers_an_approval_prompt(self):
         src = (ROOT / "gamebuilder" / "core" / "factory.py").read_text(encoding="utf-8")

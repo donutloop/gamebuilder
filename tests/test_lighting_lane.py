@@ -149,6 +149,52 @@ class ToolRefusalTests(unittest.TestCase):
         self.assertEqual("no-target", r.kind)
         self.assertIn("art_bible", r.hint)
 
+    def test_the_three_absences_are_three_sentences(self):
+        """`no art bible to light from` covered all of them, and the run paid for it.
+
+        The 2026-12-06 engineer was halted by the circuit breaker after `godot_cli_environment` twice
+        answered `no art bible to light from` — while `.gamebuilder/art_bible.json` sat in the folder
+        containing a look target (the plan was empty because `lighting_plan()` bailed on a timestamp).
+        The model picks its next action from this string, so "nobody wrote one", "the file is empty"
+        and "it says nothing about lighting" cannot share a sentence (AGENTS rule 15).
+        """
+        missing = self.cli.environment(apply=True)
+        self.assertIn("ever been written", missing.error)
+
+        (self.proj.parent / ".gamebuilder").mkdir(parents=True, exist_ok=True)
+        bible_path = self.proj.parent / ".gamebuilder" / "art_bible.json"
+        bible_path.write_text(json.dumps({"title": "empty target"}), encoding="utf-8")
+        empty = self.cli.environment(apply=True)
+        self.assertIn("empty", empty.error)
+        self.assertNotIn("ever been written", empty.error,
+                         "an authored-but-empty document is not the same absence as no file")
+
+        bible_path.write_text(json.dumps({"title": "palette only", "palette": ["#101010", "#abcdef"],
+                                          "materials": [{"name": "chrome", "metallic": 0.9,
+                                                         "roughness": 0.2}]}), encoding="utf-8")
+        no_lighting = self.cli.environment(apply=True)
+        self.assertIn("nothing about lighting", no_lighting.error)
+        self.assertNotIn("empty", no_lighting.error,
+                         "a target that names colours and finishes did state something")
+
+    def test_a_hand_written_look_target_lights_the_scene(self):
+        """Authored by `fs_write`, never touched by the store: no stamp, all authority.
+
+        This is the exact shape the 2026-12-06 designer produced. The store's own timestamp is 0 and
+        the fields are the shapes a model writes (`post` as an object, `background` beside `palette`,
+        `budget` instead of `perf`), and the scene must light from it.
+        """
+        (self.proj.parent / ".gamebuilder").mkdir(parents=True, exist_ok=True)
+        (self.proj.parent / ".gamebuilder" / "art_bible.json").write_text(
+            json.dumps({"title": "3D neon snake",
+                        "palette": ["#0b0f1a", "#3fd6c9"],
+                        "post": {"tonemap": "linear", "bloom_threshold": 0.8},
+                        "lighting": {"key": {"energy": 1.2}, "fill": {"energy": 0.25}}}),
+            encoding="utf-8")
+        r = self.cli.environment(apply=True)
+        self.assertTrue(r.ok, f"a real authored target must light: {r.error}")
+        self.assertIn("art bible", r.content or "")
+
     def test_a_spec_that_is_not_json_is_a_named_failure(self):
         (self.proj / "spec.json").write_text("{tonemap: ACES", encoding="utf-8")
         r = self.cli.environment(apply=True, spec="spec.json")

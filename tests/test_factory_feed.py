@@ -63,6 +63,11 @@ def last_paint(raw: str) -> str:
     return strip(raw.rsplit("\r\x1b[2K", 1)[-1])
 
 
+def committed(out: str) -> list[str]:
+    """The lines the operator can still read after everything settled — the print history."""
+    return [l for l in strip(out.replace("\r\x1b[2K", "\n")).splitlines() if l.strip()]
+
+
 def beats(out: str) -> list[str]:
     """Heartbeat lines committed to a pipe — the proof-of-life channel."""
     return [l for l in out.splitlines() if l.lstrip().startswith(".. ")]
@@ -1098,6 +1103,64 @@ class BeatIsAPulseNotATranscript(unittest.TestCase):
         self.assertEqual(jr.stats_rows()[-1]["turns"], 7)
 
 
+
+
+class SessionBillingTests(unittest.TestCase):
+    """A close line bills the session that opened, or says there was none.
+
+    The 2026-12-06 run crashed every role session of seven features while composing their briefs, and
+    the screen read::
+
+        ✓ engineer  19t 27c 8m10s  godot_cli_new_project ✓ 0s · godot_cli_validate ✓ 0s · …
+        ✗ qa         0t  0c 8m10s  godot_cli_new_project ✓ 0s · godot_cli_validate ✓ 0s · …
+        ✗ reviewer   0t  0c 8m10s  godot_cli_new_project ✓ 0s · godot_cli_validate ✓ 0s · …
+
+    Those walls and tallies were the engineer's. `role_end` read the feed's open-session state
+    unconditionally, so a role that never reached `role_start` was billed the previous session's clock
+    and tools — and the ledger on the same screen said `wall_s: 0.01` for those very rows, so the two
+    planes answered "did QA run?" differently (AGENTS rule 15: an un-run measurement is not a
+    measurement that found nothing, and it is certainly not somebody else's measurement).
+    """
+
+    def test_a_session_that_never_opened_is_not_billed_the_last_ones_clock(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, width=120)
+        feed.role_start("engineer", "implements", turns=20, limit_s=600.0)
+        NOW[0] += 480.0                       # eight minutes of real engineer work
+        feed.event(StreamEvent("tool_start", tool_name="godot_cli_validate"))
+        feed.event(StreamEvent("tool_end", tool_name="godot_cli_validate", ok=True, dur=0.04,
+                               text="Validated: 0 issues"))
+        feed.role_end("engineer", turns=19, tool_calls=27, ok=True)
+        stream.truncate(0); stream.seek(0)
+
+        feed.role_end("qa", ok=False, note="KeyError: slice(None, 4, None) at art_direction.py:258")
+        line = committed(stream.getvalue())[-1]
+        self.assertNotIn("8m", line, "a role that never started cannot be billed eight minutes")
+        self.assertNotIn("godot_cli_validate", line,
+                         "nor the previous role's tool tally — those calls were not made by QA")
+        self.assertIn("session never opened", line,
+                      "and the row says so, rather than reading as a session that did nothing")
+
+    def test_the_machine_plane_says_whether_a_session_was_opened(self):
+        stream = io.StringIO()
+        feed = FactoryFeed(theme=Theme(enabled=False), stream=stream, enabled=False,
+                           clock=lambda: NOW[0], heartbeat_s=3600.0, tool_lines=False,
+                           width=120, machine=True, mem_probe=lambda: 96.5)
+        feed.role_end("qa", ok=False, note="crashed")
+        rows = [json.loads(l) for l in stream.getvalue().splitlines() if l.startswith("{")]
+        row = [r for r in rows if r.get("ev") == "role_end"][-1]
+        self.assertFalse(row["opened"], "the ledger and the screen must agree on whether it ran")
+        self.assertEqual(row["wall_s"], 0.0, "no session, no wall clock")
+
+    def test_a_role_that_did_open_is_billed_its_own_wall_as_usual(self):
+        stream = io.StringIO()
+        feed = make_feed(stream, width=120)
+        feed.role_start("qa", "verifies", turns=6)
+        NOW[0] += 42.0
+        feed.role_end("qa", turns=5, tool_calls=3, ok=True)
+        line = committed(stream.getvalue())[-1]
+        self.assertIn("42s", line)
+        self.assertNotIn("session never opened", line)
 
 
 class VolatileRegionTests(unittest.TestCase):

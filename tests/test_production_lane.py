@@ -253,9 +253,9 @@ class AskTests(unittest.TestCase):
                         "a design asked for as prose is a design nobody can gate on")
 
     def test_the_model_that_answered_is_recorded_by_name(self):
-        client = StubClient(json.dumps(good_raw()), model="qwen3.8-flash-next")
+        client = StubClient(json.dumps(good_raw()), model="Qwen4-35B-FP8")
         plan, _ = pr.ask(client, description="a neon snake")
-        self.assertEqual((plan.cost or {}).get("model"), "qwen3.8-flash-next")
+        self.assertEqual((plan.cost or {}).get("model"), "Qwen4-35B-FP8")
 
     def test_prose_is_no_answer_at_all_and_never_a_half_plan(self):
         client = StubClient("I'd say a moody neon affair with cinematic lighting.")
