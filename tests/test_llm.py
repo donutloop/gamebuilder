@@ -2,7 +2,7 @@
 
 Deterministic SSE fixtures stand in for vLLM so the reassembly logic is tested
 offline and instantly; a separate live test (skipped when the endpoint is down)
-proves the same code path works against the real `qwen3.8-flash-next`.
+proves the same code path works against the real `Qwen4-35B-FP8`.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def sse(objs: list[dict], done: bool = True) -> bytes:
     return out
 
 
-def chunk(delta=None, finish=None, usage=None, model="qwen3.8-flash-next"):
+def chunk(delta=None, finish=None, usage=None, model="Qwen4-35B-FP8"):
     m: dict = {"model": model}
     if delta is not None or finish is not None:
         m["choices"] = [{"index": 0, "delta": delta or {}, "finish_reason": finish}]
@@ -167,8 +167,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"data": [{
-                "id": "qwen3.8-flash-next", "root": "Mia-AiLab/Qwen3.8-Flash-Next-NVFP4",
-                "permission": [{"max_model_len": 262144}]}]}).encode())
+                "id": "Qwen4-35B-FP8", "root": "Qwen/Qwen4-35B-A3B-FP8",
+                "permission": [{"max_model_len": 524288}]}]}).encode())
             return
         self.send_error(404)
 
@@ -176,7 +176,7 @@ class _Handler(BaseHTTPRequestHandler):
 def make_client(**over) -> tuple[LLMClient, ThreadingHTTPServer]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     serve_forever_in_thread(srv, name="gb-stub-llm")
-    model = over.pop("model", "qwen3.8-flash-next")
+    model = over.pop("model", "Qwen4-35B-FP8")
     # Defaults the whole file relies on, applied *under* the caller's overrides: a test that asks
     # for its own `max_retries` or `request_timeout_s` means it, and used to die with
     # "multiple values for keyword argument" instead.
@@ -561,9 +561,9 @@ class HealthTest(unittest.TestCase):
         self.addCleanup(srv.shutdown); self.addCleanup(srv.server_close)
         ok, msg = c.health()
         self.assertTrue(ok, msg)
-        self.assertIn("qwen3.8-flash-next", msg)
+        self.assertIn("Qwen4-35B-FP8", msg)
         info = c.model_info()
-        self.assertEqual(info.get("max_model_len"), 262144)
+        self.assertEqual(info.get("max_model_len"), 524288)
 
     def test_model_missing_from_list_is_surfaced(self):
         _Handler.behaviour = {"mode": "text"}

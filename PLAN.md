@@ -12,7 +12,7 @@
 | Machine | NVIDIA DGX Spark, `NVIDIA GB10`, aarch64, Ubuntu 24.04.5, kernel `7.0.0-1019-nvidia` |
 | Memory | `MemTotal` 127,598,544 KiB (121.7 GiB), `MemAvailable` **11.6 GiB** at idle (LLM resident) |
 | Cores | 20 |
-| Endpoint | `http://127.0.0.1:8888/v1` live, `qwen3.8-flash-next`, root `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4`, `max_model_len=262144` |
+| Endpoint | `http://127.0.0.1:8888/v1` live, `Qwen4-35B-FP8`, root `Qwen/Qwen4-35B-A3B-FP8`, `max_model_len=524288` |
 | Native tool calling | ✅ `finish_reason=tool_calls`, well-formed `tool_calls[].function.arguments` |
 | Reasoning | dedicated `message.reasoning` field + `usage.completion_tokens_details.reasoning_tokens` |
 | `enable_thinking` | ✅ gates reasoning: `False` → 0 reasoning_tokens, 0.3s; `True` → 38 reasoning_tokens, 1.5s |

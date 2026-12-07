@@ -36,10 +36,11 @@ from typing import Any, Callable
 log = logging.getLogger("gamebuilder.host")
 
 #: The always-on local inference engine this harness is built around (see AGENTS.md).
-INFERENCE_MODEL = os.environ.get("GB_MODEL", "qwen3.8-flash-next")
+INFERENCE_MODEL = os.environ.get("GB_MODEL", "Qwen4-35B-FP8")
 INFERENCE_BASE_URL = os.environ.get("GB_BASE_URL", "http://127.0.0.1:8888/v1")
-#: vLLM's MAX_NUM_SEQS on this box. A fifth concurrent completion is not slower, it is queued,
-#: so the concurrency governor is a hardware limit here rather than a style preference.
+#: The server on this box (tensorfold-native, --parallel 16) will accept 16 concurrent streams,
+#: but the client stays at 4: the box is shared with the engine passes and the VLM review, and 4
+#: is the harness's load-bearing invariant (AGENTS.md), not a mirror of the server's limit.
 MAX_CONCURRENT_COMPLETIONS = int(os.environ.get("GB_MAX_SEQS", "4"))
 
 SPARK_BOARD = "NVIDIA GB10"

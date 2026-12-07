@@ -27,15 +27,16 @@ from typing import Any, Callable
 # --------------------------------------------------------------------------- #
 @dataclass
 class LLMConfig:
-    """OpenAI-compatible endpoint settings for the co-tenant vLLM server."""
+    """OpenAI-compatible endpoint settings for the co-tenant inference server."""
 
     base_url: str = "http://127.0.0.1:8888/v1"
-    model: str = "qwen3.8-flash-next"
+    model: str = "Qwen4-35B-FP8"
     api_key: str = ""                       # optional bearer token
     api_key_env: str = "GAMERBUILDER_API_KEY"
 
-    # Serving contract: native context of the deployed model.
-    context_tokens: int = 262_144
+    # Serving contract: native context of the deployed model (measured from the endpoint's
+    # /v1/models: max_model_len 524288 for Qwen4-35B-FP8 on this box).
+    context_tokens: int = 524_288
     max_completion_tokens: int = 8_192
     temperature: float = 0.6
     top_p: float | None = None
@@ -52,9 +53,10 @@ class LLMConfig:
     # some a top-level enable_thinking, some neither. `auto` sends both.
     thinking_style: str = "auto"            # auto | chat_template_kwargs | enable_thinking | none
 
-    # vLLM is started with MAX_NUM_SEQS=4. Issuing more concurrent requests does not
-    # add throughput, it only queues server-side and burns wall-clock, so we mirror
-    # the server limit client-side.
+    # The server on this box is tensorfold-native, started with --parallel 16, so it will accept
+    # 16 concurrent streams. The client stays at 4 on purpose: this box is shared with the engine
+    # passes and the VLM review, and 4 is the harness's load-bearing invariant (AGENTS.md) — a
+    # faster inference server is not a reason to hold more of the one GB10 at once.
     max_concurrency: int = 4
 
     request_timeout_s: float = 300.0

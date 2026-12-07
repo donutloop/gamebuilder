@@ -14,9 +14,10 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
 - Strictly headless. No GUI, no editor windows, no viewports. Engine passes are
   `godot --headless` (under `xvfb-run` when GL init is needed),
   `blender -b -P script.py`.
-- Local model: `http://127.0.0.1:8888/v1`, model `qwen3.8-flash-next`, 262 144-token window,
-  `MAX_NUM_SEQS=4` → never exceed 4 concurrent completions (the semaphore in `llm/client.py` is
-  load-bearing, not cosmetic).
+- Local model: `http://127.0.0.1:8888/v1`, model `Qwen4-35B-FP8` (tensorfold-native, `--parallel 16`,
+  524 288-token window) → never exceed 4 concurrent completions (the semaphore in `llm/client.py` is
+  load-bearing, not cosmetic): the server accepts 16 streams, but this box is shared with the engine
+  passes and the VLM review, so the client stays at 4.
 - **One GPU, three claimants.** Heavy device passes (godot boot/screenshot, blender bake,
   editor, VLM frame review) take the seat in `safety/gpu.py` and never overlap each other or a live
   completion; the client reports its own in-flight completions, so the gate is not guessing. Any new

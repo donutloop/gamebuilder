@@ -879,7 +879,7 @@ in `tests/test_parallel_runner.py`. If `tests/lanes.json` has an entry missing f
 `~/.config/gamebuilder/config.json`, `.gamebuilder/config.json`, or `GB_*` env vars:
 `GB_BASE_URL`, `GB_MODEL`, `GODOT_BIN`, `GODOT_PROJECT`, `GB_UNITY_EDITOR`, `BLENDER_BIN`,
 `HOST_RESERVE_GIB`, `GB_ALLOW_SHELL=1`, `GB_MAX_TURNS`. Defaults are the values verified on
-this machine: `http://127.0.0.1:8888/v1`, `qwen3.8-flash-next`, 262 144-token window,
+this machine: `http://127.0.0.1:8888/v1`, `Qwen4-35B-FP8`, 524 288-token window,
 4 concurrent sequences, 26 GiB host reservation.
 
 ## Reference

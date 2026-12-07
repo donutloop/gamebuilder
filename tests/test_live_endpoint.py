@@ -23,7 +23,7 @@ from gamebuilder.llm import LLMClient, Message  # noqa: E402
 from gamebuilder.llm.tokens import TokenEstimator  # noqa: E402
 
 BASE = os.environ.get("GAMERBUILDER_BASE_URL", "http://127.0.0.1:8888/v1")
-MODEL = os.environ.get("GAMERBUILDER_MODEL", "qwen3.8-flash-next")
+MODEL = os.environ.get("GAMERBUILDER_MODEL", "Qwen4-35B-FP8")
 
 TOOLS = [{
     "type": "function",
