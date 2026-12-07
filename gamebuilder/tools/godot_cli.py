@@ -1721,10 +1721,37 @@ class GodotCLI:
         if op not in ops:
             return ToolResult(False, error=f"unknown scene op {op!r}", kind="bad-arguments",
                               hint=f"op must be one of: {', '.join(ops)}")
+        # op=create without a name writes a root node with an *empty* name — `ClassDB.instantiate`
+        # gives the root no name, and Godot happily serialises `[node name="" …]`, a .tscn the
+        # scanner (and the engine) reject. Measured on 2026-12-07: the nested scene the model made
+        # this way was the broken file every later check inherited. Refuse before the boot, and name
+        # the fix, the way op=add already does (the model reads the hint as an instruction).
+        if op == "create" and not str(name or "").strip():
+            return ToolResult(
+                False, error="op=create needs --name=Main (the root node's name)",
+                kind="bad-arguments",
+                hint="an unnamed scene root is a broken .tscn the engine will still write — name it: "
+                     "godot_cli_scene(op=create, scene=\"res://scenes/main.tscn\", name=\"Main\", "
+                     "type=\"Node3D\")")
         proj = self.project()
         if not (proj / "project.godot").is_file():
             return ToolResult(False, error="no project.godot", kind="no-project",
                               hint="godot_cli_new_project first")
+        # A workspace-relative scene path is silently re-rooted below, which is how the 2026-12-07
+        # run grew a *nested* project: "GodotProject/scenes/main.tscn" typed from the workspace root
+        # became res://GodotProject/scenes/main.tscn — a second project directory inside this one.
+        # A path whose first segment is the project's own directory name is a workspace path, so it
+        # is refused here, before a boot, with the project-root spelling named.
+        for raw in (scene, save_as):
+            if raw and not raw.startswith(("res://", "/")):
+                first = raw.lstrip("/").split("/", 1)[0]
+                if first and first == proj.name:
+                    return ToolResult(
+                        False, error=f"{raw!r} looks like a workspace-relative path, not a project one",
+                        kind="bad-arguments",
+                        hint=f"this tool works inside the project ({proj.name}/); address the scene "
+                             f"from the project root, e.g. res://scenes/main.tscn — a path starting "
+                             f"with '{proj.name}/' would nest a second project inside this one")
         if not scene.startswith("res://") and not scene.startswith("/"):
             scene = "res://" + scene.lstrip("/")
         target = save_as or scene
@@ -1751,7 +1778,13 @@ class GodotCLI:
         v = self._run(argv, self.cfg.godot.validate_timeout_s, f"scene-{op}", f"scene-{op}")
         nodes = (v.scene or {}).get("nodes") or []
         after = gp.scan_project(proj)
-        problems = [q for q in after.errors() if target.endswith(q.file.split("/")[-1])]
+        # Match the scan's problems by the target's *full* project-relative path, never by basename:
+        # basename matching attributed a different file's error (a nested GodotProject/scenes/main.tscn)
+        # to the scene actually written (scenes/main.tscn), so a genuine PASS was billed as a failure
+        # and the circuit breaker halted a healthy session on it.
+        rel_target = target[len("res://"):] if target.startswith("res://") else target
+        rel_target = rel_target.lstrip("/")
+        problems = [q for q in after.errors() if q.file == rel_target]
         lines = [f"GB_SCENE {op}: {'PASS' if v.ok else 'FAIL'}  {target}"]
         if v.scene:
             lines.append(f"  {len(nodes)} node(s) in the written file")
