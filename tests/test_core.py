@@ -277,6 +277,45 @@ class FailureVisibilityTests(unittest.TestCase):
         self.assertTrue(b.halt.halted, "a genuine repeat still halts the loop")
         self.assertIn("Parse Error: B", b.halt.detail)
 
+    def test_the_registry_fingerprints_the_diagnosis_not_the_empty_error_field(self):
+        """The 2026-12-07 halt: two *different* engine failures, one fingerprint, a healthy session stopped.
+
+        The test above drives `CircuitBreaker.observe` directly, which is why it stayed green while the
+        bug shipped: the registry pre-sets `res.fingerprint` from `res.error` — empty for every engine
+        lane, which builds its diagnostics into `content` — so the breaker's own
+        `result.fingerprint or fingerprint(tool, result.failure, …)` fallback never ran, and every
+        failure of one tool+kind hashed the empty string to the same id. Measured: a genuine
+        `op=create needs --type` FAIL and a later PASS-billed-as-failed both came back
+        `0fe9406317b9`, and the breaker halted the engineer for "the same error twice".
+        """
+        reg = ToolRegistry()
+        seen: list[str] = []
+
+        def handler(*, which: str = ""):
+            seen.append(which)
+            # An engine lane's shape: the diagnosis lives in `content`, `error` stays empty.
+            return ToolResult(False, content=f"GODOT VALIDATE: FAIL\n{which}", kind="godot-validate")
+
+        reg.register(ToolSpec(name="godot_cli_validate", description="x",
+                              parameters={"type": "object", "properties": {}}, handler=handler))
+        a = reg.call("godot_cli_validate", {"which": "Parse Error: A"})
+        b1 = reg.call("godot_cli_validate", {"which": "Parse Error: B"})
+        self.assertNotEqual(a.fingerprint, b1.fingerprint,
+                            "two different diagnoses must not share a fingerprint")
+        self.assertTrue(a.fingerprint and b1.fingerprint,
+                        "a failed call with a diagnosis in content must still carry a fingerprint")
+        # …and the breaker, fed through the registry's own fingerprint, does not halt on two different.
+        breaker = CircuitBreaker(policy=Policy(max_consecutive_identical=2))
+        breaker.observe("godot_cli_validate", a)
+        breaker.observe("godot_cli_validate", b1)
+        self.assertFalse(breaker.halt.halted,
+                         "two different engine failures are not 'the same error twice'")
+        # A genuine repeat of the *same* diagnosis still halts.
+        b2 = reg.call("godot_cli_validate", {"which": "Parse Error: B"})
+        self.assertEqual(b1.fingerprint, b2.fingerprint)
+        breaker.observe("godot_cli_validate", b2)
+        self.assertTrue(breaker.halt.halted, "a real repeat still stops the loop")
+
 
 class FakeClient:
     """Scripted model: each queue entry is one assistant turn."""
