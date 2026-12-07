@@ -152,6 +152,94 @@ def _continuation_seed_from(ledger: Any = None, record: Any = None) -> str:
     return ""
 
 
+def make_stop_handling(*, get_gf: Any, feed: Any, cfg: Any, ws: Path):
+    """The Ctrl-C / `/stop` handling, as a testable unit.
+
+    Extracted from `run()` because the bug it carries was invisible from inside: the design and
+    architecture phases run **before** the factory attaches its autopilot, so a stop request that
+    arrived then had nowhere to go — `gf.autopilot` was None, `request_stop` did nothing, and the
+    screen still said "finishing this feature, then stopping". The 2026-12-06 run's operator
+    pressed Ctrl-C five times during the design phase and watched the run continue for fourteen
+    more minutes (rule 16: the run may not lie about what it is doing).
+
+    The fix has three parts, and each is asserted in `tests/test_stop_lane.py`:
+
+    * **before the autopilot exists**, the request writes the loop's own durable stop door
+      (`cfg.autopilot.stop_file`, checked at every seam via `should_stop_soon`) — the promise
+      becomes true instead of decorative;
+    * **a second press is the hard stop the first one offered**, in both worlds — before the
+      autopilot there is no abort event to check, so the record itself is the evidence;
+    * **only a file this process wrote is removed at close**, so a stop never outlives the run
+      that heard it (the next session would inherit a stop nobody asked for) and an operator's
+      own AUTOSTOP is never eaten.
+
+    Returns `(state, request_stop, on_sigint, clear_stop_file)`; `state["why"]` is the stop on
+    record ("" = none) and the phase seams in `run()` read it to skip work a person already ended.
+    """
+    state: dict[str, Any] = {"why": "", "file": False}
+
+    def stop_file_path() -> Path | None:
+        raw = str(getattr(getattr(cfg, "autopilot", None), "stop_file", "") or "")
+        if not raw:
+            return None
+        p = Path(os.path.expanduser(raw))
+        return p if p.is_absolute() else ws / p
+
+    def request_stop(why: str = "Ctrl-C") -> None:
+        """One path for Ctrl-C, `/stop` and the AUTOSTOP file: ask the loop to finish and stop."""
+        gf = get_gf()
+        if gf is not None and getattr(gf, "autopilot", None) is not None:
+            gf.autopilot.stop(why)
+            state["why"] = state["why"] or why
+            return
+        # Before the autopilot exists there is no event to set — but the stop file is the loop's
+        # own durable door, checked at every seam it has. Only a file this process wrote is
+        # removed at close, so an operator's own AUTOSTOP is never eaten.
+        state["why"] = state["why"] or why
+        p = stop_file_path()
+        if p is not None:
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"{why}\n", encoding="utf-8")
+                state["file"] = True
+            except OSError:
+                log.debug("the stop file could not be written; the phase check still holds",
+                          exc_info=True)
+
+    def clear_stop_file() -> None:
+        """The door this process opened is closed by this process."""
+        if not state["file"]:
+            return
+        state["file"] = False
+        p = stop_file_path()
+        if p is not None:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                log.debug("the stop file could not be removed", exc_info=True)
+
+    def on_sigint(signum, frame):                                   # noqa: ANN001
+        gf = get_gf()
+        attached = gf is not None and getattr(gf, "autopilot", None) is not None
+        if attached and gf.autopilot.abort.is_set():
+            feed.stopped("hard stop requested — not waiting for the role session")
+            raise SystemExit(130)
+        if state["why"] and not attached:
+            # A second press with a stop already on record is the hard stop the first one
+            # offered — and before the autopilot exists there is no abort event to check, so
+            # the record itself is the evidence. "Ctrl-C again to quit now" has to mean it.
+            feed.stopped("hard stop requested — not waiting for the role session")
+            raise SystemExit(130)
+        request_stop("interrupted")
+        if attached:
+            feed.stopped("finishing this feature, then stopping (Ctrl-C again to quit now)")
+        else:
+            feed.stopped("stop recorded — the loop hears it at its next seam "
+                         "(Ctrl-C again to quit now)")
+
+    return state, request_stop, on_sigint, clear_stop_file
+
+
 # --------------------------------------------------------------------------- #
 # the command
 # --------------------------------------------------------------------------- #
@@ -250,21 +338,15 @@ def run(args) -> int:                                            # noqa: ANN001 
     lane = SteerPrompt(ws, inbox, feed=feed, theme=t, author="operator",
                        status=console.render)
 
-    def request_stop(why: str = "Ctrl-C") -> None:
-        """One path for Ctrl-C, `/stop` and the AUTOSTOP file: ask the loop to finish and stop."""
-        if gf is not None and getattr(gf, "autopilot", None) is not None:
-            gf.autopilot.stop(why)
+    # The Ctrl-C / `/stop` handling, extracted to module level so the pre-autopilot seam is
+    # testable: the 2026-12-06 run's operator pressed Ctrl-C five times during the design phase
+    # and every press was answered with "finishing this feature, then stopping" while the request
+    # went nowhere — `gf.autopilot` does not exist until the factory's run starts, and a promise
+    # the screen cannot keep is a lie about what the run is doing (rule 16).
+    stop_state, request_stop, on_sigint, _clear_stop_file = make_stop_handling(
+        get_gf=lambda: gf, feed=feed, cfg=cfg, ws=ws)
 
     lane.on_stop = lambda why: request_stop(why)
-
-    def on_sigint(signum, frame):                                   # noqa: ANN001
-        nonlocal gf
-        if gf is not None and getattr(gf.autopilot, "abort", None) is not None \
-                and gf.autopilot.abort.is_set():
-            feed.stopped("hard stop requested — not waiting for the role session")
-            raise SystemExit(130)
-        request_stop("interrupted")
-        feed.stopped("finishing this feature, then stopping (Ctrl-C again to quit now)")
 
     if hasattr(signal, "SIGINT"):
         try:
@@ -332,21 +414,37 @@ def run(args) -> int:                                            # noqa: ANN001 
          "this is the slow one …")
     plan = _design_phase(cfg, ws, parts, decision, args, metrics=getattr(gf, "metrics", None))
     design_holder["plan"] = plan
+    # The session record names the design it is building to. `plan_fingerprint` has been a field of
+    # `run.json` since the design lane landed and nothing ever wrote it — a record that carries the
+    # field and leaves it blank answers "which design is this run building?" with an absence that
+    # reads like "none" (rule 15). The plan's fingerprint excludes the clock, so a resumed run
+    # re-stamps the same value, and a fallback design stamps its own honest id.
+    store.heartbeat(plan_fingerprint=str(getattr(plan, "fingerprint", lambda: "")() or ""))
     # The architecture is designed *after* the plan and *before* any role is convened: the module
     # contract has to exist before the engineer is told to build to it, and it is the plan's own
     # claims (scenes, systems, actions, milestones) that the coverage gate is checked against.
-    boot("architecture: designing the module contract, then reviewing it four ways …")
-    arch = _architecture_phase(cfg, ws, parts, decision, args, plan,
-                               metrics=getattr(gf, "metrics", None),
-                               board=getattr(gf, "board", None), gf=gf)
-    if arch is None:
-        boot("architecture: the phase failed, so the team builds without a contract")
+    if stop_state["why"]:
+        # The stop was heard at the seam between design and architecture: a run a person ended
+        # does not spend an architecture completion on the work it was asked to end (the 2026-12-06
+        # run's architecture phase took 177 s and 14k tokens — after five Ctrl-C presses had
+        # already been promised, falsely, that the run was finishing). The close below says whose
+        # stop it was and that nothing was built.
+        arch = None
+        boot(f"architecture: skipped — {stop_state['why']} was heard at the seam")
     else:
-        _why = "" if arch.ready else _arch_reason(arch, ws)
-        boot(f"architecture: {'ready' if arch.ready else 'NOT ready'} after {arch.rounds} "
-             f"draft(s){_why}")
+        boot("architecture: designing the module contract, then reviewing it four ways …")
+        arch = _architecture_phase(cfg, ws, parts, decision, args, plan,
+                                   metrics=getattr(gf, "metrics", None),
+                                   board=getattr(gf, "board", None), gf=gf)
+        if arch is None:
+            boot("architecture: the phase failed, so the team builds without a contract")
+        else:
+            _why = "" if arch.ready else _arch_reason(arch, ws)
+            boot(f"architecture: {'ready' if arch.ready else 'NOT ready'} after {arch.rounds} "
+                 f"draft(s){_why}")
 
     if getattr(args, "dry_run", False):
+        _clear_stop_file()
         return _dry_run(gf, ledger, decision, t, plan=plan)
 
     if lane.start():
@@ -384,10 +482,22 @@ def run(args) -> int:                                            # noqa: ANN001 
     rep = None
     code = EXIT_FAIL
     try:
-        rep = gf.run(decision.description, max_features=getattr(args, "features", 0),
-                     max_minutes=float(getattr(args, "minutes", 0) or 0.0),
-                     push=True if getattr(args, "push", False) else None)
-        code = rep.exit_code()
+        if stop_state["why"]:
+            # The stop was heard at the seam between phases: a run a person ended during design
+            # or architecture does not spend a feature — or an architecture completion — on the
+            # work it was asked to end. The record says whose stop it was and that nothing ran
+            # (rule 41: a person's stop is not a defect, and the ledger bills what actually ran).
+            from .core.autopilot import AutopilotReport
+            rep = AutopilotReport(seed=decision.description)
+            rep.stop_reason = f"stopped before the first feature: {stop_state['why']}"
+            code = 130
+            feed.line(f"■ stopped before the first feature — {stop_state['why']} was heard at "
+                      f"the seam; nothing was built")
+        else:
+            rep = gf.run(decision.description, max_features=getattr(args, "features", 0),
+                         max_minutes=float(getattr(args, "minutes", 0) or 0.0),
+                         push=True if getattr(args, "push", False) else None)
+            code = rep.exit_code()
     except (KeyboardInterrupt, SystemExit) as exc:                   # pragma: no cover - racing Ctrl-C
         # The hard stop — a second Ctrl-C — unwinds the cycle from under its own report, and it does
         # so as **two different exceptions**: `KeyboardInterrupt` if the terminal got through to the
@@ -435,6 +545,7 @@ def run(args) -> int:                                            # noqa: ANN001 
         feed.stop_role()
         reason = str(getattr(rep, "stop_reason", "") or "the run ended")
         attempted = len(getattr(rep, "outcomes", None) or [])
+        _clear_stop_file()
         store.close(_run_status(rep, code), reason=reason,
                     done=int(getattr(rep, "done", 0) or 0),
                     failed=int(getattr(rep, "failed", 0) or 0), attempted=attempted)

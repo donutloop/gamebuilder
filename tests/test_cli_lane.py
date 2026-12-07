@@ -429,6 +429,15 @@ class UnattendedLaneEndToEndTests(unittest.TestCase):
                          f"for it: {rows}")
         self.assertEqual(design[0]["tokens"], 222, "the stub's own usage figure, billed")
         self.assertIn("model", design[0]["note"], "the line says who designed the game")
+        # The session record names the design it built to. `plan_fingerprint` was a field of
+        # `run.json` that nothing ever wrote, so the record answered "which design is this run
+        # building?" with a blank that reads like "none" (rule 15: absence is a fact, and a blank
+        # field is an absence pretending to be one).
+        run_json = self.root / ".gamebuilder" / "run.json"
+        self.assertTrue(run_json.is_file(), f"the run left no session record\n{r.stdout}")
+        rec = json.loads(run_json.read_text(encoding="utf-8"))
+        self.assertTrue(rec.get("plan_fingerprint"),
+                        "a model-designed run left the design fingerprint blank in run.json")
 
 
 class BootNarrationTests(unittest.TestCase):

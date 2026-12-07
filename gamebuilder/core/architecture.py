@@ -1393,7 +1393,7 @@ SCHEMA: dict[str, Any] = {
         "summary": {"type": "string"},
         "contracts": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["path", "purpose", "cases"],
+            "required": ["path", "purpose", "cases", "verify"],
             "properties": {
                 "path": {"type": "string"}, "purpose": {"type": "string"},
                 "systems": {"type": "array", "items": {"type": "string"}},
@@ -1532,6 +1532,10 @@ def ask(client: Any, *, description: str, plan: Any = None,
         "and the other asks.",
         "- `depends_on` may only name other modules in this document, and `forbidden_deps` is a "
         "boundary you can point at — name the module that must not reach across a layer.",
+        "- every module has `verify`: the one command that decides whether it is right — "
+        "`godot_cli_validate`, `godot_cli_test`, or `tests/something.gd::test_something`. The "
+        "enforceability reviewer refuses a module that names none, so write it in the first draft: "
+        "it is a field of the module, not of its cases.",
         "- every module has `cases`: the `happy` one, plus `edge` for empty/never-pressed/max, "
         "`fault` for a missing or corrupt thing it reads, `race` for two writes in one frame — and "
         "every case names its `oracle`: a shipped tool (godot_cli_validate, godot_cli_test, "
@@ -3105,8 +3109,16 @@ def _record_unresolved(livelock: Any, description: str, defects: list[str]) -> N
     if livelock is None:
         return
     try:
-        note = ("; ".join(d[:140] for d in defects[:4])
-                or "the four gates could not reach a verdict")
+        # Every drop names itself (rule 20). The 2026-12-06 run's own ledger carried a reason that
+        # ended mid-word — `… `god` — because this was `d[:140]`, a bare slice with no accounting and
+        # no pointer to the bytes that hold the rest. A note whose whole job is answering "what is it
+        # stuck on?" may not hide that it is cut.
+        shown = "; ".join(diag.clip(d, 140, full=".gamebuilder/architecture.json")
+                           for d in defects[:4])
+        note = shown or "the four gates could not reach a verdict"
+        if len(defects) > 4:
+            note += (f" (+{len(defects) - 4} more defect(s) — .gamebuilder/architecture.json "
+                     f"holds them all)")
         livelock.note_unresolved(
             lane="architecture", target=(description or "the game")[:80],
             reason=(f"the contract has not passed its four reviews yet: {note} — the loop keeps "

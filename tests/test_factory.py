@@ -1300,6 +1300,95 @@ class AuthorSelfTestLaneTests(_TeamCase):
         self.assertEqual(git2.commits, [])
 
 
+class BoundaryLanesTests(_TeamCase):
+    """The six lanes that may never block a feature run at every boundary — including the failed ones.
+
+    They used to sit inline in `_run_feature_rounds`, *below* the early returns: a feature that died
+    at "QA produced no machine-captured verdict" returned above them, so the 2026-12-06
+    `snake_03122026` run — every one of its seven features died that way — never reached them. The
+    architecture document stayed not-ready for the whole run while its own promise said "re-drafts
+    at the next feature boundary", the paper stayed stale at `0 decision(s)` beside an accepted ADR,
+    and the attention/abductive/agenda lanes said nothing at all. A boundary is a boundary: these
+    lanes are outside `hard` precisely because they may never block a feature, and a feature that
+    failed is the one whose paperwork most needs keeping current.
+    """
+
+    LANES = ("_abduction_lane", "_agenda_lane", "_diversity_lane",
+             "_architecture_lane", "_paper_lane", "_adr_lane")
+
+    def _spy(self, gf):
+        seen: list[str] = []
+        for name in self.LANES:
+            original = getattr(gf, name)
+
+            def spy(*a, _n=name, _o=original, **k):
+                seen.append(_n)
+                return _o(*a, **k)
+            setattr(gf, name, spy)
+        return seen
+
+    def _run(self, behaviour, **team_kw):
+        git = FakeGit({})
+        team = TeamFactory(behaviour=behaviour, git=git, **team_kw)
+        _, gf = self._feat(title="Player can double jump")
+        gf.harness_factory = team
+        seen = self._spy(gf)
+        rep = gf.run("neon snake", max_features=1)
+        return rep, seen
+
+    def test_a_feature_that_failed_at_qa_still_reaches_the_boundary_lanes(self):
+        rep, seen = self._run({"engineer": dict(AuthorSelfTestLaneTests.ENGINEER_TEST)})
+        out = rep.outcomes[0]
+        self.assertEqual(out.status, "unverified")
+        self.assertIn("QA produced no machine-captured verdict", out.error)
+        for name in self.LANES:
+            self.assertIn(name, seen, f"{name} never ran for a feature that failed at QA")
+
+    def test_the_lanes_run_exactly_once_per_feature(self):
+        """The mutation direction: the inline calls were removed, not duplicated — a lane that runs
+        twice per boundary spends twice (a re-draft, a probe, a feed line) for one fact."""
+        rep, seen = self._run({"engineer": dict(AuthorSelfTestLaneTests.ENGINEER_TEST),
+                               "qa": dict(GOOD_QA)}, verdicts=["approve"])
+        self.assertEqual(rep.outcomes[0].status, "done", rep.outcomes[0].error)
+        for name in self.LANES:
+            self.assertEqual(seen.count(name), 1, f"{name} ran {seen.count(name)} times")
+
+    def test_a_hard_stop_unwinds_without_spending_the_boundary_lanes(self):
+        """A person's stop is not a boundary the loop spends on: SystemExit propagates through the
+        wrapper untouched, and no lane runs on the way out of a second Ctrl-C."""
+        def stop():
+            raise SystemExit(130)                       # the second Ctrl-C, mid-reviewer
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"qa": GOOD_QA,
+                                      "reviewer": {"on_run": stop, "turns": 6, "calls": 14}},
+                           git=git, verdicts=["approve"])
+        _, gf = self._feat(title="Player can double jump")
+        gf.harness_factory = team
+        seen = self._spy(gf)
+        with self.assertRaises(SystemExit):
+            gf.run("neon snake", max_features=1)
+        self.assertEqual(seen, [], "a hard stop is not a boundary the loop spends on")
+
+    def test_a_feature_interrupted_at_a_seam_does_not_spend_the_boundary_lanes(self):
+        """The same fact stated as data: an outcome that closed INTERRUPTED returns normally, and
+        the wrapper — not the caller — is what decides the lanes do not run for it."""
+        from unittest import mock
+        from gamebuilder.core.autopilot import INTERRUPTED
+        armed = threading.Event()
+        git = FakeGit({})
+        team = TeamFactory(behaviour={"engineer": {"on_run": armed.set}, "qa": GOOD_QA},
+                           git=git, verdicts=["approve"])
+        _, gf = self._feat(title="Player can double jump")
+        gf.harness_factory = team
+        seen = self._spy(gf)
+        with mock.patch.object(F.Autopilot, "should_stop_soon",
+                               lambda self: bool(armed.is_set())):
+            rep = gf.run("neon snake", max_features=1)
+        out = rep.outcomes[-1]
+        self.assertEqual(out.status, INTERRUPTED, out.error)
+        self.assertEqual(seen, [], "an interrupted feature is left planned, not papered over")
+
+
 class EvidenceGateTests(_TeamCase):
     """The commit gate that exists because QA's final message is a *string the model typed*.
 

@@ -45,8 +45,9 @@ def _run_python_expr(expr: str) -> int:
     """Run `blender -b --python-expr "…"`.
 
     The real binary exits **0** even when the expression raises, so gamebuilder reads stdout for
-    a token instead of trusting the exit code (measured with blender 4.0.2 arm64). `bpy` is served
-    as a real importable stub, and GB_FAKE_BLENDER_NO_NUMPY=1 reproduces the failure that bit this
+    a token instead of trusting the exit code (measured with blender 4.0.2 arm64). `bpy` — and
+    `numpy`, which the export probe imports — are served as real importable stubs, and
+    GB_FAKE_BLENDER_NO_NUMPY=1 reproduces the failure that bit this
     box: Ubuntu's blender package does not declare python3-numpy, so `import numpy` inside the
     glTF exporter dies and every export silently produces nothing.
     """
@@ -75,7 +76,12 @@ def _run_python_expr(expr: str) -> int:
             head = name.split(".")[0]
             if head in blocked:
                 raise ModuleNotFoundError(f"No module named {head!r}", name=head)
-            if head != "bpy":
+            # `numpy` is stubbed like `bpy`: the export probe only does `import numpy`, and the
+            # failure mode is opt-in (GB_FAKE_BLENDER_NO_NUMPY), not a property of whichever
+            # python3 the suite ran under. Resolving numpy through the host made the same test
+            # flip green/red on PATH alone (measured: miniforge 3.14 has no numpy, the system
+            # 3.12 does — the fake's contract is the real blender's, not the host's).
+            if head not in ("bpy", "numpy"):
                 return None
             return importlib.util.spec_from_loader(name, _Loader(name))
 

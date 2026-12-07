@@ -94,8 +94,8 @@ class ArtTools:
                 body += "\n  enforceable: palette, lighting ratio, post stack, feel, frame target"
             return ToolResult(ok=not problems, content=body,
                               data={"art_bible": True, "fingerprint": b.fingerprint(),
-                                    "palette": list(b.palette), "post": list(b.post),
-                                    "problems": problems, "fps_target": b.perf.get("fps"),
+                                    "palette": b.entries("palette"), "post": b.entries("post"),
+                                    "problems": problems, "fps_target": b.spec("perf").get("fps"),
                                     "polish_bar": None},
                               kind="ok" if not problems else "bible-invalid",
                               error="" if not problems else "; ".join(problems))
@@ -116,16 +116,16 @@ class ArtTools:
         return ToolResult(
             True,
             content=(f"art bible {b.fingerprint()} set → {path}\n"
-                     f"  palette: {', '.join(b.palette[:6])}\n"
-                     f"  lighting: key:fill {b.lighting.get('key_to_fill')}:1, "
-                     f"post: {', '.join(b.post[:4])}\n"
-                     f"  feel: {', '.join(f'{k}={v}' for k, v in list(b.feel.items())[:4])}\n"
-                     f"  frame target: {b.perf.get('fps')} fps, p95 {b.perf.get('frame_ms_p95')}ms, "
-                     f"{b.perf.get('draw_calls')} draws\n"
+                     f"  palette: {', '.join(b.entries("palette")[:6])}\n"
+                     f"  lighting: key:fill {b.spec("lighting").get('key_to_fill')}:1, "
+                     f"post: {', '.join(b.entries("post")[:4])}\n"
+                     f"  feel: {', '.join(f'{k}={v}' for k, v in list(b.spec("feel").items())[:4])}\n"
+                     f"  frame target: {b.spec("perf").get('fps')} fps, p95 {b.spec("perf").get('frame_ms_p95')}ms, "
+                     f"{b.spec("perf").get('draw_calls')} draws\n"
                      f"  every vision_inspect from now on is judged against this; a change to it "
                      f"invalidates the previous verdicts"),
             data={"art_bible": True, "fingerprint": b.fingerprint(), "path": str(path),
-                  "doc": str(doc), "fps_target": b.perf.get("fps")},
+                  "doc": str(doc), "fps_target": b.spec("perf").get("fps")},
             kind="ok")
 
     # ----------------------------------------------------------------- assets
@@ -135,7 +135,7 @@ class ArtTools:
             b = self.store.load()
         except BibleError as exc:
             raise ToolError(str(exc), kind=exc.kind, hint=exc.hint) from None
-        numbers = dict((b.assets if b is not None else {}) or {})
+        numbers = dict(b.spec("assets") if b is not None else {})
         numbers.update({k: v for k, v in (budget or {}).items()
                         if k in AssetBudget.__dataclass_fields__})
         try:
@@ -186,8 +186,8 @@ class ArtTools:
                  f"doc: {self.store.doc_path} "
                  f"({'written' if self.store.doc_path.is_file() else 'missing'})"]
         if b is not None:
-            lines.append(f"frame target: {b.perf.get('fps')} fps · p95 {b.perf.get('frame_ms_p95')}ms"
-                         f" · {b.perf.get('draw_calls')} draws")
+            lines.append(f"frame target: {b.spec("perf").get('fps')} fps · p95 {b.spec("perf").get('frame_ms_p95')}ms"
+                         f" · {b.spec("perf").get('draw_calls')} draws")
         return ToolResult(True, content="\n".join(lines),
                           data={"art_bible": b is not None,
                                 "fingerprint": b.fingerprint() if b else "",

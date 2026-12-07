@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from gamebuilder.core import architecture as A                                    # noqa: E402
 from gamebuilder.core import production as pr                                      # noqa: E402
+from gamebuilder.util import diag                                                   # noqa: E402
 
 DESC = "a neon snake that eats light"
 
@@ -2189,3 +2190,62 @@ class DraftFeedbackTests(unittest.TestCase):
         self.assertIn("docs/ARCHITECTURE.md", lines, "the cut must say where the rest lives")
         self.assertIn("+2 more", lines, "four printed of six is a cut, and a cut names itself")
 
+
+class VerifyFieldTests(unittest.TestCase):
+    """The gate refused six modules for a field the brief never taught.
+
+    The 2026-12-06 `snake_03122026` run: the enforceability gate refused every draft with
+    `verify-missing` ×6, three times over — and the brief's Rules list taught `cases[].oracle`
+    (the same tool names!) but never the module-level `verify` field. The model filled in the
+    oracle and omitted the verify, exactly as taught, and the loop spent three drafts and 14k
+    tokens learning a field nobody had mentioned. A validator that refuses a notation its own
+    brief never taught is not a gate (rule 41's lesson, one lane over).
+    """
+
+    def test_the_brief_teaches_the_field_the_gate_refuses_without(self):
+        client = _Client([json_answer(healthy_raw())])
+        A.ask(client, description=DESC, plan=plan_of())
+        prompt = client.calls[0]["prompt"]
+        self.assertIn("verify", prompt,
+                      "the brief never mentions the field the enforceability gate refuses over")
+        self.assertRegex(
+            prompt, r"every module has `verify`",
+            "the brief must teach verify as a per-module field, with the shape the gate accepts")
+
+    def test_the_schema_requires_what_the_gate_refuses_without(self):
+        item = A.SCHEMA["properties"]["contracts"]["items"]
+        self.assertIn("verify", item["required"],
+                      "a strict schema that does not require verify lets the model omit the one "
+                      "field the gate refuses over — the refusal is then a loop, not a lesson")
+
+
+class UnresolvedNoteTests(unittest.TestCase):
+    """The note whose whole job is answering "what is it stuck on?" may not hide that it is cut.
+
+    The 2026-12-06 run's own ledger carried a reason that ended mid-word — `… `god` — because
+    `_record_unresolved` did `d[:140]`: a bare slice with no accounting and no pointer to the
+    bytes that hold the rest (rule 20: a diagnostic may be shortened, never silenced).
+    """
+
+    def test_the_note_names_what_it_dropped_and_where_the_rest_lives(self):
+        liv = _Livelock()
+        defects = [f"defect number {i}: " + "a very long diagnosis that will not fit" * 8
+                   for i in range(6)]
+        A._record_unresolved(liv, "the game", defects)
+        self.assertEqual(len(liv.notes), 1)
+        reason = liv.notes[0]["reason"]
+        self.assertIn("+2 more defect(s)", reason,
+                      "four printed of six is a cut, and a cut names its dropped count")
+        self.assertIn(".gamebuilder/architecture.json", reason,
+                      "the cut must point at the file holding the rest")
+        self.assertNotIn(defects[0], reason,
+                         "a 200-char defect printed whole is not the clip this lane promises")
+        self.assertTrue(diag.is_clipped(reason) or "[+" in reason,
+                        "every drop names itself — no bare ellipsis anywhere in a record")
+
+    def test_a_short_defect_list_is_not_given_a_fictional_accounting(self):
+        liv = _Livelock()
+        A._record_unresolved(liv, "the game", ["verify-missing: res://scripts/A.gd"])
+        reason = liv.notes[0]["reason"]
+        self.assertNotIn("more defect(s)", reason,
+                         "one defect printed whole must not acquire a dropped-count it did not earn")

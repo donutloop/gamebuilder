@@ -1846,13 +1846,42 @@ class GodotCLI:
                 from ..core.art_direction import BibleStore
                 ws = Path(getattr(self.cfg.paths, "workspace", ".")).expanduser()
                 bible = BibleStore(ws).load()
+                # Four different states, four sentences. The 2026-12-06 run called every one of them
+                # `no art bible to light from`, including the case where the file sat in the folder
+                # holding a look target (the plan had come back empty because `lighting_plan()` bailed
+                # on a timestamp). The model picks its next action from this string, so "nobody wrote
+                # one", "the file is empty" and "it says nothing about light" cannot share a sentence
+                # (AGENTS rule 15).
+                if bible is None:
+                    error = ("no art bible: no look target has ever been written for this project "
+                             "(absence, not 'none')")
+                    hint = ("art_bible op='set' first — lighting must come from the look target, not "
+                            "from a tool's own opinion")
+                elif not bible.says_anything():
+                    error = "art bible is empty: the document exists and states nothing yet"
+                    hint = ("art_bible op='set' with palette/lighting/post — an empty target is not a "
+                            "target")
+                elif not (set(bible.authored_fields or ()) & {"lighting", "post", "feel"}):
+                    # Colours and finishes are named, light is not. `post` carries opinionated defaults,
+                    # and a plan built from them is this tool painting its own look onto somebody
+                    # else's game — which the docstring here refuses outright.
+                    set_what = ", ".join(k for k in ("palette", "materials") if bible.entries(k)) \
+                        or "nothing but a title"
+                    error = (f"the art bible states a look ({set_what}) but says nothing about "
+                             "lighting or post")
+                    hint = ("art_bible op='set' with lighting (key_to_fill, ambient) and the post "
+                            "stack, or pass spec explicitly and say where the numbers came from")
+                else:
+                    error, hint = "", ""
                 payload = bible.lighting_plan() if bible else {}
-                if not payload:
-                    return ToolResult(False,
-                                      error="no art bible to light from",
+                # `error` is set for the states above, including the one where a plan *does* come back
+                # — from `post`'s defaults rather than from anybody's words. A plan that proves nothing
+                # is not a licence to light the scene.
+                if error or not payload:
+                    return ToolResult(False, error=error or "art bible yielded no lighting plan",
                                       kind="no-target",
-                                      hint="art_bible op='set' first — lighting must come from the "
-                                           "look target, not from a tool's own opinion")
+                                      hint=hint or "art_bible op='set' first — lighting must come from "
+                                                   "the look target, not from a tool's own opinion")
                 spec_path = f"art bible ({bible.title or 'untitled'})"
             if payload:
                 out = proj / ".gamebuilder" / "env-spec.json"
@@ -1959,7 +1988,7 @@ class GodotCLI:
             from ..core.art_direction import BibleStore
             bible = BibleStore(ws).load()
             if bible is not None:
-                raw_contract = dict(bible.feel or {})
+                raw_contract = dict(bible.spec("feel"))
                 source = f"art bible ({bible.title or 'untitled'})"
         fc = FeelContract.from_dict(raw_contract)
 

@@ -257,9 +257,13 @@ class BlenderCLI:
         try:
             from ..core.art_direction import ArtBible, BibleStore
             bible = BibleStore(ws).load()
-            if bible is not None and bible.palette:
-                return list(bible.palette), f"art bible ({bible.title or 'untitled'})"
-            return list(ArtBible().palette), "art bible defaults (no target saved yet)"
+            if bible is not None and bible.entries("palette"):
+                # Read through the bible's own accessors, not by reaching for the attribute: the field
+                # is whatever the author wrote into the JSON (the 2026-12-06 target kept its background
+                # tones beside `palette`, and a model that writes a string there would raise here,
+                # inside a colour lane that has no business knowing about look-target shapes).
+                return list(bible.entries("palette")), f"art bible ({bible.title or 'untitled'})"
+            return list(ArtBible().entries("palette")), "art bible defaults (no target saved yet)"
         except Exception:                                       # noqa: BLE001 - keep the lane alive
             return ["#8a8f98", "#3b4252", "#e5e9f0"], "fallback grey (no art bible readable)"
 
