@@ -840,7 +840,7 @@ class Agent:
                                        "head": tool_res.error, "data": {}})
                     self._emit(StreamEvent("tool_end", tool_name=call.name, ok=False,
                                            dur=0.0, reason="bad-arguments",
-                                           text=tool_res.error[:400]))
+                                           text=tool_res.error))
                     self.session.add_message(Message.tool_result(call.id, tool_res.to_message(),
                                                                  name=call.name))
                     continue
@@ -861,7 +861,16 @@ class Agent:
                                        # it held the one device seat — so the feed and the journal
                                        # never have to guess a heavy pass from a filename again.
                                        metrics=dict(tool_res.metrics or {}),
-                                       text=(tool_res.content or tool_res.error or "")[:400]))
+                                       # The FULL text, never a bare slice: every consumer clips
+                                       # with its own accounting (the feed's display summarize, the
+                                       # JSON plane and the journal at 4000 via diag.clip, the run
+                                       # log at 2000), and a `[:400]` here starved all of them —
+                                       # on snake_03122026 (2026-12-08) a GB_SCENE failure's engine
+                                       # diagnosis began at character 353 and was cut mid-word with
+                                       # no accounting, so the one line that explained the red pass
+                                       # reached nobody (rule 20: shortened, never silenced). The
+                                       # string is already in memory; the event holds a reference.
+                                       text=(tool_res.content or tool_res.error or "")))
                 halt = self.breaker.observe(call.name, tool_res, args)
                 if halt.halted:
                     out.halted, out.halt_reason = True, halt.reason

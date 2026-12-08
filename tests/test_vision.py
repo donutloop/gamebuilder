@@ -95,14 +95,14 @@ CRITIQUE = {"blank": False, "readable": True, "observed": "a red square on a dar
             "fix": "add the score label"}
 
 
-def sse_content(text: str) -> bytes:
+def sse_content(text: str, finish: str = "stop") -> bytes:
     out = b": ok\n\n"
     for part in (text[:40], text[40:]) if len(text) > 40 else (text,):
         out += b"data: " + json.dumps(
             {"model": "stub-vlm", "choices": [{"index": 0, "delta": {"content": part},
                                                "finish_reason": None}]}).encode() + b"\n\n"
     out += b"data: " + json.dumps({"model": "stub-vlm",
-                                   "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                   "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                                    "usage": {"prompt_tokens": 40, "completion_tokens": 30}}).encode() \
         + b"\n\n"
     return out + b"data: [DONE]\n\n"
@@ -133,7 +133,17 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":"model does not accept images"}')
             return
-        payload = sse_content(_Handler.behaviour.get("reply", "{}"))
+        # `script` walks one answer per call (the last repeats) so a retry lane can be told what
+        # the first answer was and what the second one is; `finish` sets the SSE finish_reason.
+        script = _Handler.behaviour.get("script")
+        if script:
+            step = script[min(len(_Handler.calls) - 1, len(script) - 1)]
+            reply = step.get("reply", "{}")
+            finish = step.get("finish", "stop")
+        else:
+            reply = _Handler.behaviour.get("reply", "{}")
+            finish = _Handler.behaviour.get("finish", "stop")
+        payload = sse_content(reply, finish)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(payload)))
@@ -286,6 +296,33 @@ class ReviewerTests(LaneHeadroom):
         self.assertEqual(res.kind, "vision-unparseable")
         self.assertEqual(res.critique, {}, "a prose reply must not be coerced into a verdict")
         self.assertFalse(review_path(self.frame).exists(), "no artefact for a verdict we do not have")
+
+    def test_a_review_cut_by_the_token_cap_is_asked_again_wider_not_called_prose(self):
+        """`snake_03122026` (2026-12-08): a long `observed` description hit the 320-token default,
+        the reply was cut mid-JSON, and the lane reported "vision reply was not JSON" — then asked
+        again under the SAME cap, truncating identically. A review cut by the cap is not prose (rule
+        35's lesson): it gets one wider, bounded ask, and the truncation names itself if it survives.
+        """
+        truncated = ('{"blank": false, "readable": true, '
+                     '"observed": "The screenshot displays a single glowing cyan sphere pos')
+        res, calls = self._review({"script": [
+            {"reply": truncated, "finish": "length"},
+            {"reply": json.dumps(CRITIQUE), "finish": "stop"}]})
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(len(calls), 2, "a truncated review must be re-asked, not filed as prose")
+        self.assertGreater(calls[-1]["max_tokens"], calls[-2]["max_tokens"],
+                           "the retry was asked under the same cap that truncated it")
+
+    def test_a_truncation_that_survives_the_wider_ask_names_itself(self):
+        truncated = ('{"blank": false, "readable": true, '
+                     '"observed": "The screenshot displays a single glowing cyan sphere pos')
+        res, calls = self._review({"script": [{"reply": truncated, "finish": "length"}]})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "vision-truncated",
+                         "a capped reply reported as 'not JSON' sends the model to fix what is not "
+                         "broken — the cap must name itself (rule 20)")
+        self.assertIn("token cap", res.error)
+        self.assertEqual(res.critique, {}, "no verdict may be coerced from a cut reply")
 
     def test_a_server_that_refuses_images_fails_closed(self):
         res, _ = self._review({"mode": "boom"})

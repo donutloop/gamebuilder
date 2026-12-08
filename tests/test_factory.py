@@ -1803,6 +1803,78 @@ class FactoryPipelineTests(_TeamCase):
         self.assertTrue(stuck, "six role sessions of failure and no record that the loop changed tack")
 
 
+class NeedsArtTests(unittest.TestCase):
+    """`snake_03122026` (2026-12-07): the plan promised `assets.generate: [mesh, prop, material]`
+    and a look target, yet "Basic 3D scene and moving player" matched none of the art keywords, the
+    artist was dropped, nobody ever authored the art bible, and every visual gate was stranded on
+    an absence. Two bugs in one predicate: a substring match (`"art" in "start"` made every
+    restart feature look like art) and a design promise that was never consulted at all.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-fac-art-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _feat(title, detail="", acceptance=""):
+        from gamebuilder.core.roadmap import Feature
+        return Feature(id="f1", title=title, detail=detail, acceptance=acceptance)
+
+    def _save_default_plan(self):
+        from gamebuilder.core import production as pr
+        plan = pr.validate(pr.defaults("a neon snake that eats light"),
+                           description="a neon snake that eats light")
+        pr.PlanStore(self.tmp).save(plan)
+
+    def test_start_is_not_art(self):
+        # The mutation direction of the word-boundary fix: "art" inside "start" is not a promise
+        # of visual assets, and a restart feature that convenes an artist burns a session.
+        _, _, gf = make(self.tmp)
+        f = self._feat("Restart the game after game over",
+                       detail="Wire the restart action to reset the run state and reload the scene.")
+        self.assertFalse(gf._needs_art(f))
+
+    def test_a_3d_feature_is_art(self):
+        # The live-run feature that proved the bug: a dimension word is a visual promise.
+        _, _, gf = make(self.tmp)
+        self.assertTrue(gf._needs_art(self._feat("Basic 3D scene and moving player")))
+
+    def test_a_feature_that_promises_art_is_art(self):
+        _, _, gf = make(self.tmp)
+        self.assertTrue(gf._needs_art(self._feat("Add the enemy mesh and shader")))
+
+    def test_a_design_asset_promise_makes_a_real_feature_art(self):
+        # The plan's own promise is a second signal — but only for a feature with real detail to
+        # be about, or every feature of an asset-bearing game looks like an art feature.
+        _, _, gf = make(self.tmp)
+        self._save_default_plan()
+        f = self._feat("Grid collision and food spawn logic",
+                       detail="Implement grid-locked collision and the food spawn rule with tests.")
+        self.assertTrue(gf._needs_art(f))
+
+    def test_a_placeholder_detail_feature_is_not_made_art_by_the_promise(self):
+        # The dry-run's bootstrap feature: detail "(designer session defines this)" is setup, not
+        # art, even in a game whose plan promises meshes.
+        _, _, gf = make(self.tmp)
+        self._save_default_plan()
+        f = self._feat("Initialize Godot project and scene",
+                       detail="(designer session defines this)")
+        self.assertFalse(gf._needs_art(f))
+
+    def test_an_unreadable_plan_never_accuses(self):
+        # Absence is unknown, never a verdict: a torn production.json must not raise into the
+        # pipeline, and must not make every feature look like art.
+        _, _, gf = make(self.tmp)
+        (self.tmp / ".gamebuilder").mkdir(parents=True, exist_ok=True)
+        (self.tmp / ".gamebuilder" / "production.json").write_text("{not json")
+        f = self._feat("Grid collision and food spawn logic",
+                       detail="Implement grid-locked collision and the food spawn rule with tests.")
+        self.assertFalse(gf._needs_art(f))
+
+
 class QualityBarTests(unittest.TestCase):
     """'AAA' only means something if a machine can refuse something."""
 
@@ -1948,6 +2020,39 @@ class QualityBarTests(unittest.TestCase):
         self.assertEqual(m["frame_ms"], 17.1)
         self.assertEqual(m["draw_calls"], 220000.0)
 
+    def test_the_tally_is_read_from_the_test_capture_not_the_last_verdict(self):
+        """`snake_03122026` (2026-12-07): QA ran a green suite, then a smoke boot, and the bar said
+        "no test tally" — because `qa.verdict` is the *last* verify pass and the smoke verdict has no
+        tally. The engine's own capture from the test pass is the honest current answer.
+        """
+        from gamebuilder.core.evidence import Record
+        qa = F.RoleRun(role="qa", verify_tool="godot_cli_smoke",
+                       verdict="GODOT SMOKE: PASS exit=0 wall=1.0s",
+                       captures=[
+                           Record(tool="godot_cli_test", exit_code=0,
+                                  verdict="tests: total=3 passed=3 failed=0 GREEN",
+                                  tests_passed=3, tests_failed=0),
+                           Record(tool="godot_cli_smoke", exit_code=0,
+                                  verdict="GODOT SMOKE: PASS", tests_passed=0, tests_failed=0),
+                       ])
+        self.assertEqual(F.GameFactory._tally(qa), (3, 0),
+                         "a green suite followed by a smoke boot must still credit the suite")
+
+    def test_the_tally_falls_back_to_the_verdict_when_no_capture_reported_one(self):
+        qa = F.RoleRun(role="qa", verdict="Ran 5 tests … 5 passed, 0 failed", captures=[])
+        self.assertEqual(F.GameFactory._tally(qa), (5, 0))
+
+    def test_the_tally_is_the_most_recent_capture_so_a_regression_still_shows(self):
+        from gamebuilder.core.evidence import Record
+        qa = F.RoleRun(role="qa", verdict="", captures=[
+            Record(tool="godot_cli_test", exit_code=0, verdict="3 passed", tests_passed=3,
+                   tests_failed=0),
+            Record(tool="godot_cli_test", exit_code=3, verdict="2 passed, 1 failed",
+                   tests_passed=2, tests_failed=1),
+        ])
+        self.assertEqual(F.GameFactory._tally(qa), (2, 1),
+                         "the newest capture is the current state; an older green must not mask it")
+
     def test_the_scorecard_line_is_a_single_machine_readable_row(self):
         line = QualityBar("aaa").assess(self.GREEN).line()
         self.assertIn("bar[aaa]", line)
@@ -2048,6 +2153,30 @@ class ReworkHandoffTests(_TeamCase):
         block3 = self._engineer_briefs(team3)[-1].split("REWORK", 1)[1]
         self.assertIn("captured no machine verdict", block3,
                       "an omitted fact reads exactly like a false one")
+
+    def test_a_long_captured_verdict_is_clipped_pointing_at_the_capture_s_own_log(self):
+        """`snake_03122026` (2026-12-08): the clip branch read `v.log_path` — a name nothing bound
+        in this scope — and the NameError crashed the whole feature pipeline on the first rework
+        whose QA verdict ran long (one clip line killed the feature). The excerpt must keep head
+        *and* tail and name the capture's own verify-log artefact as the file holding the rest
+        (rule 20); `Record` has no `log_path`, the log lives in its artefacts.
+        """
+        from gamebuilder.core.evidence import Artefact, Record
+        from gamebuilder.core.roadmap import Feature
+        _, _, gf = make(self.tmp)
+        feat = Feature(id="f-long", title="Player can land")
+        long_verdict = ("FAIL tests/test_a.gd::test_b: expected true\n" + "x" * 2000
+                        + "\ntests: total=1 passed=0 failed=1 RED")
+        cap = Record(tool="godot_cli_test", exit_code=1, verdict=long_verdict,
+                     tests_passed=0, tests_failed=1,
+                     artefacts=[Artefact(kind="verify-log", path="/gb/full-engine.log")])
+        qa = F.RoleRun(role="qa", captures=[cap])
+        brief = gf._rework_brief(feat, "player.gd:41 — fix it", [qa])
+        self.assertIn("tests: total=1", brief,
+                      "the tail of a long verdict was cut off — the tally is the last line")
+        self.assertIn("/gb/full-engine.log", brief,
+                      "the excerpt did not name the file holding the uncut bytes")
+        self.assertIn("dropped", brief, "a cut that does not say it is a cut is a lie")
 
     def test_the_handoff_is_data_and_never_a_widened_role(self):
         """The reviewer's prose may inform the fixer, not instruct it — the same fence the library

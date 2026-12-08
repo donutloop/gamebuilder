@@ -796,7 +796,6 @@ class GameFactory:
         if safety is not None and not getattr(safety, "auto_approve", True):
             return ("no rules probe: the engine pass it needs would ask a human for approval, and this "
                     "lane does not answer an approval question on somebody's behalf")
-        self._spec_probes += 1
         self._spec_probed.add(feature.id)
         started = time.time()
         # Billed the way every other heavy pass is billed: by sampling the one GPU seat around the
@@ -819,9 +818,30 @@ class GameFactory:
                 "role": "supervisor"})
         except Exception as exc:                                      # scenery, not a gate
             log.debug("rules probe failed", exc_info=True)
-            self._bill_probe(feature, started, seats_before)
+            took = self._bill_probe(feature, started, seats_before, ok=False)
+            if took:
+                self._spec_probes += 1
             return f"rules probe unavailable ({type(exc).__name__}): the game's logic is unpoliced"
-        self._bill_probe(feature, started, seats_before)
+        # A refusal is a receipt, not a measurement (rule 5). The probe runs through the registry, so
+        # a pre-boot refusal — `protocol-drift` when a role already pre-registered a *different*
+        # experiment for this feature, `no-invariants`, a scene that is not there — comes back as a
+        # refused ToolResult with no summary. Rendering that as "0/0 held" is the confident zero
+        # wearing a verdict's clothes: on the live run (snake_03122026, 2026-12-07) the feed printed
+        # "rules probe: 0/0 held (1/4 boots used)" for a probe that never booted, never registered and
+        # settled nothing, while the engineer's own pre-registration sat in protocols.jsonl unread.
+        # The refusal is said verbatim, and — because no engine pass was spent — the boot budget is
+        # untouched, so "N/limit boots used" stays a count of boots.
+        if not getattr(res, "ok", False):
+            kind = str(getattr(res, "kind", "") or "refused")
+            why = str(getattr(res, "error", "") or getattr(res, "content", "") or "").strip()
+            self._bill_probe(feature, started, seats_before, ok=False)
+            return (f"rules probe did not run ({kind}): {why or 'no reason reported'} — no engine "
+                    f"pass was spent, so the probe budget is untouched and the rules stay unmeasured")
+        self._bill_probe(feature, started, seats_before, ok=True)
+        # A probe that produced a summary ran to completion — that is what the budget counts. (The
+        # seat sampling bills *how many GPU spins* it cost; a refusal above is the only case that
+        # spent no boot, and it never reaches here.)
+        self._spec_probes += 1
         data = getattr(res, "data", None) or {}
         summ = data.get("summary") or {}
         bits = [f"{summ.get('passed', 0)}/{summ.get('total', 0)} held"]
@@ -831,7 +851,8 @@ class GameFactory:
             bits.append(f"{summ['unevidenced']} unmeasured")
         return f"rules probe: {', '.join(bits)} ({self._spec_probes}/{limit} boots used)"
 
-    def _bill_probe(self, feature: Feature, started: float, seats_before: int | None) -> None:
+    def _bill_probe(self, feature: Feature, started: float, seats_before: int | None,
+                    *, ok: bool = True) -> int | None:
         """Put the supervisor's boot in the cost ledger, where a person can see it.
 
         This boot belongs to no role session, so without this line it is the one GPU spin that the
@@ -849,7 +870,7 @@ class GameFactory:
                 log.debug("could not read the seat counter after the probe", exc_info=True)
         try:
             self.metrics.role(feature=feature.id, role="supervisor:spec",
-                              ok=took is not None,
+                              ok=ok and took is not None,
                               turns=0, tool_calls=1, calls=["godot_cli_spec"], reads=0,
                               wall_s=round(time.time() - started, 1), tokens=0,
                               engine_passes=took, boots_from_names=False,
@@ -857,6 +878,7 @@ class GameFactory:
                               note="rules probe: the loop measured what it gates")
         except Exception:                                             # a ledger is never a wedge
             log.debug("could not bill the rules probe", exc_info=True)
+        return took
 
     @property
     def causal(self) -> CausalLedger:
@@ -914,7 +936,6 @@ class GameFactory:
         if safety is not None and not getattr(safety, "auto_approve", True):
             return ("no causal probe: the engine pass it needs would ask a human for approval, and "
                     "this lane does not answer an approval question on somebody's behalf")
-        self._causal_probes += 1
         self._causal_probed.add(feature.id)
         started = time.time()
         try:
@@ -930,9 +951,22 @@ class GameFactory:
                 "role": "supervisor"})
         except Exception as exc:                                            # scenery, not a gate
             log.debug("causal probe failed", exc_info=True)
-            self._bill_causal(feature, started, seats_before)
+            took = self._bill_causal(feature, started, seats_before, ok=False)
+            if took:
+                self._causal_probes += 1
             return f"causal probe unavailable ({type(exc).__name__}): nothing was intervened on"
-        self._bill_causal(feature, started, seats_before)
+        # A refusal is a receipt, not a measurement (rule 5) — the same rule the rules probe now obeys:
+        # a pre-boot refusal (`protocol-drift`, `counterfactual-invalid`, no scene) comes back with no
+        # summary, and rendering it as "0/0 held" would be the confident zero wearing a verdict's
+        # clothes, with the boot budget charged for a boot that never happened.
+        if not getattr(res, "ok", False):
+            kind = str(getattr(res, "kind", "") or "refused")
+            why = str(getattr(res, "error", "") or getattr(res, "content", "") or "").strip()
+            self._bill_causal(feature, started, seats_before, ok=False)
+            return (f"causal probe did not run ({kind}): {why or 'no reason reported'} — no engine "
+                    f"pass was spent, so the probe budget is untouched and nothing was intervened on")
+        self._bill_causal(feature, started, seats_before, ok=True)
+        self._causal_probes += 1          # a probe that produced a summary ran; that is the budget
         data = getattr(res, "data", None) or {}
         summ = data.get("summary") or {}
         bits = [f"{summ.get('held', 0)}/{summ.get('total', 0)} held"]
@@ -946,7 +980,8 @@ class GameFactory:
                 f"(two arms per claim on seed {data.get('seed', 0)}; "
                 f"{self._causal_probes}/{limit} boots used)")
 
-    def _bill_causal(self, feature: Feature, started: float, seats_before: int | None) -> None:
+    def _bill_causal(self, feature: Feature, started: float, seats_before: int | None,
+                     *, ok: bool = True) -> int | None:
         """Put the supervisor's intervention experiment in the cost ledger, where a person sees it."""
         took: int | None = None
         if seats_before is not None:
@@ -957,7 +992,7 @@ class GameFactory:
                 log.debug("could not read the seat counter after the causal probe", exc_info=True)
         try:
             self.metrics.role(feature=feature.id, role="supervisor:causal",
-                              ok=took is not None,
+                              ok=ok and took is not None,
                               turns=0, tool_calls=1, calls=["godot_cli_perturb"], reads=0,
                               wall_s=round(time.time() - started, 1), tokens=0,
                               engine_passes=took, boots_from_names=False,
@@ -965,6 +1000,7 @@ class GameFactory:
                               note="causal probe: the loop asked the game a question")
         except Exception:                                                # a ledger is never a wedge
             log.debug("could not bill the causal probe", exc_info=True)
+        return took
 
     # -------------------------------------------------- the experiment allocator (§3.3)
     def _agenda_owns_probe(self) -> bool:
@@ -2601,9 +2637,49 @@ class GameFactory:
         return True
 
     def _needs_art(self, feature: Feature) -> bool:
+        """Does this feature promise something the player can see?
+
+        The keyword match is word-boundary, not substring: ``"art" in "start"`` used to make every
+        feature that mentioned restarting look like an art feature. The vocabulary names *visual
+        assets* — the things an artist makes — not the game's dimension or its prose. A 2D-platformer
+        feature about jumping is a gameplay feature, and a bootstrap feature is setup, even though
+        both live in a game that will have art; the test suite holds both halves (the platformer is
+        designer-skippable, "Add the enemy mesh and shader" is not), and a vocabulary that catches
+        the dimension or the camera would collapse that distinction.
+
+        The design's ``assets`` promise is a second signal, but a **global** one: it is a promise
+        about the whole game, so reading it unconditionally makes *every* feature of an
+        asset-bearing game look like an art feature — a dry-run's bootstrap feature (detail
+        "(designer session defines this)") was the case that proved it. It is therefore consulted
+        only for a feature that has real detail to be about. The bug it exists for, on
+        `snake_03122026` (2026-12-07): the plan promised `assets.generate: [mesh, prop, material]`
+        and a look target, yet "Basic 3D scene and moving player" matched none of the keywords, the
+        artist was dropped, the designer was skipped (``_spec_is_ready``), nobody ever authored the
+        art bible, and every visual gate was stranded on an absence (``godot_cli_environment``:
+        "no look target has ever been written").
+        """
         blob = f"{feature.title} {feature.detail} {feature.acceptance}".lower()
-        return any(w in blob for w in ("mesh", "asset", "model", "material", "texture", "art",
-                                        "visual", "character", "enemy", "prop", "shader", "vfx"))
+        if any(re.search(r"\b" + re.escape(w) + r"\b", blob)
+               for w in ("mesh", "asset", "model", "material", "texture", "art", "visual",
+                         "character", "enemy", "prop", "shader", "vfx", "3d", "sprite",
+                         "tilemap", "particle", "animation")):
+            return True
+        # The design's own promise, for a feature with real detail to be about. A placeholder-detail
+        # feature — a bootstrap, whose detail is "(designer session defines this)" — is setup, not
+        # art, and the same threshold `_spec_is_ready` uses to call a spec thin.
+        if len(str(getattr(feature, "detail", "") or "").strip()) < 40:
+            return False
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                        # noqa: BLE001 - unknown never accuses
+            log.debug("the design could not be read for the art question", exc_info=True)
+            return False
+        if plan is None:
+            return False
+        a = getattr(plan, "assets", None)
+        return bool(getattr(a, "generate", None) or getattr(a, "borrow", None)
+                    or getattr(a, "blockout", None))
 
     # -------------------------------------------------------------- pipeline
     def _feature_pipeline(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:
@@ -3376,7 +3452,15 @@ class GameFactory:
                 else " (no test tally in this capture)"
             verdict = str(getattr(cap, "verdict", "") or "").strip()
             if len(verdict) > 700:
-                verdict = diag.clip(verdict, 1400, full=str(v.log_path or ""))
+                # The excerpt must name the file holding the uncut bytes (rule 20), and for a QA
+                # capture that file is the capture's own verify-log artefact — `Record` has no
+                # `log_path`. This branch read `v.log_path`, a name nothing bound, and the
+                # NameError crashed the whole feature pipeline on the first rework whose verdict ran
+                # long (snake_03122026, 2026-12-08): one clip line killed the feature.
+                log = next((str(a.path) for a in (getattr(cap, "artefacts", None) or [])
+                            if getattr(a, "kind", "") == "verify-log"
+                            and not getattr(a, "missing", False)), "")
+                verdict = diag.clip(verdict, 1400, full=log)
             lines.append(f"QA's machine capture for this feature: "
                          f"{getattr(cap, 'tool', 'verify')} exited "
                          f"{getattr(cap, 'exit_code', '?')}{tally}.\n{verdict}")
@@ -4353,9 +4437,31 @@ class GameFactory:
                 "texture_mp_total": audit.texture_mp_total,
                 "materials": audit.materials, "pbr_materials": audit.pbr_materials}
 
+    @staticmethod
+    def _tally(qa: "RoleRun") -> tuple[int, int]:
+        """The test tally the bar should credit: the most recent *machine-captured* one.
+
+        `qa.verdict` is the text of the last green verify pass, and the last verify pass is not
+        always the test pass — QA commonly runs validate, then the suite, then a smoke boot, and the
+        smoke verdict carries no tally. Reading the tally off whichever verdict happened to run last
+        reported "no test tally (zero tests passing is not green)" over a green 3/3 suite on
+        `snake_03122026` (2026-12-07): the bar was denying a measurement the engine had already made.
+        The captures are the engine's own parsed counts (and their verdict text as a backstop), so
+        the newest capture that reported a tally is the honest current answer; the session verdict is
+        the fallback for a feature whose QA never ran a tallying pass at all.
+        """
+        for rec in reversed(list(getattr(qa, "captures", None) or [])):
+            p = int(getattr(rec, "tests_passed", 0) or 0)
+            f = int(getattr(rec, "tests_failed", 0) or 0)
+            if not (p or f):
+                p, f = parse_verdict(getattr(rec, "verdict", "") or "")
+            if p or f:
+                return p, f
+        return parse_verdict(qa.verdict)
+
     def _evidence(self, qa: RoleRun, diff_text: str, t_start: float,
                   feature: Feature | None = None) -> Evidence:
-        passed, failed = parse_verdict(qa.verdict)
+        passed, failed = self._tally(qa)
         metrics = parse_metrics(qa.verdict)
         self._last_metrics = dict(metrics)      # billed with the feature, and the perf trend's input
         frame, size = self._latest_frame(t_start)

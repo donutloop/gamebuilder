@@ -1214,6 +1214,15 @@ class GodotCLI:
         t = (target or "project").lower()
         if t == "scene":
             sc = scan.scene_for(path)
+            if sc is None and path:
+                # The model keeps reaching for the workspace-relative spelling of the project's own
+                # scene (`GodotProject/scenes/main.tscn` from a workspace whose project lives in
+                # `GodotProject/`) — eight failed calls in one snake_03122026 session. When the
+                # literal lookup misses and the path is prefixed with the project's own directory
+                # name, retry with the prefix stripped: the scan decides, never a guess.
+                prefix = proj.name + "/"
+                if str(path).startswith(prefix):
+                    sc = scan.scene_for(str(path)[len(prefix):])
             if sc is None:
                 known = ", ".join(sorted(scan.scenes)[:12]) or "(none yet)"
                 return ToolResult(False, error=f"no scene found for {path!r}", kind="not-found",
@@ -1669,8 +1678,21 @@ class GodotCLI:
     #: hint is an instruction, because the model reads it as one, so it names the fix and not the fault.
     EVAL_LESSONS: tuple[tuple[str, str], ...] = (
         ("get_tree",
-         "this snippet runs inside a script that *extends SceneTree*: it IS the tree, so there is no "
-         "`get_tree()` — use `Engine.get_main_loop() as SceneTree` and take nodes from its `root`"),
+         "this snippet runs inside a script that *extends SceneTree*: the tree IS `self`, and the "
+         "template already serves `get_tree()` (it returns self), so `get_tree().root` and "
+         "`await get_tree().process_frame` are the idiom — they work here. If `get_tree()` failed, "
+         "the fault is in what you called on it, not in the tree"),
+        # Measured on 4.7.2 arm64: during `_init` (where the snippet runs) `Engine.get_main_loop()`
+        # is a **null object** — the script *is* the tree but the engine's main-loop pointer is not
+        # set until after the first frame — so `Engine.get_main_loop().root` dies on a null instance.
+        # The previous `get_tree` lesson taught exactly this idiom, so the model was being sent to a
+        # broken door; this is the correction, and it is why the needle is the call, not the error.
+        ("get_main_loop",
+         "in this lane `Engine.get_main_loop()` is **null** until the first frame has run (the "
+         "script IS the tree, but the engine's pointer is not set during `_init`), so "
+         "`Engine.get_main_loop().root` fails on a null instance. The tree is `self`: use "
+         "`get_tree()` (served by the template, returns self) or `self` — "
+         "`get_tree().root`, `await get_tree().process_frame`"),
         ("nonexistent function",
          "do not guess the API: `godot_cli_api` reports what this build really has (ClassDB of the "
          "exact binary), and godot_cli_eval on `ClassDB.class_exists(...)` settles the rest"),

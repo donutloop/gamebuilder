@@ -384,8 +384,23 @@ def run(args) -> int:                                            # noqa: ANN001 
     def _architect(defects: list[str]) -> Any:                                  # noqa: ANN001
         from .core import architecture as arch_lane
         allowed = [str(x) for x in (getattr(getattr(cfg, "library", None), "licenses", []) or [])]
+        # The scan is not optional scenery: `refine` re-reviews the stored document before spending a
+        # completion, and a gate that reviews with `scan=None` cannot see the project at all — the
+        # feasibility gate's `autoload-not-registered` check is skipped, so a document that is *not*
+        # ready comes back all-pass and gets **saved** over the real verdict. On the live run
+        # (snake_03122026, 2026-12-07) the bar said "the module contract has not passed its four
+        # reviews — autoload-not-registered" and the very next line said "re-checked: 4/4 pass" —
+        # two answers to one question, and the lying one was the one that wrote to disk. The session
+        # phase (`_architecture_phase`) always passed the scan; this driver must too, or the two
+        # re-reviews of one document disagree about the project it was read against.
+        try:
+            scan = gf.board.scan()
+        except Exception:                                       # noqa: BLE001 - absence is reported
+            log.debug("the offline scan could not be read for the architecture re-draft",
+                      exc_info=True)
+            scan = None
         return arch_lane.refine(ws, decision.description, plan=design_holder["plan"],
-                                client=arch_client, rounds=1, allowed_licences=allowed,
+                                client=arch_client, rounds=1, allowed_licences=allowed, scan=scan,
                                 # Not None: an unresolved record that goes nowhere is a fact nobody can
                                 # read back. The ledger is the single place refusals are counted, and on
                                 # the live run this argument was never passed at all, so the phase died
@@ -639,7 +654,10 @@ def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
             # The same rule `metrics.billed` owns for the two lanes that bill themselves: a server
             # that sent no usage block did not make this session free, it left the figure unmeasured.
             tokens = int(cost.get("tokens_in") or 0) + int(cost.get("tokens_out") or 0)
-            metrics.role(role="design", ok=True, turns=1, tool_calls=0,
+            # `turns` is the number of completions the design actually cost: a refused answer is
+            # asked for again (rule 37's distinction), and a cost block that printed `1` for a design
+            # that took two completions is the confident zero's cousin — the under-count.
+            metrics.role(role="design", ok=True, turns=int(cost.get("calls") or 1), tool_calls=0,
                          wall_s=float(cost.get("wall_s") or 0.0),
                          tokens=tokens if tokens else None,
                          reads=0, note=f"designed {plan.title!r} ({plan.source})")

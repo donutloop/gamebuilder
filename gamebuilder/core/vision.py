@@ -360,24 +360,48 @@ class VisionReviewer:
                                     hint="a Blender bake, an engine pass or a live completion owns "
                                          "the GB10; retry once it drains, or widen the window with "
                                          "GB_HOST_GPU_WAIT_S")
-            try:
-                res = self.client.complete(
-                    prompt, system=SYSTEM, thinking=False, max_tokens=self.max_tokens,
-                    images=[url],
-                    extra={"response_format": {"type": "json_schema",
-                                               "json_schema": {"name": "frame_review",
-                                                               "schema": CRITIQUE_SCHEMA,
-                                                               "strict": True}}})
-            except Exception as exc:                          # noqa: BLE001 - the caller decides
-                log.debug("vision call failed", exc_info=True)
-                return VisionResult(error=f"{type(exc).__name__}: {exc}", kind="llm-error",
-                                    hint="the endpoint may not accept image_url parts; check the "
-                                         "served model is multimodal before trusting any visual "
-                                         "verdict",
-                                    frame=frame)
-        text = (getattr(res, "text", "") or "").strip()
-        data = _parse_json(text)
+            # A review cut mid-JSON by the token cap is *not* "not JSON" (rule 35's lesson, which
+            # the vision lane never got): on snake_03122026 (2026-12-08) a long `observed`
+            # description hit the 320-token default four times, each reply was reported as
+            # "vision reply was not JSON", and the retry was asked under the same cap — the same
+            # truncation, billed as a model failure. The cap is a hypothesis about the review's
+            # size, not a resource limit: one wider ask, bounded, and the truncation names itself.
+            budget = max(256, int(self.max_tokens))
+            data = None
+            for attempt in range(2):
+                try:
+                    res = self.client.complete(
+                        prompt, system=SYSTEM, thinking=False, max_tokens=budget,
+                        images=[url],
+                        extra={"response_format": {"type": "json_schema",
+                                                   "json_schema": {"name": "frame_review",
+                                                                   "schema": CRITIQUE_SCHEMA,
+                                                                   "strict": True}}})
+                except Exception as exc:                      # noqa: BLE001 - the caller decides
+                    log.debug("vision call failed", exc_info=True)
+                    return VisionResult(error=f"{type(exc).__name__}: {exc}", kind="llm-error",
+                                        hint="the endpoint may not accept image_url parts; check the "
+                                             "served model is multimodal before trusting any visual "
+                                             "verdict",
+                                        frame=frame)
+                text = (getattr(res, "text", "") or "").strip()
+                data = _parse_json(text)
+                if data is not None:
+                    break
+                if str(getattr(res, "finish_reason", "") or "") == "length" and attempt == 0:
+                    budget = max(budget * 4, 1600)          # a wider letterbox, bounded
+                    continue
+                break
         if data is None:
+            if str(getattr(res, "finish_reason", "") or "") == "length":
+                return VisionResult(
+                    error=f"vision reply hit its {budget}-token cap mid-review "
+                          f"({len(text)} chars produced, finish_reason=length) — it began as JSON "
+                          f"and never closed: this is not evidence the model answers in prose",
+                    kind="vision-truncated", frame=frame,
+                    hint="fail-closed: no verdict was recorded, so a visual gate may not be "
+                         "satisfied by this call — ask again with a larger max_tokens, or capture "
+                         "a clearer frame")
             return VisionResult(error=f"vision reply was not JSON: {text[:120]!r}",
                                 kind="vision-unparseable", frame=frame,
                                 hint="fail-closed: no verdict was recorded, so a visual gate may "

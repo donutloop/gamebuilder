@@ -225,6 +225,55 @@ class SceneParseTests(unittest.TestCase):
         self.assertEqual(self.sc.connections[0].method, "on_pressed")
 
 
+class InspectScenePathTests(unittest.TestCase):
+    """`snake_03122026` (2026-12-08): eight failed calls in one session — the model kept asking
+    `godot_cli_inspect(target="scene", path="GodotProject/scenes/main.tscn")`, the workspace-relative
+    spelling of the project's own scene (the default project directory is literally `GodotProject/`).
+    When the literal lookup misses and the path is prefixed with the project's own directory name,
+    the scan gets a second chance with the prefix stripped — the scan decides, never a guess."""
+
+    def setUp(self):
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.tools.godot_cli import GodotCLI
+
+        self.ws = Path(tempfile.mkdtemp(prefix="gb-inspect-"))
+        proj = self.ws / "GodotProject"
+        write(proj, "project.godot", PROJECT_GODOT)
+        write(proj, "scenes/main.tscn", MAIN_TSCN)
+        write(proj, "scripts/main.gd", MAIN_GD)
+
+        class Caps:
+            def have(self, k): return False
+            def path(self, *a, **k): return None
+            def get(self, k):
+                return type("B", (), {"path": None, "found": False, "version": "",
+                                      "reason": "stub"})()
+
+        cfg = load_config(workspace=self.ws)
+        self.cli = GodotCLI(cfg, Caps(), WorkspaceJail(self.ws, cfg.safety.deny_write_globs),
+                            MemoryWatchdog.from_cfg(cfg.host), Guard(), journal=None)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def test_the_workspace_relative_spelling_of_the_projects_own_scene_resolves(self):
+        r = self.cli.inspect(target="scene", path="GodotProject/scenes/main.tscn")
+        self.assertTrue(r.ok, r.error)
+        self.assertIn("main.tscn", r.content)
+
+    def test_a_genuinely_missing_scene_still_refuses_and_names_the_known_ones(self):
+        # The mutation direction: normalisation may never become a lookup that always answers.
+        r = self.cli.inspect(target="scene", path="GodotProject/scenes/nowhere.tscn")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "not-found")
+        self.assertIn("scenes/main.tscn", r.hint,
+                      "the refusal must name the scenes that do exist")
+
+
 class ScriptScanTests(unittest.TestCase):
     def test_scripts_are_summarised(self):
         scan = gp.scan_project(base_project())
@@ -553,8 +602,23 @@ class EvalLessonTests(unittest.TestCase):
     def test_the_scene_tree_gotcha_names_the_fix(self):
         hint = self._hint("var root := get_tree().root", "Invalid call. Nonexistent function 'get_tree'")
         self.assertIn("extends SceneTree", hint)
-        self.assertIn("Engine.get_main_loop()", hint,
-                      "a hint that names the symptom is a second guess, not an instruction")
+        # The template now *serves* `get_tree()` (it returns self), so the fix is to use it. The
+        # previous version of this lesson pointed at `Engine.get_main_loop()` — measured on 4.7.2
+        # arm64, that is a **null object** during `_init` (the engine's main-loop pointer is not set
+        # until after the first frame), so it sent the model to a door that opens onto nothing.
+        self.assertIn("get_tree()", hint)
+        self.assertIn("self", hint)
+
+    def test_the_null_main_loop_idiom_is_named_as_broken(self):
+        # The other half of the same measurement: a snippet that reaches for
+        # `Engine.get_main_loop()` in this lane dies on a null instance, and the hint must say so
+        # and name the door that works, or the model retries the same null call until the breaker
+        # halts the session.
+        hint = self._hint("var t := Engine.get_main_loop() as SceneTree\nreturn t.root",
+                          "Invalid access to property or key 'root' on a base object of type "
+                          "'null instance'")
+        self.assertIn("null", hint)
+        self.assertIn("get_tree()", hint)
 
     def test_an_unknown_api_question_points_at_the_instrument(self):
         hint = self._hint("return Score.new().x", "Invalid call. Nonexistent function 'boom'")
