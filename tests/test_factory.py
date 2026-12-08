@@ -2020,6 +2020,39 @@ class QualityBarTests(unittest.TestCase):
         self.assertEqual(m["frame_ms"], 17.1)
         self.assertEqual(m["draw_calls"], 220000.0)
 
+    def test_the_tally_is_read_from_the_test_capture_not_the_last_verdict(self):
+        """`snake_03122026` (2026-12-07): QA ran a green suite, then a smoke boot, and the bar said
+        "no test tally" — because `qa.verdict` is the *last* verify pass and the smoke verdict has no
+        tally. The engine's own capture from the test pass is the honest current answer.
+        """
+        from gamebuilder.core.evidence import Record
+        qa = F.RoleRun(role="qa", verify_tool="godot_cli_smoke",
+                       verdict="GODOT SMOKE: PASS exit=0 wall=1.0s",
+                       captures=[
+                           Record(tool="godot_cli_test", exit_code=0,
+                                  verdict="tests: total=3 passed=3 failed=0 GREEN",
+                                  tests_passed=3, tests_failed=0),
+                           Record(tool="godot_cli_smoke", exit_code=0,
+                                  verdict="GODOT SMOKE: PASS", tests_passed=0, tests_failed=0),
+                       ])
+        self.assertEqual(F.GameFactory._tally(qa), (3, 0),
+                         "a green suite followed by a smoke boot must still credit the suite")
+
+    def test_the_tally_falls_back_to_the_verdict_when_no_capture_reported_one(self):
+        qa = F.RoleRun(role="qa", verdict="Ran 5 tests … 5 passed, 0 failed", captures=[])
+        self.assertEqual(F.GameFactory._tally(qa), (5, 0))
+
+    def test_the_tally_is_the_most_recent_capture_so_a_regression_still_shows(self):
+        from gamebuilder.core.evidence import Record
+        qa = F.RoleRun(role="qa", verdict="", captures=[
+            Record(tool="godot_cli_test", exit_code=0, verdict="3 passed", tests_passed=3,
+                   tests_failed=0),
+            Record(tool="godot_cli_test", exit_code=3, verdict="2 passed, 1 failed",
+                   tests_passed=2, tests_failed=1),
+        ])
+        self.assertEqual(F.GameFactory._tally(qa), (2, 1),
+                         "the newest capture is the current state; an older green must not mask it")
+
     def test_the_scorecard_line_is_a_single_machine_readable_row(self):
         line = QualityBar("aaa").assess(self.GREEN).line()
         self.assertIn("bar[aaa]", line)

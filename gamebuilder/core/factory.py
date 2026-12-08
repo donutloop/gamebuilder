@@ -4429,9 +4429,31 @@ class GameFactory:
                 "texture_mp_total": audit.texture_mp_total,
                 "materials": audit.materials, "pbr_materials": audit.pbr_materials}
 
+    @staticmethod
+    def _tally(qa: "RoleRun") -> tuple[int, int]:
+        """The test tally the bar should credit: the most recent *machine-captured* one.
+
+        `qa.verdict` is the text of the last green verify pass, and the last verify pass is not
+        always the test pass — QA commonly runs validate, then the suite, then a smoke boot, and the
+        smoke verdict carries no tally. Reading the tally off whichever verdict happened to run last
+        reported "no test tally (zero tests passing is not green)" over a green 3/3 suite on
+        `snake_03122026` (2026-12-07): the bar was denying a measurement the engine had already made.
+        The captures are the engine's own parsed counts (and their verdict text as a backstop), so
+        the newest capture that reported a tally is the honest current answer; the session verdict is
+        the fallback for a feature whose QA never ran a tallying pass at all.
+        """
+        for rec in reversed(list(getattr(qa, "captures", None) or [])):
+            p = int(getattr(rec, "tests_passed", 0) or 0)
+            f = int(getattr(rec, "tests_failed", 0) or 0)
+            if not (p or f):
+                p, f = parse_verdict(getattr(rec, "verdict", "") or "")
+            if p or f:
+                return p, f
+        return parse_verdict(qa.verdict)
+
     def _evidence(self, qa: RoleRun, diff_text: str, t_start: float,
                   feature: Feature | None = None) -> Evidence:
-        passed, failed = parse_verdict(qa.verdict)
+        passed, failed = self._tally(qa)
         metrics = parse_metrics(qa.verdict)
         self._last_metrics = dict(metrics)      # billed with the feature, and the perf trend's input
         frame, size = self._latest_frame(t_start)
