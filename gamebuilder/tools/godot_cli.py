@@ -1214,6 +1214,15 @@ class GodotCLI:
         t = (target or "project").lower()
         if t == "scene":
             sc = scan.scene_for(path)
+            if sc is None and path:
+                # The model keeps reaching for the workspace-relative spelling of the project's own
+                # scene (`GodotProject/scenes/main.tscn` from a workspace whose project lives in
+                # `GodotProject/`) — eight failed calls in one snake_03122026 session. When the
+                # literal lookup misses and the path is prefixed with the project's own directory
+                # name, retry with the prefix stripped: the scan decides, never a guess.
+                prefix = proj.name + "/"
+                if str(path).startswith(prefix):
+                    sc = scan.scene_for(str(path)[len(prefix):])
             if sc is None:
                 known = ", ".join(sorted(scan.scenes)[:12]) or "(none yet)"
                 return ToolResult(False, error=f"no scene found for {path!r}", kind="not-found",

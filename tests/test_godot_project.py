@@ -225,6 +225,55 @@ class SceneParseTests(unittest.TestCase):
         self.assertEqual(self.sc.connections[0].method, "on_pressed")
 
 
+class InspectScenePathTests(unittest.TestCase):
+    """`snake_03122026` (2026-12-08): eight failed calls in one session — the model kept asking
+    `godot_cli_inspect(target="scene", path="GodotProject/scenes/main.tscn")`, the workspace-relative
+    spelling of the project's own scene (the default project directory is literally `GodotProject/`).
+    When the literal lookup misses and the path is prefixed with the project's own directory name,
+    the scan gets a second chance with the prefix stripped — the scan decides, never a guess."""
+
+    def setUp(self):
+        from gamebuilder.config import load_config
+        from gamebuilder.safety.guard import Guard
+        from gamebuilder.safety.watchdog import MemoryWatchdog
+        from gamebuilder.safety.sandbox import WorkspaceJail
+        from gamebuilder.tools.godot_cli import GodotCLI
+
+        self.ws = Path(tempfile.mkdtemp(prefix="gb-inspect-"))
+        proj = self.ws / "GodotProject"
+        write(proj, "project.godot", PROJECT_GODOT)
+        write(proj, "scenes/main.tscn", MAIN_TSCN)
+        write(proj, "scripts/main.gd", MAIN_GD)
+
+        class Caps:
+            def have(self, k): return False
+            def path(self, *a, **k): return None
+            def get(self, k):
+                return type("B", (), {"path": None, "found": False, "version": "",
+                                      "reason": "stub"})()
+
+        cfg = load_config(workspace=self.ws)
+        self.cli = GodotCLI(cfg, Caps(), WorkspaceJail(self.ws, cfg.safety.deny_write_globs),
+                            MemoryWatchdog.from_cfg(cfg.host), Guard(), journal=None)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def test_the_workspace_relative_spelling_of_the_projects_own_scene_resolves(self):
+        r = self.cli.inspect(target="scene", path="GodotProject/scenes/main.tscn")
+        self.assertTrue(r.ok, r.error)
+        self.assertIn("main.tscn", r.content)
+
+    def test_a_genuinely_missing_scene_still_refuses_and_names_the_known_ones(self):
+        # The mutation direction: normalisation may never become a lookup that always answers.
+        r = self.cli.inspect(target="scene", path="GodotProject/scenes/nowhere.tscn")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "not-found")
+        self.assertIn("scenes/main.tscn", r.hint,
+                      "the refusal must name the scenes that do exist")
+
+
 class ScriptScanTests(unittest.TestCase):
     def test_scripts_are_summarised(self):
         scan = gp.scan_project(base_project())
