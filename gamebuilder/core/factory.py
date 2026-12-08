@@ -796,7 +796,6 @@ class GameFactory:
         if safety is not None and not getattr(safety, "auto_approve", True):
             return ("no rules probe: the engine pass it needs would ask a human for approval, and this "
                     "lane does not answer an approval question on somebody's behalf")
-        self._spec_probes += 1
         self._spec_probed.add(feature.id)
         started = time.time()
         # Billed the way every other heavy pass is billed: by sampling the one GPU seat around the
@@ -819,9 +818,30 @@ class GameFactory:
                 "role": "supervisor"})
         except Exception as exc:                                      # scenery, not a gate
             log.debug("rules probe failed", exc_info=True)
-            self._bill_probe(feature, started, seats_before)
+            took = self._bill_probe(feature, started, seats_before, ok=False)
+            if took:
+                self._spec_probes += 1
             return f"rules probe unavailable ({type(exc).__name__}): the game's logic is unpoliced"
-        self._bill_probe(feature, started, seats_before)
+        # A refusal is a receipt, not a measurement (rule 5). The probe runs through the registry, so
+        # a pre-boot refusal — `protocol-drift` when a role already pre-registered a *different*
+        # experiment for this feature, `no-invariants`, a scene that is not there — comes back as a
+        # refused ToolResult with no summary. Rendering that as "0/0 held" is the confident zero
+        # wearing a verdict's clothes: on the live run (snake_03122026, 2026-12-07) the feed printed
+        # "rules probe: 0/0 held (1/4 boots used)" for a probe that never booted, never registered and
+        # settled nothing, while the engineer's own pre-registration sat in protocols.jsonl unread.
+        # The refusal is said verbatim, and — because no engine pass was spent — the boot budget is
+        # untouched, so "N/limit boots used" stays a count of boots.
+        if not getattr(res, "ok", False):
+            kind = str(getattr(res, "kind", "") or "refused")
+            why = str(getattr(res, "error", "") or getattr(res, "content", "") or "").strip()
+            self._bill_probe(feature, started, seats_before, ok=False)
+            return (f"rules probe did not run ({kind}): {why or 'no reason reported'} — no engine "
+                    f"pass was spent, so the probe budget is untouched and the rules stay unmeasured")
+        self._bill_probe(feature, started, seats_before, ok=True)
+        # A probe that produced a summary ran to completion — that is what the budget counts. (The
+        # seat sampling bills *how many GPU spins* it cost; a refusal above is the only case that
+        # spent no boot, and it never reaches here.)
+        self._spec_probes += 1
         data = getattr(res, "data", None) or {}
         summ = data.get("summary") or {}
         bits = [f"{summ.get('passed', 0)}/{summ.get('total', 0)} held"]
@@ -831,7 +851,8 @@ class GameFactory:
             bits.append(f"{summ['unevidenced']} unmeasured")
         return f"rules probe: {', '.join(bits)} ({self._spec_probes}/{limit} boots used)"
 
-    def _bill_probe(self, feature: Feature, started: float, seats_before: int | None) -> None:
+    def _bill_probe(self, feature: Feature, started: float, seats_before: int | None,
+                    *, ok: bool = True) -> int | None:
         """Put the supervisor's boot in the cost ledger, where a person can see it.
 
         This boot belongs to no role session, so without this line it is the one GPU spin that the
@@ -849,7 +870,7 @@ class GameFactory:
                 log.debug("could not read the seat counter after the probe", exc_info=True)
         try:
             self.metrics.role(feature=feature.id, role="supervisor:spec",
-                              ok=took is not None,
+                              ok=ok and took is not None,
                               turns=0, tool_calls=1, calls=["godot_cli_spec"], reads=0,
                               wall_s=round(time.time() - started, 1), tokens=0,
                               engine_passes=took, boots_from_names=False,
@@ -857,6 +878,7 @@ class GameFactory:
                               note="rules probe: the loop measured what it gates")
         except Exception:                                             # a ledger is never a wedge
             log.debug("could not bill the rules probe", exc_info=True)
+        return took
 
     @property
     def causal(self) -> CausalLedger:
@@ -914,7 +936,6 @@ class GameFactory:
         if safety is not None and not getattr(safety, "auto_approve", True):
             return ("no causal probe: the engine pass it needs would ask a human for approval, and "
                     "this lane does not answer an approval question on somebody's behalf")
-        self._causal_probes += 1
         self._causal_probed.add(feature.id)
         started = time.time()
         try:
@@ -930,9 +951,22 @@ class GameFactory:
                 "role": "supervisor"})
         except Exception as exc:                                            # scenery, not a gate
             log.debug("causal probe failed", exc_info=True)
-            self._bill_causal(feature, started, seats_before)
+            took = self._bill_causal(feature, started, seats_before, ok=False)
+            if took:
+                self._causal_probes += 1
             return f"causal probe unavailable ({type(exc).__name__}): nothing was intervened on"
-        self._bill_causal(feature, started, seats_before)
+        # A refusal is a receipt, not a measurement (rule 5) — the same rule the rules probe now obeys:
+        # a pre-boot refusal (`protocol-drift`, `counterfactual-invalid`, no scene) comes back with no
+        # summary, and rendering it as "0/0 held" would be the confident zero wearing a verdict's
+        # clothes, with the boot budget charged for a boot that never happened.
+        if not getattr(res, "ok", False):
+            kind = str(getattr(res, "kind", "") or "refused")
+            why = str(getattr(res, "error", "") or getattr(res, "content", "") or "").strip()
+            self._bill_causal(feature, started, seats_before, ok=False)
+            return (f"causal probe did not run ({kind}): {why or 'no reason reported'} — no engine "
+                    f"pass was spent, so the probe budget is untouched and nothing was intervened on")
+        self._bill_causal(feature, started, seats_before, ok=True)
+        self._causal_probes += 1          # a probe that produced a summary ran; that is the budget
         data = getattr(res, "data", None) or {}
         summ = data.get("summary") or {}
         bits = [f"{summ.get('held', 0)}/{summ.get('total', 0)} held"]
@@ -946,7 +980,8 @@ class GameFactory:
                 f"(two arms per claim on seed {data.get('seed', 0)}; "
                 f"{self._causal_probes}/{limit} boots used)")
 
-    def _bill_causal(self, feature: Feature, started: float, seats_before: int | None) -> None:
+    def _bill_causal(self, feature: Feature, started: float, seats_before: int | None,
+                     *, ok: bool = True) -> int | None:
         """Put the supervisor's intervention experiment in the cost ledger, where a person sees it."""
         took: int | None = None
         if seats_before is not None:
@@ -957,7 +992,7 @@ class GameFactory:
                 log.debug("could not read the seat counter after the causal probe", exc_info=True)
         try:
             self.metrics.role(feature=feature.id, role="supervisor:causal",
-                              ok=took is not None,
+                              ok=ok and took is not None,
                               turns=0, tool_calls=1, calls=["godot_cli_perturb"], reads=0,
                               wall_s=round(time.time() - started, 1), tokens=0,
                               engine_passes=took, boots_from_names=False,
@@ -965,6 +1000,7 @@ class GameFactory:
                               note="causal probe: the loop asked the game a question")
         except Exception:                                                # a ledger is never a wedge
             log.debug("could not bill the causal probe", exc_info=True)
+        return took
 
     # -------------------------------------------------- the experiment allocator (§3.3)
     def _agenda_owns_probe(self) -> bool:
