@@ -672,6 +672,26 @@ class EvalTests(unittest.TestCase):
         self.assertTrue(r.ok, r.content)
         self.assertGreater(int(r.data["value"]), 0)
 
+    def test_a_snippet_that_awaits_frames_is_awaited_not_called(self):
+        """The commonest thing a model writes to observe the game is `await tree.process_frame`.
+
+        Calling an async function without `await` is a script error in Godot 4: it aborts `_init`
+        before `quit()`, so the watchdog then spends the whole timeout on the one GPU seat and
+        reports "the snippet never returned" for a snippet that was fine — and two identical
+        failures halt the session. Measured on 4.7.2 arm64 (`SCRIPT ERROR: Trying to call an async
+        function without "await"`); the template now awaits the snippet's coroutine.
+        """
+        r = self.cli.eval_code(
+            "var t: SceneTree = get_tree()\n"
+            "for i in range(5):\n"
+            "\tawait t.process_frame\n"
+            "return t.root.get_child_count()")
+        self.assertTrue(r.ok,
+                        f"an async snippet must run, not time out:\n{r.content}\n{r.hint}")
+        self.assertNotIn("never returned", r.content or "",
+                         "an async snippet was reported as if it had hung")
+        self.assertEqual(r.data["type"], "int")
+
 
 @need_godot
 class ValidateCacheTests(unittest.TestCase):

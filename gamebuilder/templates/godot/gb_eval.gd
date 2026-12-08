@@ -38,7 +38,13 @@ func _init() -> void:
 		root.add_child(res.instantiate())
 	for i in maxi(0, GB_FRAMES):
 		await process_frame
-	var value: Variant = _gb_call()
+	# The snippet is awaited, not merely called: the commonest thing a model writes to observe the
+	# game is `await tree.process_frame` to pump frames, and calling an async function without
+	# `await` is a script error in Godot 4 — it aborts `_init` before `quit()`, so the watchdog then
+	# spends the whole GB_TIMEOUT on the one GPU seat and reports "the snippet never returned" for a
+	# snippet that was fine. Measured on 4.7.2 arm64: `SCRIPT ERROR: Trying to call an async function
+	# without "await"` at the `_gb_call()` line, then a 30 s seat hold.
+	var value: Variant = await _gb_call()
 	_done = true
 	print("%s %s" % [RESULT_PREFIX, JSON.stringify({"eval": {"value": str(value),
 		"type": type_string(typeof(value)), "scene": GB_SCENE, "frames": GB_FRAMES}})])
@@ -56,9 +62,12 @@ func _on_timeout() -> void:
 
 func _gb_call() -> Variant:
 	# The snippet may or may not define _gb_user(); calling it directly would be a parse-time
-	# "function not found in base self" error, so it is looked up instead.
+	# "function not found in base self" error, so it is looked up instead. The lookup result is
+	# awaited: when the snippet contains `await` it is a coroutine, and `call()` on a coroutine
+	# without `await` is the "Trying to call an async function without await" script error above.
+	# `await call(...)` resumes the coroutine and is a no-op for a synchronous snippet.
 	if has_method("_gb_user"):
-		return call("_gb_user")
+		return await call("_gb_user")
 	return null
 
 

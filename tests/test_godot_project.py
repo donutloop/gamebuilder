@@ -553,8 +553,23 @@ class EvalLessonTests(unittest.TestCase):
     def test_the_scene_tree_gotcha_names_the_fix(self):
         hint = self._hint("var root := get_tree().root", "Invalid call. Nonexistent function 'get_tree'")
         self.assertIn("extends SceneTree", hint)
-        self.assertIn("Engine.get_main_loop()", hint,
-                      "a hint that names the symptom is a second guess, not an instruction")
+        # The template now *serves* `get_tree()` (it returns self), so the fix is to use it. The
+        # previous version of this lesson pointed at `Engine.get_main_loop()` — measured on 4.7.2
+        # arm64, that is a **null object** during `_init` (the engine's main-loop pointer is not set
+        # until after the first frame), so it sent the model to a door that opens onto nothing.
+        self.assertIn("get_tree()", hint)
+        self.assertIn("self", hint)
+
+    def test_the_null_main_loop_idiom_is_named_as_broken(self):
+        # The other half of the same measurement: a snippet that reaches for
+        # `Engine.get_main_loop()` in this lane dies on a null instance, and the hint must say so
+        # and name the door that works, or the model retries the same null call until the breaker
+        # halts the session.
+        hint = self._hint("var t := Engine.get_main_loop() as SceneTree\nreturn t.root",
+                          "Invalid access to property or key 'root' on a base object of type "
+                          "'null instance'")
+        self.assertIn("null", hint)
+        self.assertIn("get_tree()", hint)
 
     def test_an_unknown_api_question_points_at_the_instrument(self):
         hint = self._hint("return Score.new().x", "Invalid call. Nonexistent function 'boom'")
