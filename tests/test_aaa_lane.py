@@ -209,6 +209,18 @@ class ArtLaneToolTests(unittest.TestCase):
         self.assertIn(r.kind, ("outside-jail", "bad-args", "tool-error"))
         self.assertTrue(r.hint or r.error)
 
+    def test_an_asset_name_sent_as_only_is_refused_with_the_door_that_opens(self):
+        """`snake_03122026` (2026-12-08): the artist sent `only="snake_body_segment"` — a mesh
+        *name*, not a path — and the audit billed the mis-call as a budget breach ("nothing to
+        audit: … is not a directory") with no sentence saying what `only=` is. A mis-called tool
+        must teach the call (rule 18)."""
+        r = self.h.registry.call("assets_audit", {"only": "snake_body_segment"})
+        self.assertFalse(r.ok)
+        self.assertEqual(r.kind, "not-found")
+        self.assertIn("path", r.hint)
+        self.assertIn("whole project", r.hint,
+                      "the refusal must name the call that audits everything")
+
     def test_a_bible_the_operator_cannot_enforce_still_blocks_the_look_gates(self):
         """`art_status` is what QA reads to know whether a visual pass means anything."""
         r = self.h.registry.call("art_status", {})

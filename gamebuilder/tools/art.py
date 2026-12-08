@@ -155,6 +155,16 @@ class ArtTools:
                 except Exception as exc:                       # jail refusal is a tool error
                     raise ToolError(f"asset path refused: {exc}", kind="outside-jail",
                                     hint="audit paths must live inside the workspace") from None
+            # `only=` is a PATH, and the model keeps sending it an asset *name* (on
+            # snake_03122026, 2026-12-08: `only="snake_body_segment"` for a mesh it had just made).
+            # The audit then reported "nothing to audit: … is not a directory" as a budget breach —
+            # a mis-called tool billed as a broken project, with no sentence saying what `only=` is.
+            # A refusal that cannot be satisfied is a bug report (rule 19): name the door.
+            if not root.exists():
+                raise ToolError(f"only={only!r} does not exist under the workspace", kind="not-found",
+                                hint="`only=` is a path inside the project (one file or a folder, "
+                                     "e.g. 'Assets/Generated/snake_head.glb'), not an asset name — "
+                                     "omit it to audit the whole project, or pass the file's path")
         audit = audit_assets(root, budget=bud)
         summ = audit.summary()
         top = sorted((a for a in audit.assets if a.kind == "mesh"), key=lambda a: -a.tris)[:5]
