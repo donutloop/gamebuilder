@@ -2637,9 +2637,49 @@ class GameFactory:
         return True
 
     def _needs_art(self, feature: Feature) -> bool:
+        """Does this feature promise something the player can see?
+
+        The keyword match is word-boundary, not substring: ``"art" in "start"`` used to make every
+        feature that mentioned restarting look like an art feature. The vocabulary names *visual
+        assets* — the things an artist makes — not the game's dimension or its prose. A 2D-platformer
+        feature about jumping is a gameplay feature, and a bootstrap feature is setup, even though
+        both live in a game that will have art; the test suite holds both halves (the platformer is
+        designer-skippable, "Add the enemy mesh and shader" is not), and a vocabulary that catches
+        the dimension or the camera would collapse that distinction.
+
+        The design's ``assets`` promise is a second signal, but a **global** one: it is a promise
+        about the whole game, so reading it unconditionally makes *every* feature of an
+        asset-bearing game look like an art feature — a dry-run's bootstrap feature (detail
+        "(designer session defines this)") was the case that proved it. It is therefore consulted
+        only for a feature that has real detail to be about. The bug it exists for, on
+        `snake_03122026` (2026-12-07): the plan promised `assets.generate: [mesh, prop, material]`
+        and a look target, yet "Basic 3D scene and moving player" matched none of the keywords, the
+        artist was dropped, the designer was skipped (``_spec_is_ready``), nobody ever authored the
+        art bible, and every visual gate was stranded on an absence (``godot_cli_environment``:
+        "no look target has ever been written").
+        """
         blob = f"{feature.title} {feature.detail} {feature.acceptance}".lower()
-        return any(w in blob for w in ("mesh", "asset", "model", "material", "texture", "art",
-                                        "visual", "character", "enemy", "prop", "shader", "vfx"))
+        if any(re.search(r"\b" + re.escape(w) + r"\b", blob)
+               for w in ("mesh", "asset", "model", "material", "texture", "art", "visual",
+                         "character", "enemy", "prop", "shader", "vfx", "3d", "sprite",
+                         "tilemap", "particle", "animation")):
+            return True
+        # The design's own promise, for a feature with real detail to be about. A placeholder-detail
+        # feature — a bootstrap, whose detail is "(designer session defines this)" — is setup, not
+        # art, and the same threshold `_spec_is_ready` uses to call a spec thin.
+        if len(str(getattr(feature, "detail", "") or "").strip()) < 40:
+            return False
+        try:
+            from .production import PlanStore
+            plan = PlanStore(self.workspace).load()
+        except Exception:                                        # noqa: BLE001 - unknown never accuses
+            log.debug("the design could not be read for the art question", exc_info=True)
+            return False
+        if plan is None:
+            return False
+        a = getattr(plan, "assets", None)
+        return bool(getattr(a, "generate", None) or getattr(a, "borrow", None)
+                    or getattr(a, "blockout", None))
 
     # -------------------------------------------------------------- pipeline
     def _feature_pipeline(self, ap: Autopilot, feature: Feature, seed: str) -> FeatureOutcome:

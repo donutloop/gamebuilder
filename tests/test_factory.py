@@ -1803,6 +1803,78 @@ class FactoryPipelineTests(_TeamCase):
         self.assertTrue(stuck, "six role sessions of failure and no record that the loop changed tack")
 
 
+class NeedsArtTests(unittest.TestCase):
+    """`snake_03122026` (2026-12-07): the plan promised `assets.generate: [mesh, prop, material]`
+    and a look target, yet "Basic 3D scene and moving player" matched none of the art keywords, the
+    artist was dropped, nobody ever authored the art bible, and every visual gate was stranded on
+    an absence. Two bugs in one predicate: a substring match (`"art" in "start"` made every
+    restart feature look like art) and a design promise that was never consulted at all.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-fac-art-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _feat(title, detail="", acceptance=""):
+        from gamebuilder.core.roadmap import Feature
+        return Feature(id="f1", title=title, detail=detail, acceptance=acceptance)
+
+    def _save_default_plan(self):
+        from gamebuilder.core import production as pr
+        plan = pr.validate(pr.defaults("a neon snake that eats light"),
+                           description="a neon snake that eats light")
+        pr.PlanStore(self.tmp).save(plan)
+
+    def test_start_is_not_art(self):
+        # The mutation direction of the word-boundary fix: "art" inside "start" is not a promise
+        # of visual assets, and a restart feature that convenes an artist burns a session.
+        _, _, gf = make(self.tmp)
+        f = self._feat("Restart the game after game over",
+                       detail="Wire the restart action to reset the run state and reload the scene.")
+        self.assertFalse(gf._needs_art(f))
+
+    def test_a_3d_feature_is_art(self):
+        # The live-run feature that proved the bug: a dimension word is a visual promise.
+        _, _, gf = make(self.tmp)
+        self.assertTrue(gf._needs_art(self._feat("Basic 3D scene and moving player")))
+
+    def test_a_feature_that_promises_art_is_art(self):
+        _, _, gf = make(self.tmp)
+        self.assertTrue(gf._needs_art(self._feat("Add the enemy mesh and shader")))
+
+    def test_a_design_asset_promise_makes_a_real_feature_art(self):
+        # The plan's own promise is a second signal — but only for a feature with real detail to
+        # be about, or every feature of an asset-bearing game looks like an art feature.
+        _, _, gf = make(self.tmp)
+        self._save_default_plan()
+        f = self._feat("Grid collision and food spawn logic",
+                       detail="Implement grid-locked collision and the food spawn rule with tests.")
+        self.assertTrue(gf._needs_art(f))
+
+    def test_a_placeholder_detail_feature_is_not_made_art_by_the_promise(self):
+        # The dry-run's bootstrap feature: detail "(designer session defines this)" is setup, not
+        # art, even in a game whose plan promises meshes.
+        _, _, gf = make(self.tmp)
+        self._save_default_plan()
+        f = self._feat("Initialize Godot project and scene",
+                       detail="(designer session defines this)")
+        self.assertFalse(gf._needs_art(f))
+
+    def test_an_unreadable_plan_never_accuses(self):
+        # Absence is unknown, never a verdict: a torn production.json must not raise into the
+        # pipeline, and must not make every feature look like art.
+        _, _, gf = make(self.tmp)
+        (self.tmp / ".gamebuilder").mkdir(parents=True, exist_ok=True)
+        (self.tmp / ".gamebuilder" / "production.json").write_text("{not json")
+        f = self._feat("Grid collision and food spawn logic",
+                       detail="Implement grid-locked collision and the food spawn rule with tests.")
+        self.assertFalse(gf._needs_art(f))
+
+
 class QualityBarTests(unittest.TestCase):
     """'AAA' only means something if a machine can refuse something."""
 
