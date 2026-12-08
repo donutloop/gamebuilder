@@ -399,6 +399,29 @@ class AgentLoopTests(unittest.TestCase):
         fed = [m for m in self.h.session.messages() if m.role == "tool"]
         self.assertTrue(fed and "valid JSON" in fed[-1].content)
 
+    def test_the_tool_end_event_carries_the_whole_verdict_not_a_bare_cut(self):
+        """`snake_03122026` (2026-12-08): the event text was `[:400]` — a bare slice with no
+        accounting — so a GB_SCENE failure whose engine diagnosis began at character 353 was cut
+        mid-word, and every consumer that clips *with* accounting (the feed's display summarize,
+        the JSON plane and the journal at 4000, the run log at 2000) was starved of the bytes it
+        was designed to clip. The one line that explained a red pass reached nobody (rule 20)."""
+        events: list = []
+        self.h.agent.on_event = events.append
+        tail_marker = "THE_TAIL_IS_THE_ANSWER_9f3a"
+        body = ("GB_SCENE add: FAIL res://scenes/main.tscn\n" + "x" * 600
+                + f"\n{tail_marker}")
+        self._with([{"tools": [("fs_write", {"path": "long.txt", "content": body})]},
+                    {"tools": [("fs_read", {"path": "long.txt"})]},
+                    {"text": "done"}])
+        res = self.h.agent.run("write and read a long file")
+        self.assertEqual(res.tool_calls, 2, res.error or "")
+        ends = [e for e in events if e.kind == "tool_end" and e.tool_name == "fs_read"]
+        self.assertTrue(ends, "no tool_end event was emitted")
+        text = ends[-1].text or ""
+        self.assertIn(tail_marker, text,
+                      "the event text was cut before the diagnosis — the consumers clip with "
+                      "accounting and were given nothing to clip")
+
     def test_a_truncated_call_never_kills_the_session_on_replay(self):
         """The failure this whole path exists for.
 
