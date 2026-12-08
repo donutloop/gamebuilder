@@ -2154,6 +2154,30 @@ class ReworkHandoffTests(_TeamCase):
         self.assertIn("captured no machine verdict", block3,
                       "an omitted fact reads exactly like a false one")
 
+    def test_a_long_captured_verdict_is_clipped_pointing_at_the_capture_s_own_log(self):
+        """`snake_03122026` (2026-12-08): the clip branch read `v.log_path` — a name nothing bound
+        in this scope — and the NameError crashed the whole feature pipeline on the first rework
+        whose QA verdict ran long (one clip line killed the feature). The excerpt must keep head
+        *and* tail and name the capture's own verify-log artefact as the file holding the rest
+        (rule 20); `Record` has no `log_path`, the log lives in its artefacts.
+        """
+        from gamebuilder.core.evidence import Artefact, Record
+        from gamebuilder.core.roadmap import Feature
+        _, _, gf = make(self.tmp)
+        feat = Feature(id="f-long", title="Player can land")
+        long_verdict = ("FAIL tests/test_a.gd::test_b: expected true\n" + "x" * 2000
+                        + "\ntests: total=1 passed=0 failed=1 RED")
+        cap = Record(tool="godot_cli_test", exit_code=1, verdict=long_verdict,
+                     tests_passed=0, tests_failed=1,
+                     artefacts=[Artefact(kind="verify-log", path="/gb/full-engine.log")])
+        qa = F.RoleRun(role="qa", captures=[cap])
+        brief = gf._rework_brief(feat, "player.gd:41 — fix it", [qa])
+        self.assertIn("tests: total=1", brief,
+                      "the tail of a long verdict was cut off — the tally is the last line")
+        self.assertIn("/gb/full-engine.log", brief,
+                      "the excerpt did not name the file holding the uncut bytes")
+        self.assertIn("dropped", brief, "a cut that does not say it is a cut is a lie")
+
     def test_the_handoff_is_data_and_never_a_widened_role(self):
         """The reviewer's prose may inform the fixer, not instruct it — the same fence the library
         listings and the lesson store live behind (`test_a_lesson_never_widens_a_role…`)."""

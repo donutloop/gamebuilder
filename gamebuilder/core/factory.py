@@ -3452,7 +3452,15 @@ class GameFactory:
                 else " (no test tally in this capture)"
             verdict = str(getattr(cap, "verdict", "") or "").strip()
             if len(verdict) > 700:
-                verdict = diag.clip(verdict, 1400, full=str(v.log_path or ""))
+                # The excerpt must name the file holding the uncut bytes (rule 20), and for a QA
+                # capture that file is the capture's own verify-log artefact — `Record` has no
+                # `log_path`. This branch read `v.log_path`, a name nothing bound, and the
+                # NameError crashed the whole feature pipeline on the first rework whose verdict ran
+                # long (snake_03122026, 2026-12-08): one clip line killed the feature.
+                log = next((str(a.path) for a in (getattr(cap, "artefacts", None) or [])
+                            if getattr(a, "kind", "") == "verify-log"
+                            and not getattr(a, "missing", False)), "")
+                verdict = diag.clip(verdict, 1400, full=log)
             lines.append(f"QA's machine capture for this feature: "
                          f"{getattr(cap, 'tool', 'verify')} exited "
                          f"{getattr(cap, 'exit_code', '?')}{tally}.\n{verdict}")
