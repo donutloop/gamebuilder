@@ -639,7 +639,10 @@ def _design_phase(cfg, ws: Path, parts: dict, decision: SessionDecision, args,
             # The same rule `metrics.billed` owns for the two lanes that bill themselves: a server
             # that sent no usage block did not make this session free, it left the figure unmeasured.
             tokens = int(cost.get("tokens_in") or 0) + int(cost.get("tokens_out") or 0)
-            metrics.role(role="design", ok=True, turns=1, tool_calls=0,
+            # `turns` is the number of completions the design actually cost: a refused answer is
+            # asked for again (rule 37's distinction), and a cost block that printed `1` for a design
+            # that took two completions is the confident zero's cousin — the under-count.
+            metrics.role(role="design", ok=True, turns=int(cost.get("calls") or 1), tool_calls=0,
                          wall_s=float(cost.get("wall_s") or 0.0),
                          tokens=tokens if tokens else None,
                          reads=0, note=f"designed {plan.title!r} ({plan.source})")

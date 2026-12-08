@@ -314,6 +314,89 @@ class AskTests(unittest.TestCase):
         for needle in ("acceptance", "licence", "input_actions", "playtest"):
             self.assertIn(needle, p, f"the design brief never asked about {needle}")
 
+    # -- the retry lane: a refusal is a draft, an outage is an outage -------------------------
+
+    def test_a_refused_design_is_asked_again_with_the_refusal_quoted_back(self):
+        """`snake_03122026` (2026-12-07): one empty array cost the whole session its design — the
+        loop threw the model's answer away and built to the generic fallback. A refusal on one
+        field is a draft worth one more round (rule 37's distinction, which the design lane never
+        got): the refusal is quoted back and the **whole** design is re-answered.
+        """
+        bad = json.dumps(good_raw(palette=["midnight"]))       # a palette of words: refused
+        good = json.dumps(good_raw())
+        client = SeqClient([bad, good], usage={"prompt_tokens": 100, "completion_tokens": 50})
+        plan, problems = pr.ask(client, description="a neon snake")
+        self.assertEqual(problems, [])
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.source, "model")
+        self.assertEqual(client.calls, 2, "a refused draft must be re-asked, not discarded")
+        self.assertIn("REFUSED", client.seen_prompt,
+                      "the re-ask never told the model its answer was refused")
+        self.assertIn("palette", client.seen_prompt,
+                      "the re-ask must quote the validator's own field, not a paraphrase")
+
+    def test_the_retry_bills_every_completion_the_design_actually_cost(self):
+        # Two completions cost two: the cost block that printed the last call's usage is the
+        # confident zero's cousin — the under-count (rule 15's discipline, applied to retries).
+        bad = json.dumps(good_raw(palette=["midnight"]))
+        client = SeqClient([bad, json.dumps(good_raw())],
+                           usage={"prompt_tokens": 100, "completion_tokens": 50})
+        plan, _ = pr.ask(client, description="a neon snake")
+        self.assertEqual(plan.cost["calls"], 2)
+        self.assertEqual(plan.cost["tokens_in"], 200)
+        self.assertEqual(plan.cost["tokens_out"], 100)
+
+    def test_a_transport_fault_is_an_outage_and_is_never_re_asked(self):
+        # Burning the retry budget on a dead endpoint is paying for the same nothing twice.
+        client = DeadClient()
+        plan, problems = pr.ask(client, description="a neon snake")
+        self.assertIsNone(plan)
+        self.assertEqual(client.calls, 1,
+                         "an outage is not a draft: it must not be asked for again")
+        self.assertTrue(problems and "design call failed" in problems[0])
+
+    def test_a_refusal_that_survives_the_retry_budget_is_reported_not_padded(self):
+        bad = json.dumps(good_raw(palette=["midnight"]))
+        client = SeqClient([bad, bad])
+        plan, problems = pr.ask(client, description="a neon snake", retries=1)
+        self.assertIsNone(plan)
+        self.assertEqual(client.calls, 2, "the budget is retries + 1 attempts")
+        self.assertTrue(problems and "palette" in problems[0],
+                        "the artefact must keep the refusal so the operator sees why")
+
+    def test_retries_zero_asks_once(self):
+        bad = json.dumps(good_raw(palette=["midnight"]))
+        client = SeqClient([bad, json.dumps(good_raw())])   # a good answer exists, must not be used
+        plan, problems = pr.ask(client, description="a neon snake", retries=0)
+        self.assertIsNone(plan)
+        self.assertEqual(client.calls, 1)
+
+
+class SeqClient(StubClient):
+    """An endpoint whose answer changes per call — the retry lane's fixture.
+
+    Still a contract: every call is bound against the real client's signature by
+    `StubClient.complete`, and usage goes through the product's own door.
+    """
+
+    def __init__(self, texts: list[str], **kw):
+        super().__init__(texts[0], **kw)
+        self._pending = list(texts[1:])
+
+    def complete(self, prompt, **kw):                        # noqa: D102
+        res = super().complete(prompt, **kw)
+        if self._pending:
+            self.text = self._pending.pop(0)
+        return res
+
+
+class DeadClient(StubClient):
+    """An endpoint that is down: every call raises, and the call count proves it was asked once."""
+
+    def complete(self, prompt, **kw):                        # noqa: D102
+        self.calls += 1
+        raise ConnectionError("endpoint refused the connection")
+
 
 class DesignTests(unittest.TestCase):
     def setUp(self) -> None:

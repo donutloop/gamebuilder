@@ -360,7 +360,8 @@ def validate(raw: dict[str, Any], *, description: str = "",
     def strs(field_: str, val: Any, cap: int, *, minimum: int = 0) -> list[str]:
         got = _words(val, cap)
         if len(got) < minimum:
-            raise bad(field_, f"needs at least {minimum} entr(y|ies), got {len(got)}")
+            plural = "entry" if minimum == 1 else "entries"
+            raise bad(field_, f"needs at least {minimum} {plural}, got {len(got)}")
         return got
 
     title = " ".join(str(raw.get("title") or "").split())[:80]
@@ -676,18 +677,45 @@ def _extract(blob: str) -> dict[str, Any] | None:
     return None
 
 
+def _retry_feedback(problems: list[str]) -> str:
+    """The sentence appended to the prompt when an answer was refused and is asked for again.
+
+    The architecture lane learned this the hard way (rule 37): *an endpoint that answered is asked
+    again; one that is down is asked once*. A design refused on one field — `post: []`, a look that
+    names nothing — is a draft, not a dead endpoint, and throwing the whole answer away for it is how
+    the 2026-12-07 `snake_03122026` run ended up building to the generic fallback (title "Food", no
+    causal claim, an idle causal lane) because the model left one array empty. The refusal is quoted
+    back verbatim, and the model is told to re-answer the **whole** design, not just the field.
+    """
+    return ("\n\nYour previous answer was REFUSED by the validator, and the whole design was about "
+            "to be thrown away for it. Fix exactly what is named below and answer again with the "
+            "complete design — every field, not just the fixed one:\n"
+            + "\n".join(f"- {p}" for p in problems)
+            + "\nAn empty field is still a field you must answer: give the smallest real value this "
+              "game actually has, because a budget or a list nobody filled is a measurement the "
+              "gates will read as absent.")
+
+
 def ask(client, *, description: str, allowed_licences: list[str] | None = None,
-        model: str = "", max_tokens: int = 2600) -> tuple[Plan | None, list[str]]:
-    """One strict-schema completion that designs the game.
+        model: str = "", max_tokens: int = 2600,
+        retries: int = 1) -> tuple[Plan | None, list[str]]:
+    """A strict-schema completion that designs the game, asked again when it is refused.
 
     Returns `(plan, problems)`. `plan` is None when there is no answer to believe — no client, a
-    transport fault, prose instead of JSON. It is **never** a half-validated plan: a design that
-    cannot be enforced is worse than the default one, because the loop will believe whichever file
-    it found.
+    transport fault, or an answer the validator refuses after the retry budget. It is **never** a
+    half-validated plan: a design that cannot be enforced is worse than the default one, because the
+    loop will believe whichever file it found.
+
+    `retries` is the number of *re-asks* after a refusal (0 = ask once). A refusal is only ever
+    re-asked when the endpoint **answered** — prose instead of JSON, or JSON the validator refuses —
+    because that is a draft worth one more round; a transport fault is an outage, and burning it
+    through every round is paying for the same nothing. This mirrors the architecture lane's rule 37
+    distinction, which the design lane never got: on the live run a single empty `post` array cost
+    the entire session its design.
     """
     if client is None or not hasattr(client, "complete"):
         return None, ["no model available to design with"]
-    prompt = (
+    base_prompt = (
         "Design this game from scratch for a single NVIDIA GB10 (one GPU, 60 fps target, "
         "llvmpipe screenshots, local model only).\n\n"
         f"What the operator asked for: {description!r}\n\n"
@@ -732,43 +760,61 @@ def ask(client, *, description: str, allowed_licences: list[str] | None = None,
         "rests on."
     )
     t0 = time.time()
-    try:
-        # NOTE the `model=` that is *not* here. `LLMClient.complete` has never accepted one — this
-        # box serves one resident set of weights, and the model is the config's to choose — so every
-        # design run in the field died on `TypeError: complete() got an unexpected keyword argument
-        # 'model'`, which the broad except below turned into a tidy "refused" line and the loop
-        # quietly built to the default plan. The tests missed it because their stub took `**kw`.
-        # `AskTests.test_the_call_matches_the_real_clients_own_signature` now checks it against
-        # `inspect.signature`, which is the only thing in the room that knows the truth.
-        res = client.complete(prompt, system=PLAN_SYSTEM, thinking=False,
-                              max_tokens=max_tokens,
-                              extra={"response_format": {
-                                  "type": "json_schema",
-                                  "json_schema": {"name": "production_plan",
-                                                  "schema": SCHEMA, "strict": True}}})
-    except Exception as exc:                                    # noqa: BLE001 - no answer is one
-        return None, [f"the design call failed: {exc}"]
-    usage = getattr(res, "usage", None)
     # Named by whoever answered, not by whoever asked: a cost block claiming a model nobody queried
-    # is the same fiction as a token count invented for a contributor that reported none.
-    cost = {"calls": 1,
-            "model": model or str(getattr(res, "model", "") or ""),
-            "tokens_in": int(getattr(usage, "prompt_tokens", 0) or 0),
-            "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
-            "wall_s": round(time.time() - t0, 2)}
-    data = _extract(getattr(res, "text", "") or "")
-    if not data:
-        return None, [f"the design came back as prose, not JSON: "
-                      f"{(getattr(res, 'text', '') or '')[:120]!r}"]
-    try:
-        plan = validate(data, description=description,
-                        allowed_licences=allowed_licences, source="model")
-        plan.cost = cost
-        return plan, []
-    except PlanError as exc:
-        # Refused, not repaired. The problems go in the artefact so the operator can see *why* the
-        # loop is building to the default design instead of the one the model proposed.
-        return None, [f"{exc.kind}: {exc}"]
+    # is the same fiction as a token count invented for a contributor that reported none. Accumulated
+    # across the retry budget, because a design that cost two completions cost two.
+    cost = {"calls": 0, "model": model or "", "tokens_in": 0, "tokens_out": 0, "wall_s": 0.0}
+    feedback = ""
+    problems: list[str] = []
+    for attempt in range(max(0, int(retries)) + 1):
+        prompt = base_prompt + feedback
+        try:
+            # NOTE the `model=` that is *not* here. `LLMClient.complete` has never accepted one — this
+            # box serves one resident set of weights, and the model is the config's to choose — so every
+            # design run in the field died on `TypeError: complete() got an unexpected keyword argument
+            # 'model'`, which the broad except below turned into a tidy "refused" line and the loop
+            # quietly built to the default plan. The tests missed it because their stub took `**kw`.
+            # `AskTests.test_the_call_matches_the_real_clients_own_signature` now checks it against
+            # `inspect.signature`, which is the only thing in the room that knows the truth.
+            res = client.complete(prompt, system=PLAN_SYSTEM, thinking=False,
+                                  max_tokens=max_tokens,
+                                  extra={"response_format": {
+                                      "type": "json_schema",
+                                      "json_schema": {"name": "production_plan",
+                                                      "schema": SCHEMA, "strict": True}}})
+        except Exception as exc:                                # noqa: BLE001 - no answer is one
+            # A transport fault is an outage, not a draft: it is reported, never re-asked.
+            return None, [f"the design call failed: {exc}"]
+        usage = getattr(res, "usage", None)
+        cost["calls"] += 1
+        cost["model"] = cost["model"] or str(getattr(res, "model", "") or "")
+        cost["tokens_in"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+        cost["tokens_out"] += int(getattr(usage, "completion_tokens", 0) or 0)
+        cost["wall_s"] = round(time.time() - t0, 2)
+        data = _extract(getattr(res, "text", "") or "")
+        if not data:
+            problems = [f"the design came back as prose, not JSON: "
+                        f"{(getattr(res, 'text', '') or '')[:120]!r}"]
+            if attempt < retries:
+                feedback = _retry_feedback(problems)
+                continue
+            return None, problems
+        try:
+            plan = validate(data, description=description,
+                            allowed_licences=allowed_licences, source="model")
+            plan.cost = cost
+            return plan, []
+        except PlanError as exc:
+            # Refused, not repaired — but a refusal is a draft, so it is asked for again with the
+            # refusal quoted back, until the retry budget is spent. The problems go in the artefact
+            # so the operator can see *why* the loop is building to the default design instead of the
+            # one the model proposed.
+            problems = [f"{exc.kind}: {exc}"]
+            if attempt < retries:
+                feedback = _retry_feedback(problems)
+                continue
+            return None, problems
+    return None, problems
 
 
 # ------------------------------------------------------------------------ store
