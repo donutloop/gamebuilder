@@ -69,6 +69,19 @@ PRELOAD_RE = re.compile(r"\b(?:load|preload|ResourceLoader\.exists)\s*\(\s*[\"']
 # a variable mode, or a constructed path is never accused.
 RES_WRITE_RE = re.compile(
     r"FileAccess\.open\(\s*[\"'][^\"']*res://[^\"']*[\"']\s*,\s*FileAccess\.(WRITE_READ|WRITE)\b")
+# import_process.rst: imported assets (images/audio/fonts/3D) are stored in .godot/imported/ and
+# the *originals* are not exported, so FileAccess on one works in the editor and breaks in the
+# export — ResourceLoader/load() is the door that resolves the imported copy. Deliberately
+# conservative: only extensions Godot always imports, and only a literal res:// path. Native
+# formats (.json/.txt/.cfg/.csv/.tres/…) are never matched, so reading those with FileAccess
+# (the correct thing) is not accused.
+IMPORTED_ASSET_EXT = ("png|jpg|jpeg|webp|bmp|tga|svg|exr|hdr|wav|ogg|mp3|"
+                      "ttf|otf|woff2|woff|glb|gltf|fbx|obj")
+RES_READ_RE = re.compile(
+    r"FileAccess\.open\(\s*[\"'][^\"']*res://[^\"']*\.(?:" + IMPORTED_ASSET_EXT + r")[\"']"
+    r"\s*(?:,\s*([A-Za-z_][\w.]*))?\s*\)")
+_RES_WRITE_MODES = {"FileAccess.WRITE", "FileAccess.WRITE_READ", "WRITE", "WRITE_READ"}
+_RES_READ_MODES = {"FileAccess.READ", "READ"}
 TOOL_RE = re.compile(r"^\s*@tool\b", re.M)
 
 #: `project.godot` values that must come from this set for the engine to boot at all.
@@ -655,12 +668,29 @@ class ScriptInfo:
     funcs: list[str] = field(default_factory=list)
     refs: list[str] = field(default_factory=list)      # res:// paths it loads/preloads
     res_writes: list[int] = field(default_factory=list)  # line numbers of res:// WRITE opens
+    res_reads: list[int] = field(default_factory=list)   # line numbers of res:// imported-asset READs
     lines: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {"path": self.rel, "extends": self.extends, "class_name": self.class_name,
                 "signals": self.signals, "funcs": self.funcs, "refs": self.refs,
                 "lines": self.lines}
+
+
+def _res_read_lines(text: str) -> list[int]:
+    """Line numbers of FileAccess.open calls that READ an imported asset from res://.
+
+    The mode decides: an absent mode defaults to READ, and an explicit FileAccess.READ is a read;
+    a WRITE/WRITE_READ mode is the *write* bug (RES_WRITE_RE already flags it, so it is skipped
+    here rather than double-reported); anything else (a variable) is unknown and never accused."""
+    out: list[int] = []
+    for m in RES_READ_RE.finditer(text):
+        mode = (m.group(1) or "").strip()
+        if mode in _RES_WRITE_MODES:
+            continue
+        if mode == "" or mode in _RES_READ_MODES:
+            out.append(text[:m.start()].count("\n") + 1)
+    return out
 
 
 def scan_script(path: Path, rel: str, res: str) -> ScriptInfo:
@@ -677,6 +707,7 @@ def scan_script(path: Path, rel: str, res: str) -> ScriptInfo:
                       refs=sorted(set(PRELOAD_RE.findall(text))),
                       res_writes=[text[:m.start()].count("\n") + 1
                                   for m in RES_WRITE_RE.finditer(text)],
+                      res_reads=_res_read_lines(text),
                       lines=text.count("\n") + 1)
 
 
@@ -1147,15 +1178,17 @@ def scan_project(project: Path) -> ProjectScan:
                 scan.add(rel, "missing-loaded-resource",
                          f'load("{r}") names a file that does not exist',
                          hint="create the resource, or guard with ResourceLoader.exists()")
-        # A write to res:// is a bug that no engine pass can see: headless validation runs against
-        # a writable project dir, so it goes green, and the failure only appears in the exported
-        # game where res:// is read-only (data_paths.rst). @tool scripts are editor context (res://
-        # is writable there by design), and the harness/tests are not shipped game code — all skipped.
-        if (info.res_writes and not info.tool
-                and not rel.startswith("tools/gb_")
-                and not rel.endswith(("gb_assert.gd", "gb_lint.gd", "gb_harness.gd",
-                                      "gb_eval.gd", "gb_scene.gd"))
-                and not rel.startswith("tests/") and "/tests/" not in rel):
+        # Writes *and* reads of res:// are bugs no engine pass can see: headless validation runs
+        # against a writable project dir, so both go green, and the failure only appears in the
+        # exported game (res:// is read-only; imported-asset originals are not exported).
+        # @tool scripts are editor context (res:// writable by design), and the harness/tests are
+        # not shipped game code — all skipped.
+        shipped_game_code = (not info.tool
+                             and not rel.startswith("tools/gb_")
+                             and not rel.endswith(("gb_assert.gd", "gb_lint.gd", "gb_harness.gd",
+                                                   "gb_eval.gd", "gb_scene.gd"))
+                             and not rel.startswith("tests/") and "/tests/" not in rel)
+        if shipped_game_code:
             for ln in info.res_writes:
                 scan.add(rel, "res-write-readonly",
                          f"writes to res:// at runtime — the exported game's res:// is read-only, "
@@ -1164,6 +1197,15 @@ def scan_project(project: Path) -> ProjectScan:
                          hint="persistent data belongs in user:// (FileAccess.open(\"user://…\", "
                               "FileAccess.WRITE)) — data_paths.rst: user:// is guaranteed writable "
                               "even in an exported project")
+            for ln in info.res_reads:
+                scan.add(rel, "res-read-imported",
+                         f"reads an imported asset from res:// with FileAccess — the exported game "
+                         f"ships only the .godot/imported/ copy, so this breaks there (it passes "
+                         f"every headless pass)",
+                         line=ln, severity="warning",
+                         hint="use load()/ResourceLoader.load() instead — it resolves the imported "
+                              "copy (import_process.rst); FileAccess only sees the un-imported "
+                              "original, which the export does not include")
         if info.class_name:
             if info.class_name in class_names:
                 scan.add(rel, "duplicate-class-name",

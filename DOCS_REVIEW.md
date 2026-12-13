@@ -78,6 +78,11 @@ Status legend: `[ ]` candidate · `[x]` implemented · `[-]` rejected (reason)
   GAP: the scanner checked `missing-loaded-resource` but never a runtime *write*
   to res:// — a save that passes every headless pass (writable project dir under
   `--path .`) and only fails in the export. Implemented (see list #3).
+- `tutorials/assets_pipeline/import_process.rst` — READ. Imported assets
+  (images/audio/fonts/3D) live in `.godot/imported/`; the *originals* are not
+  exported, so `FileAccess` on one works in the editor and breaks in the export
+  (`ResourceLoader`/`load()` is the door that resolves the imported copy). GAP:
+  the read-side mirror of #3 was unchecked. Implemented (see list #4).
 - Game-content tutorials (2d/3d/animation/audio/shaders/ui/physics/navigation/
   networking/rendering/math/i18n/assets_pipeline/plugins/platform/xr/migrating)
   — scanned by heading. These teach *making specific games*, not dev tools;
@@ -118,6 +123,18 @@ Status legend: `[ ]` candidate · `[x]` implemented · `[-]` rejected (reason)
    design), tests/ and the gb_* harness (not shipped game code). 8 new tests in
    `ResWriteReadOnlyTests`, mutation-checked (disabling the check fails 2). 109
    green in-module; 289 across the scanner-heavy lanes.
+4. **Flag FileAccess reads of imported assets** (`godot_project.py` + tests) —
+   **DONE**. import_process.rst: the read-side mirror of #3 — an imported asset
+   read with `FileAccess` passes every headless pass and breaks in the export
+   (only the `.godot/imported/` copy ships). A `res-read-imported` **warning**
+   now fires on `FileAccess.open("res://…<imported-ext>", …)` where the mode is
+   absent (defaults to READ) or `FileAccess.READ`. Conservative by design: only
+   extensions Godot always imports (images/audio/fonts/3D), a literal res:// path,
+   and a mode check so a WRITE is left to #3 (never double-reported) and a
+   variable mode is unknown (never accused). Native formats (.json/.txt/.cfg/…)
+   are the *correct* FileAccess target and are never matched. Skips @tool/tests/
+   harness like #3. 9 new tests in `ResReadImportedTests`, mutation-checked
+   (disabling it fails 3). 118 green in-module; 289 across the scanner-heavy lanes.
 
 ## Rejected
 
