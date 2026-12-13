@@ -4302,8 +4302,7 @@ class GameFactory:
                 diff = ""
         frame, _size = self._latest_frame(0.0)
         state = self._frame_review_state(frame)
-        frame_note = (f"{frame} reviewed, severity={state.get('frame_severity') or 'ok'}"
-                      if state.get("frame_reviewed") else "")
+        frame_note = self._frame_note(frame, state)
         model = getattr(getattr(harness, "cfg", None), "llm", None)
         rep = ask_acceptance(client, feature=feature, expected=expected, verdict=run.verdict,
                              diff=diff, frame_note=frame_note,
@@ -4877,11 +4876,41 @@ class GameFactory:
             if not review_is_current(frame):
                 return {"frame_reviewed": False}
             rv = load_review(frame) or {}
+            # The *detail* travels with the severity. A note that says only "severity=blocking" made
+            # QA answer "Frame review flagged blocking but no accompanying detail was provided" on
+            # snake_13122026 — the reviewer of the frame knew exactly what was wrong (it wrote it in
+            # the artefact) and the acceptance question never saw it, so the criterion was failed
+            # against a description nobody could act on. observed/missing/fix are the reviewer's own
+            # words, clipped, and they are the difference between a defect and a rumour.
             return {"frame_reviewed": True,
                     "frame_blank": bool(rv.get("blank")),
-                    "frame_severity": str(rv.get("severity") or "").lower()}
+                    "frame_severity": str(rv.get("severity") or "").lower(),
+                    "frame_observed": str(rv.get("observed") or "")[:300],
+                    "frame_missing": [str(m)[:120] for m in (rv.get("missing") or [])][:4],
+                    "frame_fix": str(rv.get("fix") or "")[:200]}
         except Exception:                                       # noqa: BLE001 - evidence gathering
             return {"frame_reviewed": False}
+
+    @staticmethod
+    def _frame_note(frame: str, state: dict[str, Any]) -> str:
+        """The frame review as the acceptance question should see it: the verdict *and* the words.
+
+        A bare "severity=blocking" is a verdict with no witness — QA failed a criterion against it
+        and then said, in as many words, that no detail had been provided. The reviewer of the frame
+        wrote what was wrong into the artefact; this carries those words (clipped) so the criterion
+        is judged against a description a programmer could act on, not a rumour.
+        """
+        if not state.get("frame_reviewed"):
+            return ""
+        bits = [f"{frame} reviewed, severity={state.get('frame_severity') or 'ok'}"
+                + (", blank frame" if state.get("frame_blank") else "")]
+        if state.get("frame_observed"):
+            bits.append(f"observed: {state['frame_observed']}")
+        if state.get("frame_missing"):
+            bits.append("missing: " + "; ".join(state["frame_missing"]))
+        if state.get("frame_fix"):
+            bits.append(f"fix: {state['frame_fix']}")
+        return " · ".join(bits)
 
     def _latest_frame(self, t_start: float) -> tuple[str, int]:
         """A frame captured *during this feature* — an old screenshot proves nothing about new code."""

@@ -2089,6 +2089,71 @@ class QualityBarTests(unittest.TestCase):
         self.assertEqual(rep.outcomes[0].quality["bar"], "aaa")
 
 
+class FrameReviewDetailTests(unittest.TestCase):
+    """The frame review's *detail* must reach the acceptance brief, not just its severity.
+
+    On snake_13122026 QA answered "Frame review flagged blocking severity; No scene or script files
+    visible in diff" because the note carried only `severity=blocking` — the reviewer of the frame
+    had written exactly what was wrong into the artefact, and the acceptance question never saw it,
+    so the criterion was failed against a description nobody could act on. observed/missing/fix are
+    the reviewer's own words; they are the difference between a defect and a rumour.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-framedetail-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _frame_with_review(self, critique):
+        """A frame plus a *current* review artefact (sha + mtime match), the way vision writes it."""
+        frame = self.tmp / "last.png"
+        frame.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+        st = frame.stat()
+        review = {"ev": "vision_review", "frame": str(frame),
+                  "frame_sha256": hashlib.sha256(frame.read_bytes()).hexdigest(),
+                  "frame_mtime": st.st_mtime, "frame_bytes": st.st_size,
+                  **critique}
+        (self.tmp / "last.png.review.json").write_text(json.dumps(review), encoding="utf-8")
+        return str(frame)
+
+    def test_the_review_detail_travels_with_the_severity(self):
+        frame = self._frame_with_review({
+            "blank": True, "readable": False, "severity": "blocking",
+            "observed": "a uniform dark-grey frame, no geometry",
+            "missing": ["Snake not visible", "Grid floor not visible"],
+            "fix": "Initialize the scene camera and add the snake"})
+        state = F.GameFactory._frame_review_state(frame)
+        self.assertTrue(state["frame_reviewed"])
+        self.assertTrue(state["frame_blank"])
+        self.assertEqual(state["frame_severity"], "blocking")
+        self.assertIn("uniform dark-grey", state["frame_observed"])
+        self.assertEqual(state["frame_missing"], ["Snake not visible", "Grid floor not visible"])
+        self.assertIn("camera", state["frame_fix"])
+
+    def test_the_acceptance_note_carries_observed_missing_and_fix(self):
+        frame = self._frame_with_review({
+            "blank": True, "readable": False, "severity": "blocking",
+            "observed": "a uniform dark-grey frame, no geometry",
+            "missing": ["Snake not visible", "Grid floor not visible"],
+            "fix": "Initialize the scene camera and add the snake"})
+        state = F.GameFactory._frame_review_state(frame)
+        note = F.GameFactory._frame_note(frame, state)
+        self.assertIn("severity=blocking", note)
+        self.assertIn("blank frame", note)
+        self.assertIn("observed: a uniform dark-grey frame", note)
+        self.assertIn("missing: Snake not visible; Grid floor not visible", note)
+        self.assertIn("fix: Initialize the scene camera", note)
+
+    def test_a_frame_nobody_reviewed_has_no_note(self):
+        frame = self.tmp / "unreviewed.png"
+        frame.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+        state = F.GameFactory._frame_review_state(str(frame))
+        self.assertFalse(state.get("frame_reviewed"))
+        self.assertEqual(F.GameFactory._frame_note(str(frame), state), "")
+
+
 class ReworkHandoffTests(_TeamCase):
     """The fix pass is handed the diagnosis; it does not pay the GPU to rediscover it.
 
