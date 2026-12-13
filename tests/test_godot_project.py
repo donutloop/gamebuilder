@@ -367,6 +367,216 @@ class StructuralProblemTests(unittest.TestCase):
         self.assertIn("load-steps-mismatch", {p.code for p in scan.warnings()})
 
 
+class TscnFormatHardeningTests(unittest.TestCase):
+    """The TSCN spec (godot-docs/engine_details/file_formats/tscn.rst) names import failures the
+    boot pass cannot see: `--quit` never loads an unreferenced scene, so a second root, a root
+    with a parent, or a resource reference to an id the file never declares all pass verify green
+    and only explode when something finally loads the scene. These are the offline oracle's job.
+    Every check is asserted both ways — the defect is caught, and a healthy file is not accused."""
+
+    def codes(self, rel: str, text: str) -> set[str]:
+        return {p.code for p in gp.scan_project(base_project({rel: text})).problems}
+
+    def scan_of(self, rel: str, text: str):
+        return gp.scan_project(base_project({rel: text}))
+
+    # --- scene root structure -------------------------------------------------------------
+    def test_a_second_root_is_an_error(self):
+        # tscn.rst: "All scene files should have exactly one scene root. If it doesn't, Godot
+        # will fail to import the file." A node with no parent= after the first is a second root.
+        self.assertIn("second-root", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            '[node name="B" type="Node2D"]\n'))
+        self.assertFalse(self.scan_of("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            '[node name="B" type="Node2D"]\n').ok, "a second root blocks the milestone")
+
+    def test_a_root_that_carries_a_parent_is_an_error(self):
+        # The root must have NO parent= attribute. parent="." keeps it out of bad-node-parent so
+        # this asserts the new check in isolation.
+        self.assertIn("bad-scene-root", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D" parent="."]\n'))
+
+    def test_a_healthy_single_root_is_not_accused(self):
+        codes = self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            '[node name="B" type="Node2D" parent="."]\n')
+        self.assertNotIn("second-root", codes)
+        self.assertNotIn("bad-scene-root", codes)
+
+    # --- undeclared resource references ---------------------------------------------------
+    def test_a_property_referencing_an_undeclared_ext_resource_is_an_error(self):
+        self.assertIn("unknown-resource-ref", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            'mesh = ExtResource("nope")\n'))
+
+    def test_a_property_referencing_an_undeclared_sub_resource_is_an_error(self):
+        self.assertIn("unknown-resource-ref", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            'shape = SubResource("nope")\n'))
+
+    def test_an_instance_of_an_undeclared_scene_is_an_error(self):
+        self.assertIn("unknown-resource-ref", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="UI" type="Node" '
+            'instance=ExtResource("nope")]\n'))
+
+    def test_a_declared_sub_resource_reference_is_not_accused(self):
+        # The mutation direction: the check may never fire on a reference the file does declare.
+        codes = self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[sub_resource type="SphereShape3D" id="s1"]\n'
+            '[node name="A" type="Node2D"]\nshape = SubResource("s1")\n')
+        self.assertNotIn("unknown-resource-ref", codes)
+        self.assertNotIn("sub-resource-order", codes)
+
+    # --- sub_resource ordering -------------------------------------------------------------
+    def test_a_sub_resource_referencing_a_later_sub_resource_is_an_error(self):
+        # tscn.rst: "the referring resource must appear before the reference to it" — B (line 2)
+        # points at A, which is only declared at line 4.
+        self.assertIn("sub-resource-order", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n'
+            '[sub_resource type="ArrayMesh" id="B"]\n'
+            '_surfaces = [{ "material": SubResource("A") }]\n'
+            '[sub_resource type="SphereShape3D" id="A"]\n'))
+
+    def test_a_sub_resource_referencing_an_earlier_sub_resource_is_fine(self):
+        codes = self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n'
+            '[sub_resource type="SphereShape3D" id="A"]\n'
+            '[sub_resource type="ArrayMesh" id="B"]\n'
+            '_surfaces = [{ "material": SubResource("A") }]\n')
+        self.assertNotIn("sub-resource-order", codes)
+        self.assertNotIn("unknown-resource-ref", codes)
+
+    # --- `;` comments ----------------------------------------------------------------------
+    def test_a_semicolon_comment_line_is_not_a_property(self):
+        # A `; shape = SubResource("ghost")` comment must not become a property and trip the
+        # undeclared-reference check — comments are skipped, so the healthy scan stays green.
+        scan = self.scan_of("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+            '; shape = SubResource("ghost")\n'
+            'text = "hello"\n')
+        self.assertNotIn("unknown-resource-ref", {p.code for p in scan.problems})
+        self.assertTrue(scan.ok)
+
+    def test_parse_scene_drops_semicolon_comment_properties(self):
+        import tempfile
+        from pathlib import Path as _P
+        d = _P(tempfile.mkdtemp())
+        f = d / "s.tscn"
+        f.write_text('[gd_scene format=3]\n[node name="A" type="Node2D"]\n'
+                     '; not = a property\ntext = "hi"\n', encoding="utf-8")
+        sc = gp.parse_scene(f, "s.tscn", "res://s.tscn")
+        self.assertNotIn("not", sc.nodes[0].props)
+        self.assertEqual(sc.nodes[0].props.get("text"), '"hi"')
+
+    # --- format ---------------------------------------------------------------------------
+    def test_a_non_godot4_format_is_a_warning_not_a_block(self):
+        scan = self.scan_of("scenes/bad.tscn",
+            '[gd_scene format=2]\n[node name="A" type="Node2D"]\n')
+        self.assertIn("bad-format", {p.code for p in scan.warnings()})
+        self.assertTrue(scan.ok, "a format warning must not block a milestone")
+
+    def test_format_3_is_not_flagged(self):
+        self.assertNotIn("bad-format", self.codes("scenes/bad.tscn",
+            '[gd_scene format=3]\n[node name="A" type="Node2D"]\n'))
+
+    # --- the shipped fixture stays clean ---------------------------------------------------
+    def test_the_healthy_fixture_triggers_none_of_the_new_codes(self):
+        scan = gp.scan_project(base_project())
+        new = {"second-root", "bad-scene-root", "unknown-resource-ref", "sub-resource-order",
+               "bad-format"}
+        self.assertFalse(new & {p.code for p in scan.problems},
+                         "the real-serialisation fixture must stay green")
+        self.assertTrue(scan.ok)
+
+    # --- the spec's own complex examples stay clean (false-positive guard) ------------------
+    # Transcribed verbatim from tscn.rst: a RigidBody3D with three sub_resources, a
+    # surface_material_override, a node_paths header attribute and a Transform3D; and an
+    # AnimationPlayer whose AnimationLibrary references an Animation declared above it, with a
+    # multi-line `keys` dictionary. If any new check fires on these, it is a false positive.
+    DOC_BALL_TSCN = """[gd_scene format=3 uid="uid://cecaux1sm7mo0"]
+
+[sub_resource type="SphereShape3D" id="SphereShape3D_tj6p1"]
+
+[sub_resource type="SphereMesh" id="SphereMesh_4w3ye"]
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_k54se"]
+albedo_color = Color(1, 0.639216, 0.309804, 1)
+
+[node name="Ball" type="RigidBody3D" unique_id=1358867382]
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="." unique_id=1279975976]
+shape = SubResource("SphereShape3D_tj6p1")
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="." unique_id=558852834]
+mesh = SubResource("SphereMesh_4w3ye")
+surface_material_override/0 = SubResource("StandardMaterial3D_k54se")
+
+[node name="OmniLight3D" type="OmniLight3D" parent="." unique_id=1581292810 node_paths=PackedStringArray("follow_node")]
+light_color = Color(1, 0.698039, 0.321569, 1)
+omni_range = 10.0
+follow_node = NodePath("..")
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=795715540]
+transform = Transform3D(1, 0, 0, 0, 0.939693, 0.34202, 0, -0.34202, 0.939693, 0, 1, 3)
+"""
+
+    DOC_ANIMATION_TSCN = """[gd_scene format=3 uid="uid://cdyt3nktp6y6"]
+
+[sub_resource type="Animation" id="Animation_r2qdp"]
+resource_name = "scale_down"
+length = 1.5
+loop_mode = 2
+step = 0.05
+tracks/0/type = "value"
+tracks/0/imported = false
+tracks/0/enabled = true
+tracks/0/path = NodePath("Box:scale")
+tracks/0/interp = 1
+tracks/0/loop_wrap = true
+tracks/0/keys = {
+"times": PackedFloat32Array(0, 1),
+"transitions": PackedFloat32Array(1, 1),
+"update": 0,
+"values": [Vector3(1, 1, 1), Vector3(0, 0, 0)]
+}
+
+[sub_resource type="AnimationLibrary" id="AnimationLibrary_4qx36"]
+_data = {
+"scale_down": SubResource("Animation_r2qdp")
+}
+
+[sub_resource type="BoxMesh" id="BoxMesh_u688r"]
+
+[node name="Node3D" type="Node3D" unique_id=2076735200]
+
+[node name="AnimationPlayer" type="AnimationPlayer" parent="." unique_id=2139773137]
+autoplay = "scale_down"
+libraries = {
+"": SubResource("AnimationLibrary_4qx36")
+}
+
+[node name="Box" type="MeshInstance3D" parent="." unique_id=711004519]
+mesh = SubResource("BoxMesh_u688r")
+"""
+
+    def test_the_specs_ball_scene_is_clean(self):
+        scan = self.scan_of("scenes/ball.tscn", self.DOC_BALL_TSCN)
+        new = {"second-root", "bad-scene-root", "unknown-resource-ref", "sub-resource-order",
+               "bad-format"}
+        self.assertFalse(new & {p.code for p in scan.problems},
+                         "the spec's own example must not trip any new check")
+        self.assertTrue(scan.ok, scan.brief())
+
+    def test_the_specs_animation_scene_is_clean(self):
+        scan = self.scan_of("scenes/anim.tscn", self.DOC_ANIMATION_TSCN)
+        new = {"second-root", "bad-scene-root", "unknown-resource-ref", "sub-resource-order",
+               "bad-format"}
+        self.assertFalse(new & {p.code for p in scan.problems},
+                         "the spec's animation example (multi-line keys, library ref) must be clean")
+        self.assertTrue(scan.ok, scan.brief())
+
+
 class ProjectLevelProblemTests(unittest.TestCase):
     def test_main_scene_that_does_not_exist(self):
         proj = base_project()

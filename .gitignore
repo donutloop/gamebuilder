@@ -33,3 +33,7 @@ Logs/
 .env.*
 *.pem
 *.key
+
+# reference clone of godotengine/godot-docs, studied for dev-tool gaps (DOCS_REVIEW.md).
+# A nested 459 MB git repo — never part of this project's source, never committed.
+godot-docs/

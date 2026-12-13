@@ -51,6 +51,11 @@ NODE_RE = re.compile(r"^\[node\b([^\]]*)\]", re.M)
 CONN_RE = re.compile(r"^\[connection\b([^\]]*)\]", re.M)
 HEADER_RE = re.compile(r"^\[(gd_scene|gd_resource)\b([^\]]*)\]", re.M)
 ATTR_RE = re.compile(r'(?P<key>\w+)=(?:"(?P<str>[^"]*)"|(?P<val>[^\s\]]+))')
+# A reference to a resource declared elsewhere in the same file: ExtResource("id") / SubResource("id").
+# tscn.rst: the id must be declared by an [ext_resource]/[sub_resource] in this file, and a
+# sub_resource may only reference subs declared *before* it. Both are import failures the boot
+# pass cannot see (an unreferenced scene is never loaded by --quit).
+RES_REF_RE = re.compile(r'\b(ExtResource|SubResource)\(\s*"?([^")\s]+)"?\s*\)')
 CLASS_NAME_RE = re.compile(r"^\s*class_name\s+([A-Za-z_][\w.]*)", re.M)
 EXTENDS_RE = re.compile(r"^\s*extends\s+\"?([A-Za-z_][\w.]*)\"?", re.M)
 FUNC_RE = re.compile(r"^\s*(?:@\w+\s+)*func\s+([A-Za-z_]\w*)", re.M)
@@ -419,6 +424,13 @@ class SceneNode:
     script: str = ""                # res:// of the attached script, "" if none
     script_id: str = ""             # the ext_resource id it came from
     root_child: bool = False        # written as parent="." — a direct child of the scene root
+    # Whether the node header actually carried a `parent=` attribute. TSCN identifies the scene
+    # root by the *absence* of `parent=`, so this is what tells a real root from a child written
+    # as parent="." — and what lets the scan catch a second root or a root that carries a parent,
+    # both of which make Godot fail to import the file (tscn.rst: "exactly one scene root").
+    has_parent_attr: bool = True
+    # The ext_resource id this node instances (instance=ExtResource("id")), "" if not instanced.
+    instance_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {"path": self.path, "name": self.name, "type": self.type,
@@ -452,6 +464,11 @@ class Scene:
     nodes: list[SceneNode] = field(default_factory=list)
     connections: list[Connection] = field(default_factory=list)
     malformed: list[str] = field(default_factory=list)
+    # (id, line, body_text) per [sub_resource], in file order. The body is what lets the scan
+    # check two import failures the boot pass cannot see: a SubResource("x") reference to an id
+    # this file never declares, and a reference to a sub_resource declared *later* in the file
+    # (tscn.rst: "the referring resource must appear before the reference to it").
+    sub_bodies: list[tuple[str, int, str]] = field(default_factory=list)
 
     by_path: dict[str, SceneNode] = field(default_factory=dict)
 
@@ -527,12 +544,20 @@ def parse_scene(path: Path, rel: str, res: str) -> Scene:
         sc.ext.append(ExtResource(id=a.get("id", ""), type=a.get("type", ""),
                                   path=a.get("path", ""),
                                   line=text[:m.start()].count("\n") + 1, uid=a.get("uid", "")))
+    # Every section header's start offset, so a [sub_resource]'s body can be cut at the next
+    # header of *any* kind (a sub may be followed by another sub, a node or a connection).
+    _hdr_starts = sorted(m.start() for m in
+                         list(EXT_RE.finditer(text)) + list(SUB_RE.finditer(text)) +
+                         list(NODE_RE.finditer(text)) + list(CONN_RE.finditer(text)))
     for m in SUB_RE.finditer(text):
         a = _attrs(m.group(1))
         # inline resources: they live in the file itself, so they have no path to check —
         # but they do count towards load_steps, which is where a truncated edit shows up
         sc.subs.append(ExtResource(id=a.get("id", ""), type=a.get("type", ""),
                                   path="", line=text[:m.start()].count("\n") + 1))
+        nxt = next((p for p in _hdr_starts if p > m.start()), len(text))
+        sc.sub_bodies.append((a.get("id", ""), text[:m.start()].count("\n") + 1,
+                              text[m.end():nxt]))
 
     # node blocks: the header line plus the `key = value` lines that follow it
     node_matches = list(NODE_RE.finditer(text))
@@ -549,7 +574,9 @@ def parse_scene(path: Path, rel: str, res: str) -> Scene:
         props: dict[str, str] = {}
         for ln in text[m.end():end].splitlines():
             s = ln.strip()
-            if not s or s.startswith("#") or s.startswith("["):
+            # TSCN single-line comments start with `;` (tscn.rst) — a `; note = value` line is a
+            # comment, not a property. `#` is not a TSCN comment, but skipping it too is harmless.
+            if not s or s.startswith("#") or s.startswith(";") or s.startswith("["):
                 continue
             if "=" in s:
                 k, _, v = s.partition("=")
@@ -561,7 +588,11 @@ def parse_scene(path: Path, rel: str, res: str) -> Scene:
         path = name if parent == "" or parent == "." else f"{_norm_parent(parent)}/{name}"
         node = SceneNode(name=name, type=a.get("type", ""), parent=_norm_parent(parent),
                          line=line, path=path, props=props,
-                         root_child=(parent == "" or parent == "."))
+                         root_child=(parent == "" or parent == "."),
+                         has_parent_attr=("parent" in a))
+        _im = RES_REF_RE.search(a.get("instance", ""))
+        if _im and _im.group(1) == "ExtResource":
+            node.instance_id = _im.group(2)
         script_ref = props.get("script", "")
         mid = re.match(r'ExtResource\(?"([^"]+)"?\)?', script_ref)
         if mid:
@@ -919,7 +950,42 @@ def scan_project(project: Path) -> ProjectScan:
         scan.scenes[res] = sc
         for msg in sc.malformed:
             scan.add(rel, "malformed-scene", msg, line=1,
-                     hint="the first line must be [gd_scene load_steps=N format=3 …]")
+                     hint="the first line must be [gd_scene format=3 …] (load_steps= is optional "
+                          "and deprecated since 4.6)")
+        # format=3 is the only Godot 4.x serialisation (tscn.rst). A format=2 file is Godot 3 and
+        # this scanner's regexes read it wrong, so say so rather than report phantom defects.
+        if sc.format_version != 3:
+            scan.add(rel, "bad-format",
+                     f"file declares format={sc.format_version}, but Godot 4.x scenes/resources "
+                     f"are format=3 (format=2 is Godot 3)", line=1, severity="warning",
+                     hint="re-save from the Godot 4 editor, or convert the project; the offline "
+                          "scan cannot be trusted on a foreign format")
+        ids = {e.id: e for e in sc.ext if e.id}
+        all_ids = {**{e.id: e for e in sc.subs if e.id}, **ids}
+        sub_line = {e.id: e.line for e in sc.subs if e.id}
+        # --- sub_resource bodies (scenes *and* resources): an id this file never declares, or a
+        # SubResource("x") pointing at a sub declared *later*, are both import failures.
+        for sid, sline, body in sc.sub_bodies:
+            for kind, rid in RES_REF_RE.findall(body):
+                if kind == "SubResource":
+                    if rid not in sub_line:
+                        scan.add(rel, "unknown-resource-ref",
+                                 f"sub_resource {sid!r} references SubResource({rid!r}), which "
+                                 f"this file never declares", line=sline,
+                                 hint="add the [sub_resource type=… id=\"" + rid + "\"] block, "
+                                      "or drop the reference — the scene fails to import without it")
+                    elif sub_line[rid] > sline:
+                        scan.add(rel, "sub-resource-order",
+                                 f"sub_resource {sid!r} (line {sline}) references SubResource({rid!r}) "
+                                 f"declared later at line {sub_line[rid]}", line=sline,
+                                 hint="tscn.rst: a resource that references another must appear "
+                                      "*after* it — move the referenced [sub_resource] block above "
+                                      "this one, or the file fails to import")
+                elif rid not in ids:
+                    scan.add(rel, "unknown-resource-ref",
+                             f"sub_resource {sid!r} references ExtResource({rid!r}), which this "
+                             f"file never declares", line=sline,
+                             hint="add the matching [ext_resource …] block, or drop the reference")
         if sc.kind != "scene":
             continue
         declared = sc.load_steps
@@ -928,11 +994,10 @@ def scan_project(project: Path) -> ProjectScan:
             scan.add(rel, "load-steps-mismatch",
                      f"load_steps={declared} but the file declares {actual - 1} resource(s)",
                      line=1, severity="warning",
-                     hint="harmless to the engine, but a hand edit was almost certainly truncated "
-                          "— a correct value is 1 + ext_resources + sub_resources")
+                     hint="harmless to the engine (and deprecated since 4.6), but a hand edit was "
+                          "almost certainly truncated — a correct value is 1 + ext_resources + "
+                          "sub_resources, or omit load_steps entirely")
         seen_ids: set[str] = set()
-        ids = {e.id: e for e in sc.ext if e.id}
-        all_ids = {**{e.id: e for e in sc.subs if e.id}, **ids}
         for e in sc.ext:
             if e.id in seen_ids:
                 scan.add(rel, "duplicate-ext-id", f"ext_resource id {e.id!r} declared twice",
@@ -948,6 +1013,25 @@ def scan_project(project: Path) -> ProjectScan:
                          hint="the scene fails the moment anything loads it — and `--quit` never "
                               "loads an unreferenced scene, so this is invisible to the boot pass. "
                               "Create/restore the file or drop the reference")
+        # --- scene root structure (tscn.rst): exactly one root, it is the first node, and it
+        # carries NO `parent=` attribute. A second root or a root with a parent makes Godot fail
+        # to import the file — and --quit never loads an unreferenced scene, so it stays invisible.
+        if sc.nodes:
+            if sc.nodes[0].has_parent_attr:
+                scan.add(rel, "bad-scene-root",
+                         f"the scene root {sc.nodes[0].name!r} carries a parent= attribute, but "
+                         f"the root must have none", line=sc.nodes[0].line,
+                         hint='the first [node] block is the scene root and must be written as '
+                              '[node name="…" type="…"] with no parent= — Godot refuses to import '
+                              'a scene whose root has a parent')
+            for n in sc.nodes[1:]:
+                if not n.has_parent_attr:
+                    scan.add(rel, "second-root",
+                             f"node {n.name!r} has no parent= attribute, so the scene has a second "
+                             f"root (after {sc.nodes[0].name!r})", line=n.line,
+                             hint='every node after the first needs parent="." (a direct child of '
+                                  'the root) or parent="<path>" — Godot fails to import a scene '
+                                  'with more than one root')
         parents = {"."}
         for n in sc.nodes:
             if not n.name:
@@ -987,6 +1071,29 @@ def scan_project(project: Path) -> ProjectScan:
                          f"node {n.path!r} attaches ExtResource({n.script_id!r}) as a script but it "
                          f"is type {all_ids[n.script_id].type!r}", line=n.line,
                          hint="a node's `script` property must reference a Script ext_resource")
+
+        # --- every other resource reference in the node (properties + instance=). The `script`
+        # key is skipped — it has its own two checks above. An id this file never declares is an
+        # import failure, and --quit never loads an unreferenced scene, so it stays invisible.
+        for n in sc.nodes:
+            if n.instance_id and n.instance_id not in ids:
+                scan.add(rel, "unknown-resource-ref",
+                         f"node {n.path!r} instances ExtResource({n.instance_id!r}), which this "
+                         f"scene never declares", line=n.line,
+                         hint="add the [ext_resource type=\"PackedScene\" …] block for the scene "
+                              "you are instancing, or drop the instance= attribute")
+            for key, val in n.props.items():
+                if key == "script":
+                    continue
+                for kind, rid in RES_REF_RE.findall(val):
+                    pool = ids if kind == "ExtResource" else all_ids
+                    if rid not in pool:
+                        scan.add(rel, "unknown-resource-ref",
+                                 f"node {n.path!r} property {key!r} references "
+                                 f"{kind}({rid!r}), which this scene never declares", line=n.line,
+                                 hint=f"add the matching [{kind.lower()}_resource … id=\"{rid}\"] "
+                                      f"block, or drop the reference — the scene fails to import "
+                                      f"without it")
 
         for c in sc.connections:
             if not c.signal:
