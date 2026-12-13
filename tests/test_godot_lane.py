@@ -1150,5 +1150,43 @@ class InstrumentIntegrityTests(unittest.TestCase):
         self.assertIn("Couldn't create Vulkan device", "\n".join(v.diagnostics))
 
 
+class CrashSignatureTests(unittest.TestCase):
+    """The crash scan is a grep, and the headless Dummy renderer prints leak diagnostics about
+    *itself* at exit — which turned a successful scene write into a crash.
+
+    On snake_13122026 every scene pass that instantiated a mesh printed the Dummy renderer's
+    exit-time "Leaked instance dependency" (at servers/rendering/storage/utilities.cpp), and the
+    whole-text scan read it as a project crash: `GB_SCENE add: FAIL … crash: Leaked instance` on a
+    file that was written (`saved:true`, nodes on disk), and the model was told to "fix the reported
+    cause and re-run" a write that had succeeded. Engine-internal diagnostics are not project errors
+    (rule 6); an unambiguous crash still is, and a leak that names the project still is.
+    """
+
+    NOISE = ("Godot Engine v4.7.2.stable\n"
+             "WARNING: Leaked instance dependency: Bug - did not call instance_notify_deleted "
+             "when freeing.\n"
+             "   at: ~Dependency (servers/rendering/storage/utilities.cpp:56)\n"
+             "ERROR: 1 RID allocations of type 'N13RendererDummy9DummyMeshE' were leaked at exit.\n")
+
+    def test_the_dummy_renderers_own_exit_noise_is_not_a_crash(self):
+        from gamebuilder.tools.godot_log import parse
+        v = parse(self.NOISE, kind="scene", exit_code=0)
+        self.assertEqual(v.crashes, [],
+                         "the engine describing its own shutdown is not a project fault")
+        self.assertTrue(v.ok)
+
+    def test_a_real_segfault_still_fires_whatever_printed_it(self):
+        from gamebuilder.tools.godot_log import parse
+        v = parse("Segmentation fault (core dumped)\n", kind="scene", exit_code=139)
+        self.assertIn("Segmentation fault", v.crashes)
+
+    def test_a_leak_that_names_the_project_is_still_a_crash(self):
+        from gamebuilder.tools.godot_log import parse
+        v = parse("WARNING: Leaked instance at res://scripts/player.gd\n", kind="scene",
+                  exit_code=0)
+        self.assertIn("Leaked instance", v.crashes,
+                      "a leak the project owns is a finding, not engine chatter")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
