@@ -6,13 +6,13 @@ build a game, and it didn't. Two failures kept happening and neither was visible
 * A 30-second Wi-Fi/DHCP blip took systemd-resolved's uplink with it. Every apt step died on
   `Temporary failure resolving 'esm.ubuntu.com'` and every download on
   `URLError: Temporary failure in name resolution`. Nothing retried and nothing said *why*, so
-  one blip cost git-lfs and blender for the rest of the day, and `make install` still printed
-  "ok: isolated prefix" underneath the wreckage.
-* The blender "aarch64" URL was the **x86_64** tarball. It downloads fine, "installs" fine, and
-  never runs — `blender --version` answers `Exec format error`, so the probe goes back to MISSING
-  with no explanation. blender.org publishes `*-macos-arm64.dmg` only; there is no official
-  **linux-arm64** Blender build in any release directory (checked against the live index on this
-  box, `Blender4.2` … `Blender5.2`).
+  one blip cost git-lfs and the asset lane for the rest of the day, and `make install` still
+  printed "ok: isolated prefix" underneath the wreckage.
+* The asset lane's "aarch64" URL was the **x86_64** tarball (this happened with the Blender the
+  lane has since replaced). It downloads fine, "installs" fine, and never runs — the probe goes
+  back to MISSING with no explanation. The guard that caught it (check the ELF header, never the
+  filename) stays, and the lane it now guards — sculta, which publishes proper static musl
+  binaries for both linux architectures — is pinned by sha256 as well.
 
 So: classify the failure before acting on it, retry only what is actually transient, resume large
 downloads instead of starting over, check the release index and the ELF header instead of trusting
@@ -62,9 +62,10 @@ HINTS: dict[str, str] = {
     K_TLS: "TLS did not verify — clock skew or a captive portal; nothing is installed on a bad cert.",
     K_HTTP: "the mirror answered with an error — the path is wrong or the artefact moved.",
     K_SIZE: "the payload did not match its declared size or checksum — treated as corrupt, re-fetched.",
-    K_ARCH: ("the binary is not for this CPU. blender.org publishes macOS arm64 only and no "
-             "linux-arm64 Blender at all, so on aarch64 use the distro package, or point "
-             "GB_BLENDER_URL at an arm64 build you trust."),
+    K_ARCH: ("the binary is not for this CPU. sculta publishes static musl builds for both "
+             "linux-aarch64 and linux-x86_64, so a mismatch means the pinned release moved or "
+             "GB_SCULTA_URL points at a build for another machine; the sha256 pin refuses it "
+             "before anything runs."),
     K_SUDO: "apt needs root: sudo is missing, or it needs a password this shell cannot type.",
     K_EXEC: "the downloaded file refused to execute — wrong architecture or a truncated archive.",
 }
@@ -305,7 +306,7 @@ def _looks_like_archive(path: Path, name: str = "") -> bool:
     """Magic bytes, not the filename — but the *intended* filename picks which magic to expect.
 
     A captive portal, or a mirror that 200-returns its own landing page, used to "download" a
-    900 MiB-looking blender that then died inside tarfile with `compressor says: invalid data`.
+    huge archive that then died inside tarfile with `compressor says: invalid data`.
     Checking the magic at fetch time names the real cause instead. The `name` parameter exists
     because the file being checked is usually still called `….part`, and `.part` tells you
     nothing about the format (that subtlety once let an HTML error page through as a .zip).
@@ -494,7 +495,7 @@ def payload_arch(archive: Path) -> str:
 
 
 def check_arch(archive: Path, arch: str | None = None) -> Fault | None:
-    """Refuse a payload built for another CPU — the blender-x64-on-arm64 mistake, caught here."""
+    """Refuse a payload built for another CPU — the x64-on-arm64 mistake, caught here."""
     arch = arch or platform.machine()
     want = _EXPECTED_MACHINE.get(arch)
     if not want:
@@ -665,9 +666,8 @@ def pick_release(url: str, *, want: str, min_version: str = "",
                  opener: Callable = urllib.request.urlopen) -> tuple[str, list[str]]:
     """Newest artefact at `url` whose name contains `want` **and** says linux.
 
-    The `linux` requirement is deliberate: blender.org's only arm64 artefacts are
-    `*-macos-arm64.dmg`, and matching on `arm64` alone is exactly how the installer ended up
-    pointing aarch64 at an x86_64 tarball.
+    The `linux` requirement is deliberate: matching on `arm64` alone is exactly how the installer
+    ended up pointing aarch64 at an x86_64 tarball (see the module docstring).
     """
     try:
         names = list_index(url, opener=opener)
@@ -690,7 +690,7 @@ def pick_release(url: str, *, want: str, min_version: str = "",
 #: true caveat to make public. scripts/verify_install.py keeps its own copy because it must run
 #: standalone — tests/test_toolchain.py asserts the two agree, which is what catches drift.
 TIERS: dict[str, str] = {"godot": "required", "git-lfs": "recommended", "xvfb": "recommended",
-                         "blender": "recommended", "godot-templates": "optional",
+                         "sculta": "recommended", "godot-templates": "optional",
                          # A network lane: nothing to install, so it may never make an install red. It
                          # is checked the same way everything else here is — by asking the endpoint.
                          "asset-library": "optional"}
@@ -715,15 +715,15 @@ INSTALL_DOOR = "python -m gamebuilder.install"
 #: next such lane is recorded rather than being silently dropped from DEPS.
 UNSUPPORTED: dict[str, str] = {}
 
-#: How the glTF/FBX export lane is checked, in one place for the probe and the installer alike.
-#: Real `blender -b --python-expr` exits **0** even when the expression raises (measured on
-#: blender 4.0.2 arm64: a missing `numpy` printed a traceback and still returned 0), so evidence
-#: is this token in stdout, never the exit code. Ubuntu's blender does not declare python3-numpy
-#: and io_scene_gltf2 imports it — the failure is silent unless someone checks.
-EXPORT_PROBE = "import numpy, bpy; print('GB_EXPORT_LANE_OK', bpy.app.version_string)"
+#: How the GLB export lane is checked, in one place for the probe and the installer alike.
+#: The evidence is a real eval that writes a real `glTF` file — magic bytes on disk, exit code
+#: included but never alone. (The Blender lane this replaced needed a stdout token because
+#: `blender -b --python-expr` exited **0** even when the exporter died; forma's exit codes are
+#: meaningful — strict mode refuses approximate booleans with exit 3 and writes nothing.)
+EXPORT_PROBE_SCRIPT = "gb_probe = box(1, 1, 1)\n"
 
 GODOT_VERSION = os.environ.get("GB_GODOT_VERSION", "4.3")
-BLENDER_SERIES = os.environ.get("GB_BLENDER_SERIES", "4.2")
+SCULTA_VERSION = os.environ.get("GB_SCULTA_VERSION", "0.4.6")
 
 #: What the asset library may pull without a human deciding, and what `init` warms the cache for.
 #: `core/library.py` keeps its own copy (the lane must not import the installer); the agreement is
@@ -774,27 +774,35 @@ DEPS: dict[str, dict[str, Any]] = {
         "size_mib": 1200,
         "note": "large download; ~1.2 GiB. Needed only once you actually want a build.",
     },
-    "blender": {
-        "purpose": "headless mesh/UV/bake/export (the asset pipeline)",
-        # blender.org publishes **no** linux-arm64 Blender: the only arm64 artefacts in every
-        # release directory (Blender4.2 … Blender5.2, checked against the live index) are
-        # `*-macos-arm64.dmg`. The x86_64 lane is therefore the only tarball lane; aarch64 takes
-        # Ubuntu's native arm64 package. python3-numpy is load-bearing, not padding: the distro
-        # build does not Declare it, and io_scene_gltf2 dies with `ModuleNotFoundError: numpy`
-        # on a glb export without it (captured on this box, 2026-11).
-        "index": f"https://download.blender.org/release/Blender{BLENDER_SERIES}/",
-        "want": {"x86_64": "linux-x64"},
-        "min_version": BLENDER_SERIES,
-        "apt_aarch64": ["blender", "python3-numpy"],
-        "install_dir": "~/tools/blender",
-        # Not `--version`: that answers even on a blender whose exporter is broken (or on an
-        # x86_64 tarball handed to an arm64 box). The export lane is the capability we sell.
-        "verify": ("blender", ["-b", "--python-expr", EXPORT_PROBE], "GB_EXPORT_LANE_OK"),
-        "size_mib": 900,
-        "note": ("aarch64: no official linux-arm64 Blender exists, so Ubuntu's native arm64 "
-                 "package is used (blender 4.0.2 + python3-numpy for the glTF exporter; headless "
-                 "`-b -P generate_mesh.py` produced a real GLB on this box). GB_BLENDER_URL="
-                 "<tarball> overrides with a build you trust."),
+    "sculta": {
+        "purpose": "headless polyhedral modeling + GLB export (the asset pipeline)",
+        # sculta (github.com/wrong-nebula/sculta, binary `forma`) publishes static musl
+        # binaries for **both** linux architectures — the lane the Blender era could not have:
+        # blender.org shipped no linux-arm64 build at all, so aarch64 ran Ubuntu's distro
+        # package with a hand-declared numpy. Pinned by version AND sha256 (measured on this
+        # box, v0.4.6: a beveled boolean-cut PBR prop exports to a real glTF GLB in ~2 ms at
+        # ~13 MB peak RSS, statically linked, zero GPU).
+        "url": {
+            "aarch64": "https://github.com/wrong-nebula/sculta/releases/download/"
+                       f"v{SCULTA_VERSION}/forma-linux-aarch64-musl.tar.gz",
+            "x86_64": "https://github.com/wrong-nebula/sculta/releases/download/"
+                      f"v{SCULTA_VERSION}/forma-linux-x86_64-musl.tar.gz",
+        },
+        "sha256": {
+            "aarch64": "834b47f404d839d8c5e87c5c0948fba8868d5cf6e2d9c7588976b7ae2a8a8e51",
+            "x86_64": "28716daf052b2cbb61773b75af420fb7f5ccf04e3617fb230baa583d2966fcd4",
+        },
+        "install_dir": "~/tools/sculta",
+        # `--version` proves the binary *runs on this CPU* (the arch guard's job); the export
+        # lane itself — a real eval writing a real glTF file — is measured by `caps.export_lane`,
+        # which is what gates the lane. Forma's exit codes are meaningful (strict mode refuses
+        # approximate booleans with exit 3 and writes nothing), so the magic bytes on disk are
+        # the evidence, never the exit code alone.
+        "verify": ("sculta", ["--version"]),
+        "size_mib": 5,
+        "note": ("static musl binary, no runtime deps (~1.7 MB). GB_SCULTA_VERSION=<v> moves the "
+                 "pin (the sha256 must move with it or the fetch refuses); GB_SCULTA_URL=<url> "
+                 "overrides with a build you trust."),
     },
     "asset-library": {
         # The one lane here that installs nothing: the toolbox is a documented REST API plus
@@ -812,14 +820,14 @@ DEPS: dict[str, dict[str, Any]] = {
         "note": ("no binary to install. Search and the file URLs are public; a sign-in-gated "
                  "download refuses until GB_ASSET_LIBRARY_TOKEN is exported (create one with "
                  "POST /tokens). GB_ASSET_LIBRARY_URL=<base> points the lane at a mirror; "
-                 "GB_ASSET_LIBRARY=0 switches the lane off, and the blender lane still generates "
+                 "GB_ASSET_LIBRARY=0 switches the lane off, and the sculta lane still generates "
                  "props offline."),
     },
 }
 
 
 def url_env(name: str) -> str:
-    """`GB_BLENDER_URL` / `GB_GODOT_URL` — the operator's escape hatch for mirrors."""
+    """`GB_SCULTA_URL` / `GB_GODOT_URL` — the operator's escape hatch for mirrors."""
     return os.environ.get(f"GB_{name.upper().replace('-', '_')}_URL", "").strip()
 
 
@@ -838,6 +846,7 @@ class Step:
     size_mib: int = 0
     kind: str = ""                                            # "apt" | "download" | "net" | ""
     url: str = ""
+    sha256: str = ""                                          # pinned payload digest (download lanes)
     hosts: list[str] = field(default_factory=list)             # net lanes: who must be reachable
     net: dict[str, Any] = field(default_factory=dict)          # net lanes: the endpoint contract
     install_dir: str = ""
@@ -859,10 +868,13 @@ class Step:
         return self.ok is False
 
 
-def _base(dep: dict[str, Any], name: str) -> dict[str, Any]:
+def _base(dep: dict[str, Any], name: str, arch: str = "") -> dict[str, Any]:
+    sha = dep.get("sha256") or ""
+    if isinstance(sha, dict):
+        sha = sha.get(arch, "")
     return dict(tier=TIERS.get(name, "recommended"), purpose=dep.get("purpose", ""),
                 note=dep.get("note", ""), size_mib=int(dep.get("size_mib") or 0),
-                verify=dep.get("verify"),
+                verify=dep.get("verify"), sha256=str(sha or ""),
                 verify_dir=dep.get("verify_dir", ""),
                 version_dir=dep.get("version_dir", ""))
 
@@ -880,7 +892,7 @@ def plan(names: list[str], *, have: dict[str, bool] | None = None, arch: str = "
         if dep is None:
             steps.append(Step(name, f"unknown dependency — known: {', '.join(DEPS)}"))
             continue
-        base = _base(dep, name)
+        base = _base(dep, name, arch)
         if have.get(name) and not reinstall:
             steps.append(Step(name, "skip (already installed)", ok=True, **base))
             continue
@@ -912,9 +924,10 @@ def plan(names: list[str], *, have: dict[str, bool] | None = None, arch: str = "
         if override:
             steps.append(Step(name, f"download → {Path(dep['install_dir']).expanduser()}",
                               kind="download", url=override,
-                              install_dir=dep["install_dir"],
-                              note=f"operator override GB_{name.upper().replace('-', '_')}_URL",
-                              **_drop(base, "note")))
+                              install_dir=dep["install_dir"], sha256="",
+                              note=f"operator override GB_{name.upper().replace('-', '_')}_URL "
+                                   f"(an override is not the pinned release: no sha256 check)",
+                              **_drop(base, "note", "sha256")))
             continue
 
         if dep.get("index"):
@@ -935,7 +948,7 @@ def plan(names: list[str], *, have: dict[str, bool] | None = None, arch: str = "
                                   install_dir=dep["install_dir"], **base))
                 continue
             pkgs = dep.get(f"apt_{arch}") or []
-            if pkgs:                                          # the aarch64 blender reality
+            if pkgs:                                          # a distro package where no artefact exists
                 steps.append(Step(name, "apt: " + " ".join(pkgs), kind="apt", packages=pkgs,
                                   note=(f"no {arch} artefact at the index — using the distro "
                                         f"package instead. " + (note or base["note"])).strip(),
@@ -953,9 +966,8 @@ def plan(names: list[str], *, have: dict[str, bool] | None = None, arch: str = "
                           kind="download", url=url, install_dir=dep["install_dir"], **base))
     return steps
 
-
-def _drop(d: dict, key: str) -> dict:
-    return {k: v for k, v in d.items() if k != key}
+def _drop(d: dict, *keys: str) -> dict:
+    return {k: v for k, v in d.items() if k not in keys}
 
 
 def apply_plan(steps: list[Step], *, cwd: Path, arch: str = "", attempts: int = 3,
@@ -1007,7 +1019,10 @@ def _apply_download(step: Step, *, cwd: Path, arch: str, attempts: int, runner: 
     fname = urllib.parse.urlsplit(step.url).path.rsplit("/", 1)[-1] or f"{step.name}.bin"
     dest = dest_dir / fname
     progress(f"  downloading {step.name} → {dest}")
-    got = fetcher(step.url, dest, expect_sha=expect_sha, attempts=attempts, sleep=sleep,
+    # The CLI's --sha256 wins; otherwise the manifest's own pin for this step. An operator
+    # URL override carries no pin (said in the step's note), so nothing is checked there.
+    pin = expect_sha or step.sha256 or ""
+    got = fetcher(step.url, dest, expect_sha=pin, attempts=attempts, sleep=sleep,
                   progress=progress, min_bytes=1 << 16 if dest.suffix != "" else 1024)
     step.attempts = got.attempts
     if not got.ok:

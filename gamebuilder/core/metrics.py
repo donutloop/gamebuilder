@@ -38,7 +38,7 @@ METRICS_FILE = "run_metrics.jsonl"
 OBSERVE_CALLS = frozenset({"fs_ls", "fs_read", "fs_find", "fs_grep", "docs_read", "docs_status",
                            "git_status", "git_diff", "git_log", "memory_status", "roadmap_status",
                            "assets_audit", "art_status", "godot_cli_inspect", "godot_cli_audit",
-                           "godot_cli_status", "blender_cli_inspect", "vision_status"})
+                           "godot_cli_status", "sculta_inspect", "vision_status"})
 
 #: how much worse than the last shipped feature before the trend is worth a line on the screen
 REGRESSION_TOLERANCE = 0.25
@@ -187,7 +187,7 @@ class RunMetrics:
             reads = sum(1 for c in calls if c in OBSERVE_CALLS)
         if engine_passes is None and boots_from_names:
             engine_passes = sum(1 for c in calls
-                                if c.startswith(("godot_cli_", "blender_cli_"))
+                                if c.startswith(("godot_cli_", "sculta_"))
                                 and c not in OBSERVE_CALLS)
         rec = {"ev": "role", "ts": round(self.clock(), 2), "feature": feature[:120],
                "role": role, "ok": bool(ok), "turns": int(turns),

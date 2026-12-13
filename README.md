@@ -16,19 +16,22 @@ gamebuilder                       # that's the whole setup
 
 `make install` never touches system Python, and refuses to overwrite a `gamebuilder` command it
 did not create. After the wheel it bootstraps the toolchain the wheel cannot ship (`godot`,
-`git-lfs`, `xvfb`, `blender` — plan first, then apply; `TOOLCHAIN=` to choose, `SKIP_TOOLCHAIN=1`
+`git-lfs`, `xvfb`, `sculta` — plan first, then apply; `TOOLCHAIN=` to choose, `SKIP_TOOLCHAIN=1`
 for CI or an airgapped box, `RETRIES=n` per step, `TOOLCHAIN_STRICT=1` to make a missing recommended
 lane fail the install). The bootstrap probes the apt mirrors and the release indexes **before** it
 asks for a sudo password, classifies each failure, retries only what is actually transient, and
 caches completed downloads under `~/.cache/gamebuilder/downloads` so `make toolchain` after an
-outage resumes instead of re-pulling 900 MiB. Nothing is "installed" because a download exited 0:
+outage resumes instead of re-pulling. Nothing is "installed" because a download exited 0:
 payloads are checked by SHA256, by magic bytes and by ELF architecture against `uname -m`, and each
-dep is then re-probed **by running it** — blender's check is the export lane, not `--version`.
+dep is then re-probed **by running it** — sculta's check is the export lane (a real eval writing a
+real `glTF` file), not `--version`.
 
-aarch64 reality, measured here rather than assumed: blender.org publishes **no** linux-arm64 Blender
-(the arm64 artefacts are macOS `.dmg`s), so the asset lane is Ubuntu's native `blender` package plus
-`python3-numpy`, which the deb never declares and the glTF exporter imports — without it every export
-produced nothing and the process still exited 0. A lane with no verifiable build for this host is
+aarch64 reality, measured here rather than assumed: the asset lane is **sculta**
+(github.com/wrong-nebula/sculta, binary `forma`) — a ~1.7 MB pure-Rust headless polyhedral engine
+that publishes static musl binaries for **both** linux architectures, pinned by version *and*
+sha256 (v0.4.6 on this box: a beveled boolean-cut PBR prop exports to a real GLB in ~2 ms at ~13 MB
+peak RSS, CPU-only, zero GPU). It replaced headless Blender, which shipped no linux-arm64 build at
+all. A lane with no verifiable build for this host is
 never offered: `toolchain.UNSUPPORTED` is where such a lane is recorded, and the installer says it
 once instead of planning a download it cannot verify.
 
@@ -53,7 +56,7 @@ model. It is **context management, toolchain integration and verification**. So:
 |---|---|
 | Verify before you claim | A milestone cannot be committed unless a machine ran the engine and said so. `/commit` refuses with no captured verdict — the agent literally cannot lie about "build green". |
 | Zero config is the product | `gamebuilder` in a folder detects the engine (`project.godot`), finds the Godot binary, probes the toolchain, picks the tools, seeds `docs/GDD.md`. No config file, no flags, no README required. |
-| Batch CLI first, MCP second | `godot --headless` and `blender -b -P` are deterministic and need nothing running. MCP live sessions are an accelerator, not a dependency. |
+| Batch CLI first, MCP second | `godot --headless` and `sculta eval --strict` are deterministic and need nothing running. MCP live sessions are an accelerator, not a dependency. |
 | Memory is the real hazard | GB10 unified memory, no usable OOM-killer — an over-allocation hangs the box. Every heavy pass goes through an admission gate and a cgroup/`prlimit` cap, and the watchdog keeps `MemAvailable` above the floor. |
 | Docs are agent state, not prose | `docs/GDD.md`, `STATE.md`, `ERRORS.md`, `ASSETS.md` are what the agent resumes from after compaction and what a human audits. |
 | Stdlib only | The node may have no wheels. `psutil`/`rich` are optional; everything works without them. |
@@ -115,7 +118,7 @@ One command, five disposable sessions, one instrument that is allowed to say "ye
 │    → cgroup scope (systemd-run/prlimit) → the ONE GPU seat → process-group kill   │
 │                                                                                    │
 │    godot --headless (validate·lint·test·profile·playtest·spec·perturb·eval·scene) │
-│    blender -b -P (mesh·texture·bake)   vision (VLM over the PNG bytes)            │
+│    sculta eval --strict (mesh·texture)   vision (VLM over the PNG bytes)         │
 └────────────────────────────────────┬─────────────────────────────────────────────┘
                                      ▼
 ┌──────────────────────────────────────────────────────────────────────────────────┐
@@ -181,8 +184,9 @@ theory and experiment". So the model proposes, an instrument disposes, and the r
    ┌────────────────────────────────────────────────────────────────────────────┐
    │ inference: 127.0.0.1:8888 · 262 144-token window · MAX_NUM_SEQS=4          │
    │            → the client's semaphore is load-bearing, not cosmetic          │
-   │ device:    safety/gpu.py = ONE seat. godot boot / blender bake / VLM frame │
-   │            review queue behind it and never overlap a live completion.     │
+   │ device:    safety/gpu.py = ONE seat. godot boot / VLM frame review      │
+   │            queue behind it and never overlap a live completion. The asset  │
+   │            lane (sculta) is CPU-only and deliberately takes no seat.      │
    │            (tests/test_gpu.py measures max observed concurrency == 1.)     │
    │ memory:    every heavy pass through MemoryWatchdog.admission() + cgroup,   │
    │            keeps MemAvailable ≥ 10 GiB; over-allocation here HANGS the box │
@@ -759,7 +763,7 @@ only advances when the loop decides to advance it. Recorded in `TODO.md`; not pr
 **Will:** build a polished, verified vertical slice in Godot (the engine lane, measured on this
 box); run validate/test/screenshot gates; **falsify the game's own logic rules on seeded, shrunk,
 reproducible play** (`godot_cli_spec` + the counterexample ledger); generate parametric assets
-through headless Blender; keep provenance for every asset; commit milestones with evidence; run
+through headless sculta; keep provenance for every asset; commit milestones with evidence; run
 unattended for days as a scoped team that refuses to ship what it cannot prove; and stop, loudly,
 when it is going in circles — into a file a person reads, not into a halt nobody explained.
 
@@ -850,7 +854,7 @@ the sha is bound by a second line — because an audit trail you can rewrite in 
 |---|---|
 | Godot 4 (headless) | **working** — validate / tests / profile / screenshot verified on GB10, incl. `--headless --quit` false-green fix |
 | ~~Unity~~ | **removed** — no official Linux **arm64** Editor, no fake in `tests/fakes`, nothing on this box could verify it; a lane nobody can fail is not a capability (git history has the driver) |
-| Blender (`-b -P`) | code-complete, gated on installing Blender (`python -m gamebuilder.install --only blender --apply`) |
+| ~~Blender~~ | **replaced by sculta** — blender.org shipped no linux-arm64 build; sculta (`forma`) is a pure-Rust CLI with static musl binaries for both architectures, sha256-pinned (`make toolchain`) |
 | MCP live bridges | implemented (stdio + streamable HTTP), used only when the app is running and the project is trusted |
 
 ## Tests
@@ -877,7 +881,7 @@ in `tests/test_parallel_runner.py`. If `tests/lanes.json` has an entry missing f
 ## Config (all optional)
 
 `~/.config/gamebuilder/config.json`, `.gamebuilder/config.json`, or `GB_*` env vars:
-`GB_BASE_URL`, `GB_MODEL`, `GODOT_BIN`, `GODOT_PROJECT`, `GB_UNITY_EDITOR`, `BLENDER_BIN`,
+`GB_BASE_URL`, `GB_MODEL`, `GODOT_BIN`, `GODOT_PROJECT`, `GB_UNITY_EDITOR`, `GB_SCULTA`/`GB_FORMA`,
 `HOST_RESERVE_GIB`, `GB_ALLOW_SHELL=1`, `GB_MAX_TURNS`. Defaults are the values verified on
 this machine: `http://127.0.0.1:8888/v1`, `Qwen4-35B-FP8`, 524 288-token window,
 4 concurrent sequences, 26 GiB host reservation.

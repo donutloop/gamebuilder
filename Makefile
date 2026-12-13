@@ -70,7 +70,7 @@ endif
 # toolchain bootstrap
 #
 # `make install` used to stop at "the wheel is on PATH", which left a fresh box with a shell that
-# could only apologise: no godot, no blender, no git-lfs. The bootstrap already existed (in
+# could only apologise: no godot, no sculta, no git-lfs. The bootstrap already existed (in
 # `cmd_init` + the manifest) but nothing called it; a later draft called it through a verb the
 # one-command cutover had deleted, and printed `no such command: 'init'` three times while
 # installing nothing. It runs as part of `install`, via `python -m gamebuilder.install`,
@@ -79,10 +79,10 @@ endif
 #
 # The mirrors are probed *before* the sudo prompt and every step is retried: on this box a short
 # DHCP lease change once took systemd-resolved's uplink with it, and one `make install` silently
-# lost both git-lfs and blender with nothing but `Temporary failure resolving 'esm.ubuntu.com'` to
+# lost both git-lfs and the asset lane with nothing but `Temporary failure resolving 'esm.ubuntu.com'` to
 # show for it. Completed downloads are cached under ~/.cache/gamebuilder, so re-running after an
-# outage resumes instead of re-pulling 900 MiB. godot-templates (1.2 GiB, exports only) is opt-in:
-# TOOLCHAIN=godot,git-lfs,xvfb,blender,godot-templates. A lane with no supported install path on
+# outage resumes instead of re-pulling. godot-templates (1.2 GiB, exports only) is opt-in:
+# TOOLCHAIN=godot,git-lfs,xvfb,sculta,godot-templates. A lane with no supported install path on
 # this host is said once and never planned — see toolchain.UNSUPPORTED.
 #
 # `asset-library` is the one lane with nothing to install: the open asset toolbox (50k+ CC0/CC-BY
@@ -90,11 +90,11 @@ endif
 # /health and /assets/count — and warms the licence-text cache for the project's allowlist. That
 # cache is the point: an offline run can still state a CC-BY asset's duties from disk instead of
 # guessing them. Offline the step prints FAILED and the install carries on; it is optional by design.
-TOOLCHAIN         ?= godot,git-lfs,xvfb,blender,asset-library
+TOOLCHAIN         ?= godot,git-lfs,xvfb,sculta,asset-library
 SKIP_TOOLCHAIN    ?= 0
 ENGINE_OPTIONAL   ?= $(SKIP_TOOLCHAIN)
 RETRIES           ?= 3
-# 0 = a missing recommended lane (git-lfs / xvfb / blender) is a `note`; 1 = it fails the install.
+# 0 = a missing recommended lane (git-lfs / xvfb / sculta) is a `note`; 1 = it fails the install.
 TOOLCHAIN_STRICT  ?= 0
 
 # The bootstrap is a module entry point, not a product verb: `gamebuilder` ships exactly one
@@ -109,7 +109,7 @@ INIT_APPLY := $(INSTALL) --apply --retries $(RETRIES) --dir $(ROOT) --only $(TOO
 install: $(EXE) check-link link bootstrap verify
 	@echo
 	@echo "now open any game folder and run:  gamebuilder"
-	@echo "diagnostics:                       make doctor   (engine, blender, model, memory)"
+	@echo "diagnostics:                       make doctor   (engine, sculta, model, memory)"
 
 link:
 	@mkdir -p $(dir $(LINK))
@@ -229,7 +229,7 @@ else
 	$(BIN)/python -m pip install build >/dev/null 2>&1; $(BIN)/python -m build --outdir $(DIST) .
 endif
 	@echo "wheel contents (the failure mode this catches: works in a checkout, dead when installed)"
-	@PYTHON=$(BIN)/python $(PY) -c "import glob,sys,zipfile;w=sorted(glob.glob('$(DIST)/*.whl'))[-1];n=zipfile.ZipFile(w).namelist();need=['gamebuilder/mcp/client.py','gamebuilder/tools/godot_cli.py','gamebuilder/templates/godot/gb_harness.gd','gamebuilder/templates/godot/gb_lint.gd','gamebuilder/templates/godot/gb_assert.gd','gamebuilder/templates/blender/generate_mesh.py','gamebuilder/templates/blender/generate_batch.py'];miss=[f for f in need if f not in n];print(' ',w.split('/')[-1]);print('\n'.join('  MISSING '+m for m in miss) or '  all subpackages and engine harnesses present');sys.exit(1 if miss else 0)"
+	@PYTHON=$(BIN)/python $(PY) -c "import glob,sys,zipfile;w=sorted(glob.glob('$(DIST)/*.whl'))[-1];n=zipfile.ZipFile(w).namelist();need=['gamebuilder/mcp/client.py','gamebuilder/tools/godot_cli.py','gamebuilder/tools/sculta_cli.py','gamebuilder/core/glb_textures.py','gamebuilder/templates/godot/gb_harness.gd','gamebuilder/templates/godot/gb_lint.gd','gamebuilder/templates/godot/gb_assert.gd'];miss=[f for f in need if f not in n];print(' ',w.split('/')[-1]);print('\n'.join('  MISSING '+m for m in miss) or '  all subpackages and engine harnesses present');sys.exit(1 if miss else 0)"
 
 clean:
 	rm -rf $(DIST) build *.egg-info

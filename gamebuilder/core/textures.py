@@ -362,7 +362,7 @@ def _to_srgb(c: tuple[float, float, float]) -> tuple[float, float, float]:
 def maps_for(name: str, out_dir: str | Path, kind: str = "metal", size: int = 512,
              palette: list[str] | None = None, seed: int = 1337, metallic: float | None = None,
              roughness: float | None = None) -> dict[str, Any]:
-    """The lane the Blender tool calls: maps on disk + the provenance record to log with them."""
+    """The lane the sculta tool calls: maps on disk + the provenance record to log with them."""
     ts = generate_set(out_dir, name=name, kind=kind, size=size, palette=palette, seed=seed,
                       metallic=metallic, roughness=roughness)
     return {"name": ts.name, "kind": ts.kind, "size": ts.size, "seed": ts.seed,

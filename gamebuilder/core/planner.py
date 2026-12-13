@@ -89,7 +89,7 @@ SYSTEM = (
     "JSON matching the schema, with no prose before or after it. Each feature must be: (1) "
     "completable by one agent session of ~40 tool calls, (2) vertically playable or visibly "
     "observable — not 'refactor', not 'infrastructure', (3) decided by one named headless command, "
-    "e.g. godot_cli_validate, godot_cli_test, godot_cli_screenshot, blender export, or a listed "
+    "e.g. godot_cli_validate, godot_cli_test, godot_cli_screenshot, sculta export, or a listed "
     "project test. Order matters: lowest priority number is built first, and the build must be "
     "playable after every single feature. Keep strings short: title <= 8 words, detail <= 25 words, "
     "acceptance <= 20 words, verify <= 6 words. Never plan a feature already on the ledger, and "
@@ -240,12 +240,12 @@ def plan_features(client, seed: str, done_titles: list[str] | None = None,
 #: Words that mean "this item is the installer's job, not a session's". The check is on the
 #: title+detail text because these items are the model's own prose, and every one of them describes
 #: work whose artifacts live *outside* the project: an engine binary, an export-template catalogue,
-#: a Blender package, a driver. `toolchain.py` installs those with a checksum, a magic-byte check and
+#: a toolchain package, a driver. `toolchain.py` installs those with a checksum, a magic-byte check and
 #: an arch check; a role session with `shell_run` has none of that, and the evidence gate cannot
 #: re-measure a download it was never given a receipt for.
 TOOLCHAIN_WORK = (
     "export template", "export_templates", ".tpz", "install godot", "download godot",
-    "install godot engine", "godot binary", "install blender", "download blender",
+    "install godot engine", "godot binary", "install sculta", "download sculta",
     "install the engine", "install engine", "install driver", "install sdk", "download sdk",
     "install export", "setup export", "apt install", "pip install", "install make",
     "install vulkan", "install nvidia", "install mesa",
@@ -396,7 +396,7 @@ def refuse_unverifiable(items: list[dict[str, Any]], *,
 
 def caps_note_for(caps) -> str:
     """Tell the planner what the box can actually do, so it does not plan a mocap pass on a
-    node with no Blender."""
+    node with no sculta."""
     try:
         rows = caps.refresh().all()
     except Exception:                                       # noqa: BLE001

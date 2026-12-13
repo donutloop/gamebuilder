@@ -70,7 +70,7 @@ class AssetLibraryTools:
         if self.policy is not None and not getattr(self.policy, "enabled", True):
             raise ToolError("the asset library lane is switched off", kind="disabled",
                             hint="re-enable it with GB_ASSET_LIBRARY=1 (or `library.enabled` in "
-                                 ".gamebuilder/config.json) — the offline blender lane is still "
+                                 ".gamebuilder/config.json) — the offline sculta lane is still "
                                  "there for generated props")
 
     def _budget(self) -> AssetBudget:
@@ -122,7 +122,7 @@ class AssetLibraryTools:
                      f"the bytes are sha256-checked and re-measured before anything is added"
                      if fits else
                      "  next: widen the query or the budget, or generate the prop with "
-                     "blender_cli_generate_many — do not vendor something that does not exist")
+                     "sculta_generate_many — do not vendor something that does not exist")
         return ToolResult(True, content="\n".join(lines),
                           data={"library": True, "reachable": True, "offered": len(fits),
                                 "withheld": len(refused), "total": total,
@@ -226,7 +226,7 @@ class AssetLibraryTools:
                               kind="unreachable",
                               hint=f"probe {self.library.base_url}/health by hand; a DNS fault is "
                                    f"retried automatically, an auth fault needs "
-                                   f"GB_ASSET_LIBRARY_TOKEN. The blender lane still generates props "
+                                   f"GB_ASSET_LIBRARY_TOKEN. The sculta lane still generates props "
                                    f"offline — say which one you used",
                               data={"library": False, "reachable": False})
         kinds = ", ".join(f"{k}:{v}" for k, v in sorted((st.get("kinds") or {}).items()))

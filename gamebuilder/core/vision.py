@@ -357,7 +357,7 @@ class VisionReviewer:
             if not permit.allowed:
                 return VisionResult(error=f"vision pass refused: {permit.reason}",
                                     kind="gpu-busy", frame=frame,
-                                    hint="a Blender bake, an engine pass or a live completion owns "
+                                    hint="a sculta pass, an engine pass or a live completion owns "
                                          "the GB10; retry once it drains, or widen the window with "
                                          "GB_HOST_GPU_WAIT_S")
             # A review cut mid-JSON by the token cap is *not* "not JSON" (rule 35's lesson, which

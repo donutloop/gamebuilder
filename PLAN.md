@@ -1,7 +1,8 @@
 # gamebuilder — Execution Plan & Verified Host Facts
 
 > *Historical.* Written while the repo still shipped a Unity driver; that lane has
-> since been removed (nothing on this box could install, fake or fail it), and the
+> since been removed (nothing on this box could install, fake or fail it), the asset
+> lane's Blender has since been replaced by sculta (`forma`), and the
 > installer moved from `gamebuilder init` to `python -m gamebuilder.install`. Read the
 > decisions as history; read `AGENTS.md` and `README.md` for what is true today.
 

@@ -51,7 +51,7 @@ WRITE_TOOLS = frozenset({
     "docs_write", "docs_append", "docs_edit",
     "godot_cli_scene", "godot_cli_project_setting", "godot_cli_environment", "godot_cli_import",
     "godot_cli_new_project", "godot_cli_resource",
-    "blender_cli_generate", "asset_vendor", "asset_download", "asset_library_vendor",
+    "sculta_generate", "asset_vendor", "asset_download", "asset_library_vendor",
 })
 
 
@@ -169,9 +169,12 @@ def chip(name: str, ok: bool = True, kind: str = "", head: str = "",
         sev = str(d.get("severity") or ("blocking" if blank else "")).lower()
         return f"vision {'✗ ' + sev if sev in ('blocking', 'minor') else '✓ ok'}"
 
-    if name in ("blender_cli_generate", "blender_cli_generate_many"):
-        n = d.get("assets")
-        return f"meshes {n}" if isinstance(n, int) else "meshes ?"
+    if name in ("sculta_generate", "sculta_generate_many"):
+        if name.endswith("_many"):
+            ok, failed = d.get("ok"), d.get("failed")
+            return f"meshes {ok}/{ok + failed}" if isinstance(ok, int) else "meshes ?"
+        t = d.get("tris")
+        return f"mesh {t} tris" if isinstance(t, int) else "mesh ?"
 
     # ---- the Godot reading lanes: free passes still get a line, or the feed looks idle
     # while the agent is actually auditing a whole project (rule 7: a running loop and a

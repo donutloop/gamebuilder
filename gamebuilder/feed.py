@@ -1,7 +1,7 @@
 """Live narration for the unattended lanes: who holds the box, doing what, since when.
 
 `gamebuilder factory` used to print one `team:` line per feature and then nothing until the
-feature's result row. Each role session is minutes long — a Godot import, a Blender batch, an
+feature's result row. Each role session is minutes long — a Godot import, a sculta batch, an
 18-turn engineer — so the operator's only feedback was silence, and silence looks exactly like a
 wedged run. That gap is what this feed exists to close:
 
@@ -41,7 +41,7 @@ _TOOL_TEXT_BUDGET = 4000
 log = logging.getLogger("gamebuilder.feed")
 
 #: the minutes-long lanes — worth a line on a pipe the moment they start, not only when they end
-HEAVY_PREFIXES = ("godot_cli_", "blender_cli_", "shell_run", "vision_")
+HEAVY_PREFIXES = ("godot_cli_", "sculta_", "shell_run", "vision_")
 
 #: Columns a committed tool line may spend on the verdict. `diag.summarize` and the display cut
 #: are given the SAME number, because the drop accounting `summarize` appends ("+203 chars, 4

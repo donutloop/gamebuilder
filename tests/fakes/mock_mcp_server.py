@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Mock MCP server standing in for the Blender / live-editor MCP bridges.
+"""Mock MCP server standing in for the live-editor MCP bridge (and any generic one).
 
-Neither Blender nor a live editor sits on this node, so the MCP wiring is
-verified against this fixture instead: it speaks newline-delimited JSON-RPC 2.0,
-performs the real `initialize` / `tools/list` / `tools/call` handshake, and can be
-made to misbehave (hang, error, exit) so the client's failure paths are exercised too.
+No live editor sits on this node, so the MCP wiring is verified against this fixture
+instead: it speaks newline-delimited JSON-RPC 2.0, performs the real `initialize` /
+`tools/list` / `tools/call` handshake, and can be made to misbehave (hang, error, exit)
+so the client's failure paths are exercised too.
+
+The `blender` domain this file used to carry is gone with the Blender lane: sculta has no
+running-app mode to query (its MCP server is a separate process this repo does not wire),
+so there is no live-asset bridge left to fake. The `generic` domain stands in for any
+arbitrary MCP server the operator configures.
 
 Usage:
     python3 mock_mcp_server.py [--domain editor] [--fail-call] [--hang] [--die]
@@ -37,18 +42,14 @@ TOOLS = {
              "path": {"type": "string"}, "contents": {"type": "string"}},
              "required": ["path", "contents"]}},
     ],
-    "blender": [
-        {"name": "get_scene_info",
-         "description": "Return the live scene graph",
+    "generic": [
+        {"name": "echo",
+         "description": "Echo the input back (transport smoke test)",
+         "inputSchema": {"type": "object", "properties": {
+             "text": {"type": "string"}}, "required": ["text"]}},
+        {"name": "status",
+         "description": "Report the bridge is alive",
          "inputSchema": {"type": "object", "properties": {}, "required": []}},
-        {"name": "get_object_info",
-         "description": "Describe one object",
-         "inputSchema": {"type": "object", "properties": {
-             "name": {"type": "string"}}, "required": ["name"]}},
-        {"name": "execute_blender_code",
-         "description": "Execute arbitrary Python inside the running Blender",
-         "inputSchema": {"type": "object", "properties": {
-             "code": {"type": "string"}}, "required": ["code"]}},
     ],
 }
 
@@ -68,22 +69,17 @@ def result(tool: str, args: dict) -> dict:
                 "isError": False}
     if tool == "create_script":
         return {"content": [{"type": "text", "text": f"wrote {args.get('path')}"}], "isError": False}
-    if tool == "get_scene_info":
-        return {"content": [{"type": "text",
-                             "text": json.dumps({"name": "Scene", "objects": ["Cube", "Light", "Camera"]})}],
+    if tool == "echo":
+        return {"content": [{"type": "text", "text": f"echo: {args.get('text', '')}"}],
                 "isError": False}
-    if tool == "get_object_info":
-        return {"content": [{"type": "text",
-                             "text": json.dumps({"name": args.get("name"), "verts": 8, "tris": 12})}],
-                "isError": False}
-    if tool == "execute_blender_code":
-        return {"content": [{"type": "text", "text": "executed"}], "isError": False}
+    if tool == "status":
+        return {"content": [{"type": "text", "text": "bridge alive"}], "isError": False}
     return {"content": [{"type": "text", "text": f"unknown tool {tool}"}], "isError": True}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--domain", default="blender", choices=["blender", "editor"])
+    ap.add_argument("--domain", default="editor", choices=["editor", "generic"])
     ap.add_argument("--fail-init", action="store_true")
     ap.add_argument("--fail-call", action="store_true")
     ap.add_argument("--hang", action="store_true")
@@ -96,7 +92,7 @@ def main() -> int:
         sys.stdout.flush()
 
     if a.junk:
-        sys.stdout.write("Blender MCP bridge starting, listening on port 9876\n")
+        sys.stdout.write("MCP bridge starting, listening on port 9876\n")
         sys.stdout.flush()
 
     for line in sys.stdin:

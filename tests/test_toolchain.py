@@ -2,14 +2,15 @@
 
 The regression this file exists for happened on this host: a Wi-Fi/DHCP blip took
 systemd-resolved's uplink with it mid-install, `apt-get` died on `Temporary failure resolving
-'esm.ubuntu.com'`, the blender download died on `URLError`, and `make install` still printed
-"ok: isolated prefix" with git-lfs and blender permanently missing. A second, quieter bug: the
-blender "aarch64" URL in the manifest pointed at the **x86_64** tarball — it downloads, "installs",
-and never runs, and the probe just says MISSING again (blender.org publishes `*-macos-arm64.dmg`
-only; there is no linux-arm64 Blender at all, which is why aarch64 takes Ubuntu's arm64 package).
+'esm.ubuntu.com'`, the asset-lane download died on `URLError`, and `make install` still printed
+"ok: isolated prefix" with git-lfs and the asset lane permanently missing. A second, quieter bug:
+an "aarch64" URL in the manifest pointed at the **x86_64** tarball — it downloads, "installs",
+and never runs, and the probe just says MISSING again. (That happened with the Blender lane this
+file's manifest entry has since been replaced by; sculta publishes proper static musl binaries
+for both linux architectures, and the lane is pinned by sha256 as well as version.)
 
 Nothing here touches the network, sudo, or a real engine: the transport, the apt runner and the
-release index are all injected, and the one live subprocess is `tests/fakes/blender`.
+release index are all injected, and the one live subprocess is `tests/fakes/forma`.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from gamebuilder import toolchain as tc
 from gamebuilder.util.procs import ProcResult
 
 ROOT = Path(__file__).resolve().parents[1]
-FAKE_BLENDER = ROOT / "tests" / "fakes" / "blender"
+FAKE_FORMA = ROOT / "tests" / "fakes" / "forma"
 
 _spec = importlib.util.spec_from_file_location("gb_verify_install",
                                                ROOT / "scripts" / "verify_install.py")
@@ -136,13 +137,13 @@ def tar_xz_bytes(machine=183, pad: int = 4096) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:xz") as tf:
         blob = elf(machine) + noise[:pad]
-        info = tarfile.TarInfo("blender-4.2.0-linux-arm64/blender")
+        info = tarfile.TarInfo("sculta-0.4.6-linux-arm64/forma")
         info.size, info.mode = len(blob), 0o755
         tf.addfile(info, io.BytesIO(blob))
     return buf.getvalue()
 
 
-def make_tar(path: Path, member="blender-4.2.0-linux-arm64/blender", machine=183) -> Path:
+def make_tar(path: Path, member="sculta-0.4.6-linux-arm64/forma", machine=183) -> Path:
     with tarfile.open(path, "w:xz") as tf:
         blob = elf(machine)
         info = tarfile.TarInfo(member)
@@ -175,7 +176,7 @@ class ClassifyTests(unittest.TestCase):
 
     def test_missing_package_is_not_retryable(self):
         f = tc.classify(proc(["apt-get", "install"], 100, "",
-                             "E: Unable to locate package blender-wat"))
+                             "E: Unable to locate package sculta-wat"))
         self.assertFalse(f.retryable, f)
 
     def test_http_404_is_permanent_but_503_is_not(self):
@@ -183,12 +184,12 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(tc.classify(http_error(503)).retryable)
 
     def test_exec_format_error_is_a_fatal_arch_smell(self):
-        f = tc.classify("sh: 1: /home/u/tools/blender/blender: Exec format error")
+        f = tc.classify("sh: 1: /home/u/tools/sculta/forma: Exec format error")
         self.assertEqual(f.kind, tc.K_EXEC)
-        self.assertIn("arm64", tc.HINTS[tc.K_ARCH])
+        self.assertIn("aarch64", tc.HINTS[tc.K_ARCH])
 
     def test_timeout_from_a_proc_result(self):
-        self.assertEqual(tc.classify(proc(["blender"], -1, "", "", timed_out=True)).kind,
+        self.assertEqual(tc.classify(proc(["forma"], -1, "", "", timed_out=True)).kind,
                          tc.K_TIMEOUT)
 
     def test_dns_status_names_the_resolver(self):
@@ -365,50 +366,52 @@ class AptTests(unittest.TestCase):
         self.assertEqual(r.fault.kind, tc.K_SUDO)
 
 
-class BlenderArchTests(unittest.TestCase):
-    """The bug: an x86_64 tarball handed to an arm64 box, downloaded and never run."""
+class ScultaArchTests(unittest.TestCase):
+    """The bug class: an x86_64 tarball handed to an arm64 box, downloaded and never run.
+
+    The sculta lane publishes a proper static musl binary for **both** architectures, so the
+    plan never has to fall back to a distro package — but the guards stay: the ELF sniff below
+    is what caught the original mistake, and the sha256 pin now refuses a moved or swapped
+    payload before anything runs.
+    """
 
     def test_index_lookup_ignores_macos_arm64_artefacts(self):
-        html = (b'<a href="blender-4.2.0-linux-x64.tar.xz">x</a>'
-                b'<a href="blender-4.2.16-macos-arm64.dmg">m</a>'
-                b'<a href="blender-4.2.9-macos-arm64.dmg">m</a>')
-        name, _ = tc.pick_release("https://download.blender.org/release/Blender4.2/",
+        """The mechanism that caught the original mistake: `arm64` alone matches a .dmg."""
+        html = (b'<a href="pkg-1.0.0-linux-x64.tar.xz">x</a>'
+                b'<a href="pkg-1.0.16-macos-arm64.dmg">m</a>'
+                b'<a href="pkg-1.0.9-macos-arm64.dmg">m</a>')
+        name, _ = tc.pick_release("https://example.invalid/release/",
                                   want="linux-arm64", opener=opener(Response(html)))
         self.assertEqual(name, "", "macOS disk images are not a Linux arm64 build — "
                                    "this is precisely how the x64-on-arm64 mistake happened")
 
     def test_index_picks_the_newest_linux_build(self):
-        html = (b'<a href="blender-4.2.9-linux-x64.tar.xz">a</a>'
-                b'<a href="blender-4.2.16-linux-x64.tar.xz">b</a>')
-        name, _ = tc.pick_release("https://download.blender.org/release/Blender4.2/",
+        html = (b'<a href="pkg-1.0.9-linux-x64.tar.xz">a</a>'
+                b'<a href="pkg-1.0.16-linux-x64.tar.xz">b</a>')
+        name, _ = tc.pick_release("https://example.invalid/release/",
                                   want="linux-x64", opener=opener(Response(html)))
-        self.assertEqual(name, "blender-4.2.16-linux-x64.tar.xz")
+        self.assertEqual(name, "pkg-1.0.16-linux-x64.tar.xz")
 
-    def test_plan_on_aarch64_uses_the_distro_package_not_an_intel_tarball(self):
-        html = (b'<a href="blender-4.2.16-linux-x64.tar.xz">x</a>'
-                b'<a href="blender-4.2.16-macos-arm64.dmg">m</a>')
-        steps = tc.plan(["blender"], arch="aarch64",
-                        opener=opener(Response(html)), env=lambda n: "")
+    def test_plan_on_aarch64_is_the_pinned_musl_tarball(self):
+        steps = tc.plan(["sculta"], arch="aarch64", env=lambda n: "")
         self.assertEqual(len(steps), 1)
         st = steps[0]
-        self.assertEqual(st.kind, "apt")
-        self.assertIn("blender", st.packages)
-        self.assertIn("python3-numpy", st.packages,
-                      "the Ubuntu build does not declare numpy and the glTF exporter imports it")
-        self.assertNotIn("x64", st.url, "an x86_64 tarball on an arm64 host is a guaranteed dud")
+        self.assertEqual(st.kind, "download")
+        self.assertIn("forma-linux-aarch64-musl.tar.gz", st.url)
+        self.assertNotIn("x86_64", st.url, "an x86_64 tarball on an arm64 host is a dud")
+        self.assertEqual(st.sha256, tc.DEPS["sculta"]["sha256"]["aarch64"],
+                         "the pin must travel with the step or the fetch checks nothing")
 
-    def test_plan_on_x86_64_keeps_the_tarball_lane(self):
-        html = b'<a href="blender-4.2.16-linux-x64.tar.xz">x</a>'
-        steps = tc.plan(["blender"], arch="x86_64", opener=opener(Response(html)),
-                        env=lambda n: "")
+    def test_plan_on_x86_64_is_the_pinned_musl_tarball(self):
+        steps = tc.plan(["sculta"], arch="x86_64", env=lambda n: "")
         self.assertEqual(steps[0].kind, "download")
-        self.assertTrue(steps[0].url.endswith("blender-4.2.16-linux-x64.tar.xz"))
+        self.assertTrue(steps[0].url.endswith("forma-linux-x86_64-musl.tar.gz"))
+        self.assertEqual(steps[0].sha256, tc.DEPS["sculta"]["sha256"]["x86_64"])
 
-    def test_index_that_is_down_does_not_stop_the_apt_lane(self):
-        steps = tc.plan(["blender"], arch="aarch64", env=lambda n: "",
-                        opener=opener(url_error(socket.gaierror(-2, "Temporary failure"))))
-        self.assertEqual(steps[0].kind, "apt")
-        self.assertIn("index", steps[0].note.lower())
+    def test_an_unknown_architecture_is_said_not_guessed(self):
+        steps = tc.plan(["sculta"], arch="riscv64", env=lambda n: "")
+        self.assertEqual(steps[0].kind, "")
+        self.assertIn("no build published", steps[0].action)
 
     def test_elf_sniffing_and_the_arch_guard(self):
         with TemporaryDirectory() as td:
@@ -433,14 +436,14 @@ class BlenderArchTests(unittest.TestCase):
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w:xz") as tf:
                 blob = elf(62)                                   # x86-64, on an arm64 box
-                info = tarfile.TarInfo("blender-4.2.0-linux-x64/blender")
+                info = tarfile.TarInfo("sculta-0.4.6-linux-x64/forma")
                 info.size, info.mode = len(blob), 0o755
                 tf.addfile(info, io.BytesIO(blob))
             body = buf.getvalue()
-            steps = [tc.Step("blender", "download → x", kind="download",
-                             url="https://mirror/blender-4.2.0-linux-x64.tar.xz",
-                             install_dir=str(Path(td) / "tools/blender"),
-                             verify=("blender", ["--version"]))]
+            steps = [tc.Step("sculta", "download → x", kind="download",
+                             url="https://mirror/forma-0.4.6-linux-x86_64-musl.tar.gz",
+                             install_dir=str(Path(td) / "tools/sculta"),
+                             verify=("forma", ["--version"]))]
             def fetcher(url, dest, **kw):                # like the real one: bytes on disk
                 dest = Path(dest)
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -452,7 +455,7 @@ class BlenderArchTests(unittest.TestCase):
             st = steps[0]
             self.assertFalse(st.ok)
             self.assertEqual(st.fault.kind, tc.K_ARCH)
-            self.assertFalse((Path(td) / "tools/blender/blender-4.2.0-linux-x64/blender")
+            self.assertFalse((Path(td) / "tools/sculta/sculta-0.4.6-linux-x64/forma")
                              .exists(), "a payload we refuse must not stay on disk")
 
 
@@ -491,60 +494,114 @@ class VerifyStepTests(unittest.TestCase):
                             "the engine must be findable by the name the probes look for")
             self.assertTrue((on_path / "godot").is_symlink())
 
-    def test_blender_that_prints_a_version_but_cannot_export_is_a_failure(self):
-        steps = [tc.Step("blender", "apt: blender", kind="apt", packages=["blender"],
-                         verify=("blender", ["-b", "--python-expr", tc.EXPORT_PROBE],
-                                 "GB_EXPORT_LANE_OK"))]
-        runner = Runner([proc(["blender"], 0, "", "ModuleNotFoundError: No module named 'numpy'")])
+    def test_a_version_string_is_not_proof_the_lane_works(self):
+        """The verify tuple's third element is the honesty boundary: a binary that prints a
+        version but cannot export is a failure, and the token is what says so."""
+        steps = [tc.Step("sculta", "download", kind="download",
+                         url="https://m/forma.tar.gz", install_dir="/tmp/x",
+                         verify=("forma", ["--version"], "GB_EXPORT_LANE_OK"))]
+
+        def fetcher(url, dest, **kw):
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(tar_xz_bytes())
+            return tc.Fetch(True, dest, dest.stat().st_size, "", url, attempts=1)
+
+        runner = Runner([proc(["forma"], 0, "", "error while loading shared libraries")])
         tc.apply_plan(steps, cwd=Path("/tmp"), attempts=1, sleep=sleepless, runner=runner,
-                      progress=lambda m: None,
-                      installer=lambda pkgs, **kw: tc.AptRun(True, ["apt-get"], 0))
+                      progress=lambda m: None, fetcher=fetcher)
         st = steps[0]
-        self.assertFalse(st.ok, "blender without python3-numpy exports nothing and exits 0")
-        self.assertIn("numpy", st.result)
+        self.assertFalse(st.ok, "a binary that cannot run is not an installed lane")
 
     def test_success_needs_the_token_not_just_an_exit_code(self):
-        steps = [tc.Step("blender", "apt: blender", kind="apt", packages=["blender"],
-                         verify=("blender", ["-b", "--python-expr", tc.EXPORT_PROBE],
-                                 "GB_EXPORT_LANE_OK"))]
+        steps = [tc.Step("sculta", "download", kind="download",
+                         url="https://m/forma.tar.gz", install_dir="/tmp/x",
+                         verify=("forma", ["--version"], "GB_EXPORT_LANE_OK"))]
+
+        def fetcher(url, dest, **kw):
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(tar_xz_bytes())
+            return tc.Fetch(True, dest, dest.stat().st_size, "", url, attempts=1)
+
         tc.apply_plan(steps, cwd=Path("/tmp"), attempts=1, sleep=sleepless,
-                      runner=Runner([proc(["blender"], 0, "GB_EXPORT_LANE_OK 4.2.0")]),
-                      progress=lambda m: None,
-                      installer=lambda pkgs, **kw: tc.AptRun(True, ["apt-get"], 0))
+                      runner=Runner([proc(["forma"], 0, "GB_EXPORT_LANE_OK 0.4.6")]),
+                      progress=lambda m: None, fetcher=fetcher)
         self.assertTrue(steps[0].ok)
-        self.assertIn("4.2.0", steps[0].result)
+        self.assertIn("0.4.6", steps[0].result)
+
+    def test_the_sculta_pin_travels_into_the_fetch(self):
+        """The step carries the manifest's sha256, and `_apply_download` passes it to the
+        fetcher — a pin that never reaches the check is a comment."""
+        seen: dict = {}
+        with TemporaryDirectory() as td:
+            steps = [tc.Step("sculta", "download", kind="download",
+                             url=tc.DEPS["sculta"]["url"]["aarch64"],
+                             install_dir=str(Path(td) / "tools/sculta"),
+                             sha256=tc.DEPS["sculta"]["sha256"]["aarch64"],
+                             verify=("forma", ["--version"]))]
+
+            def fetcher(url, dest, **kw):
+                seen.update(kw)
+                dest = Path(dest)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"x" * 2048)
+                return tc.Fetch(True, dest, 2048, kw.get("expect_sha") or "", url, attempts=1)
+
+            tc.apply_plan(steps, cwd=Path(td), arch="aarch64", attempts=1, sleep=sleepless,
+                          runner=Runner([proc(["forma"], 0, "forma 0.4.6")]),
+                          progress=lambda m: None, fetcher=fetcher)
+        self.assertEqual(seen.get("expect_sha"), tc.DEPS["sculta"]["sha256"]["aarch64"])
 
 
-class FakeBlenderContractTests(unittest.TestCase):
-    """The fake must keep the lies out: exit 0 on script error, hidden numpy on demand."""
+class FakeFormaContractTests(unittest.TestCase):
+    """The fake must keep the real binary's habits: a version string, a real GLB on --out,
+    and a refusal (exit 3, no output) when strict mode would have to approximate."""
 
-    def _run(self, env=None):
+    def _run(self, args, env=None):
         e = {**os.environ, **(env or {})}
-        return subprocess.run(["python3", str(FAKE_BLENDER), "-b", "--python-expr",
-                               tc.EXPORT_PROBE], capture_output=True, text=True, env=e, timeout=30)
+        return subprocess.run([str(FAKE_FORMA), *args], capture_output=True, text=True,
+                              env=e, timeout=30)
 
-    def test_export_lane_probe_passes(self):
-        r = self._run()
+    def test_version_probe(self):
+        r = self._run(["--version"])
         self.assertEqual(r.returncode, 0)
-        self.assertIn("GB_EXPORT_LANE_OK", r.stdout)
+        self.assertIn("forma 0.4.6", r.stdout)
 
-    def test_numpy_outage_reproduces_the_distro_package_failure(self):
-        r = self._run({"GB_FAKE_BLENDER_NO_NUMPY": "1"})
-        self.assertEqual(r.returncode, 0, "the real blender also exits 0 here — that is the trap")
-        self.assertNotIn("GB_EXPORT_LANE_OK", r.stdout)
-        self.assertIn("numpy", r.stderr)
+    def test_eval_writes_a_real_glb(self):
+        with TemporaryDirectory() as td:
+            script = Path(td) / "probe.forma"
+            script.write_text("box(1, 1, 1)\n")
+            out = Path(td) / "probe.glb"
+            r = self._run(["eval", "--strict", "--no-fs", "--json", "--out", str(out),
+                           str(script)])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("glTF", out.read_bytes()[:4].decode("latin-1"))
 
-    def test_caps_probe_turns_that_into_a_note_the_model_can_act_on(self):
+    def test_an_approximate_boolean_is_a_refusal_not_a_silent_pass(self):
+        with TemporaryDirectory() as td:
+            script = Path(td) / "probe.forma"
+            script.write_text("box(1, 1, 1)\n")
+            out = Path(td) / "probe.glb"
+            r = self._run(["eval", "--strict", "--no-fs", "--json", "--out", str(out),
+                           str(script)], env={"GB_FAKE_SCULTA_APPROX": "1"})
+            self.assertEqual(r.returncode, 3)
+            self.assertIn("SCULTA_BOOLEAN_APPROXIMATE", r.stderr)
+
+    def test_caps_probe_turns_a_refusal_into_a_note_the_model_can_act_on(self):
         from gamebuilder.caps import export_lane
-        ok, detail = export_lane(str(FAKE_BLENDER), Path.cwd())
-        self.assertTrue(ok, detail)
-        os.environ["GB_FAKE_BLENDER_NO_NUMPY"] = "1"
-        try:
-            ok2, detail2 = export_lane(str(FAKE_BLENDER), Path.cwd())
-        finally:
-            os.environ.pop("GB_FAKE_BLENDER_NO_NUMPY", None)
+        with TemporaryDirectory() as td:
+            script = Path(td) / "probe.forma"
+            script.write_text("box(1, 1, 1)\n")
+            ok, detail = export_lane(str(FAKE_FORMA), Path(td))
+            self.assertTrue(ok, detail)
+            os.environ["GB_FAKE_SCULTA_APPROX"] = "1"
+            try:
+                ok2, detail2 = export_lane(str(FAKE_FORMA), Path(td))
+            finally:
+                os.environ.pop("GB_FAKE_SCULTA_APPROX", None)
         self.assertFalse(ok2)
-        self.assertIn("numpy", detail2)
+        self.assertIn("SCULTA_BOOLEAN_APPROXIMATE", detail2)
 
 
 class _QuietCaps:
@@ -560,7 +617,7 @@ class _QuietCaps:
         from gamebuilder.caps import CapInfo
         import time
         return [CapInfo(name=n, present=False, detail="not probed", probed_at=time.time())
-                for n in ("godot", "git-lfs", "xvfb", "blender")]
+                for n in ("godot", "git-lfs", "xvfb", "sculta")]
 
     def get(self, name):
         from gamebuilder.caps import CapInfo
@@ -613,7 +670,7 @@ class ManifestTests(unittest.TestCase):
                         "an audited optional lane the installer cannot install is a lie")
 
     def test_doctor_only_counts_what_the_installer_can_install(self):
-        self.assertEqual(tc.COUNTED, {"godot", "git-lfs", "xvfb", "blender"})
+        self.assertEqual(tc.COUNTED, {"godot", "git-lfs", "xvfb", "sculta"})
         self.assertNotIn("godot-templates", tc.COUNTED)
 
     def test_every_download_dep_is_verified_after_install(self):
@@ -647,11 +704,14 @@ class ManifestTests(unittest.TestCase):
         self.assertLessEqual(len(hosts), 6, hosts)
         self.assertFalse([h for h in hosts if "nvidia" in h or "microsoft" in h], hosts)
 
-    def test_operator_override_beats_the_index(self):
-        steps = tc.plan(["blender"], arch="aarch64", opener=opener(Response(b"")),
-                        env=lambda n: "https://mirror.example/blender-4.2.16-linux-arm64.tar.xz")
+    def test_operator_override_beats_the_pin(self):
+        steps = tc.plan(["sculta"], arch="aarch64",
+                        env=lambda n: "https://mirror.example/forma-0.4.6-linux-aarch64-musl.tar.gz")
         self.assertEqual(steps[0].kind, "download")
         self.assertIn("operator override", steps[0].note)
+        self.assertEqual(steps[0].sha256, "",
+                         "an override is the operator's bytes; the release pin must not "
+                         "refuse them")
 
 
 class SummaryTests(unittest.TestCase):

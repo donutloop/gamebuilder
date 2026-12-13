@@ -7,7 +7,7 @@ boundaries rather than the demo:
 * the commit is issued by the factory using **QA's machine-captured verdict** as evidence, never
   the engineer's summary of its own work;
 * a reviewer saying `changes` must actually stop the commit;
-* the artist must be *absent*, not simulated, when there is no Blender on the box;
+* the artist must be *absent*, not simulated, when there is no sculta on the box;
 * one role dying must not take the feature — or the loop — down with it.
 
 All sessions are fakes; what is under test is the supervisor's discipline, and it is the same code
@@ -409,7 +409,7 @@ class RoleScopeTests(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="gb-fac-scope-"))
         cfg = load_config(workspace=tmp)
         reg = ToolRegistry()
-        for n in ("godot_cli_validate", "fs_write", "fs_read", "git_commit", "blender_cli_generate"):
+        for n in ("godot_cli_validate", "fs_write", "fs_read", "git_commit", "sculta_generate"):
             reg.register(ToolSpec(n, f"{n} stub", {}, lambda **kw: ToolResult(True, content="ok"),
                                   tier=Tier.WRITE))
         # The decision register is registered for real, not stubbed: the ADR gate is asserted below by
@@ -474,10 +474,10 @@ class RoleScopeTests(unittest.TestCase):
     def test_qa_cannot_generate_assets_and_the_artist_cannot_edit_tests(self):
         qa = set(F.ROLES["qa"].allow)
         artist = set(F.ROLES["artist"].allow)
-        self.assertNotIn("blender_cli_generate", qa)
+        self.assertNotIn("sculta_generate", qa)
         self.assertNotIn("fs_edit", qa)
         self.assertNotIn("fs_edit", artist)
-        self.assertNotIn("blender_cli_generate", set(F.ROLES["engineer"].allow))
+        self.assertNotIn("sculta_generate", set(F.ROLES["engineer"].allow))
 
 
 
@@ -1659,14 +1659,14 @@ class FactoryPipelineTests(_TeamCase):
         self.assertEqual(rep.done, 1)
         self.assertTrue(any("reviewer requested changes" in x for x in rep.outcomes[0].flags))
 
-    def test_the_artist_is_absent_not_simulated_when_blender_is_missing(self):
+    def test_the_artist_is_absent_not_simulated_when_sculta_is_missing(self):
         team = TeamFactory(behaviour={"qa": GOOD_QA})
         ledger, gf = self._feat(title="Add enemy meshes and materials")
         gf.harness_factory = team
         gf._caps_present = lambda needs: False                # no asset lane on this box
         rep = gf.run("s", max_features=1, push=False)
         self.assertNotIn("artist", team.roles)
-        self.assertTrue(any("skipped: needs blender" in x for x in rep.outcomes[0].flags),
+        self.assertTrue(any("skipped: needs sculta" in x for x in rep.outcomes[0].flags),
                         rep.outcomes[0].flags)
 
     def test_the_artist_joins_when_the_lane_exists(self):

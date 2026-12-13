@@ -54,7 +54,7 @@ def _local_sections(tree: ast.AST) -> dict[str, list[list[str]]]:
 
     Without this the scanner reads a bare `cfg.binary` in `caps.py`, assumes `AppConfig`, and
     reports a field that has existed all along — which is how this net went red on code that was
-    fine. An alias may bind several sections in one module (godot, then blender): the chain is
+    fine. An alias may bind several sections in one module (godot, then sculta): the chain is
     accepted if *any* binding resolves, so a mistyped attribute is still caught."""
     out: dict[str, list[list[str]]] = {}
     for node in ast.walk(tree):
@@ -175,14 +175,14 @@ class ConfigSurfaceTests(unittest.TestCase):
     def test_local_section_alias_still_catches_a_wrong_attribute(self):
         """The alias rule must not become a get-out-of-jail card for typos.
 
-        `caps.py` binds `cfg = self.cfg.godot` / `self.cfg.blender` and then writes
+        `caps.py` binds `cfg = self.cfg.godot` / `self.cfg.sculta` and then writes
         `cfg.xvfb_path`, `cfg.binary` — real fields the old scanner called missing. A name that
         exists on *neither* section has to stay a failure."""
         src = ("class C:\n"
                "    def probe(self):\n"
                "        cfg = self.cfg.godot\n"
                "        a = cfg.xvfb_path\n"
-               "        cfg = self.cfg.blender\n"
+               "        cfg = self.cfg.sculta\n"
                "        b = cfg.binary\n"
                "        c = cfg.editor_binary\n")
         tree = ast.parse(src)

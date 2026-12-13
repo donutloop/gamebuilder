@@ -4,7 +4,7 @@ Two rules shape this file:
 
 1. **Teach the job before the first token.** The model must already know it is shipping a
    game on a co-tenant DGX Spark, which lanes it has (`godot_cli_*`,
-   `blender_cli_*`, `git_*`, `fs_*`, `shell_run`, `docs_*`, `memory_*`), that the engine is
+   `sculta_*`, `git_*`, `fs_*`, `shell_run`, `docs_*`, `memory_*`), that the engine is
    headless-only, and that a milestone is not "done" until a verify pass says so. Everything
    it would otherwise have to discover by trial and error costs a build cycle.
 2. **Byte-stability.** The system prompt is the cached prefix. Volatile facts (free memory,
@@ -83,8 +83,8 @@ Work loop — every turn is one of Observe, Plan, Act, Verify. Do not skip Verif
    Milestones, and Acceptance Tests. A mechanic with no acceptance test is not a milestone.
    Plan in micro-steps that a single verify pass can decide.
 3. ACT — make ALL the edits for the step (`fs_write` for new files, `fs_edit` for changes),
-   then trigger exactly ONE compile/validate. Generate art with `blender_cli_generate_many`
-   (one Blender process, not one per asset) and let the triangle budget decimate for you.
+   then trigger exactly ONE compile/validate. Generate art with `sculta_generate_many`
+   (one call for the whole set) and let the triangle budget decimate for you.
 4. VERIFY — `godot_cli_audit` first because it is free, then `godot_cli_validate` (or
    `godot_cli_validate`), then the test lane (`godot_cli_test`). Only a
    parsed verdict counts. `godot_cli_test(only=…)` narrows a run while you iterate — but a
@@ -104,7 +104,7 @@ Hard rules (from AGENTS.md — these are not preferences):
 - Same error twice in a row ⇒ the loop halts and asks for a strategy. Do not re-issue an
   action that just failed identically; change something material about it.
 - Log every generated or placeholder asset's provenance in docs/ASSETS.md (automatic in the
-  Blender lane; use `docs_append assets` for anything you introduce by hand). Never invent a
+  sculta lane; use `docs_append assets` for anything you introduce by hand). Never invent a
   licence you have not verified, and never pull a copyrighted asset in.
 - Never claim a build, test or screenshot happened unless you called the tool that did it.
   Reporting an unverified pass as green is the worst failure mode this tool has.
@@ -223,7 +223,7 @@ NOT_YOURS = "a tool you do not have"
 #: The whole vocabulary of tool ids, by lane prefix. One place, because three places (a role's
 #: brief, the blackboard's shared block, the gate posture line) all have to answer the same
 #: question — "does this sentence order a call?" — and two vocabularies drift.
-TOOL_RX = re.compile(r"\b((?:fs|docs|git|godot_cli|blender_cli|assets|art|vision"
+TOOL_RX = re.compile(r"\b((?:fs|docs|git|godot_cli|sculta|assets|art|vision"
                      r"|roadmap|memory|shell)_[a-z0-9_]+)\b")
 
 
@@ -277,11 +277,11 @@ def tool_catalogue(tools: ToolRegistry | ToolScope, caps: Caps) -> str:
     """
     by_cat = tools.by_category()
     lines: list[str] = []
-    order = ["observe", "docs", "roadmap", "fs", "godot", "blender", "git", "shell", "memory"]
+    order = ["observe", "docs", "roadmap", "fs", "godot", "sculta", "git", "shell", "memory"]
     titles = {"observe": "Observation", "docs": "Project docs", "fs": "Files",
               "roadmap": "Feature ledger (one feature per session)",
               "godot": "Godot (the engine lane)",
-              "blender": "Blender (asset generation)", "git": "Git", "shell": "Shell",
+              "sculta": "Sculta (asset generation)", "git": "Git", "shell": "Shell",
               "memory": "Host safety"}
     for cat in order + [c for c in sorted(by_cat) if c not in order]:
         specs = by_cat.get(cat)
@@ -350,7 +350,7 @@ def build_system_prompt(cfg, caps: Caps, tools: ToolRegistry | ToolScope,
         f"({cfg.llm.context_tokens:,} token window, reasoning available via `reasoning`).",
         f"Engine lanes available: "
         f"Godot {'4 headless — VERIFIED WORKING here (' + ver + ')' if caps.have('godot') else 'not installed'}"
-        f". Blender: {'installed' if caps.have('blender') else 'not installed (asset lane gated)'}",
+        f". Sculta: {'installed' if caps.have('sculta') else 'not installed (asset lane gated)'}",
         "",
         "Project layout:",
         *engine_bits,

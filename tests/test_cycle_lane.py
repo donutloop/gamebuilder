@@ -73,7 +73,7 @@ class AttributionTests(_Case):
         """Parity, the `TOOL_SAY` discipline: a heavy tool nobody mapped is a phase that silently lies."""
         from .test_tool_scope import universe
         heavy = [n for n in sorted(universe().names())
-                 if str(n).startswith(("godot_cli_", "blender_cli_", "vision_", "assets_", "library_",
+                 if str(n).startswith(("godot_", "sculta_", "vision_", "assets_", "library_",
                                        "git_", "fs_", "docs_"))]
         unmapped = [n for n in heavy if n not in cy.TOOL_PHASE and not str(n).endswith("_status")]
         self.assertEqual([], unmapped,

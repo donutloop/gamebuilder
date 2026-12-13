@@ -7,7 +7,7 @@ The registry is the seam between the model and the box. Three properties matter:
   its own safety policy.
 * **Structured failures** — a failed call returns a *fingerprint* the circuit breaker
   can compare, so "the same error twice" is a mechanical test, not a vibe check.
-* **Capability gating** — an engine or blender that is not installed on this node. A missing
+* **Capability gating** — an engine or asset-lane binary that is not installed on this node. A missing
   toolchain returns `[unavailable]` plus the install command, rather than a stack trace
   the model can't act on.
 """
@@ -181,7 +181,7 @@ class ToolSpec:
     parameters: dict[str, Any]
     handler: Callable[..., ToolResult]
     tier: Tier = Tier.READ
-    category: str = "misc"                 # fs | godot | blender | git | docs | memory | shell
+    category: str = "misc"                 # fs | godot | sculta | git | docs | memory | shell
     requires: tuple[str, ...] = ()         # capability names from the doctor probe
     # Guidance injected into the system prompt; lets the tool catalogue teach the
     # model the workflow instead of leaving it to guess.

@@ -2,23 +2,27 @@
 
 `core/assets.py` calls a factor-only material placeholder art, and the `aaa` bar refuses on it — so
 until this lane existed, the bar was stricter than the asset lane's capability: an artist role could
-only ever breach `asset-hygiene`. That is a bug dressed up as a standard. Two halves here:
+only ever breach `asset-hygiene`. That is a bug dressed up as a standard. Three halves here:
 
 * **Offline** (`core/textures.py`): map synthesis, and the refusals that stop a "texture" being a
   flat colour with a file size attached. Runs everywhere, no engine.
-* **Real Blender** (`blender_cli_generate(textured=true)`): the maps must survive the exporter as
-  `baseColorTexture` / `metallicRoughnessTexture` / `normalTexture`, because the audit reads the
-  `.glb`'s own material block. The untextured control case is what proves those numbers mean
-  something.
+* **Binding** (`core/glb_textures.py` via `sculta_generate(textured=true)`): sculta's `mat()` is
+  factors only, so the maps are bound into the GLB's JSON chunk afterwards — the same bytes any
+  exporter would have written. The audit reads the `.glb`'s own material block, so that block is
+  the evidence. The untextured control case is what proves those numbers mean something.
+* **Real engine** (gated on the binary): the real `forma` export must accept the binding — the
+  fake mirrors the contract, but only the real binary proves the contract.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -26,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from gamebuilder.caps import Caps                                           # noqa: E402
+from gamebuilder.caps import CapInfo, Caps                                  # noqa: E402
 from gamebuilder.config import load_config                                  # noqa: E402
 from gamebuilder.core import textures as T                                   # noqa: E402
 from gamebuilder.core.art_direction import ArtBible, BibleStore              # noqa: E402
@@ -35,29 +39,39 @@ from gamebuilder.core.journal import Journal                                 # n
 from gamebuilder.safety.guard import Guard                                   # noqa: E402
 from gamebuilder.safety.sandbox import WorkspaceJail                         # noqa: E402
 from gamebuilder.safety.watchdog import MemoryWatchdog                       # noqa: E402
-from gamebuilder.tools import blender_cli                                    # noqa: E402
+from gamebuilder.tools import sculta_cli                                     # noqa: E402
 
-BLENDER = shutil.which("blender")            # the lane is the Ubuntu arm64 deb; see AGENTS.md
-need_blender = unittest.skipUnless(bool(BLENDER), "no Blender binary on this host")
+FAKES = ROOT / "tests" / "fakes"
+
+
+def real_binary() -> str:
+    """The installed sculta, if this host has one — the real-engine half skips without it."""
+    for cand in (shutil.which("sculta"), shutil.which("forma"),
+                 str(Path.home() / "tools" / "sculta" / "forma")):
+        if cand and Path(cand).is_file():
+            return cand
+    return ""
+
+
+REAL = real_binary()
+need_real = unittest.skipUnless(bool(REAL), "no sculta/forma binary on this host")
 
 PALETTE = ["#0b0f1a", "#1b2b4a", "#3fd6c9", "#ffd166"]
 
 
-def make_cli(tmp: Path, journal: bool = True, binary: str | None = BLENDER) -> blender_cli.BlenderCLI:
+def make_cli(tmp: Path, journal: bool = True, binary: str | None = None) -> sculta_cli.ScultaCLI:
     cfg = load_config(workspace=tmp)
-    cfg.blender.binary = binary or ""
     wd = MemoryWatchdog.from_cfg(cfg.host)
     wd.admission = lambda need, tier="normal": type(
         "V", (), {"allowed": True, "reason": ""})()             # co-tenant box, same lane under test
     caps = Caps(cfg, tmp)
-    caps._cache["blender"] = type(
-        "C", (), {"name": "blender", "present": bool(binary), "path": binary or "",
-                  "version": "Blender 4.0.2", "detail": "", "note": "",
-                  "install": "gamebuilder init --only blender",
-                  "probed_at": __import__("time").time()})()
+    caps._cache["sculta"] = CapInfo(
+        name="sculta", present=bool(binary), path=binary or "",
+        version="forma 0.4.6" if binary else "", detail="", note="",
+        install="make toolchain", probed_at=time.time())
     jail = WorkspaceJail(tmp, cfg.safety.deny_write_globs)
     j = Journal(cfg, jail) if journal else None
-    return blender_cli.BlenderCLI(cfg, caps, jail, wd, Guard(allow_shell=True), journal=j)
+    return sculta_cli.ScultaCLI(cfg, caps, jail, wd, Guard(allow_shell=True), journal=j)
 
 
 def decode_png(path: Path) -> tuple[int, int, list[list[tuple[int, int, int]]]]:
@@ -301,12 +315,11 @@ class ToolLaneTests(unittest.TestCase):
         _cols, source = cli._palette(None)
         self.assertIn("defaults", source)             # honest about the absence, not silent
 
-    @unittest.skipUnless(BLENDER, "no Blender binary on this host")
     def test_asking_for_maps_forces_a_uv_layer_rather_than_shipping_a_lie(self):
         """A mapped material with no UV layer samples a single texel: flat colour with a file size
-        attached. The tool overrides `uv=False` and says it did, because the alternative is an asset
-        that audits as textured and renders as untextured."""
-        cli = make_cli(self.tmp)
+        attached. The tool overrides `uv=False` and *says it did*, because the alternative is an
+        asset that audits as textured and renders as untextured."""
+        cli = make_cli(self.tmp, binary=str(FAKES / "forma"))
         BibleStore(self.tmp).save(ArtBible(title="Neon", palette=PALETTE))
         r = cli.generate(name="uvprobe", preset="crate", out_dir="assets_uv", textured=True,
                          material_kind="metal", texture_size=64, uv=False, fmt="glb")
@@ -316,10 +329,10 @@ class ToolLaneTests(unittest.TestCase):
         tex = (doc.get("materials") or [{}])[0].get("pbrMetallicRoughness", {})
         self.assertIn("baseColorTexture", tex, "maps must survive the override")
 
-    def test_a_bad_kind_or_size_is_refused_before_blender_starts(self):
-        """Blender startup is the expensive thing here; a typo must cost nothing. `runs == 0` is the
-        proof — a check that only looked at the exit code would pass on a spawn-and-fail."""
-        cli = make_cli(self.tmp)
+    def test_a_bad_kind_or_size_is_refused_before_the_engine_starts(self):
+        """The engine pass is the expensive thing here; a typo must cost nothing. `runs == 0` is
+        the proof — a check that only looked at the exit code would pass on a spawn-and-fail."""
+        cli = make_cli(self.tmp, binary=str(FAKES / "forma"))
         r = cli.generate(name="hero", preset="crate", out_dir="assets", textured=True,
                          material_kind="plastic")
         self.assertFalse(r.ok)
@@ -361,17 +374,108 @@ class RolesAreToldTests(unittest.TestCase):
         sc = QualityBar("aaa").assess(ev)
         hit = [b for b in sc.breaches if "untextured" in b]
         self.assertTrue(hit, sc.breaches)
-        self.assertIn("blender_cli_generate(textured=true", hit[0])
+        self.assertIn("sculta_generate(textured=true", hit[0])
 
 
-# ------------------------------------------------------------- real blender --
-@need_blender
-class TexturedExportTests(unittest.TestCase):
-    """The only proof that matters: the exported .glb's own material block."""
+# ------------------------------------------------------- binding, offline --
+class GlbInjectorTests(unittest.TestCase):
+    """`core/glb_textures.py` edits the GLB container directly, so its refusals are the
+    honesty boundary: a map that cannot bind must be a named refusal, never a silent skip
+    that leaves a factor-only material counting as textured."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-glb-"))
+        self.cli = make_cli(self.tmp, binary=str(FAKES / "forma"))
+        r = self.cli.generate(name="plain", preset="crate", out_dir="assets", uv=True)
+        self.assertTrue(r.ok, r.content)
+        self.glb = self.tmp / r.data["path"]
+        self.maps = T.generate_set(self.tmp, name="m", kind="metal", size=64, palette=PALETTE)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_maps_reach_the_file_and_resolve_inside_the_bin_chunk(self):
+        from gamebuilder.core.glb_textures import inject_maps
+        rep = inject_maps(self.glb, basecolor=self.maps.files["basecolor"],
+                          orm=self.maps.files["orm"], normal=self.maps.files["normal"])
+        self.assertEqual(["basecolor", "orm", "normal"], rep.injected)
+        self.assertFalse(rep.problems)
+        doc, bin_chunk, _err = _glb_json(self.glb.read_bytes())
+        self.assertIsNotNone(doc)
+        # every image's bufferView must point inside the BIN chunk that now exists
+        for img in doc.get("images") or []:
+            view = (doc.get("bufferViews") or [{}])[img["bufferView"]]
+            self.assertLess(view["byteOffset"] + view["byteLength"], len(bin_chunk) + 4096)
+            self.assertEqual("image/png", img["mimeType"])
+        # the PNG bytes themselves survive the copy, magic intact
+        pngs = [bin_chunk[v["byteOffset"]:v["byteOffset"] + v["byteLength"]]
+                for v in (doc.get("bufferViews") or [])
+                if v.get("byteLength", 0) > 8]
+        self.assertTrue(any(p[:8] == b"\x89PNG\r\n\x1a\n" for p in pngs),
+                        "no PNG magic inside the BIN chunk")
+
+    def test_a_sampler_wraps_so_a_tileable_map_actually_tiles(self):
+        from gamebuilder.core.glb_textures import inject_maps
+        inject_maps(self.glb, basecolor=self.maps.files["basecolor"])
+        doc, _b, _e = _glb_json(self.glb.read_bytes())
+        s = (doc.get("samplers") or [{}])[0]
+        self.assertEqual(10497, s.get("wrapS"), "REPEAT, not CLAMP_TO_EDGE")
+        self.assertEqual(10497, s.get("wrapT"))
+
+    def test_a_non_glb_is_refused_by_its_magic_bytes(self):
+        from gamebuilder.core.glb_textures import GlbTextureError, inject_maps
+        fake = self.tmp / "liar.glb"
+        fake.write_bytes(b"NOT A GLB" * 64)
+        with self.assertRaises(GlbTextureError) as cm:
+            inject_maps(fake, basecolor=self.maps.files["basecolor"])
+        self.assertEqual("not-glb", cm.exception.kind)
+
+    def test_a_non_png_map_is_refused_by_its_magic_bytes(self):
+        """The contract is "the file is not a PNG" — a JPEG or an HTML error page saved under a
+        .png name. (A PNG with a valid signature but a torn body is a different failure class:
+        the engine's decoder is the instrument that refuses it, and the synthesis side's own
+        tests decode every map strictly.)"""
+        from gamebuilder.core.glb_textures import inject_maps
+        junk = self.tmp / "fake.png"
+        junk.write_bytes(b"\xff\xd8\xff\xe0" + b"JPEG-ish bytes, definitely not a PNG" * 8)
+        rep = inject_maps(self.glb, basecolor=junk)
+        self.assertFalse(rep.injected)
+        self.assertTrue(any("not a PNG" in p for p in rep.problems), rep.problems)
+
+    def test_geometry_without_uvs_is_refused_not_textured(self):
+        """A texture on geometry with no UVs samples one texel: flat colour with a file size
+        attached. The injector refuses rather than shipping the lie."""
+        from gamebuilder.core.glb_textures import GlbTextureError, inject_maps
+        # build a GLB whose primitive has no TEXCOORD_0
+        doc = {"asset": {"version": "2.0"}, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+               "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+               "materials": [{"pbrMetallicRoughness": {}}],
+               "buffers": [{"byteLength": 0}], "bufferViews": [], "accessors": []}
+        import json as _json
+        import struct as _struct
+        payload = _json.dumps(doc, separators=(",", ":")).encode()
+        payload += b" " * ((4 - len(payload) % 4) % 4)
+        chunk = _struct.pack("<II", len(payload), 0x4E4F534A) + payload
+        body = _struct.pack("<4sII", b"glTF", 2, 12 + len(chunk)) + chunk
+        nouv = self.tmp / "nouv.glb"
+        nouv.write_bytes(body)
+        with self.assertRaises(GlbTextureError) as cm:
+            inject_maps(nouv, basecolor=self.maps.files["basecolor"])
+        self.assertEqual("no-uv", cm.exception.kind)
+        self.assertIn("unwrap", cm.exception.hint)
+
+
+class TexturedBindingTests(unittest.TestCase):
+    """The only proof that matters: the exported .glb's own material block.
+
+    Runs against the fake, which ships what the real exporter ships after `unwrap()`
+    (POSITION + TEXCOORD_0 + one material), so the binding rules are checked on every run —
+    the real-engine half below proves the fake's contract is the real one.
+    """
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gb-tex-glb-"))
-        self.cli = make_cli(self.tmp)
+        self.cli = make_cli(self.tmp, binary=str(FAKES / "forma"))
         BibleStore(self.tmp).save(ArtBible(title="Neon", palette=PALETTE))
 
     def tearDown(self):
@@ -395,17 +499,17 @@ class TexturedExportTests(unittest.TestCase):
         self.assertIn("normalTexture", mat, json.dumps(mat))
         self.assertGreaterEqual(len(images), 3, "all three maps should be embedded")
 
-    def test_data_maps_land_in_non_color_and_albedo_in_srgb(self):
-        """The exporter treats the two differently, and a normal map run through sRGB gamma is a
-        shading bug nobody can see in the material block — so the template reports what it applied
-        and this asserts it, rather than trusting that `Non-Color` was typed correctly."""
+    def test_the_colorspaces_are_baked_into_the_slots_not_tagged_by_hand(self):
+        """glTF 2.0 says which slot is which: baseColor is sRGB by spec, the data maps are
+        linear. The injector reports what landed where, and the provenance row says the same —
+        a normal map run through sRGB gamma is a shading bug the material block never mentions."""
         r = self.cli.generate(name="csprobe", preset="crate", out_dir="assets_cs", textured=True,
                               material_kind="stone", texture_size=64, fmt="glb")
         self.assertTrue(r.ok, r.content)
         spaces = r.data.get("map_colorspace") or {}
         self.assertEqual("sRGB", spaces.get("basecolor"), spaces)
-        self.assertEqual("Non-Color", spaces.get("normal"), spaces)
-        self.assertEqual("Non-Color", spaces.get("orm"), spaces)
+        self.assertEqual("linear-data", spaces.get("normal"), spaces)
+        self.assertEqual("linear-data", spaces.get("orm"), spaces)
 
     def test_the_audit_counts_a_textured_material_as_authored_not_placeholder(self):
         r = self.cli.generate(name="panel", preset="crate", out_dir="assets2", textured=True,
@@ -430,7 +534,7 @@ class TexturedExportTests(unittest.TestCase):
     def test_maps_land_inside_the_jail_and_get_recorded_like_any_other_asset(self):
         """Textures are assets: the provenance gate counts each file, so an unlogged PNG is a breach
         the artist never chose and could not predict."""
-        cli = make_cli(self.tmp)
+        cli = make_cli(self.tmp, binary=str(FAKES / "forma"))
         BibleStore(self.tmp).save(ArtBible(title="Neon", palette=PALETTE))
         before = cli.journal.asset_count() if cli.journal else 0
         r = cli.generate(name="rivet", preset="crate", out_dir="assets4", textured=True,
@@ -442,6 +546,37 @@ class TexturedExportTests(unittest.TestCase):
             self.assertTrue(f.is_relative_to(self.tmp), f"{f} outside the workspace")
         self.assertGreaterEqual((cli.journal.asset_count() if cli.journal else 0), before + 4,
                                 "mesh + three maps must all be in the provenance ledger")
+
+
+# ------------------------------------------------------------- real engine --
+@need_real
+class RealEngineBindingTests(unittest.TestCase):
+    """The fake mirrors the contract; only the real binary proves the contract. The real
+    `forma` export must carry TEXCOORD_0 after `unwrap()` and accept the injected maps —
+    the audit then reads the file's own material block, exactly as the AAA bar does."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gb-tex-real-"))
+        self.cli = make_cli(self.tmp, binary=REAL)
+        BibleStore(self.tmp).save(ArtBible(title="Neon", palette=PALETTE))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_the_real_export_accepts_the_binding_and_the_audit_counts_it(self):
+        r = self.cli.generate(name="real crate", preset="crate", out_dir="assets",
+                              textured=True, material_kind="metal", texture_size=64, fmt="glb")
+        self.assertTrue(r.ok, r.content)
+        glb = self.tmp / r.data["path"]
+        doc, _bin, err = _glb_json(glb.read_bytes())
+        self.assertIsNotNone(doc, err or "not a glb")
+        pbr = (doc.get("materials") or [{}])[0].get("pbrMetallicRoughness") or {}
+        self.assertIn("baseColorTexture", pbr, json.dumps(doc.get("materials")))
+        audit = audit_assets(self.tmp / "assets",
+                            budget=AssetBudget(max_tris_per_asset=200_000,
+                                               max_texture_mp_total=64, require_pbr=True))
+        self.assertEqual(audit.materials, audit.pbr_materials, audit.breaches)
+        self.assertTrue(audit.ok, audit.breaches)
 
 
 if __name__ == "__main__":

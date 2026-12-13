@@ -67,7 +67,7 @@ from .assets import AssetBudget, audit_assets
 log = logging.getLogger("gamebuilder.library")
 
 #: The published API (see the module docstring). `GB_ASSET_LIBRARY_URL` is the mirror override,
-#: spelled the same way `GB_GODOT_URL`/`GB_BLENDER_URL` are spelled by `toolchain.url_env`.
+#: spelled the same way `GB_GODOT_URL`/`GB_SCULTA_URL` are spelled by `toolchain.url_env`.
 DEFAULT_BASE_URL = "https://patch.gg/api/v1"
 OPENAPI_URL = "https://patch.gg/api/v1/openapi.json"
 #: The API host and the CDN host: the preflight has to ask about both, because a plan that can

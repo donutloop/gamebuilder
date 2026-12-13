@@ -2,7 +2,7 @@
 
 This module is the host's last line of defence. The DGX Spark's unified memory does
 not OOM-kill gracefully — it thrashes and hangs the box, taking vLLM (and every other
-co-tenant) with it. So a runaway `blender` or engine child is not allowed
+co-tenant) with it. So a runaway `sculta` or engine child is not allowed
 to allocate freely:
 
   1. Prefer a **user cgroup scope** (``systemd-run --user --scope -p MemoryMax=...``).
@@ -143,8 +143,8 @@ def _wrap(spec: ExecSpec) -> tuple[list[str], str]:
 
     if (spec.mem_max_gib > 0 or spec.as_cap_gib > 0 or spec.data_cap_gib > 0) and prlimit_available():
         # No cgroup available: fall back to rlimits. Note RLIMIT_AS is hostile to
-        # DCC binaries (they reserve huge virtual space), which is why blender asks for
-        # a --data cap only and the caller decides.
+        # binaries that reserve huge virtual space, which is why the caller decides
+        # between an --as cap and a --data cap per lane.
         as_bytes = int((spec.as_cap_gib or 0) * 1024**3) or int((spec.mem_max_gib or 0) * 1024**3)
         data_bytes = int((spec.data_cap_gib or 0) * 1024**3) or int((spec.mem_max_gib or 0) * 1024**3)
         args = ["prlimit"]
@@ -206,7 +206,6 @@ def execute(spec: ExecSpec, tail_bytes: int = 200_000,
         env.pop("DISPLAY", None)
         env.pop("WAYLAND_DISPLAY", None)
     env.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env.setdefault("BLENDER_BACKEND", "NONE")
 
     log_dir = spec.log_dir or (spec.cwd / ".gamebuilder" / "logs")
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -308,7 +307,7 @@ def execute(spec: ExecSpec, tail_bytes: int = 200_000,
 
 def run_simple(argv: list[str], cwd: Path | None = None, timeout_s: float = 60.0,
                env: dict[str, str] | None = None, strip_display: bool = False) -> ProcResult:
-    """Low-friction helper for cheap probes (git status, blender --version)."""
+    """Low-friction helper for cheap probes (git status, forma --version)."""
     return execute(ExecSpec(argv=argv, cwd=cwd or Path.cwd(), env=env,
                             timeout_s=timeout_s, mem_max_gib=0, nice=0,
                             idle_io=False, strip_display=strip_display))

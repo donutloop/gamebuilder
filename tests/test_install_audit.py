@@ -1,6 +1,6 @@
 """An install is only real if the box can build a game.
 
-`make install` used to print a green tick on a node with no godot, no blender and no git-lfs:
+`make install` used to print a green tick on a node with no godot, no sculta and no git-lfs:
 the audit stopped at "the python imports", and the toolchain bootstrap that would have fixed it
 already existed in `cmd_init` + the dependency manifest — nothing called it. Both halves are
 checked here with an engine that is deliberately absent, which is the only way to test an audit
@@ -51,7 +51,7 @@ class FakeCaps:
                     install=self.installs.get(name, ""), note=self.notes.get(name, ""))
 
 
-ALL = ("godot", "git-lfs", "xvfb", "blender", "godot-templates", "asset-library")
+ALL = ("godot", "git-lfs", "xvfb", "sculta", "godot-templates", "asset-library")
 
 
 def audit(caps, **kw):
@@ -60,7 +60,7 @@ def audit(caps, **kw):
 
 class ToolchainAuditTests(unittest.TestCase):
     def test_everything_present_is_green_and_reports_versions(self):
-        caps = FakeCaps(ALL, versions={"godot": "4.7.2 (steady)", "blender": "Blender 4.2.0"})
+        caps = FakeCaps(ALL, versions={"godot": "4.7.2 (steady)", "sculta": "forma 0.4.6"})
         fails, warns, lines = audit(caps)
         self.assertEqual((fails, warns), ([], []))
         self.assertTrue(any("4.7.2" in l for l in lines), lines)      # by version, not "yes"
@@ -78,15 +78,15 @@ class ToolchainAuditTests(unittest.TestCase):
         self.assertEqual(warns, [], "a lone missing engine must not be drowned in notes")
 
     def test_recommended_lanes_are_notes_not_failures(self):
-        caps = FakeCaps({"godot"})                       # blender / git-lfs / xvfb all absent
+        caps = FakeCaps({"godot"})                       # sculta / git-lfs / xvfb all absent
         fails, warns, _ = audit(caps)
         self.assertEqual(fails, [], "the asset lanes must not block an install")
         self.assertEqual(len(warns), 3, warns)
-        for dep in ("blender", "git-lfs", "xvfb"):
+        for dep in ("sculta", "git-lfs", "xvfb"):
             self.assertTrue(any(dep in w for w in warns), dep)
 
     def test_engine_optional_downgrades_only_the_engine(self):
-        caps = FakeCaps({"git-lfs", "xvfb", "blender"})  # no godot, everything else present
+        caps = FakeCaps({"git-lfs", "xvfb", "sculta"})  # no godot, everything else present
         fails, warns, _ = audit(caps, engine_optional=True)
         self.assertEqual(fails, [])
         self.assertEqual(len(warns), 1)

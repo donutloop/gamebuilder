@@ -251,7 +251,7 @@ class StreamEvent:
 
     `tool_end` carries the three fields a live view needs to answer "what is it doing right
     now": which tool just finished, whether it passed, and how long it took. Without a completion
-    event the UI is blind for exactly the longest span of a turn — a Godot import or a Blender
+    event the UI is blind for exactly the longest span of a turn — a Godot import or a sculta
     batch — so a running tool is indistinguishable from a wedged one.
     """
 

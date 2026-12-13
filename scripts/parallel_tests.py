@@ -79,7 +79,7 @@ SEAT_LIMIT = 1
 #: and which are not contention. A module that has had the model think for it must not overlap
 #: another one's, or `MAX_NUM_SEQS=4` becomes a suggestion.
 LIVE_LIMIT = 1
-#: A `--version` probe or the fake blender in tests/fakes is 1-4 spawns. A module booting real
+#: A `--version` probe or the fake sculta binary in tests/fakes is 1-4 spawns. A module booting real
 #: engines 20 times is doing device work and must not overlap another one's.
 ENGINE_LIMIT = 20
 
@@ -115,7 +115,7 @@ class Result:
     @property
     def touched_scarce(self) -> bool:
         """Measured against the same thresholds the scheduler used: a light module that boots one
-        fake blender or says hello to the endpoint is fine; one that holds the seat is a lie."""
+        fake sculta or says hello to the endpoint is fine; one that holds the seat is a lie."""
         s = self.scarce or {}
         return _heavy(int(s.get("seat") or 0), SEAT_LIMIT, "seat") \
             or _heavy(int(s.get("live") or 0), LIVE_LIMIT, "live") \

@@ -23,7 +23,7 @@ from typing import Any
 
 #: Binaries whose presence in a spawn means "this module drives an engine". `xvfb-run` counts:
 #: it exists only to give a GL context to something that will paint.
-ENGINE_TOKENS = {"godot", "godot-cli", "blender", "unity", "unity-editor", "xvfb-run", "xvfb"}
+ENGINE_TOKENS = {"godot", "godot-cli", "sculta", "forma", "unity", "unity-editor", "xvfb-run", "xvfb"}
 #: The local inference endpoint's port (`MAX_NUM_SEQS=4` lives there).
 LIVE_PORTS = {int(os.environ.get("GB_TEST_LIVE_PORT", "8888"))}
 
@@ -72,7 +72,7 @@ def _is_engine(tokens: list[str]) -> bool:
             return True
         # `gamebuilder godot …` / `gamebuilder godot-cli …` spawns the engine inside the child;
         # the subcommand is the signal, and no offline test passes that word as a bare argument.
-        if tok.strip() in {"godot", "unity", "blender"}:
+        if tok.strip() in {"godot", "unity", "sculta", "forma"}:
             return True
     return False
 

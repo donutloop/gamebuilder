@@ -185,7 +185,8 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       * **Image/vector:** `imagemagick` (mipmaps, atlases, normal-map from height), sprite-sheet packer.
       * **Audio:** `sox` SFX synth, `ffmpeg loudnorm` (EBU R128), `fluidsynth` + soundfont music, piper VO,
         mix buses + a loudness test that fails the milestone when breached.
-      * **VFX/anim:** particle/VFX-GPU authoring, video→mocap BVH → Blender retarget → FBX, importer rig config.
+      * **VFX/anim:** particle/VFX-GPU authoring, video→mocap BVH → retarget (no owner since the
+        Blender lane was replaced — see M-ANIM), importer rig config.
       * **Engine systems:** input map, save/load + schema version, localisation table, NavMesh/pathfind,
         dialogue graph, camera-rig and screen-shake presets, HUD/layout templates.
       * **Frame debugging:** `renderdoccmd` capture, GPU counters, shader compile-time budget; a frame-time
@@ -333,7 +334,7 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       * **The art budget** (`core/assets.py`, `assets_audit`, `gamebuilder assets`): triangles from a
         `.glb`'s accessor table, megapixels from PNG/JPEG/WebP/BMP/TGA headers, materials counted as
         textured-PBR or not, LOD coverage as advice. Breaches name the file and the number; an asset
-        that cannot be parsed is a breach, never a zero. Cross-checked against Blender's own report on
+        that cannot be parsed is a breach, never a zero. Cross-checked against the engine's own report on
         the same exported file (14 tris either way).
       * **The gates** (`core/quality.py`, at `--bar aaa`): `asset-budget`, `asset-hygiene`, and four
         `look-target-*` checks — all breach on *absence*, and the frame numbers come from the bible's
@@ -350,9 +351,11 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
         asset lane could only set Principled *factors* — a gate nobody could pass is a bug wearing a
         standard's clothes. `core/textures.py` now synthesises **tileable albedo / normal / ORM** maps
         from the art bible's palette (pure stdlib: a hand-rolled PNG encoder, deterministic per seed),
-        and `blender_cli_generate(textured=true, material_kind=metal|panel|rust|stone|rock|circuit|
-        energy|cloth)` binds them through the graph the exporter needs — ORM via Separate Color
-        (G=roughness, B=metallic), data maps tagged Non-Color, albedo sRGB — so the exported `.glb`
+        and `sculta_generate(textured=true, material_kind=metal|panel|rust|stone|rock|circuit|
+        energy|cloth)` binds them: sculta's `mat()` is factors only, so `core/glb_textures.py`
+        writes the maps into the GLB's JSON chunk the way any exporter would — ORM packed
+        (G=roughness, B=metallic) into `metallicRoughnessTexture` + `occlusionTexture`, data maps in
+        linear slots, albedo sRGB — so the exported `.glb`
         carries `baseColorTexture` + `metallicRoughnessTexture` + `normalTexture` and the audit stops
         calling it placeholder art. The claims that make them assets rather than decoration, each with
         a test and a mutation behind it: the noise lattice wraps at its period (`_hash2` boundary
@@ -549,8 +552,8 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       commit** stops the release (the tamper case), exit 3 is not green, the shipped claim is bound
       to its sha; `tests/test_ui_lane.py` (9) drives the shipped `gamebuilder evidence` in a
       subprocess — including `--verify` exiting 1 — and the status row's four states.
-      *Still open:* test-XML/artefact hashing beyond the single verify log (the Blender export-lane
-      token is captured as a log, not yet as a parsed artefact), and a
+      *Still open:* test-XML/artefact hashing beyond the single verify log (the sculta export-lane
+      probe's glTF magic bytes are captured as a log, not yet as a parsed artefact), and a
       `git_note` so the ledger id survives a rewrite of history.
 - [x] **M-ARCH** **A module contract before the code, reviewed by four gates, revised against evidence (P0).**
       → *verified*: `core/architecture.py` is the machine truth (`.gamebuilder/architecture.json` →
@@ -615,21 +618,31 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` verified
       budgets/deadlines; edit-churn (thrash) detector; session `--replay` for debugging.
       Concurrency ceiling is 4 (`MAX_NUM_SEQS`), which caps how far multi-agent can fan out.
 - [ ] **M-ASSETPIPE** **Real content pipeline, not just primitive meshes (P1).**
-      `blender` (Ubuntu's native arm64 4.0.2 + `python3-numpy`) and `git-lfs` are installed here now;
-      still missing for AAA-style output: `assimp`, `gltf-transform`/`gltfpack` (Draco),
+      The asset lane is now **sculta** (`forma`, v0.4.6, sha256-pinned, `~/tools/sculta/forma`):
+      a pure-Rust headless polyhedral engine with static musl binaries for both linux architectures
+      — it replaced headless Blender, which shipped no linux-arm64 build at all. A beveled
+      boolean-cut PBR prop exports to a real glTF GLB in ~2 ms at ~13 MB peak RSS, CPU-only. The
+      old **lane B** (querying a *running* Blender over the official MCP bridge for live scene
+      surgery) was **deleted, not ported**: sculta has no running-app mode to query, so there is no
+      live-asset bridge left, and `scene_info` is gone rather than faked. Still missing for
+      AAA-style output: `assimp`, `gltf-transform`/`gltfpack` (Draco),
       `ktx`/BasisU + `astcenc` (compressed textures),
       `imagemagick`, `sox`, `fluidsynth` + soundfonts, `ccache`/`ninja`/`clang` for C++ lanes,
       `renderdoccmd` (frame capture). ffmpeg, node/npm, cmake, g++, zstd are already present.
-      **Not available on this host at all:** an official linux-arm64 Blender (blender.org ships macOS
-      arm64 only) and an official Linux arm64 Unity Editor — the blender lane is capped at what the
-      distro package (4.0.x) supports, and any newer/community build must come via `GB_BLENDER_URL`
-      with its ELF architecture checked before it is run.
-      Blender-side: Cycles bake headless (`-b -P bake.py`) for diffuse/normal/rough+AO, decimate/LOD,
-      UV atlas bake, glTF/FBX export with provenance → `docs/ASSETS.md`.
+      **Not available on this host at all:** an official Linux arm64 Unity Editor — a lane nobody
+      can fail is not a capability. Sculta-side gaps that stay honest: no noise-displaced terrain
+      (the pipe language has no noise field; `terrain`/`rock` presets are the honest nearest solid),
+      no Cycles-style bake (maps are synthesised by `core/textures.py` and bound by
+      `core/glb_textures.py` instead), no FBX (the lane exports `.glb`/`.obj`/`.stl` and refuses
+      `gltf`/`fbx` by name). Decimate/LOD exists natively (`decimate(ratio)`, wired to
+      `tris_budget`).
 - [ ] **M-AUDIO** **Audio lane (P2):** ffmpeg `loudnorm` (EBU R128), sox synth SFX, soundfont music,
       piper TTS placeholder VO, mix buses + loudness test.
-- [ ] **M-ANIM** **Animation lane (P2):** video→mocap on the local GPU (BVH) → Blender retarget → FBX;
-      procedural/keyframe generation; importer rig config.
+- [ ] **M-ANIM** **Animation lane (P2):** video→mocap on the local GPU (BVH) → retarget → FBX;
+      procedural/keyframe generation; importer rig config. *The retarget step used to be Blender's;
+      with the Blender lane gone it has no owner on this box — sculta is a static polyhedral
+      modeler with no animation or retarget support, so this lane stays unreachable until something
+      else fills that role (recorded here rather than papered over).*
 - [ ] **M-EXPORT** **Ship-it: Godot export templates are NOT installed (P1).**
       `~/.local/share/godot/export_templates/` is empty, so nothing can be built for any platform today.
       `gamebuilder init --only godot-templates` + `godot_cli.export <preset>` → Linux/Windows/Web artefacts.

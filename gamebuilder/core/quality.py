@@ -518,7 +518,7 @@ class QualityBar:
               ev.pbr_materials >= ev.materials or not ev.materials,
               (lambda: f"{ev.materials - ev.pbr_materials} of {ev.materials} material(s) ship "
                        "untextured — flat colour is placeholder art, not a look (regenerate with "
-                       "blender_cli_generate(textured=true, material_kind=…))"),
+                       "sculta_generate(textured=true, material_kind=…))"),
               aaa=aaa_only, applies=bool(ev.asset_audit_ran and ev.materials))
         # ---- the architecture lane. Two gates, both charged to *untested work*: neither is in the
         # commit veto, because a document the loop failed to write or failed to keep current is the

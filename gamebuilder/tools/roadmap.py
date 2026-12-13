@@ -4,7 +4,7 @@ The autopilot gives a session exactly one feature and then throws the session aw
 follow, and both are tools rather than prompt-vibes:
 
 * The session must be able to **say it cannot do the feature**. `roadmap_skip` writes a real
-  blocked state with a reason, so "blender is not installed" becomes ledger data a human can read
+  blocked state with a reason, so "sculta is not installed" becomes ledger data a human can read
   at 9 a.m. instead of a fabricated commit.
 * The session must be able to **leave work behind**. Ideas discovered mid-build are the whole
   point of the loop; if they die with the context window, the next session re-derives them

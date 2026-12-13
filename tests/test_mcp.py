@@ -47,11 +47,13 @@ class StdioTest(unittest.TestCase):
         # pi-style namespaced tool naming
         self.assertEqual(safe_tool_name("editor", "run_tests"), "mcp__editor__run_tests")
 
-    def test_blender_domain_tools(self):
-        c = self._start("blender")
+    def test_generic_domain_tools(self):
+        c = self._start("generic")
         names = {t.name for t in c.tools}
-        self.assertEqual({"get_scene_info", "get_object_info",
-                          "execute_blender_code"} - names, set())
+        self.assertEqual({"echo", "status"} - names, set())
+        r = c.call_tool("echo", {"text": "hi"})
+        self.assertTrue(r["ok"])
+        self.assertIn("echo: hi", r["text"])
 
     def test_tool_call_text_and_structured(self):
         c = self._start("editor")
@@ -66,8 +68,8 @@ class StdioTest(unittest.TestCase):
         self.assertTrue(r["is_error"])
 
     def test_tolerates_non_json_stdout_noise(self):
-        # The real Blender bridge prints "listening on port …" chatter.
-        c = self._start("blender", "--junk")
+        # Real bridges print "listening on port …" chatter before the first JSON-RPC frame.
+        c = self._start("generic", "--junk")
         self.assertTrue(c.tools, "junk line must not desync the reader")
 
     def test_initialize_failure_is_reported_not_hung(self):
@@ -101,11 +103,11 @@ class StdioTest(unittest.TestCase):
 
 class ManagerTest(unittest.TestCase):
     def test_manager_connects_and_dispatches(self):
-        mgr = MCPManager([spec("editor"), spec("blender")])
+        mgr = MCPManager([spec("editor"), spec("generic")])
         self.addCleanup(mgr.shutdown)
         report = mgr.connect_all()
         self.assertEqual(report.get("editor"), "ok", report)
-        self.assertEqual(report.get("blender"), "ok", report)
+        self.assertEqual(report.get("generic"), "ok", report)
         tools = mgr.all_tools()
         self.assertIn("mcp__editor__run_tests", [t.agent_name for t, _ in tools])
         out = mgr.call("editor", "reimport_scripts", {})
@@ -118,11 +120,11 @@ class ManagerTest(unittest.TestCase):
             mgr.call("nope", "x", {})
 
     def test_status_rows(self):
-        mgr = MCPManager([spec("blender")])
+        mgr = MCPManager([spec("generic")])
         self.addCleanup(mgr.shutdown)
         mgr.connect_all()
         rows = mgr.status()
-        self.assertEqual(rows[0]["name"], "blender")
+        self.assertEqual(rows[0]["name"], "generic")
         self.assertTrue(rows[0]["connected"])
         self.assertGreater(rows[0]["tools"], 0)
 
@@ -259,13 +261,13 @@ class SpecLoadingTest(unittest.TestCase):
         names = [s.name for s in load_server_specs(self.tmp, trusted=True)]
         self.assertNotIn("bad name!", names)
 
-    def test_url_selects_http_transport(self):
+    def test_url_selects_http_transport_and_the_name_selects_the_domain(self):
         (self.tmp / ".gamebuilder" / "mcp.json").write_text(json.dumps({
-            "mcpServers": {"blender": {"url": "http://127.0.0.1:9876/mcp",
-                                       "headers": {"X-Api-Key": "${K}"}}}}))
+            "mcpServers": {"sculta-mcp": {"url": "http://127.0.0.1:9876/mcp",
+                                          "headers": {"X-Api-Key": "${K}"}}}}))
         s = load_server_specs(self.tmp, trusted=True)[0]
         self.assertEqual(s.transport, "http")
-        self.assertEqual(s.domain, "blender")
+        self.assertEqual(s.domain, "sculta", "domain inferred from the server's name")
 
     def test_env_expansion_at_call_time(self):
         from gamebuilder.mcp.client import _expand
