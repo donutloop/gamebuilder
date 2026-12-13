@@ -507,6 +507,10 @@ class ScultaCLI:
             params = dict(common or {})
             params.update({k: v for k, v in it.items() if k != "name"})
             params["out_dir"] = out_dir
+            # `format` is the alias `generate()` never had: carry it onto `fmt` rather than letting
+            # the TypeError surface as a refusal of a key the batch schema used to advertise.
+            if "format" in params:
+                params.setdefault("fmt", params.pop("format"))
             res = self.generate(str(it["name"]), **params)
             if res.ok:
                 row = (res.meta or {}).get("row") or {}
@@ -607,7 +611,13 @@ def specs(cli: ScultaCLI) -> list[ToolSpec]:
         "type": "object", "properties": {
             "name": {"type": "string"},
             "preset": {"type": "string", "enum": list(PRESETS)},
-            "format": {"type": "string", "enum": list(FORMATS)},
+            # `fmt`, not `format`: the single `sculta_generate` tool spells it `fmt` (and `generate()`
+            # takes `fmt`), so a batch item that said `format` was a schema the handler could not
+            # honour — the model followed the schema, `generate(**params)` raised TypeError, and the
+            # batch died with "unexpected keyword argument 'format'" on a key the schema itself
+            # advertised (measured on `snake_13122026`, twice in one session). `generate_many`
+            # still accepts `format` as an alias so an older habit is carried, not refused.
+            "fmt": {"type": "string", "enum": list(FORMATS)},
             "segments": {"type": "integer"}, "scale": {"type": "number"},
             "size": {"type": "number"}, "height": {"type": "number"},
             "bevel": {"type": "number"}, "subsurf": {"type": "integer"},
