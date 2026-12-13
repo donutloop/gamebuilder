@@ -339,6 +339,43 @@ class DiffEvidenceTests(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertEqual(res.content, "(no changes)")
 
+    def test_a_staged_instrument_is_not_the_authors_change(self):
+        """The harness's own scratch, once staged, must not reach the reviewer as the author's work.
+
+        On snake_13122026 the loop staged `tools/gb_eval_gen.gd` (which every eval pass rewrites),
+        and the reviewer was handed the box's scratch as the change and blocked the feature on a file
+        the author is not even allowed to edit (rule 40's instrument gate). The untracked path always
+        filtered bookkeeping; the tracked path now does too, and says how much it hid.
+        """
+        (self.tmp / "tools").mkdir()
+        (self.tmp / "tools" / "gb_eval_gen.gd").write_text("extends SceneTree\n", encoding="utf-8")
+        git(self.tmp, "add", "-A")
+        git(self.tmp, "commit", "-qm", "instrument")
+        (self.tmp / "main.gd").write_text("extends Node3D\n# scored\n", encoding="utf-8")
+        (self.tmp / "tools" / "gb_eval_gen.gd").write_text("extends SceneTree\n# regenerated\n",
+                                                           encoding="utf-8")
+        res = self.gm.diff()
+        self.assertTrue(res.ok)
+        self.assertIn("main.gd", res.content, "the author's change must still come through")
+        self.assertNotIn("gb_eval_gen.gd", res.content,
+                         "the harness's scratch is not the author's change")
+        self.assertIn("bookkeeping", res.content, "the filter says what it hid")
+
+    def test_the_filter_only_drops_what_it_can_name_as_bookkeeping(self):
+        """A tracked file the filter does not recognise as bookkeeping is kept, however unusual its
+        name: a filter that drops what it cannot identify is a filter that can hide the author's
+        work, and the reviewer's evidence budget is the one place that must never lose a real file
+        to a heuristic. A block whose path cannot be read at all is kept for the same reason."""
+        diff = ("diff --git a/weird b/weird\n"
+                "--- a/weird\n+++ b/weird\n@@ -1 +1 @@\n-a\n+b\n")
+        kept, hidden = GitManager._filter_bookkeeping(diff.splitlines())
+        self.assertEqual(hidden, 0)
+        self.assertIn("+b", kept)
+        # a block with no readable path at all is kept, not dropped
+        kept2, hidden2 = GitManager._filter_bookkeeping(["garbage", "not a diff"])
+        self.assertEqual(hidden2, 0)
+        self.assertEqual(kept2, ["garbage", "not a diff"])
+
 
 class UnbornDiffEvidenceTests(unittest.TestCase):
     """A project before its first commit: the reviewer must be shown the code, not a file listing.

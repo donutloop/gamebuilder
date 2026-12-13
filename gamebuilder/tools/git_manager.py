@@ -245,6 +245,15 @@ class GitManager:
             return ToolResult(False, error=err.strip()[:400] or f"git diff exit {rc}",
                               kind="git-error")
         lines = out.splitlines()
+        hidden = 0
+        if not staged and not path:
+            # The harness's own bookkeeping and instruments are filtered out of the *tracked* diff
+            # too, not just the untracked one below. Once the loop staged `tools/gb_eval_gen.gd`
+            # (which every eval pass rewrites), the reviewer was handed the box's own scratch as the
+            # author's change and blocked the feature on a file the author is not even allowed to
+            # edit (rule 40's instrument gate) — on `snake_13122026` that single scratch file was the
+            # whole of one reviewer's blocking defect. Same filter, both paths, one vocabulary.
+            lines, hidden = self._filter_bookkeeping(lines)
         if not lines and not staged and not path:
             # An empty `git diff` does **not** mean nothing happened. On the first feature of a new
             # project every file is untracked, so the tracked diff is legitimately empty — and the
@@ -258,13 +267,68 @@ class GitManager:
             # to inspect the actual files", i.e. back to ls-ing the tree itself.
             new = [_porcelain_path(ln[3:]) for ln in status.splitlines() if ln.startswith("?? ")]
             work = [p for p in new if p and not is_bookkeeping(p)]
-            hidden = len([p for p in new if p and is_bookkeeping(p)])
+            hidden += len([p for p in new if p and is_bookkeeping(p)])
             if work:
                 return self._untracked_diff(work, hidden, max_bytes, max_file_lines)
-        return ToolResult(True,
-                          content="\n".join(lines[:max_lines]) +
-                                  (f"\n… {len(lines) - max_lines} more lines"
-                                   if len(lines) > max_lines else "") or "(no changes)")
+        content = "\n".join(lines[:max_lines]) + (
+            f"\n… {len(lines) - max_lines} more lines" if len(lines) > max_lines else "")
+        # The note only accompanies a diff that is actually shown. `diff()`'s own `_git` logging
+        # leaves `.gamebuilder/git/logs/*` on disk, so the untracked fallback above always counts a
+        # few bookkeeping files; announcing them under an empty tree would be noise (and the clean
+        # tree must stay "(no changes)").
+        if hidden and lines:
+            content += (f"\n… {hidden} bookkeeping file(s) (this loop's own ledgers, the engine's "
+                        f"instruments and cache) are excluded: they are the harness's receipts, "
+                        f"never the author's change.")
+        return ToolResult(True, content=content or "(no changes)")
+
+    @staticmethod
+    def _diff_block_path(block: list[str]) -> str:
+        """The repo-relative path one `diff --git` block is about, or "" when it cannot be read.
+
+        The `+++ b/<path>` line is the new path and the reliable one; a deletion has `+++ /dev/null`
+        and falls back to the `b/` side of the header. A path with spaces survives because the whole
+        remainder of the line is taken, never split on whitespace.
+        """
+        for ln in block:
+            if ln.startswith("+++ b/"):
+                return ln[6:].strip()
+        head = block[0] if block else ""
+        if head.startswith("diff --git "):
+            idx = head.rfind(" b/")
+            if idx != -1:
+                return head[idx + 3:].strip()
+        return ""
+
+    @classmethod
+    def _filter_bookkeeping(cls, lines: list[str]) -> tuple[list[str], int]:
+        """Drop every `diff --git` block whose path is bookkeeping; return (kept, hidden_count).
+
+        A block whose path cannot be read is **kept**: a filter that drops what it cannot identify is
+        a filter that can hide the author's work, and the reviewer's evidence budget is the one place
+        that must never lose a real file to a heuristic.
+        """
+        if not lines:
+            return lines, 0
+        blocks: list[list[str]] = []
+        cur: list[str] = []
+        for ln in lines:
+            if ln.startswith("diff --git ") and cur:
+                blocks.append(cur)
+                cur = [ln]
+            else:
+                cur.append(ln)
+        if cur:
+            blocks.append(cur)
+        kept: list[str] = []
+        hidden = 0
+        for blk in blocks:
+            p = cls._diff_block_path(blk)
+            if p and is_bookkeeping(p):
+                hidden += 1
+                continue
+            kept.extend(blk)
+        return kept, hidden
 
     #: The bytes a reviewer is handed for brand-new files. Every role session costs ~200k tokens, so
     #: 30 KB of the thing being reviewed is not the expensive part — a wrong verdict is.
