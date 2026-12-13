@@ -61,6 +61,14 @@ EXTENDS_RE = re.compile(r"^\s*extends\s+\"?([A-Za-z_][\w.]*)\"?", re.M)
 FUNC_RE = re.compile(r"^\s*(?:@\w+\s+)*func\s+([A-Za-z_]\w*)", re.M)
 SIGNAL_RE = re.compile(r"^\s*signal\s+([A-Za-z_]\w*)", re.M)
 PRELOAD_RE = re.compile(r"\b(?:load|preload|ResourceLoader\.exists)\s*\(\s*[\"'](res://[^\"']+)[\"']")
+# A runtime *write* to res:// — data_paths.rst: "when the game is running, the project's file
+# system will likely be read-only", so persistent data belongs in user://. This passes every
+# engine pass (headless --path . has a writable project dir) and only fails in the exported game,
+# where res:// is packed read-only — so the offline scan is the only oracle that can see it.
+# Deliberately narrow: a literal res:// path *and* an explicit WRITE/WRITE_READ mode, so a read,
+# a variable mode, or a constructed path is never accused.
+RES_WRITE_RE = re.compile(
+    r"FileAccess\.open\(\s*[\"'][^\"']*res://[^\"']*[\"']\s*,\s*FileAccess\.(WRITE_READ|WRITE)\b")
 TOOL_RE = re.compile(r"^\s*@tool\b", re.M)
 
 #: `project.godot` values that must come from this set for the engine to boot at all.
@@ -646,6 +654,7 @@ class ScriptInfo:
     signals: list[str] = field(default_factory=list)
     funcs: list[str] = field(default_factory=list)
     refs: list[str] = field(default_factory=list)      # res:// paths it loads/preloads
+    res_writes: list[int] = field(default_factory=list)  # line numbers of res:// WRITE opens
     lines: int = 0
 
     def as_dict(self) -> dict[str, Any]:
@@ -666,6 +675,8 @@ def scan_script(path: Path, rel: str, res: str) -> ScriptInfo:
                       signals=SIGNAL_RE.findall(text),
                       funcs=FUNC_RE.findall(text),
                       refs=sorted(set(PRELOAD_RE.findall(text))),
+                      res_writes=[text[:m.start()].count("\n") + 1
+                                  for m in RES_WRITE_RE.finditer(text)],
                       lines=text.count("\n") + 1)
 
 
@@ -1136,6 +1147,23 @@ def scan_project(project: Path) -> ProjectScan:
                 scan.add(rel, "missing-loaded-resource",
                          f'load("{r}") names a file that does not exist',
                          hint="create the resource, or guard with ResourceLoader.exists()")
+        # A write to res:// is a bug that no engine pass can see: headless validation runs against
+        # a writable project dir, so it goes green, and the failure only appears in the exported
+        # game where res:// is read-only (data_paths.rst). @tool scripts are editor context (res://
+        # is writable there by design), and the harness/tests are not shipped game code — all skipped.
+        if (info.res_writes and not info.tool
+                and not rel.startswith("tools/gb_")
+                and not rel.endswith(("gb_assert.gd", "gb_lint.gd", "gb_harness.gd",
+                                      "gb_eval.gd", "gb_scene.gd"))
+                and not rel.startswith("tests/") and "/tests/" not in rel):
+            for ln in info.res_writes:
+                scan.add(rel, "res-write-readonly",
+                         f"writes to res:// at runtime — the exported game's res:// is read-only, "
+                         f"so this save/load will fail there (it passes every headless pass)",
+                         line=ln, severity="warning",
+                         hint="persistent data belongs in user:// (FileAccess.open(\"user://…\", "
+                              "FileAccess.WRITE)) — data_paths.rst: user:// is guaranteed writable "
+                              "even in an exported project")
         if info.class_name:
             if info.class_name in class_names:
                 scan.add(rel, "duplicate-class-name",

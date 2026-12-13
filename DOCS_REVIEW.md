@@ -73,6 +73,11 @@ Status legend: `[ ]` candidate · `[x]` implemented · `[-]` rejected (reason)
   pause (SceneTree.paused check), autoload (GBSpec), groups (get_nodes_in_group).
 - `tutorials/troubleshooting.rst` — READ. Common editor/perf issues; not
   headless-factory tool material.
+- `tutorials/io/data_paths.rst` — READ. res:// is **read-only at runtime** in an
+  exported game; user:// is the guaranteed-writable home for persistent data.
+  GAP: the scanner checked `missing-loaded-resource` but never a runtime *write*
+  to res:// — a save that passes every headless pass (writable project dir under
+  `--path .`) and only fails in the export. Implemented (see list #3).
 - Game-content tutorials (2d/3d/animation/audio/shaders/ui/physics/navigation/
   networking/rendering/math/i18n/assets_pipeline/plugins/platform/xr/migrating)
   — scanned by heading. These teach *making specific games*, not dev tools;
@@ -102,6 +107,17 @@ Status legend: `[ ]` candidate · `[x]` implemented · `[-]` rejected (reason)
    (verified). So there is no dropped output to surface, and a non-blocking
    advisory would need a second engine boot plus a debatable curated warning
    set, risking healthy builds blocked over style. Not worth it.
+3. **Flag runtime writes to res://** (`godot_project.py` + tests) — **DONE**.
+   data_paths.rst: res:// is read-only in the exported game, so a `FileAccess.
+   open("res://…", FileAccess.WRITE)` is a bug no engine pass can see (headless
+   validation runs against a writable project dir). The offline scan now raises
+   a `res-write-readonly` **warning** (advisory — never blocks a milestone) with
+   a hint naming user://. Deliberately narrow: a literal res:// path *and* an
+   explicit WRITE/WRITE_READ mode; a read, a variable mode or a constructed path
+   is never accused. Skips @tool scripts (editor context, res:// writable by
+   design), tests/ and the gb_* harness (not shipped game code). 8 new tests in
+   `ResWriteReadOnlyTests`, mutation-checked (disabling the check fails 2). 109
+   green in-module; 289 across the scanner-heavy lanes.
 
 ## Rejected
 

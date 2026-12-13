@@ -577,6 +577,67 @@ mesh = SubResource("BoxMesh_u688r")
         self.assertTrue(scan.ok, scan.brief())
 
 
+class ResWriteReadOnlyTests(unittest.TestCase):
+    """data_paths.rst: res:// is read-only in an exported game, so a runtime write there is a bug
+    that passes every headless pass (the project dir is writable under --path .) and only fails in
+    the export. The offline scan is the only oracle that can see it — so it must, as a warning
+    (advisory: it must never block a healthy milestone)."""
+
+    def scan_with(self, rel: str, text: str):
+        return gp.scan_project(base_project({rel: text}))
+
+    def codes(self, rel: str, text: str) -> set[str]:
+        return {p.code for p in self.scan_with(rel, text).problems}
+
+    def test_a_res_write_is_a_warning_that_names_user(self):
+        scan = self.scan_with("scripts/saver.gd",
+            'extends Node\nfunc save() -> void:\n'
+            '\tvar f := FileAccess.open("res://save.dat", FileAccess.WRITE)\n')
+        hits = [p for p in scan.warnings() if p.code == "res-write-readonly"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].line, 3)
+        self.assertIn("user://", hits[0].hint)
+        self.assertTrue(scan.ok, "a res:// write is advisory — it must not block a milestone")
+
+    def test_write_read_mode_is_also_caught(self):
+        self.assertIn("res-write-readonly", self.codes("scripts/saver.gd",
+            'extends Node\nfunc f() -> void:\n'
+            '\tvar f := FileAccess.open("res://x", FileAccess.WRITE_READ)\n'))
+
+    def test_a_user_write_is_not_flagged(self):
+        # The mutation direction: the check may never fire on the *correct* pattern.
+        self.assertNotIn("res-write-readonly", self.codes("scripts/saver.gd",
+            'extends Node\nfunc save() -> void:\n'
+            '\tvar f := FileAccess.open("user://save.dat", FileAccess.WRITE)\n'))
+
+    def test_a_res_read_is_not_flagged(self):
+        self.assertNotIn("res-write-readonly", self.codes("scripts/loader.gd",
+            'extends Node\nfunc f() -> void:\n'
+            '\tvar f := FileAccess.open("res://data.json", FileAccess.READ)\n'))
+
+    def test_a_variable_mode_is_not_accused(self):
+        # The regex is deliberately narrow: a mode that is not an explicit WRITE constant is
+        # unknown, and unknown is never an accusation.
+        self.assertNotIn("res-write-readonly", self.codes("scripts/saver.gd",
+            'extends Node\nfunc f(mode) -> void:\n'
+            '\tvar f := FileAccess.open("res://x", mode)\n'))
+
+    def test_a_tool_script_is_editor_context_and_skipped(self):
+        # @tool scripts run in the editor, where res:// is writable by design.
+        self.assertNotIn("res-write-readonly", self.codes("scripts/editor_util.gd",
+            '@tool\nextends Node\nfunc f() -> void:\n'
+            '\tvar g := FileAccess.open("res://x", FileAccess.WRITE)\n'))
+
+    def test_a_test_script_is_not_shipped_game_code_and_skipped(self):
+        self.assertNotIn("res-write-readonly", self.codes("tests/fixture.gd",
+            'extends Node\nfunc f() -> void:\n'
+            '\tvar g := FileAccess.open("res://x", FileAccess.WRITE)\n'))
+
+    def test_the_healthy_fixture_writes_nothing_to_res(self):
+        scan = gp.scan_project(base_project())
+        self.assertNotIn("res-write-readonly", {p.code for p in scan.problems})
+
+
 class ProjectLevelProblemTests(unittest.TestCase):
     def test_main_scene_that_does_not_exist(self):
         proj = base_project()
