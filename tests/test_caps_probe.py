@@ -80,8 +80,8 @@ class ProbeMemoTests(unittest.TestCase):
 
     def test_an_answer_is_not_shared_across_environments(self):
         """The probe's answer is a function of the binary *and* the environment it runs under. The
-        fake blender in `tests/test_toolchain.py` is the case that found this: the same file answers
-        the export-lane probe green normally and red with `GB_FAKE_BLENDER_NO_NUMPY=1`, and a memo
+        fake forma in `tests/test_toolchain.py` is the case that found this: the same file answers
+        the export-lane probe green normally and red with `GB_FAKE_SCULTA_APPROX=1`, and a memo
         keyed on the file replayed the green verdict — the asset lane reported itself working while
         the exporter was broken."""
         os.environ["GB_PROBE_TEST_MODE"] = "off"
@@ -146,36 +146,60 @@ class ProbeMemoTests(unittest.TestCase):
 
 
 class ExportLaneMemoTests(unittest.TestCase):
+    """The export-lane probe is the capability being sold, and its evidence is a real GLB on
+    disk — so the spy must *write* the file the `--out` names, the way the real binary does.
+    A memo that replayed a verdict for a binary that never wrote a file would be the lie."""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.bin = Path(self._tmp.name) / "blender"
+        self.bin = Path(self._tmp.name) / "forma"
         self.bin.write_text("#!/bin/sh\n", encoding="utf-8")
         self.bin.chmod(0o755)
         self.ws = Path(self._tmp.name) / "proj"
         self.ws.mkdir()
         self.calls: list[list[str]] = []
-        self.blob = "GB_EXPORT_LANE_OK\n"
+        self.mode = "good"                       # good | silent | garbage
         self._real = caps.run_simple
         caps.reset_probe_memo()
         self.addCleanup(caps.reset_probe_memo)
 
         def spy(argv, *a, **kw):
             self.calls.append([str(x) for x in argv])
-            return FakeRes(stdout=self.blob, stderr="", ok=True)
+            argv = [str(x) for x in argv]
+            out = None
+            if "--out" in argv:
+                out = Path(argv[argv.index("--out") + 1])
+            if self.mode == "good" and out is not None:
+                out.write_bytes(b"glTF" + b"\x00" * 60)
+            elif self.mode == "garbage" and out is not None:
+                out.write_bytes(b"NOT A GLB" * 16)
+            return FakeRes(stdout="OK [1.8ms] parts=1\n", stderr="", ok=True)
 
         caps.run_simple = spy
         self.addCleanup(lambda: setattr(caps, "run_simple", self._real))
 
-    def test_the_blender_bake_probe_is_asked_once_per_binary(self):
+    def test_the_export_probe_is_asked_once_per_binary(self):
         self.assertTrue(caps.export_lane(str(self.bin), self.ws)[0])
         self.assertTrue(caps.export_lane(str(self.bin), self.ws)[0])
-        self.assertEqual(len(self.calls), 1, "the 40-second blender probe ran twice")
+        self.assertEqual(len(self.calls), 1, "the export probe ran twice")
+
+    def test_a_version_string_without_a_glb_is_not_a_green_lane(self):
+        """The trap the old token existed for, in its new shape: exit 0 and a friendly stdout,
+        but no file (or the wrong bytes) — the lane is red and says why."""
+        self.mode = "silent"
+        ok, detail = caps.export_lane(str(self.bin), self.ws)
+        self.assertFalse(ok)
+        self.assertIn("no GLB on disk", detail)
+        self.mode = "garbage"
+        ok2, _d2 = caps.export_lane(str(self.bin), self.ws)
+        self.assertFalse(ok2, "magic bytes, not the extension")
 
     def test_a_broken_export_lane_is_asked_again_next_time(self):
-        self.blob = "Traceback: numpy missing\n"
+        """Failures are never memoised: a binary that failed once (mid-upgrade) is asked again."""
+        self.mode = "silent"
         self.assertFalse(caps.export_lane(str(self.bin), self.ws)[0])
-        self.blob = "GB_EXPORT_LANE_OK\n"
+        self.mode = "good"
         self.assertTrue(caps.export_lane(str(self.bin), self.ws)[0])
         self.assertEqual(len(self.calls), 2)
 

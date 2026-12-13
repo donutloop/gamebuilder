@@ -105,7 +105,7 @@ class FileTools:
             return ToolResult(False, error=f"{self.jail.rel(p)} looks binary; "
                                             f"inspect it with a purpose-built tool",
                               kind="binary",
-                              hint="For .fbx/.glb/.mesh use blender_cli; for .tscn/.tres "
+                              hint="For .fbx/.glb/.mesh use sculta_generate; for .tscn/.tres "
                                    "read the YAML but keep edits structural.")
         with p.open("r", encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()
@@ -290,7 +290,7 @@ def specs(inst: FileTools) -> list[ToolSpec]:
                      "overwrite": {"type": "boolean", "default": False}},
                   "required": ["path", "content"], "additionalProperties": False},
                  inst.write, tier=W, category="fs",
-                 when_to_use="Author new C# scripts, editor helpers, blender generator scripts."),
+                 when_to_use="Author new C# scripts, editor helpers, sculta pipe scripts."),
         ToolSpec("fs_edit", "Exact-match string replacement. Returns a unified diff.",
                  {"type": "object", "properties": {
                      "path": {"type": "string"}, "old_text": {"type": "string"},

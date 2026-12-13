@@ -153,12 +153,12 @@ class MemoryTools:
         tips = []
         if s.level >= 2:
             tips.append("Compact history and stop launching engine passes until MemAvailable recovers.")
-            tips.append("Check for a wedged engine/blender child (the run log names the pass that never returned).")
+            tips.append("Check for a wedged engine/sculta child (the run log names the pass that never returned).")
         if s.swap_free_gib < 1.0:
             tips.append("Swap is nearly gone — the box will stall before it OOMs; reduce batch size.")
         gpu, _ = self.wd.gpu()
         if gpu > 92:
-            tips.append("GPU is saturated by inference; defer Blender Cycles bakes and use the CPU lane.")
+            tips.append("GPU is saturated by inference; defer heavy device passes and use the CPU lanes.")
         if not tips:
             tips.append("Headroom is healthy; run the next heavy pass.")
         return ToolResult(True, content="\n".join(f"- {t}" for t in tips),

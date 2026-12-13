@@ -12,7 +12,7 @@ two kinds:
   candidates. A pass that invents work is how a 24/7 run spends the night on things it imagined.
 
 Also pinned: the toolchain absence becomes a *quarantine with a written reason* rather than a retry
-(retrying "run blender" on a box without blender costs the whole night, an honest skip costs one
+(retrying "run sculta" on a box without sculta costs the whole night, an honest skip costs one
 feature), the pass is bounded per round, and re-running it does not report the same gaps as new.
 """
 
@@ -126,10 +126,10 @@ class MeasuredAbsenceTests(_Case):
 
     def test_a_missing_binary_is_quarantined_with_a_reason_rather_than_retried_all_night(self):
         idx = index_with(**HOLD_SPINE)
-        cands = self.pass_with(Facts(index=idx, blocked_toolchain=["blender"])).candidates(idx)
+        cands = self.pass_with(Facts(index=idx, blocked_toolchain=["sculta"])).candidates(idx)
         tool = [c for c in cands if c.kind == "toolchain"]
         self.assertEqual(tool[0].oracle, "retire")
-        self.assertIn("blender", tool[0].why)
+        self.assertIn("sculta", tool[0].why)
         self.assertTrue(tool[0].why, "a quarantine without a written diagnosis is just giving up")
 
     def test_an_unmeasured_metric_is_work_because_nobody_may_claim_it_either_way(self):

@@ -131,7 +131,7 @@ class GuardTests(unittest.TestCase):
         g = Guard(allow_shell=True)
         self.assertEqual(g.check_shell("ls -la").tier, Tier.READ)
         self.assertEqual(g.check_shell("git commit -m x").tier, Tier.WRITE)
-        self.assertEqual(g.check_shell("blender -b f.blend").tier, Tier.HEAVY)
+        self.assertEqual(g.check_shell("sculta eval x.forma").tier, Tier.HEAVY)
 
     def test_engine_lanes_are_gated(self):
         # a GUI engine launch is refused outright, and the refusal says what to do instead
@@ -139,8 +139,13 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(d.allowed)
         self.assertTrue(self.g.check_godot(["/bin/godot", "--path", "/p", "--headless",
                                             "--quit"]).allowed)
-        self.assertFalse(self.g.check_blender(["blender", "f.blend"]).allowed)
-        self.assertTrue(self.g.check_blender(["blender", "-b", "f.blend", "-P", "s.py"]).allowed)
+        # the asset lane's argv gate: sculta has no GUI mode to forbid, but `--allow-import-dir`
+        # would let a generation script read files off disk — the lane runs --no-fs, and a pass
+        # that genuinely needs imports is a human decision, not a default.
+        self.assertTrue(self.g.check_sculta(["forma", "eval", "--strict", "--no-fs",
+                                             "x.forma"]).allowed)
+        self.assertFalse(self.g.check_sculta(["forma", "eval", "--allow-import-dir", "/etc",
+                                              "x.forma"]).allowed)
 
 
 class PermissionDefaultTests(unittest.TestCase):
@@ -822,9 +827,9 @@ class JournalTests(unittest.TestCase):
     def test_asset_provenance_is_append_only(self):
         """Every generated asset keeps its licence and generator record; the ledger is
         append-only so provenance cannot be quietly rewritten."""
-        self.j.log_asset(name="a.glb", path="Assets/a.glb", kind="mesh", generator="blender",
+        self.j.log_asset(name="a.glb", path="Assets/a.glb", kind="mesh", generator="sculta",
                          stats="100 tris")
-        self.j.log_asset(name="a.glb", path="Assets/a.glb", kind="mesh", generator="blender",
+        self.j.log_asset(name="a.glb", path="Assets/a.glb", kind="mesh", generator="sculta",
                          stats="90 tris")
         self.assertEqual(self.j.asset_count(), 2)
         self.assertIn("a.glb", self.j.assets.read_text())

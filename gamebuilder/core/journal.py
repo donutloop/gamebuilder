@@ -37,7 +37,7 @@ STATE_HEADER = (
 GDD_TEMPLATE = """# Game Design Document — {title}
 
 > Maintained by `gamebuilder` on {host}. Head: {head}
-> Engine: {engine} (headless only) · Assets: Blender (headless `-b -P`) · Host: NVIDIA GB10 unified memory
+> Engine: {engine} (headless only) · Assets: Sculta (headless CLI) · Host: NVIDIA GB10 unified memory
 > Every claim below is only true once a machine has checked it — see Verification Log.
 
 ## Concept

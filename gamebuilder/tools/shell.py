@@ -23,7 +23,7 @@ from ..util.procs import ExecSpec, execute
 from .base import ToolResult, ToolSpec
 
 # Commands that need real memory headroom before we will start them.
-HEAVY_HEADS = {"blender", "godot", "xvfb-run", "cmake",
+HEAVY_HEADS = {"sculta", "forma", "godot", "xvfb-run", "cmake",
                "make", "ninja", "dotnet", "mono", "msbuild", "gcc", "g++", "clang",
                "cargo", "rustc", "npm", "npx", "pip", "pip3", "uv", "ffmpeg", "convert",
                "magick", "assimp", "systemd-run"}
@@ -204,7 +204,7 @@ def specs(inst: ShellTools) -> list[ToolSpec]:
                   "required": ["command"], "additionalProperties": False},
                  inst.run, tier=Tier.HEAVY, category="shell",
                  when_to_use="Toolchain chores only. Prefer the dedicated godot_/"
-                             "blender_/git_ tools, which parse their own output."),
+                             "sculta_/git_ tools, which parse their own output."),
         ToolSpec("shell_last", "Recap recent shell invocations and exit codes.",
                  {"type": "object", "properties": {"n": {"type": "integer", "default": 2}},
                   "additionalProperties": False},

@@ -42,12 +42,11 @@ NEED_MODULES = ["gamebuilder.caps", "gamebuilder.cli", "gamebuilder.config", "ga
                 # the installer lane: `make install` drives the bootstrap through it, so a wheel
                 # without it installs a product whose own installer cannot run
                 "gamebuilder.install"]
-NEED_TEMPLATES = [("templates/godot", ["gb_harness.gd", "gb_lint.gd", "gb_assert.gd"]),
-                  ("templates/blender", ["generate_mesh.py", "generate_batch.py"])]
+NEED_TEMPLATES = [("templates/godot", ["gb_harness.gd", "gb_lint.gd", "gb_assert.gd"])]
 
 # What "installed" has to mean. A wheel can be perfect and the machine still useless.
 REQUIRED = ("godot",)                          # the primary engine lane: no engine, no verification
-RECOMMENDED = ("git-lfs", "xvfb", "blender")   # asset/versioning lanes: warn when absent
+RECOMMENDED = ("git-lfs", "xvfb", "sculta")    # asset/versioning lanes: warn when absent
 OPTIONAL = ("godot-templates", "asset-library")
 # export templates / no official arm64 editor / the open asset library — a network lane: absent
 # offline, and an offline box is not a failed install
@@ -85,7 +84,7 @@ def audit_toolchain(caps=None, engine_optional: bool | None = None,
     whole point of the audit is that it must fail when the engine is missing.
 
     ``toolchain_strict`` (env ``GB_TOOLCHAIN_STRICT=1``, Makefile ``TOOLCHAIN_STRICT=1``) promotes
-    the *recommended* lanes — git-lfs, xvfb, blender — from a note to a failure. "All needed
+    the *recommended* lanes — git-lfs, xvfb, sculta — from a note to a failure. "All needed
     packages are installed" has to be measured against the asset and versioning lanes too, or an
     install that cannot export a mesh or version a .glb still prints green.
     """

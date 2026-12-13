@@ -2,20 +2,22 @@
 
 Why a second lane exists
 ------------------------
-The official Blender MCP server (`blender.org/lab/mcp-server`) is an *addon inside a
-running Blender* needs a live
-Editor. Both therefore need the app's event loop — which `-b` / `-batchmode` do not
-give you. So `gamebuilder` keeps two lanes and uses each for what it is good at:
+Some MCP servers are *addons inside a running app* (the Godot Editor's bridge, say):
+they need the app's event loop — which `-b` / `-batchmode` do not give you. So
+`gamebuilder` keeps two lanes and uses each for what it is good at:
 
-  lane A — **batch CLI** (`godot_cli`, `blender_cli`)
-      `blender -b -P gen.py -- --out …`, `godot --headless --script …`
+  lane A — **batch CLI** (`godot_cli`, `sculta_cli`)
+      `forma eval --strict --out x.glb script.forma`, `godot --headless --script …`
       The autonomous, unattended path. Needs nothing running, survives crashes, and is
       the only lane that may run unattended on this box.
 
   lane B — **live MCP session** (this module)
-      Attach to a Blender/Editor the operator already started (typically under
+      Attach to an Editor the operator already started (typically under
       `xvfb-run`, still no desktop) for scene-graph surgery, asset import, live
       test runs — things that are absurd to express as a CLI flag.
+
+(The asset lane's engine, sculta, has no running-app mode to query — its MCP server
+is a separate process this repo does not wire — so lane B serves the engine only.)
 
 Lane A is the default and the fallback: if an MCP server is absent, dead, or slow the
 agent gets a structured `[mcp-unavailable]` and falls back to lane A instead of
@@ -101,7 +103,7 @@ class MCPServerSpec:
     enabled: bool = True
     description: str = ""
     # Which lane this server belongs to; drives safety tier + fallback messaging.
-    domain: str = "generic"          # blender | godot | generic
+    domain: str = "generic"          # godot | sculta | generic
     autostart: bool = True
     source: str = ""
 
@@ -518,7 +520,7 @@ def load_server_specs(workspace: Path, trusted: bool = False) -> list[MCPServerS
                 description=str(raw.get("description") or ""),
                 domain=str(raw.get("domain") or (
                     "godot" if "godot" in str(name).lower() else
-                    "blender" if "blender" in str(name).lower() else "generic")),
+                    "sculta" if "sculta" in str(name).lower() else "generic")),
                 autostart=bool(raw.get("autostart", True)),
                 source=str(path))
     return list(specs.values())

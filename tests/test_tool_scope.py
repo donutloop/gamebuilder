@@ -40,8 +40,8 @@ from gamebuilder.core.factory import ROLES, named_in                          # 
 from gamebuilder.core.prompts import named_tools, volatile_context            # noqa: E402
 from gamebuilder.core.session import Session                                  # noqa: E402
 from gamebuilder.safety.guard import Guard, Tier                              # noqa: E402
-from gamebuilder.tools import (adr, art, arch, blender_cli, docs, fs, git_manager,      # noqa: E402
-                               godot_cli, library, roadmap, shell, vision)
+from gamebuilder.tools import (adr, art, arch, docs, fs, git_manager,      # noqa: E402
+                               godot_cli, library, roadmap, sculta_cli, shell, vision)
 from gamebuilder.tools.base import ToolRegistry                                # noqa: E402
 
 from .test_cli_lane import StreamingClient                                     # noqa: E402
@@ -74,7 +74,7 @@ def universe() -> ToolRegistry:
     reg.extend(git_manager.specs(_Lane()))            # `_Lane().cfg.safety.allow_push` is truthy
     reg.extend(roadmap.specs(_Lane()))
     reg.extend(godot_cli.specs(_Lane()))
-    reg.extend(blender_cli.specs(_Lane()))
+    reg.extend(sculta_cli.specs(_Lane()))
     reg.extend(vision.specs(_Lane()))
     reg.extend(art.specs(_Lane()))
     reg.extend(arch.specs(_Lane()))
@@ -84,7 +84,7 @@ def universe() -> ToolRegistry:
 
 
 class _Caps:
-    def __init__(self, have=("godot", "blender")):
+    def __init__(self, have=("godot", "sculta")):
         self._have = set(have)
 
     def have(self, name):
@@ -241,7 +241,7 @@ class AgentScopeTests(unittest.TestCase):
         self.assertEqual(sorted(a.tools.only), sorted(ROLES["artist"].allow))
         self.assertEqual(a.role_name, "")            # named by the factory, not guessed here
         a.role_name = "artist"
-        self.assertIn("blender_cli_generate_many", a.system_prompt)
+        self.assertIn("sculta_generate_many", a.system_prompt)
         self.assertNotIn("godot_cli_validate", a.system_prompt)
 
     def test_an_unscoped_agent_keeps_the_whole_team_briefing(self):

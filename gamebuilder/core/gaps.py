@@ -67,7 +67,7 @@ COST_RANK = {COST_FREE: 0, COST_ENGINE: 1, COST_SESSION: 2}
 class Oracle:
     """What it takes to close a kind of gap, as data.
 
-    `needs` is the hardware/toolchain prerequisite (`godot`, `blender`, `endpoint`) that the broker
+    `needs` is the hardware/toolchain prerequisite (`godot`, `sculta`, `endpoint`) that the broker
     probes before scheduling — a gap whose oracle needs a missing binary is *blocked*, not retried,
     and the refusal says which one. `artefact` means the gap cannot be settled without an on-disk
     artefact the ledger can re-hash, which is the `core/evidence.py` rule wearing a scheduler's hat.

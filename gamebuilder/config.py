@@ -102,14 +102,17 @@ class HostSafetyConfig:
     critical_gib: float = 10.0             # pause non-critical work below this
     emergency_gib: float = 6.0             # refuse to spawn anything at all
     poll_interval_s: float = 1.0
-    # GPU admission (M-GPU): one GB10 serves inference, Blender bakes, VLM frame reviews and the
-    # running game. A heavy device pass waits this long for the device to be quiet before it is
-    # refused — bounded, because a gate that hangs is worse than a gate that says no.
+    # GPU admission (M-GPU): one GB10 serves inference, VLM frame reviews and the
+    # running game. (The sculta asset lane is CPU-only and never takes the seat — it
+    # never touches the GPU.) A heavy device pass waits this long for the device to be
+    # quiet before it is refused — bounded, because a gate that hangs is worse than a
+    # gate that says no.
     gpu_admission: bool = True
     gpu_wait_s: float = 45.0
-    # Per-child address-space/data caps (GiB). 0 = unlimited. DCC binaries (blender) allocate
-    # far past what they need, so the AS cap is generous and `data` does the bounding.
-    blender_as_cap_gib: float = 24.0
+    # Per-child address-space/data caps (GiB). 0 = unlimited. The sculta binary is a
+    # ~1.7 MB statically-linked Rust executable (measured peak RSS ~13 MB), so the cap
+    # is small; `data` does the bounding either way.
+    sculta_as_cap_gib: float = 4.0
     shell_as_cap_gib: float = 8.0
     # Kill the whole process group if it exceeds this much wall-clock time.
     hard_timeout_s: float = 1_800.0
@@ -123,11 +126,18 @@ class HostSafetyConfig:
 
 
 @dataclass
-class BlenderConfig:
+class ScultaConfig:
+    """The asset lane's engine: sculta (github.com/wrong-nebula/sculta, binary `forma`).
+
+    Pure-Rust, statically linked, CPU-only: a beveled boolean-cut PBR prop exports to
+    a real GLB in ~2 ms at ~13 MB peak RSS (measured on this box, v0.4.6 aarch64).
+    There is no `samples` knob — that was EEVEE headless GPU work, and this lane has
+    no GPU work at all.
+    """
+
     binary: str = ""                       # empty -> probe
-    project_dir: str = ""                  # where generator scripts live
-    timeout_s: float = 600.0
-    samples: int = 0                       # 0 -> script default (EEVEE headless is GPU work)
+    project_dir: str = ""                  # where generated pipe scripts live
+    timeout_s: float = 120.0               # eval is milliseconds; this is a generous ceiling
     extra_args: list[str] = field(default_factory=list)
 
 
@@ -457,7 +467,7 @@ class SafetyConfig:
     extra_deny: list[str] = field(default_factory=list)
     require_approval_for_heavy: bool = True
     # An interactive session is **full-permission** by default: a headless engine pass (godot
-    # validate/import/test/screenshot, blender generate) is what this box exists
+    # validate/import/test/screenshot, sculta generate) is what this box exists
     # for, and stopping a human 40 times a session to type `y` trains them to approve without
     # reading. What is *not* config: the deny-list, the workspace jail, watchdog admission,
     # the evidence gate and RISK-tier actions — those still refuse or still ask, see
@@ -508,7 +518,7 @@ class AppConfig:
     ctx: ContextConfig = field(default_factory=ContextConfig)
     host: HostSafetyConfig = field(default_factory=HostSafetyConfig)
     godot: GodotConfig = field(default_factory=GodotConfig)
-    blender: BlenderConfig = field(default_factory=BlenderConfig)
+    sculta: ScultaConfig = field(default_factory=ScultaConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     library: AssetLibraryConfig = field(default_factory=AssetLibraryConfig)
     quality: QualityConfig = field(default_factory=QualityConfig)
@@ -536,7 +546,7 @@ class AppConfig:
 # --------------------------------------------------------------------------- #
 _SECTIONS = {
     "llm": LLMConfig, "ctx": ContextConfig, "host": HostSafetyConfig,
-    "godot": GodotConfig, "blender": BlenderConfig,
+    "godot": GodotConfig, "sculta": ScultaConfig,
     "autopilot": AutopilotConfig,
     "library": AssetLibraryConfig,
     "quality": QualityConfig,
@@ -559,7 +569,7 @@ _INTS = {"context_tokens", "max_completion_tokens", "max_concurrency", "max_retr
          "max_idle_cycles",
          "attempts", "max_items", "max_searches_per_session"}
 _FLOATS = {"trigger_ratio", "chars_per_token", "reserve_gib", "warn_gib",
-           "critical_gib", "emergency_gib", "poll_interval_s", "blender_as_cap_gib",
+           "critical_gib", "emergency_gib", "poll_interval_s", "sculta_as_cap_gib",
            "shell_as_cap_gib",
            "hard_timeout_s", "gpu_poll_interval_s", "request_timeout_s",
            "first_token_timeout_s", "idle_event_timeout_s",
@@ -732,7 +742,8 @@ ALIASES: dict[str, tuple[str, str]] = {
         "GODOT_PROJECT": ("godot", "project_path"),
         "GODOT_RENDERER": ("godot", "renderer"),
         "GODOT_MIN_FPS": ("godot", "min_fps"),
-        "BLENDER": ("blender", "binary"),
+        "SCULTA": ("sculta", "binary"),
+        "FORMA": ("sculta", "binary"),
         "COMPACTION_RATIO": ("ctx", "trigger_ratio"),
         "ALLOW_SHELL": ("safety", "allow_shell"),
         "READ_BEFORE_EDIT": ("safety", "read_before_edit"),

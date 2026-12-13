@@ -67,7 +67,7 @@ class Fixture(unittest.TestCase):
         return {f"tests.{n}": {"tests": 1, "engine": 0, "live": 0, "seat": 0} for n in names}
 
     def noisy_offline(self, *names: str) -> dict:
-        """Below every threshold: a fake-blender spawn and two health probes must not serialise a
+        """Below every threshold: a fake-forma spawn and two health probes must not serialise a
         module, or the box lane swallows the suite and the fast lane is a story."""
         return {f"tests.{n}": {"tests": 1, "engine": 4, "live": 0, "seat": 0} for n in names}
 
@@ -334,7 +334,7 @@ import subprocess
 class T(unittest.TestCase):
     def test_boots_something(self):
         for _ in range(%d):
-            subprocess.run(["echo", "b" + "lender", "-b"], capture_output=True)
+            subprocess.run(["echo", "forma", "--version"], capture_output=True)
 """ % pt.ENGINE_LIMIT)
         plan = self.plan(jobs=2, lanes={"tests.test_liar": {"tests": 1, "engine": 0, "live": 0,
                                                             "seat": 0}})
@@ -450,7 +450,7 @@ class T(unittest.TestCase):
 
 class ThresholdTests(Fixture):
     def test_a_module_below_the_thresholds_is_not_serialised(self):
-        """The other side of the seat rule: a module that boots the *fake* blender a few times and
+        """The other side of the seat rule: a module that boots the *fake* forma a few times and
         says hello to the endpoint twice is offline work. Serialising those would put the whole
         suite back in one queue and `make test` would quietly stop being parallel."""
         names = [f"test_noisy{i}" for i in range(4)]

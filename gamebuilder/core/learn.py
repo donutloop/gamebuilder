@@ -205,7 +205,7 @@ class LearningPass:
                               "in the last attempt, look upstream", priority=10, origin="lessons"))
 
         # 10. toolchain absences are *blocked*, not retried: an honest skip costs one feature, a
-        #     retry of "run blender" on a box without blender costs the whole night.
+        #     retry of "run sculta" on a box without sculta costs the whole night.
         for missing in (f.blocked_toolchain or [])[:4]:
             if not str(missing).strip():
                 self.refused.append("[gap-invalid] toolchain: nothing named, so nothing is missing")

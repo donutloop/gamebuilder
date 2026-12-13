@@ -6,8 +6,7 @@ node both are absent, which makes this module load-bearing: the honest answer mu
 propagate to the model as an actionable string, not as a `FileNotFoundError`.
 
 Version probes are run through the guarded executor, cached, and given a short timeout
-— `blender --version` on a cold snap can take seconds, and a capability probe must
-never be the thing that wedges a turn.
+— a capability probe must never be the thing that wedges a turn.
 """
 
 from __future__ import annotations
@@ -35,12 +34,13 @@ def _door(name: str) -> str:
     """
     return f"{toolchain.INSTALL_DOOR} --only {name}"
 
-BLENDER_NAMES = ("blender", "blender-cli")
-BLENDER_DIRS = ("/usr/bin/blender", "/usr/local/bin/blender", "/opt/blender*/blender",
-                "{home}/blender*/blender", "{home}/tools/blender/*/blender",
-                "{home}/.local/bin/blender", "/snap/bin/blender", "/opt/blender/blender")
-#: The probe string lives in `toolchain` so the installer's "did it actually work" check and the
-#: capability probe can never disagree about what "blender works" means.
+SCULTA_NAMES = ("sculta", "forma")
+SCULTA_DIRS = ("/usr/local/bin/sculta", "/usr/local/bin/forma", "/usr/bin/forma",
+               "{home}/tools/sculta/forma", "{home}/tools/sculta/sculta",
+               "{home}/.local/bin/sculta", "{home}/.local/bin/forma",
+               "/opt/sculta/forma")
+#: The export-lane probe lives in `toolchain` so the installer's "did it actually work"
+#: check and the capability probe can never disagree about what "sculta works" means.
 #: How long a cached "I reached the open asset library" stamp counts as evidence. The library is a
 #: network service with no install step, so this row is a claim about *someone else's* uptime; past
 #: the window it says "probe it again" rather than "installed", exactly as a frame review expires.
@@ -99,9 +99,9 @@ _IDENTITY_HEAD = 1 << 16
 def _env_key() -> str:
     """A digest of the environment the probe would actually run under.
 
-    The answer a binary gives is a function of more than its bytes: the fake blender in
+    The answer a binary gives is a function of more than its bytes: the fake sculta in
     `tests/test_toolchain.py` answers the export probe green, and the same binary with
-    `GB_FAKE_BLENDER_NO_NUMPY=1` answers it red — an identity that ignored the environment replayed
+    `GB_FAKE_SCULTA_APPROX=1` answers it red — an identity that ignored the environment replayed
     the green verdict and the model was told the asset lane works. Within one process the
     environment barely moves, so the memo still hits; when it does move, the memo is wrong not to.
     """
@@ -152,33 +152,40 @@ def _version_of(argv: list[str], cwd: Path, timeout: float = 25.0, *,
 
 
 def export_lane(binary: str, workspace: Path, timeout: float = 40.0) -> tuple[bool, str]:
-    """Does this blender actually have the exporter the asset pipeline runs on?
+    """Does this sculta binary actually export the GLB the asset pipeline runs on?
 
-    `blender --version` answering is not proof: the Ubuntu arm64 package ships without
-    python3-numpy, so every `export_scene.gltf` dies in an import while the process still exits 0.
-    The token in stdout is the evidence; the exit code is decoration.
+    `forma --version` answering is not proof the export lane works — the evidence is a
+    real eval that writes a real `glTF` file. Unlike the Blender lane this replaces,
+    forma's exit code is *meaningful* (strict mode refuses approximate booleans with
+    exit 3 and writes no output), so the check is exit 0 **and** the magic bytes on
+    disk, never the exit code alone.
     """
-    from .toolchain import EXPORT_PROBE            # one definition, shared with the installer
-    # The expensive probe in the whole capability table: it boots blender to run the exporter.
-    # Memoised on the binary's identity for the same reason as `--version` — and only successes
-    # are memoised, so a blender that failed once (mid-package-upgrade) is asked again.
-    key = ("export-lane",) + _probe_identity([binary, "-b", "--python-expr", EXPORT_PROBE],
-                                             workspace, True)
+    import tempfile
+    from .toolchain import EXPORT_PROBE_SCRIPT      # one definition, shared with the installer
+    # The identity is the binary plus the *kind* of call, not the temp script path:
+    # a memo keyed on a per-run tempfile would never hit. Only successes are memoised,
+    # so a binary that failed once (mid-upgrade) is asked again.
+    key = ("export-lane",) + _probe_identity([binary, "eval", "--strict"], workspace, True)
     hit = _VERSION_MEMO.get(key)
     if hit is not None:
         return True, hit
-    res = run_simple([binary, "-b", "--python-expr", EXPORT_PROBE], cwd=workspace,
-                     timeout_s=timeout, strip_display=True)
-    blob = (res.stdout + "\n" + res.stderr)
-    if "GB_EXPORT_LANE_OK" in blob:
+    with tempfile.TemporaryDirectory(prefix="gb-export-probe-") as td:
+        script = Path(td) / "probe.forma"
+        out = Path(td) / "probe.glb"
+        script.write_text(EXPORT_PROBE_SCRIPT, encoding="utf-8")
+        res = run_simple([binary, "eval", "--strict", "--out", str(out), str(script)],
+                         cwd=workspace, timeout_s=timeout, strip_display=True)
+        blob = (res.stdout + "\n" + res.stderr)
+        ok = res.exit_code == 0 and out.is_file() and out.read_bytes()[:4] == b"glTF"
+    if ok:
         if len(_VERSION_MEMO) >= _MEMO_MAX:
             _VERSION_MEMO.pop(next(iter(_VERSION_MEMO)))
         _VERSION_MEMO[key] = ""
         return True, ""
     for line in blob.splitlines():
-        if "Error" in line or "error" in line:
+        if line.strip().startswith("ERR:") or "error" in line.lower():
             return False, line.strip()[:160]
-    return False, (f"no export-lane token in output (exit {res.exit_code}"
+    return False, (f"no GLB on disk after eval (exit {res.exit_code}"
                    f"{', timed out' if res.timed_out else ''})")
 
 
@@ -188,8 +195,8 @@ class Caps:
     #: `asset-library` is in the list because the lane's honesty depends on it being *measured* —
     #: but the probe reads a cached stamp from the last real probe (see `_probe_asset_library`), so
     #: `doctor` on a train with no Wi-Fi costs one file read, not a hung TCP connect.
-    NAMES = ("godot", "godot-templates", "blender", "xvfb", "git", "git-lfs", "uv",
-             "inference", "blender-mcp", "asset-library")
+    NAMES = ("godot", "godot-templates", "sculta", "xvfb", "git", "git-lfs", "uv",
+             "inference", "asset-library")
 
     def __init__(self, cfg, workspace: Path | None = None, *, spawn_probes: bool = True):
         self.cfg = cfg
@@ -317,38 +324,35 @@ class Caps:
         info.detail = "export templates are not installed — no platform build can be produced"
         return info
 
-    def _probe_blender(self) -> CapInfo:
-        cfg = self.cfg.blender
+    def _probe_sculta(self) -> CapInfo:
+        cfg = self.cfg.sculta
         cands = ([cfg.binary] if cfg.binary else []) + \
-                [shutil.which(n) or "" for n in BLENDER_NAMES] + \
-                [os.environ.get("BLENDER_BIN", "")] + list(BLENDER_DIRS)
+                [shutil.which(n) or "" for n in SCULTA_NAMES] + \
+                [os.environ.get("SCULTA_BIN", ""), os.environ.get("FORMA_BIN", "")] + \
+                list(SCULTA_DIRS)
         path = _first_existing([c for c in cands if c])
-        info = CapInfo(name="blender", install=_door("blender"))
+        info = CapInfo(name="sculta", install=_door("sculta"))
         if not path:
-            info.detail = "blender not found on PATH"
-            info.note = ("blender.org publishes **no** linux-arm64 build (arm64 artefacts are "
-                         "macOS .dmg only), so on Spark the lane is Ubuntu's native arm64 "
-                         "`blender` + `python3-numpy`; proven here by a real headless "
-                         "`blender -b -P templates/blender/generate_mesh.py` GLB export")
+            info.detail = "sculta (forma) not found on PATH"
+            info.note = ("sculta publishes static musl binaries for linux-aarch64 and "
+                         "linux-x86_64 (~1.7 MB, no runtime deps); `" + _door("sculta") +
+                         " --apply` fetches the pinned release with a sha256 check, or set "
+                         "GB_SCULTA=/path/to/forma")
             return info
         ver = self._version([path, "--version"], self.workspace, share=True)
         if not ver and not self.spawn_probes:
-            # Not just the version: the export-lane probe below boots blender with a bake. A
-            # read-only pass that claimed "asset lane ok" from that would be a guess priced as
-            # a measurement.
+            # Not just the version: the export-lane probe below runs a real eval. A
+            # read-only pass that claimed "asset lane ok" from that would be a guess
+            # priced as a measurement.
             info.present, info.path = True, path
-            info.detail = "found; version and glTF export lane not probed (read-only pass)"
+            info.detail = "found; version and GLB export lane not probed (read-only pass)"
             info.note = "`make doctor` measures the export lane for real"
             return info
         info.present, info.path, info.version = True, path, ver
-        m = re.search(r"Blender\s+(\d+\.\d+)", ver)
-        if m and int(m.group(1).split(".")[0]) < 3:
-            info.note = "pre-3.x: no built-in glTF exporter, use the FBX lane"
-            return info
         ok, detail = export_lane(path, self.workspace)
-        if not ok:                                    # a blender that cannot export is not an asset lane
-            info.note = (f"glTF export lane is broken: {detail} — the Ubuntu build does not "
-                         f"declare it; `sudo apt-get install -y python3-numpy`")
+        if not ok:                                    # a binary that cannot export is not an asset lane
+            info.note = (f"GLB export lane is broken: {detail} — the binary runs but does not "
+                         f"write glTF; check `forma eval --strict --out /tmp/x.glb` by hand")
         return info
 
     def _probe_xvfb(self) -> CapInfo:
@@ -419,29 +423,6 @@ class Caps:
             info.detail = f"serving {ids}, wanted '{self.cfg.llm.model}'"
         return info
 
-    def _mcp_probe(self, domain: str) -> CapInfo:
-        from .mcp.client import load_server_specs
-        info = CapInfo(name=f"{domain}-mcp",
-                       install=f"gamebuilder mcp add {domain} … (see README §MCP)")
-        try:
-            specs = [s for s in load_server_specs(self.workspace, trusted=True)
-                     if s.domain == domain and s.enabled]
-        except Exception:
-            specs = []
-        if not specs:
-            info.detail = (f"no '{domain}' MCP server configured; the batch CLI lane is used "
-                           f"instead (that is the unattended default)")
-            return info
-        info.present = True
-        info.path = specs[0].command or specs[0].url or ""
-        info.version = f"{len(specs)} server(s), transport={specs[0].transport}"
-        info.note = ("needs a **live** app: MCP bridges are served by the running Editor/Blender, "
-                     "so this lane is unavailable to a `-batchmode`/`-b` pass by design")
-        return info
-
-    def _probe_blender_mcp(self) -> CapInfo:
-        return self._mcp_probe("blender")
-
     def _probe_asset_library(self) -> CapInfo:
         """The open toolbox: reachable, and how many assets does it actually hold.
 
@@ -454,7 +435,7 @@ class Caps:
         info = CapInfo(name="asset-library", install=_door("asset-library"))
         lib_cfg = getattr(self.cfg, "library", None)
         if lib_cfg is not None and not getattr(lib_cfg, "enabled", True):
-            info.detail = "lane switched off (GB_ASSET_LIBRARY=0); blender still generates props"
+            info.detail = "lane switched off (GB_ASSET_LIBRARY=0); sculta still generates props"
             info.note = "re-enable with GB_ASSET_LIBRARY=1"
             return info
         import json

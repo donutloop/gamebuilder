@@ -1,7 +1,7 @@
 """GPU admission: one GB10, and three things that all want it at once (M-GPU).
 
 The memory interlock (`MemoryWatchdog.admission`) already refuses to spawn past the host floor.
-This is the other half of the same host-safety problem: a Blender Cycles bake, a VLM frame review
+This is the other half of the same host-safety problem: a VLM frame review
 and a running Godot build are all GPU work — and so is the inference server that is thinking about
 the next tool call. RAM headroom does not stop them *stacking* on the one GB10, and when they stack
 the bake slows the completion, the completion times out, the circuit breaker fires, and the run
@@ -167,7 +167,7 @@ class GpuGate:
             return self._token
 
     def heavy(self, label: str, *, timeout_s: float = 30.0, need_quiescence: bool = True):
-        """`with GATE.heavy("blender") as p:` — released on every exit path, exception included."""
+        """`with GATE.heavy("godot-screenshot") as p:` — released on every exit path, exception included."""
         return _Seat(self, label, timeout_s, need_quiescence)
 
     def reset(self) -> None:

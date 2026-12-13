@@ -4,7 +4,7 @@ Why "twice" and not "give it another go": a language model inside a build loop i
 *generator of plausible retries*. When the failure is genuinely structural — a licensing
 wall, an absent toolchain, a budget the box cannot satisfy — its next attempt is a
 rearrangement of the same idea, and each attempt costs an engine boot or a
-container-sized Blender run on a box that is also serving inference. Two identical
+container-sized engine run on a box that is also serving inference. Two identical
 failures is therefore treated as proof of a stuck strategy, not bad luck.
 
 The halt is deliberate and informative: it writes a diagnostic into docs/ERRORS.md, tells

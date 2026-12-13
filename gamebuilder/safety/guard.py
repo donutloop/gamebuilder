@@ -3,9 +3,10 @@
 Three questions get answered here, for every action the model proposes:
 
 1. **Is this destructive?**  Regex deny-list, tuned for a box that must stay alive.
-2. **Is it actually headless?**  AGENTS.md forbids GUI editors, Blender viewports and
-   ComfyUI containers; a viewport-mode Blender call or a `--editor` Godot call
-   is rejected *as a class of bug*, not warned about.
+2. **Is it actually headless?**  AGENTS.md forbids GUI editors and viewports;
+   a `--editor` Godot call is rejected *as a class of bug*, not warned about.
+   (The asset lane's engine, sculta, has no GUI mode at all — a pure CLI — so the
+   headless question there is about what the script may *read*, not about a window.)
 3. **How much trust does it need?**  read / write / heavy / risk tiers drive approval.
 """
 
@@ -22,7 +23,7 @@ from .sandbox import SafetyViolation
 class Tier(IntEnum):
     READ = 0      # pure observation -> auto-approve
     WRITE = 1     # jailed file mutation -> auto-approve
-    HEAVY = 2     # engine/Blender/long shell -> ask unless /auto on
+    HEAVY = 2     # engine/sculta/long shell -> ask unless /auto on
     RISK = 3      # git-history / process / memory danger -> always ask
 
 
@@ -50,7 +51,7 @@ _DENY: list[tuple[str, str, str]] = [
     ("mount", r"^\s*(mount|umount)\b", "mount namespace mutation"),
     ("power", r"\b(shutdown|reboot|halt|poweroff|systemctl\s+(stop|restart|kill)|loginctl\s+poweroff)\b", "host power/service control"),
     ("kill-init", r"\bkill(?:all|-\s*9)\s+(-?\s*)?1\b", "kill of init"),
-    ("pkill-vllm", r"\b(pkill|killall)\b[^\n]*(python|vllm|node|unity|blender)", "mass process kill would take the inference server"),
+    ("pkill-vllm", r"\b(pkill|killall)\b[^\n]*(python|vllm|node|unity|forma|sculta)", "mass process kill would take the inference server"),
     ("fork-bomb", r":\(\)\s*\{\s*:\|:&\s*\}\s*;|fork\s*bomb", "fork bomb"),
     ("curl-pipe-sh", r"\b(curl|wget)\b[^\n]*\|[^\n]*\b(ba|z|d)?sh\b", "curl | sh"),
     ("sudo", r"^\s*(sudo|su|doas|pkexec)\b|[;&|]\s*(sudo|su|doas|pkexec)\b", "privilege escalation"),
@@ -158,22 +159,31 @@ class Guard:
             return Tier.READ
         if head in ("echo", "printf", "mkdir", "touch"):
             return Tier.WRITE
-        if head in ("blender", "xvfb-run", "make",
+        if head in ("sculta", "forma", "xvfb-run", "make",
                     "dotnet", "msbuild", "mono", "pip", "pip3", "uv", "npm", "apt", "apt-get"):
             return Tier.HEAVY
         return Tier.HEAVY
 
     # ------------------------------------------------------ toolchain argv
-    def check_blender(self, argv: list[str]) -> Decision:
+    def check_sculta(self, argv: list[str]) -> Decision:
+        """The asset lane's argv gate.
+
+        Sculta has no GUI mode to forbid — it is a pure CLI, statically linked, and its
+        renderer is a software rasterizer. What the gate *does* police is the one door
+        that would widen what a generation pass may touch: `--allow-import-dir` lets the
+        pipe script read files off disk, and the asset lane's scripts never do (the lane
+        runs `--no-fs`; maps are bound into the GLB afterwards by core/glb_textures.py,
+        not loaded by the engine). A pass that genuinely needs imports is a decision for
+        a human, not a default.
+        """
         d = self.scan_text(" ".join(argv))
         if not d.allowed:
             return d
-        if not _contains_flag(argv, "-b", "--background"):
+        if _contains_flag(argv, "--allow-import-dir"):
             return Decision(False, Tier.HEAVY,
-                            "Blender must run with -b/--background (AGENTS.md: no viewports)")
-        if _contains_flag(argv, "--python-console", "--python", "-P"):
-            if _contains_flag(argv, "--python-console"):
-                return Decision(False, Tier.HEAVY, "interactive Blender console forbidden")
+                            "sculta passes run --no-fs: the asset lane's scripts never read "
+                            "files off disk (texture maps are bound into the GLB afterwards); "
+                            "--allow-import-dir widens that and is not a default")
         return Decision(True, Tier.HEAVY, "", "")
 
     @staticmethod

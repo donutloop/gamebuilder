@@ -99,13 +99,12 @@ TOOL_PHASE = {
     "vision_inspect": "observe",
     "assets_audit": "observe",
     "assets_logged": "observe",
-    "blender_cli_inspect": "observe",
-    "blender_cli_scene_info": "observe",
+    "sculta_inspect": "observe",
+    "sculta_status": "observe", "sculta": "observe", "godot_cli_status": "observe",
     "library_state": "observe", "library_ok": "observe",
     "docs_read": "observe",
     "docs_status": "observe",
     "assets_library": "observe", "assets_search": "observe", "assets_status": "observe",
-    "blender_cli_status": "observe", "blender_version": "observe", "godot_cli_status": "observe",
     "vision_status": "observe", "godot_cli": "observe", "godot_cli_audit": "observe",
     "fs_read": "observe", "fs_ls": "observe", "fs_find": "observe", "fs_grep": "observe",
     "git_status": "observe", "git_log": "observe", "git_diff": "observe",
@@ -124,7 +123,7 @@ TOOL_PHASE = {
     "fs_write": "construct", "fs_edit": "construct", "fs_txt": "construct",
     "godot_cli_scene": "construct", "godot_cli_eval": "construct",
     "godot_cli_import": "construct", "godot_cli_new_project": "construct",
-    "blender_cli_generate": "construct", "blender_cli_generate_many": "construct",
+    "sculta_generate": "construct", "sculta_generate_many": "construct",
     "docs_write_gdd": "construct", "docs_append": "construct",
     # integration: the result entering the body of knowledge (§3.5's phase)
     "git_milestone": "integrate", "git_commit": "integrate", "git_add": "integrate",
@@ -381,7 +380,7 @@ def report(workspace: Path | str, *, records: Iterable[dict[str, Any]] | None = 
     # the box still asserted `boots taken by  are attributed to no phase`, a confident complaint with
     # an empty subject. An unbacked accusation is worse than silence, and silence is free here.
     stale = sorted(n for n in unattr_names
-                   if str(n).startswith(("godot_", "blender_", "vision_", "assets_", "library_",
+                   if str(n).startswith(("godot_", "sculta_", "vision_", "assets_", "library_",
                                          "docs_", "fs_", "git_", "arch_", "adr_", "art_", "asset_"))
                    and str(n).strip())
     if stale and not any(k in TOOL_PHASE for k in stale):

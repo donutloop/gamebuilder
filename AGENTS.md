@@ -13,16 +13,18 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
   a byte-capped output tail (`gamebuilder/util/procs.py`).
 - Strictly headless. No GUI, no editor windows, no viewports. Engine passes are
   `godot --headless` (under `xvfb-run` when GL init is needed),
-  `blender -b -P script.py`.
+  `sculta eval --strict` (the asset lane: a pure-Rust CLI, CPU-only, no viewport).
 - Local model: `http://127.0.0.1:8888/v1`, model `Qwen4-35B-FP8` (tensorfold-native, `--parallel 16`,
   524 288-token window) → never exceed 4 concurrent completions (the semaphore in `llm/client.py` is
   load-bearing, not cosmetic): the server accepts 16 streams, but this box is shared with the engine
   passes and the VLM review, so the client stays at 4.
-- **One GPU, three claimants.** Heavy device passes (godot boot/screenshot, blender bake,
+- **One GPU, three claimants.** Heavy device passes (godot boot/screenshot,
   editor, VLM frame review) take the seat in `safety/gpu.py` and never overlap each other or a live
   completion; the client reports its own in-flight completions, so the gate is not guessing. Any new
   device-spawning lane must take the seat, and the wait must stay **bounded** with a named refusal —
-  an unbounded gate turns a wedged sibling into a hung factory. `tests/test_gpu.py` measures max
+  an unbounded gate turns a wedged sibling into a hung factory. The asset lane (sculta) is the
+  deliberate exception: it is CPU-only and never touches the GB10, so it takes no seat — `tests/test_gpu.py`
+  pins that a held seat does not queue it. `tests/test_gpu.py` measures max
   observed concurrency == 1 with real threads; keep it that way.
 - Runtime is **stdlib-only**. `psutil`/`rich` are optional enhancements and must stay optional.
 
@@ -201,8 +203,8 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
      (or refused attempts) put every offline module in the serial lane for the wrong reason —
      "parallel" became a story whenever the server was down. A test's own stub on a random port is
      not the resident model either, and is not billed;
-   * `engine` is a *count*, so a `--version` probe or the fake blender in `tests/fakes` (1–4 spawns)
-     stays light while a lane booting the real binary twenty times does not. `tests/test_parallel_runner.py` holds the contract: the box lane never
+   * `engine` is a *count*, so a `--version` probe or the fake forma in `tests/fakes` (a handful of
+     spawns) stays light while a lane booting the real binary twenty times does not. `tests/test_parallel_runner.py` holds the contract: the box lane never
    overlaps, the light lane really fans out, a hung module is killed by process group and counted
    as a failure, a module that dies before billing anything is not a skip, two workers never share
    a `TMPDIR` — and that scratch root is never inside the repo, because an ignored `build/` broke the
@@ -242,7 +244,7 @@ lives in `gamebuilder/core/prompts.py`, which is a product artefact, not contrib
    return `Decision`; raise with `guard.require(...)`. The permission model is asserted in
    `tests/test_core.PermissionDefaultTests` — change the prose and the code together:
    * an interactive session is **full-permission**: `safety.auto_approve` defaults to `True`, so
-     headless engine passes (godot validate/import/test/screenshot, blender
+     headless engine passes (godot validate/import/test/screenshot, sculta
      generate) never stall waiting for a `y`;
    * the shipped harness runs with the shell lane on — `safety.allow_shell` defaults to `True`
      for the config object — while the `Guard` **class** still defaults to `False`, and the
@@ -503,18 +505,25 @@ stops. It is the part of the system most able to burn a GPU and fill a repo with
     *because 4.7 says so* — a hardcoded 3 and a silent `set()` no-op are both ways a scene ships unlit
     while every call reported success (`tests/test_lighting_lane.py` pins both).
 12. **A material is PBR when the file says so, and the loop can author that file**
-    (`core/textures.py`, `blender_cli_generate(textured=true, material_kind=…)`,
+    (`core/textures.py`, `core/glb_textures.py`, `sculta_generate(textured=true, material_kind=…)`,
     `tests/test_texture_lane.py`). `core/assets.py` counts a material as textured-PBR only if the
     `.glb`'s own material block carries `baseColorTexture`/`metallicRoughnessTexture` (or occlusion)
     plus a normal map — factors are a greybox with a file size attached, and the bar was asking for
-    more than the asset lane could produce until this existed. The maps are stdlib PNGs: **tileable**
+    more than the asset lane could produce until this existed. Sculta's `mat()` is *factors only* —
+    the pipe language has no image-binding op — so `core/glb_textures.py` binds the synthesised maps
+    into the GLB's JSON chunk afterwards, the same bytes any exporter would have written, with the
+    colour spaces **baked into the slot** (baseColor sRGB, ORM/normal linear data by glTF spec —
+    the two PBR textures live *inside* `pbrMetallicRoughness`, where the audit reads them; a
+    top-level `baseColorTexture` is invisible to it). The maps are stdlib PNGs: **tileable**
     (the value-noise lattice wraps at its period, and the normal map is checked at the *border*
     texels — clamping is invisible in the interior), never constant, ORM packed as glTF's
-    occlusion/roughness/metallic, albedo sRGB with the data maps **Non-Color** — and the template
-    *reports* the colour space it applied, because a normal map left in sRGB is a lighting bug the
-    material block never mentions. Two rules this lane keeps honest: colours come from the art bible
-    (a tool with its own taste makes every generated game the same slate grey), and generation is
-    deterministic per seed so a re-run is reviewable rather than a roulette spin.
+    occlusion/roughness/metallic, and the injector *reports* what landed where, because a normal map
+    left in sRGB is a lighting bug the material block never mentions. It refuses — named, never a
+    silent skip — on a non-GLB, a non-PNG map, or geometry with no `TEXCOORD_0` (a texture there
+    samples one texel: flat colour with a file size attached). Two rules this lane keeps honest:
+    colours come from the art bible (a tool with its own taste makes every generated game the same
+    slate grey), and generation is deterministic per seed so a re-run is reviewable rather than a
+    roulette spin.
 13. **Game feel is measured by an instrumented playtest, and `unevidenced` is never `pass`**
     (`templates/godot/gb_playtest.gd`, `templates/godot/gb_feel.gd`, `core/feel.py`,
     `godot_cli_playtest`, `gamebuilder godot playtest`). The lane presses the project's own mapped
@@ -3061,8 +3070,8 @@ first rule of this file.
   `caps._version_of`/`export_lane` cache on the binary's *identity* — real path, size,
   `st_mtime_ns` and a hash of the file's head — plus a digest of the environment, plus (for
   per-project probes) the workspace. Each part is a bug that happened: path-only keys replayed a green
-  export lane after a test wrote a broken blender over the good one in the same second at the same
-  size; no env in the key replayed a green answer to `GB_FAKE_BLENDER_NO_NUMPY=1`. **Failures are
+  export lane after a test wrote a broken forma over the good one in the same second at the same
+  size; no env in the key replayed a green answer to `GB_FAKE_SCULTA_APPROX=1`. **Failures are
   never memoised** (a blip must not freeze a healthy box), and `reset_probe_memo()` exists for the
   installer. `Caps(cfg, spawn_probes=False)` is what a *reader* builds: it reports the binary it
   found without booting it — `gamebuilder status` used to boot Godot per row.
@@ -3129,21 +3138,27 @@ first rule of this file.
   watchdog's 10.0 GiB floor — so a 0.5 GiB admission ask fails at random. `tests/test_cli_lane.py`
   pins `GB_CRITICAL_GIB` for its spawned lanes (`LANE_HEADROOM`); the guard's own refusal stays
   asserted in the watchdog tests. Do not "fix" this by lowering the product floor.
-- Verified binary on this host: `Godot_v4.7.2-stable_linux.arm64` under
-  `~/Workspace/Playground/prototype_omega/`.
+- Verified binaries on this host: `Godot_v4.7.2-stable_linux.arm64` under
+  `~/Workspace/Playground/prototype_omega/`, and `forma 0.4.6` at `~/tools/sculta/forma`
+  (sha256-pinned from the v0.4.6 release; `~/.local/bin/sculta` and `…/forma` symlink to it).
 
 ## Toolchain / `make install` gotchas already paid for
 
-- **blender.org publishes no linux-arm64 build at all.** Every arm64 artefact in `Blender4.2` …
-  `Blender5.2` is a `*-macos-arm64.dmg`. On aarch64 the asset lane is Ubuntu's native `blender`
-  package **plus `python3-numpy`**: the deb never declares numpy, `io_scene_gltf2` imports it, and
-  the export lane produced nothing while `blender -b --python-expr` still exited **0**. Verified on
-  this box: blender 4.0.2 arm64 + python3-numpy, `blender -b -P templates/blender/generate_mesh.py`
-  → 2948-byte GLB with `glTF` magic.
-- So the gate is the `GB_EXPORT_LANE_OK` token (`toolchain.EXPORT_PROBE`), never the exit code, and
-  `blender --version` is not proof of an asset lane either. Same for downloads: SHA256, magic bytes
+- **The asset lane is sculta, and it publishes what the Blender era could not.** The lane used to be
+  headless Blender, and blender.org shipped **no** linux-arm64 build at all (every arm64 artefact in
+  `Blender4.2` … `Blender5.2` is a `*-macos-arm64.dmg`), so aarch64 ran Ubuntu's distro package with
+  a hand-declared numpy — and the export lane produced nothing while `blender -b --python-expr`
+  still exited **0**. Sculta (github.com/wrong-nebula/sculta, binary `forma`) is a ~1.7 MB pure-Rust
+  headless polyhedral engine with **static musl binaries for both linux architectures**, pinned by
+  version *and* sha256 in `toolchain.DEPS` (measured on this box, v0.4.6 aarch64: a beveled
+  boolean-cut PBR prop exports to a real glTF GLB in ~2 ms at ~13 MB peak RSS, zero GPU).
+- So the gate is a real eval that writes a real `glTF` file — exit 0 **and** the magic bytes on
+  disk (`toolchain.EXPORT_PROBE_SCRIPT`, checked by `caps.export_lane`) — never the exit code alone,
+  and `forma --version` is not proof of an asset lane either. Forma's exit codes are *meaningful*
+  (strict mode refuses an approximate boolean with exit 3 and writes no output), which is the
+  opposite of the trap that made the token necessary. Same for downloads: SHA256, magic bytes
   and the ELF `e_machine` against `uname -m` are checked before anything is executed — that is what
-  would have caught the x86_64 blender tarball that used to be the "aarch64" entry in the manifest.
+  would have caught the x86_64 tarball that used to be the "aarch64" entry in the manifest.
 - Transient and permanent are different animals (`toolchain.classify`): DNS/refused/timeout/size get
   retried with backoff, 404/wrong-arch/no-sudo get exactly one attempt. Completed downloads are
   cached in `~/.cache/gamebuilder/downloads`, so `make toolchain` resumes instead of re-pulling.
@@ -3154,9 +3169,12 @@ first rule of this file.
   arm64 Editor, no fake in `tests/fakes`, nothing on the box could ever fail it): the tools, the caps
   probe, the config section, the role grants and the prompt rules are gone, and `toolchain.UNSUPPORTED`
   stays as the place the next such lane is retired rather than quietly deleted from the manifest.
-- `tests/fakes/blender` is a **contract**, not a convenience mock: it mirrors the habits of the real
-  binary, including the ones that hurt (exit 0 when the embedded script raised). Give it a new
-  behaviour only when the real engine does it, and never let a fake make a broken lane look green.
+- `tests/fakes/forma` is a **contract**, not a convenience mock: it mirrors the habits of the real
+  binary — a version string, `eval --strict --no-fs --json --out` writing a structurally valid GLB
+  (POSITION + TEXCOORD_0 + one material, what the real exporter ships after `unwrap()`), and exit 3
+  with an `ERR: SCULTA_BOOLEAN_APPROXIMATE` line when strict mode would have to approximate. Give it
+  a new behaviour only when the real engine does it, and never let a fake make a broken lane look
+  green.
 - Exit codes from `python -m gamebuilder.install`: 0 everything asked for is verified present, 1
   something is still missing, 3 the network was the problem (so the fix is `make install` later, not
   new flags).

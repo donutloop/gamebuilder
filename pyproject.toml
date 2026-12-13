@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Donutloop" }]
-keywords = ["agent", "cli", "godot", "blender", "headless", "dgx-spark"]
+keywords = ["agent", "cli", "godot", "sculta", "headless", "dgx-spark"]
 
 # Runtime is deliberately stdlib-only so the shell boots on a locked-down Spark
 # node with no network and no wheels. These are *optional* quality upgrades;
@@ -36,11 +36,10 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-# The engine harnesses ship *inside* the wheel: godot_cli/blender_cli copy them into the
+# The engine harnesses ship *inside* the wheel: godot_cli copies them into the
 # target project at runtime, so a missing .gd file means the verify lane silently disappears
 # for installed users while passing for everyone running from a checkout.
 gamebuilder = [
     "templates/godot/*.gd",
-    "templates/blender/*.py",
     "templates/*/*.md",
 ]

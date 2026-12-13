@@ -2,7 +2,7 @@
 
 The bug these tests exist for: `gamebuilder factory` printed one `team:` line per feature and then
 said nothing until the feature's result row. A role session is minutes long — a Godot import, a
-Blender batch, an 18-turn engineer — so "running the engine" and "wedged forever" produced the same
+sculta batch, an 18-turn engineer — so "running the engine" and "wedged forever" produced the same
 terminal, and nobody could answer "what is it doing *right now*".
 
 What is asserted, in the order it hurts:
@@ -311,7 +311,7 @@ class NarrationTests(unittest.TestCase):
     def test_a_role_that_dies_closes_the_live_region_and_says_why(self):
         class BoomAgent(LiveAgent):
             def run(self, brief="", max_turns=60, abort=None, steering=None):
-                raise RuntimeError("blender exploded")
+                raise RuntimeError("sculta exploded")
 
         class BoomHarness(RoleHarness):
             def __init__(self, *a, **kw):
@@ -328,10 +328,10 @@ class NarrationTests(unittest.TestCase):
         with self.assertLogs("gamebuilder.factory", "ERROR") as logs:
             rep, feed, stream, gf = team_run(
                 self.tmp, harness_factory=BoomTeam(behaviour={"qa": GOOD_QA}, git=FakeGit({})))
-        self.assertTrue(any("blender exploded" in m for m in logs.output),
+        self.assertTrue(any("sculta exploded" in m for m in logs.output),
                         "the crash must also be a logged diagnostic, not just a screen line")
         out = strip(stream.getvalue())
-        self.assertIn("blender exploded", out)
+        self.assertIn("sculta exploded", out)
         self.assertIn("✗", out)
         self.assertFalse(feed._live, "the volatile region outlived its role")
         self.assertIsNone(feed._thread, "the heartbeat thread outlived its role")
@@ -404,13 +404,13 @@ class NarrationTests(unittest.TestCase):
                                       verdicts=["approve"], git=FakeGit({}))
         gf.progress = feed
         gf.reporter = lambda m: feed.line(m)
-        gf._caps_present = lambda needs: False          # this box has no Blender, say so
+        gf._caps_present = lambda needs: False          # this box has no sculta, say so
         gf.run("neon snake", max_features=1)
         out = strip(stream.getvalue())
         # the role column and the reason, not the old "name: reason" prose — a skipped role
         # must be identifiable by name and by why, which is what this lane is for
         self.assertIn("artist", out)
-        self.assertIn("skipped — no blender on this box", out)
+        self.assertIn("skipped — no sculta on this box", out)
         self.assertNotIn("▶ artist", out, "a skipped role must not open a session")
 
 

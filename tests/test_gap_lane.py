@@ -203,9 +203,9 @@ class QuarantineTests(_Case):
 
     def test_blocking_names_the_condition_that_holds_it_open(self):
         g = self.led.open("asset", "pbr", oracle="asset-audit")
-        self.led.block(g.id, "blender is not installed on this host")
+        self.led.block(g.id, "sculta is not installed on this host")
         self.assertEqual(self.led.gaps[g.id].status, "blocked")
-        self.assertIn("blender", self.led.gaps[g.id].note)
+        self.assertIn("sculta", self.led.gaps[g.id].note)
         self.assertNotIn(g, self.led.open_gaps())
 
 

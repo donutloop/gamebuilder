@@ -252,13 +252,13 @@ class RoadmapLedgerTests(unittest.TestCase):
 
     def test_blocked_features_are_skipped_but_never_forgotten(self):
         r = make_ledger(self.tmp)
-        a = r.add("Needs blender", priority=5)
+        a = r.add("Needs sculta", priority=5)
         r.add("Needs nothing", priority=60)
         r.mark_active(a.id)
-        r.mark_failed(a.id, "blender missing", blocked=True)
+        r.mark_failed(a.id, "sculta missing", blocked=True)
         self.assertEqual(r.next().title, "Needs nothing")
         self.assertEqual(r.stats()["blocked"], 1)
-        self.assertEqual(r.get(a.id).note, "blender missing")
+        self.assertEqual(r.get(a.id).note, "sculta missing")
 
     def test_a_corrupt_ledger_is_preserved_not_wiped(self):
         r = make_ledger(self.tmp)
@@ -900,8 +900,8 @@ class PlannerTests(unittest.TestCase):
         self.assertIn("Already queued (do not duplicate): Juice pass", prompt)
 
     def test_the_planner_is_told_what_the_box_can_actually_do(self):
-        _, c = self._plan('{"features":[]}', caps_note="missing: blender")
-        self.assertIn("missing: blender", c.payloads[0]["prompt"])
+        _, c = self._plan('{"features":[]}', caps_note="missing: sculta")
+        self.assertIn("missing: sculta", c.payloads[0]["prompt"])
 
     def test_extract_json_survives_trailing_prose(self):
         self.assertIsNone(_extract_json("no json here"))
@@ -1271,7 +1271,7 @@ class LivePlannerTests(unittest.TestCase):
         client = LLMClient(cfg, TokenEstimator())
         plan = plan_features(client, "Cyber-snake: a neon 3D snake eats data packets on a grid, "
                                      "dies if it hits a firewall, three waves per run",
-                             caps_note="available: godot, xvfb; missing: blender",
+                             caps_note="available: godot, xvfb; missing: sculta",
                              max_items=5)
         self.assertGreaterEqual(len(plan), 2, "the model produced no plan")
         for f in plan:

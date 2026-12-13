@@ -38,7 +38,7 @@ class QuietCaps:
         return self
 
     def all(self):
-        return [self.get(n) for n in ("godot", "git-lfs", "xvfb", "blender")]
+        return [self.get(n) for n in ("godot", "git-lfs", "xvfb", "sculta")]
 
     def get(self, name):
         from gamebuilder.caps import CapInfo

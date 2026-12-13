@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Behavioural fake for the sculta (`forma`) binary — lets the whole asset lane be
+tested on a node that has no sculta installed.
+
+It honours the parts of the CLI contract `sculta_cli` actually depends on, each one
+mirrored from the **real** v0.4.6 aarch64 binary measured on this box:
+
+    forma --version                          -> "forma 0.4.6 — pure-Rust headless ..."
+    forma eval --strict --no-fs --json --out X script.forma
+                                             -> writes a real, non-empty, minimally-valid
+                                                GLB (POSITION + TEXCOORD_0 + one material,
+                                                so core/glb_textures.py and the asset
+                                                audit have something true to read),
+                                                prints the OK line, and with --json prints
+                                                the machine observation on stdout
+    forma inspect X                          -> minimal facts
+
+Exit codes are the real ones, because strict mode is this lane's honesty boundary:
+0 = ok, 1 = error (with an `ERR:` line on stdout, like the real binary), 
+3 = approximate boolean refused under --strict (SCULTA_BOOLEAN_APPROXIMATE).
+
+Env overrides for tests:
+    GB_FAKE_SCULTA_FAIL=export|args|crash|empty|notgltf
+    GB_FAKE_SCULTA_HANG=1
+    GB_FAKE_SCULTA_APPROX=1        (strict mode refuses: exit 3, no output written)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import struct
+import sys
+import time
+
+VERSION = "forma 0.4.6 — pure-Rust headless 3D polyhedral modeling engine for AI agents"
+
+_PART_RX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=", re.M)
+
+
+def _glb_bytes(nverts: int, ntris: int, name: str = "gb") -> bytes:
+    """A structurally valid glTF-Binary: POSITION + TEXCOORD_0 + indices + one material.
+
+    The TEXCOORD_0 attribute is not decoration — `core/glb_textures.py` refuses to
+    bind maps onto geometry with no UVs (a texture there samples one texel and looks
+    like flat colour with a file size attached), and the asset audit reads the
+    material block. The fake ships what the real exporter ships after `unwrap()`.
+    """
+    doc = {
+        "asset": {"version": "2.0", "generator": "gb-fake-forma"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": name}],
+        "meshes": [{"name": name, "primitives": [
+            {"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]}],
+        "materials": [{"name": "gb_" + name,
+                       "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.8, 0.8, 1.0],
+                                                "metallicFactor": 0.1,
+                                                "roughnessFactor": 0.6}}],
+        "buffers": [{"byteLength": 0}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 0},
+                        {"buffer": 0, "byteOffset": 0, "byteLength": 0},
+                        {"buffer": 0, "byteOffset": 0, "byteLength": 0}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": max(1, nverts),
+                       "type": "VEC3"},
+                      {"bufferView": 1, "componentType": 5126, "count": max(1, nverts),
+                       "type": "VEC2"},
+                      {"bufferView": 2, "componentType": 5125, "count": max(3, ntris * 3),
+                       "type": "SCALAR"}],
+    }
+    payload = json.dumps(doc, separators=(",", ":")).encode()
+    payload += b" " * ((4 - len(payload) % 4) % 4)
+    json_chunk = struct.pack("<II", len(payload), 0x4E4F534A) + payload
+    total = 12 + len(json_chunk)
+    header = struct.pack("<4sII", b"glTF", 2, total)
+    return header + json_chunk
+
+
+def _flags(argv: list[str]) -> dict[str, str]:
+    flags: dict[str, str] = {}
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok.startswith("--"):
+            key, eq, val = tok[2:].partition("=")
+            if eq:
+                flags.setdefault(key, val)
+            elif i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                flags.setdefault(key, argv[i + 1])
+                i += 1
+            else:
+                flags.setdefault(key, "1")
+        i += 1
+    return flags
+
+
+def main(argv: list[str]) -> int:
+    mode = os.environ.get("GB_FAKE_SCULTA_FAIL", "")
+    if os.environ.get("GB_FAKE_SCULTA_HANG"):
+        time.sleep(600)
+
+    if "--version" in argv or "-V" in argv:
+        print(VERSION)
+        return 0
+
+    if not argv:
+        print("forma: nothing to do (see --help)", file=sys.stderr)
+        return 2
+
+    cmd = argv[0]
+    if cmd not in ("eval", "lint", "render", "draw", "inspect", "spec"):
+        print(f"ERR: unknown command {cmd!r}", file=sys.stderr)
+        return 2
+
+    if cmd == "inspect":
+        target = argv[-1]
+        if not os.path.isfile(target):
+            print(f"ERR: no such file: {target}", file=sys.stderr)
+            return 1
+        print(f"OK - {os.path.basename(target)}: V=8 F=6 WT=ok")
+        return 0
+
+    if cmd != "eval":
+        print(f"OK (fake {cmd})", file=sys.stderr)
+        return 0
+
+    flags = _flags(argv[1:])
+    script = flags.get("file") or ""
+    # The real CLI takes the script as a trailing positional; _flags only catches
+    # --key value pairs, so find the positional here.
+    if not script:
+        for tok in argv[1:]:
+            if not tok.startswith("--") and tok.endswith((".forma", ".sculta", ".txt")):
+                script = tok
+                break
+    if not script and "-" not in argv:
+        print("ERR: no script given", file=sys.stderr)
+        return 1
+    if script != "-" and not os.path.isfile(script):
+        print(f"ERR: script not found: {script}", file=sys.stderr)
+        return 1
+
+    text = ""
+    if script == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            text = open(script, encoding="utf-8", errors="replace").read()
+        except OSError as exc:
+            print(f"ERR: cannot read script: {exc}", file=sys.stderr)
+            return 1
+
+    if mode == "args":
+        print("ERR: line 1: unrecognized op", file=sys.stderr)
+        return 1
+    if mode == "crash":
+        print("Segmentation fault (core dumped)", file=sys.stderr)
+        return 139
+
+    out = flags.get("out") or ""
+    if not out:
+        print("ERR: --out is required", file=sys.stderr)
+        return 2
+
+    # Strict mode is the honesty boundary: an approximate boolean refuses with exit 3
+    # and writes NO output (measured against the real binary's documented behaviour).
+    if "--strict" in argv and os.environ.get("GB_FAKE_SCULTA_APPROX"):
+        print("ERR: SCULTA_BOOLEAN_APPROXIMATE: boolean result depends on a shifted tool "
+              "(strict mode refuses; re-run with --no-strict to inspect)", file=sys.stderr)
+        return 3
+
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    except OSError as exc:
+        print(f"ERR: cannot create output dir: {exc}", file=sys.stderr)
+        return 4
+
+    if mode == "empty":
+        # The real failure mode this exists for: the engine exits 0 and claims success,
+        # but the output file is empty. It must still answer --json, or the lane never
+        # reaches the file check it is supposed to fail.
+        open(out, "wb").close()
+        obs = {"ok": True, "elapsed_ms": 0.1, "parts": {}, "diff": "", "warnings": [],
+               "text": "OK [0.10ms] parts=0"}
+        if "--json" in argv:
+            print(json.dumps(obs, separators=(",", ":")))
+        else:
+            print(obs["text"])
+        return 0
+
+    if mode == "export":
+        print("ERR: export failed: no exporter registered for this format", file=sys.stderr)
+        return 1
+
+    if mode == "notgltf":
+        with open(out, "wb") as fh:
+            fh.write(b"NOT A GLB" * 64)
+        obs = {"ok": True, "elapsed_ms": 0.1,
+               "parts": {"part": {"verts": 8, "faces": 12, "tris": 12,
+                                   "watertight": True, "non_manifold_edges": 0}},
+               "diff": "+part", "warnings": [], "text": "OK [0.10ms] parts=1"}
+        if "--json" in argv:
+            print(json.dumps(obs, separators=(",", ":")))
+        else:
+            print(obs["text"])
+        return 0
+
+    parts = _PART_RX.findall(text) or ["part"]
+    name = parts[0]
+    # A decimated script reads as a smaller mesh — enough for the budget path to be
+    # measurable without the fake pretending to be a QEM kernel.
+    if "decimate(" in text:
+        verts, tris = 12, 20
+    else:
+        verts, tris = 80, 120
+    blob = _glb_bytes(verts, tris, name=name)
+    with open(out, "wb") as fh:
+        fh.write(blob)
+
+    obs = {"ok": True, "elapsed_ms": 0.5,
+           "parts": {name: {"verts": verts, "faces": tris, "tris": tris,
+                            "watertight": True, "non_manifold_edges": 0}},
+           "diff": f"+{name}", "warnings": [],
+           "text": f"OK [0.50ms] parts=1\n- {name}: V={verts} F={tris} WT=ok"}
+    if "--json" in argv:
+        print(json.dumps(obs, separators=(",", ":")))
+    else:
+        print(obs["text"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

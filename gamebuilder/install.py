@@ -4,7 +4,7 @@ The product ships exactly one subcommand — `gamebuilder autodiscovery` — and
 asserts that, so the toolchain bootstrap is a **module entry point the Makefile owns** rather than a
 second product verb. It used to be `gamebuilder init`; the one-command cutover deleted the verb and left
 `make install` calling it, so every bootstrap line printed `no such command: 'init'` and a fresh box got
-a wheel with no godot, no blender, no git-lfs. A command the installer prints must be a command that
+a wheel with no godot, no sculta, no git-lfs. A command the installer prints must be a command that
 exists — this file is where that promise lives again.
 
 Contract kept from the old `init` (AGENTS.md "Toolchain / make install gotchas"):
@@ -112,7 +112,7 @@ def run(argv: list[str] | None = None, *, cwd: Path | None = None) -> int:
                            progress=lambda m: print(f"      {t.muted}{m}{t.reset}"))
     for st in steps:
         if st.ok and not st.result:
-            # "already installed" is not evidence of anything: show *which* godot, *which* blender.
+            # "already installed" is not evidence of anything: show *which* godot, *which* sculta.
             info = caps.get(st.name)
             st.result = (info.version or info.path or info.detail) if info else ""
 

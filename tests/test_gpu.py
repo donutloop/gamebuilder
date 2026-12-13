@@ -1,7 +1,7 @@
 """The GPU interlock: one GB10, and the tests that make it real (M-GPU).
 
 RAM admission already existed; this gate is about *device contention*, whose failure is subtler —
-a Blender bake slowing the completion that is deciding the next tool call, the completion timing
+an engine pass slowing the completion that is deciding the next tool call, the completion timing
 out, the breaker firing, and a scheduling problem arriving as a model problem.
 
 So these are not "does it acquire" tests. They assert the properties that make the gate safe to put
@@ -32,6 +32,8 @@ from tests.net_stub import serve_forever_in_thread                    # noqa: E4
 
 from gamebuilder.safety.gpu import GATE, GpuGate                 # noqa: E402
 
+FAKES = ROOT / "tests" / "fakes"
+
 
 class GateBasics(unittest.TestCase):
     def setUp(self):
@@ -47,10 +49,10 @@ class GateBasics(unittest.TestCase):
 
     def test_inference_owns_the_device_and_a_pass_refuses_rather_than_stacking(self):
         self.state["inflight"] = 1
-        p = self.gate.acquire("blender:bake", timeout_s=0.0)
+        p = self.gate.acquire("godot:import", timeout_s=0.0)
         self.assertFalse(p)
         self.assertIn("inference completion", p.reason)
-        self.assertIn("blender:bake refused", p.reason)
+        self.assertIn("godot:import refused", p.reason)
         self.assertEqual(self.gate.holder(), "", "a refusal must not leave a half-taken seat")
 
     def test_a_wait_has_an_end(self):
@@ -113,7 +115,7 @@ class GateBasics(unittest.TestCase):
 
     def test_a_crash_inside_a_heavy_pass_cannot_lock_the_box_out(self):
         try:
-            with self.gate.heavy("blender:bake", timeout_s=0.0) as p:
+            with self.gate.heavy("godot:import", timeout_s=0.0) as p:
                 self.assertTrue(p)
                 raise RuntimeError("bake died")
         except RuntimeError:
@@ -123,9 +125,9 @@ class GateBasics(unittest.TestCase):
         self.assertTrue(again, "a dead pass must not hold the device past its funeral")
 
     def test_snapshot_answers_is_it_stuck_or_waiting(self):
-        p = self.gate.acquire("blender:generate", timeout_s=0.0)
+        p = self.gate.acquire("godot:screenshot", timeout_s=0.0)
         snap = self.gate.snapshot()
-        self.assertEqual(snap["holder"], "blender:generate")
+        self.assertEqual(snap["holder"], "godot:screenshot")
         self.assertIn("held_s", snap)
         self.gate.release(p)
 
@@ -251,8 +253,8 @@ class LaneRefusalTests(unittest.TestCase):
         GATE.reset()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_an_engine_pass_refuses_rather_than_stacking_on_a_bake(self):
-        hold = GATE.acquire("blender:generate", timeout_s=0.0)
+    def test_an_engine_pass_refuses_rather_than_stacking_on_a_sibling(self):
+        hold = GATE.acquire("godot:screenshot", timeout_s=0.0)
         self.assertTrue(hold)
         try:
             v = self.cli._run(["godot", "--headless"], 5.0, "validate", "validate")
@@ -264,35 +266,44 @@ class LaneRefusalTests(unittest.TestCase):
                         "the refusal must name the knob that widens the window")
         self.assertEqual(GATE.holder(), "", "the refused pass took nothing with it")
 
-    def test_a_blender_pass_refuses_as_a_tool_error_not_a_crash(self):
-        from gamebuilder.tools.base import ToolError
-
-        hold = GATE.acquire("godot:screenshot", timeout_s=0.0)
-        try:
-            with self.assertRaises(ToolError) as caught:
-                self._blender()._run(["blender", "-b"], 5.0, "generate")
-        finally:
-            GATE.release(hold)
-        self.assertIn("GPU gate", str(caught.exception))
-        self.assertEqual(GATE.holder(), "")
-
-    def _blender(self):
-        from gamebuilder.caps import Caps
+    def test_the_cpu_only_asset_lane_never_queues_behind_the_device(self):
+        """The seat exists because a *device* pass contends with the inference server for the one
+        GB10. Sculta never touches the GPU — its renderer is a pure-Rust software rasterizer — so
+        taking the seat would be a lie about device usage. The mirror image of the godot test
+        above: with the seat held by someone else, the asset lane must still run, and the holder
+        must not change."""
+        import tempfile
+        from gamebuilder.caps import CapInfo, Caps
         from gamebuilder.config import load_config
         from gamebuilder.safety.guard import Guard
         from gamebuilder.safety.sandbox import WorkspaceJail
         from gamebuilder.safety.watchdog import MemoryWatchdog
-        from gamebuilder.tools.blender_cli import BlenderCLI
+        from gamebuilder.tools import sculta_cli
 
-        cfg = load_config(workspace=self.tmp)
-        cfg.host.gpu_wait_s = 0.0
-        wd = MemoryWatchdog.from_cfg(cfg.host)
-        # This test is about the *device* gate: park the RAM gate out of the way (the box is
-        # genuinely near the floor right now, and the memory refusal is tested in test_asset_lane).
-        wd.admission = lambda need, tier="heavy": type("V", (), {"allowed": True, "reason": ""})()
-        return BlenderCLI(cfg, Caps(cfg, self.tmp),
-                          WorkspaceJail(self.tmp, cfg.safety.deny_write_globs),
-                          wd, Guard(), journal=None)
+        hold = GATE.acquire("godot:screenshot", timeout_s=0.0)
+        self.assertTrue(hold)
+        try:
+            tmp = Path(tempfile.mkdtemp(prefix="gb-gpu-sculta-"))
+            try:
+                cfg = load_config(workspace=tmp)
+                wd = MemoryWatchdog.from_cfg(cfg.host)
+                wd.admission = lambda need, tier="heavy": type(
+                    "V", (), {"allowed": True, "reason": ""})()
+                caps = Caps(cfg, tmp)
+                caps._cache["sculta"] = CapInfo(
+                    name="sculta", present=True, path=str(FAKES / "forma"),
+                    version="forma 0.4.6", probed_at=time.time())
+                cli = sculta_cli.ScultaCLI(cfg, caps, WorkspaceJail(tmp, cfg.safety.deny_write_globs),
+                                           wd, Guard(), journal=None)
+                res = cli.generate("gem", preset="crystal")
+                self.assertTrue(res.ok, res.error or res.content)
+                self.assertEqual(GATE.holder(), "godot:screenshot",
+                                 "the asset lane must not take, wait for, or release the seat")
+            finally:
+                import shutil
+                shutil.rmtree(tmp, ignore_errors=True)
+        finally:
+            GATE.release(hold)
 
 
 if __name__ == "__main__":
