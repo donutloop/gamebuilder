@@ -50,6 +50,12 @@ class Evidence:
     frame_reviewed: bool = False
     frame_blank: bool = False
     frame_severity: str = ""          # "" | ok | minor | blocking
+    # The reviewer's own words about *this* frame (core/vision.py's critique). Carried so the
+    # acceptance brief can hand the fixer the diagnosis instead of another investigation; the bar
+    # scores on the three fields above and reads none of these.
+    frame_observed: str = ""
+    frame_missing: list[str] = field(default_factory=list)
+    frame_fix: str = ""
     # The planned "done", answered as data (core/acceptance.py). `acceptance_expected == 0` means no
     # criteria were agreed for this feature — which is not the same claim as criteria that passed.
     # ---- AAA: the look target and the asset budget. Both are measurements; absence is a breach.

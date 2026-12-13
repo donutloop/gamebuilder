@@ -407,11 +407,18 @@ class VisionReviewer:
                                 hint="fail-closed: no verdict was recorded, so a visual gate may "
                                      "not be satisfied by this call — retry or capture a clearer frame")
         usage = getattr(res, "usage", None)
+        # A blank frame cannot match the design brief: it shows nothing of it. On snake_13122026 the
+        # reviewer answered `blank=true, severity=blocking` *and* `matches_brief=true` in the same
+        # breath about a uniform dark-grey frame, and a verdict that contradicts itself is worse than
+        # one that is merely strict — a gate reading "matches" from a frame with no content is being
+        # lied to by the instrument. `blank` is the measurement; `matches_brief` is a claim about
+        # content, and there is no content to match. One judge, one consistent answer.
+        blank = bool(data.get("blank"))
         out = VisionResult(
             ok=True, frame=frame,
-            critique={"blank": bool(data.get("blank")), "readable": bool(data.get("readable")),
+            critique={"blank": blank, "readable": bool(data.get("readable")),
                       "observed": str(data.get("observed") or "")[:600],
-                      "matches_brief": bool(data.get("matches_brief")),
+                      "matches_brief": bool(data.get("matches_brief")) and not blank,
                       "missing": [str(m)[:120] for m in (data.get("missing") or [])][:8],
                       "severity": str(data.get("severity") or "ok").lower(),
                       "fix": str(data.get("fix") or "")[:400],

@@ -347,8 +347,27 @@ class ADRStore:
         return out
 
     def get(self, ident: str) -> ADR | None:
-        for a in self.all():
-            if a.id == ident:
+        records = self.all()
+        raw = (ident or "").strip().replace("\\", "/")
+        if not raw:
+            return None
+        for a in records:
+            if a.id == raw:
+                return a
+        # The index (`docs/adr/README.md`) emits each record as a *path* (`./<id>.md`) and the write
+        # gate's refusal names the doc too, so a reader handed the path must be able to ask for the
+        # record: the directory and the suffix are notation, not a different decision (rule 21 — a
+        # name a producer emits is checked against the producer). On `snake_13122026` a role read the
+        # index, took `docs/adr/<id>.md`, and was told "no decision … is recorded" about a decision
+        # that was accepted and on disk. An exact id still wins; a leaf that matches nothing stays
+        # unresolved rather than guessing.
+        leaf = raw.rsplit("/", 1)[-1]
+        for suffix in (".md", ".json"):
+            if leaf.lower().endswith(suffix):
+                leaf = leaf[: -len(suffix)]
+                break
+        for a in records:
+            if a.id == leaf:
                 return a
         return None
 

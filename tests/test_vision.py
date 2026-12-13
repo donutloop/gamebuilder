@@ -351,6 +351,23 @@ class ReviewerTests(LaneHeadroom):
         self.assertEqual(data["width"], 128)
         self.assertTrue(review_is_current(self.frame))
 
+    def test_a_blank_frame_that_claims_to_match_the_brief_is_not_credited_with_it(self):
+        """A blank frame shows nothing of the design, so `matches_brief` cannot be true.
+
+        On snake_13122026 the reviewer answered `blank=true, severity=blocking` *and*
+        `matches_brief=true` about a uniform dark-grey frame. A verdict that contradicts itself is
+        worse than one that is merely strict: a gate reading "matches" from a frame with no content
+        is being lied to by the instrument. `blank` is the measurement; `matches_brief` is a claim
+        about content, and there is no content to match — one judge, one consistent answer.
+        """
+        res, _ = self._review({"reply": json.dumps(dict(CRITIQUE, blank=True, severity="blocking",
+                                                        matches_brief=True, observed="solid grey"))})
+        self.assertTrue(res.ok, res.error)
+        self.assertTrue(res.critique["blank"])
+        self.assertFalse(res.critique["matches_brief"],
+                         "a blank frame cannot match a brief it shows nothing of")
+        self.assertTrue(res.blocking)
+
     def test_a_recaptured_frame_invalidates_the_previous_review(self):
         """Otherwise one honest critique buys a permanent pass while the frame underneath it
         changes to anything at all."""

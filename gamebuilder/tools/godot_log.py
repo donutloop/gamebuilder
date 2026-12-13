@@ -65,6 +65,40 @@ _DISPLAY_NOISE = ("wd.xic", "xim server", "falling back to wayland",
                   "Can't create the Wayland display server",
                   "ObjectDB instances were leaked")
 
+#: Crash signatures that are object-lifecycle messages the *engine itself* also prints about its own
+#: shutdown, so they are held to the engine-internal discipline (rule 6) before they can fail a pass.
+#: The unambiguous crashes — a segfault, a handled crash, a fatal error — are never filtered: those
+#: are a dead process whatever printed them. On `snake_13122026` the headless Dummy renderer printed
+#: "WARNING: Leaked instance dependency: …" at `servers/rendering/storage/utilities.cpp` on every
+#: scene pass that instantiated a mesh, and the whole-text crash scan read it as a project crash — a
+#: scene that was written (`saved:true`, nodes on disk) came back `GB_SCENE add: FAIL … crash:
+#: Leaked instance`, and the model was told to "fix the reported cause and re-run" a write that had
+#: succeeded. Absence of a real leak is not the same as silence: a genuine leak names the project's
+#: own resources, and this filter only withholds the accusation from the engine talking about itself.
+_FILTERABLE_CRASH_SIGNS = frozenset({"Leaked instance", "Orphan"})
+
+#: The headless renderer's own storage, named in its exit-time leak diagnostics. A line that names
+#: one of these is the box taking its own readings, never a project finding.
+_DUMMY_RENDERER = ("RendererDummy", "RasterizerSceneDummy", "DummyMaterial", "DummyShader",
+                   "DummyMesh", "DummyTexture")
+
+_AT_LOC_RE = re.compile(r"at:\s*[^\n(]*\(([^:)]+):")
+
+
+def _engine_internal_line(lines: list[str], i: int) -> bool:
+    """Is line *i* (or the diagnostic it heads) engine C++ talking about itself, not the project?
+
+    Two signals, both already used elsewhere in this module: the line names the headless Dummy
+    renderer's own storage, or the `at:` line beneath it points at a path `is_project_path` rejects
+    (`servers/…`, `core/…`, …). Used only to decide whether a *filterable* crash signature is a real
+    project fault; an unambiguous crash never reaches it.
+    """
+    ln = lines[i]
+    if any(tok in ln for tok in _DUMMY_RENDERER):
+        return True
+    m = _AT_LOC_RE.search(lines[i + 1]) if i + 1 < len(lines) else None
+    return bool(m) and not is_project_path(m.group(1))
+
 # message fragment -> actionable guidance (matched case-insensitively, substring)
 HINTS: list[tuple[str, str]] = [
     ("cannot assign a value of type",
@@ -386,8 +420,19 @@ def parse(text: str, kind: str = "validate", exit_code: int = 0, wall_s: float =
                 v.diagnostics.append(s[:300])
 
     low = text.lower()
+    lines = text.splitlines()
     for sign in _CRASH_SIGNS:
-        if sign.lower() in low:
+        needle = sign.lower()
+        if sign in _FILTERABLE_CRASH_SIGNS:
+            # An object-lifecycle message: it fails the pass only when at least one of its matches is
+            # not the engine describing its own shutdown (rule 6). The Dummy renderer's exit-time
+            # "Leaked instance dependency" and the rendering server's own diagnostics are the box
+            # taking readings, and a whole-text grep turned them into a crash on a successful pass.
+            fired = any(needle in ln.lower() and not _engine_internal_line(lines, i)
+                        for i, ln in enumerate(lines))
+        else:
+            fired = needle in low
+        if fired:
             v.crashes.append(sign)
     v.render_problem = any(s.lower() in low for s in _GLSIGN)
 

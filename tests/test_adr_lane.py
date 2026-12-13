@@ -335,6 +335,29 @@ class ToolLaneTests(unittest.TestCase):
         self.assertEqual(cm.exception.kind, "missing")
         self.assertIn("adr_write", cm.exception.hint)
 
+    def test_show_resolves_the_doc_path_the_index_emits(self):
+        """The index renders each record as `./<id>.md`; a reader handed that path gets the record.
+
+        On snake_13122026 a role read `docs/adr/README.md`, took `docs/adr/<id>.md`, asked for it
+        with `adr_status(action="show", id=…)`, and was told "no decision … is recorded" about a
+        decision that was accepted and on disk — the producer emits a path, the reader only accepted
+        an id, and a required artefact read as absent (rule 21: a name a producer emits is checked
+        against the producer).
+        """
+        store_with(good_raw(affects=["scripts/score.gd"]), ws=self.ws)
+        rec = self.store.all()[0]
+        for ident in (rec.id, f"docs/adr/{rec.id}.md", f"./{rec.id}.md", f"{rec.id}.md",
+                      f".gamebuilder/adr/{rec.id}.json"):
+            res = self.tools.status(action="show", id=ident)
+            self.assertTrue(res.ok, f"{ident!r} did not resolve: {res.error}")
+            self.assertIn(rec.title, res.content)
+
+    def test_show_still_refuses_a_name_that_matches_nothing(self):
+        from gamebuilder.tools.base import ToolError
+        with self.assertRaises(ToolError) as cm:
+            self.tools.status(action="show", id="docs/adr/adr-nothing-here.md")
+        self.assertEqual(cm.exception.kind, "missing")
+
 
 # ------------------------------------------------------------------ the agent gate --
 class AgentGateTests(unittest.TestCase):

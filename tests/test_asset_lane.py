@@ -205,6 +205,23 @@ class ScultaHappyPathTests(unittest.TestCase):
         self.assertTrue((self.tmp / "Assets" / "Generated" / "a.glb").is_file())
         self.assertTrue((self.tmp / "Assets" / "Generated" / "b.glb").is_file())
 
+    def test_batch_carries_the_format_spelling_onto_fmt_instead_of_refusing_it(self):
+        """The batch item schema used to advertise `format`, but `generate()` takes `fmt`.
+
+        The model followed the schema, `generate(**params)` raised TypeError on a key the schema
+        itself advertised, and the batch died with "unexpected keyword argument 'format'" (measured
+        on snake_13122026, twice in one session). The schema now says `fmt` — the spelling the single
+        tool and the handler both use — and the handler carries `format` across, so an older habit is
+        not refused. Without the carry this raises TypeError rather than returning a result.
+        """
+        cli = build(self.tmp, sculta_bin=str(FAKES / "forma"))
+        res = cli.generate_many([{"name": "a", "preset": "cube", "format": "glb"},
+                                 {"name": "b", "preset": "coin", "fmt": "glb"}])
+        self.assertTrue(res.ok, res.error or res.content)
+        self.assertEqual(res.data["ok"], 2)
+        self.assertTrue((self.tmp / "Assets" / "Generated" / "a.glb").is_file())
+        self.assertTrue((self.tmp / "Assets" / "Generated" / "b.glb").is_file())
+
     def test_inspect_reads_the_magic_bytes_not_the_extension(self):
         cli = build(self.tmp, sculta_bin=str(FAKES / "forma"))
         cli.generate("gem", preset="crystal")
