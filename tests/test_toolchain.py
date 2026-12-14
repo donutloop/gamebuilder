@@ -670,8 +670,9 @@ class ManifestTests(unittest.TestCase):
                         "an audited optional lane the installer cannot install is a lie")
 
     def test_doctor_only_counts_what_the_installer_can_install(self):
-        self.assertEqual(tc.COUNTED, {"godot", "git-lfs", "xvfb", "sculta"})
+        self.assertEqual(tc.COUNTED, {"godot", "git-lfs", "xvfb", "sculta", "inference"})
         self.assertNotIn("godot-templates", tc.COUNTED)
+        self.assertNotIn("asset-library", tc.COUNTED)
 
     def test_every_download_dep_is_verified_after_install(self):
         """Binary lanes run the binary; data lanes (export templates) prove the files landed."""

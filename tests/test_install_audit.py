@@ -51,7 +51,7 @@ class FakeCaps:
                     install=self.installs.get(name, ""), note=self.notes.get(name, ""))
 
 
-ALL = ("godot", "git-lfs", "xvfb", "sculta", "godot-templates", "asset-library")
+ALL = ("godot", "git-lfs", "xvfb", "sculta", "godot-templates", "asset-library", "inference")
 
 
 def audit(caps, **kw):
@@ -78,15 +78,15 @@ class ToolchainAuditTests(unittest.TestCase):
         self.assertEqual(warns, [], "a lone missing engine must not be drowned in notes")
 
     def test_recommended_lanes_are_notes_not_failures(self):
-        caps = FakeCaps({"godot"})                       # sculta / git-lfs / xvfb all absent
+        caps = FakeCaps({"godot"})                       # sculta / git-lfs / xvfb / inference all absent
         fails, warns, _ = audit(caps)
         self.assertEqual(fails, [], "the asset lanes must not block an install")
-        self.assertEqual(len(warns), 3, warns)
-        for dep in ("sculta", "git-lfs", "xvfb"):
+        self.assertEqual(len(warns), 4, warns)
+        for dep in ("sculta", "git-lfs", "xvfb", "inference"):
             self.assertTrue(any(dep in w for w in warns), dep)
 
     def test_engine_optional_downgrades_only_the_engine(self):
-        caps = FakeCaps({"git-lfs", "xvfb", "sculta"})  # no godot, everything else present
+        caps = FakeCaps({"git-lfs", "xvfb", "sculta", "inference"})  # no godot, everything else present
         fails, warns, _ = audit(caps, engine_optional=True)
         self.assertEqual(fails, [])
         self.assertEqual(len(warns), 1)
