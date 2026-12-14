@@ -111,6 +111,8 @@ def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str,
     _say(f"endpoint: asking {_probe_url} whether {cfg.llm.model} is resident …")
     ok, msg = client.health()
     _say(f"endpoint: {msg}")
+    ok, msg = _boot_model_server_if_down(cfg, client, ok, msg,
+                                         dry_run=getattr(args, "dry_run", False), say=_say)
 
     # The 2026-process governors are opt-out, not opt-in: each removes sessions, engine passes or
     # tokens, and none of them can remove a gate.
@@ -155,6 +157,39 @@ def autopilot_setup(args: Any, t: Any, *, workspace: Path, seed: str,
 
     return {"seed": seed, "ws": ws, "cfg": cfg, "ledger": ledger, "client": client, "caps": caps,
             "planner": planner, "endpoint_ok": bool(ok), "endpoint_msg": str(msg)}
+
+
+def _boot_model_server_if_down(cfg: Any, client: Any, ok: bool, msg: str, *,
+                               dry_run: bool, say: Callable[[str], None]) -> tuple[bool, str]:
+    """A dead endpoint is usually not a broken box — it is a model server that is not running.
+
+    The server is a Docker service and nothing in the boot path ever started it, so before the run
+    gives up with exit 3, try to bring it up. This only boots a server that is already installed on
+    the box (``allow_install=False``): a 35 GiB first-time setup belongs to ``make install``, never
+    to a run discovering it mid-session. When the server is not installed the refusal says so and
+    names the door, so the operator knows the difference between "the box is not ready" and "the
+    box was not ready, and here is what makes it ready".
+
+    Returns ``(ok, msg)`` — unchanged when there is nothing to do (endpoint up, a dry run, autostart
+    off) or the boot did not bring the endpoint up. Extracted to a module function so the boot path
+    is testable without standing up the whole of ``autopilot_setup``.
+    """
+    if ok or dry_run:
+        return ok, msg
+    try:
+        from .model_server import autostart_enabled, ensure
+        if not autostart_enabled():
+            return ok, msg
+        say("endpoint: the model server is not answering — attempting to boot it "
+            "(only what is already installed on this box) …")
+        res = ensure(cfg, allow_install=False, say=say)
+        if res.ok:
+            return client.health()
+        say(f"endpoint: the model server did not come up — {res.detail}")
+        return ok, msg
+    except Exception as exc:                              # noqa: BLE001 - a failed boot is a fact, not a crash
+        say(f"endpoint: the model-server boot attempt failed — {type(exc).__name__}: {exc}")
+        return ok, msg
 
 
 # --------------------------------------------------------------------------- #

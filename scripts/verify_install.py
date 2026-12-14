@@ -41,12 +41,16 @@ NEED_MODULES = ["gamebuilder.caps", "gamebuilder.cli", "gamebuilder.config", "ga
                 "gamebuilder.core.production",
                 # the installer lane: `make install` drives the bootstrap through it, so a wheel
                 # without it installs a product whose own installer cannot run
-                "gamebuilder.install"]
+                "gamebuilder.install",
+                # the model-server lane: the brain the agent thinks with. A wheel without it cannot
+                # measure, boot or install the endpoint, so `make install` and every boot would
+                # silently skip the one dependency the agent cannot run without
+                "gamebuilder.model_server"]
 NEED_TEMPLATES = [("templates/godot", ["gb_harness.gd", "gb_lint.gd", "gb_assert.gd"])]
 
 # What "installed" has to mean. A wheel can be perfect and the machine still useless.
 REQUIRED = ("godot",)                          # the primary engine lane: no engine, no verification
-RECOMMENDED = ("git-lfs", "xvfb", "sculta")    # asset/versioning lanes: warn when absent
+RECOMMENDED = ("git-lfs", "xvfb", "sculta", "inference")    # asset/versioning + the model server: warn when absent
 OPTIONAL = ("godot-templates", "asset-library")
 # export templates / no official arm64 editor / the open asset library — a network lane: absent
 # offline, and an offline box is not a failed install

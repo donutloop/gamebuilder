@@ -90,11 +90,19 @@ endif
 # /health and /assets/count — and warms the licence-text cache for the project's allowlist. That
 # cache is the point: an offline run can still state a CC-BY asset's duties from disk instead of
 # guessing them. Offline the step prints FAILED and the install carries on; it is optional by design.
-TOOLCHAIN         ?= godot,git-lfs,xvfb,sculta,asset-library
+#
+# `inference` is the model server — the brain the agent thinks with (Qwen4-35B-FP8 on TensorFold, a
+# Docker service on :8888). It is a service, not a binary, so the step *measures* the endpoint and
+# boots the container when it is down; a box that was never set up is cloned, built and downloaded
+# here (~35 GiB — announced step by step, resumable from the HF cache). Recommended, never
+# required: a box with no DGX Spark / no docker can never run it, and a required lane would fail
+# `make install` on every machine that is not this one. GB_MODEL_AUTOSTART=0 stops a gamebuilder
+# boot from ever trying; the endpoint and model name come from GB_LLM_BASE_URL / GB_LLM_MODEL.
+TOOLCHAIN         ?= godot,git-lfs,xvfb,sculta,asset-library,inference
 SKIP_TOOLCHAIN    ?= 0
 ENGINE_OPTIONAL   ?= $(SKIP_TOOLCHAIN)
 RETRIES           ?= 3
-# 0 = a missing recommended lane (git-lfs / xvfb / sculta) is a `note`; 1 = it fails the install.
+# 0 = a missing recommended lane (git-lfs / xvfb / sculta / inference) is a `note`; 1 = it fails the install.
 TOOLCHAIN_STRICT  ?= 0
 
 # The bootstrap is a module entry point, not a product verb: `gamebuilder` ships exactly one

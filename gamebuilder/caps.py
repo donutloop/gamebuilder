@@ -405,10 +405,15 @@ class Caps:
                        install=_door("uv"))
 
     def _probe_inference(self) -> CapInfo:
-        """The vLLM co-tenant. If this is down the agent literally cannot think."""
+        """The model-server co-tenant. If this is down the agent literally cannot think.
+
+        The server is a Docker service (Qwen4-35B-FP8 on TensorFold), not a binary on PATH, so the
+        install hint is the one door that can both boot a stopped container and set up a box that
+        was never configured: ``model_server.ensure`` behind ``install --only inference``.
+        """
         import json
         import urllib.request
-        info = CapInfo(name="inference", install="start the vLLM stack from the repo README")
+        info = CapInfo(name="inference", install=_door("inference"))
         url = self.cfg.llm.base_url.rstrip("/") + "/models"
         try:
             with urllib.request.urlopen(url, timeout=4) as r:

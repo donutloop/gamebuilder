@@ -693,7 +693,14 @@ TIERS: dict[str, str] = {"godot": "required", "git-lfs": "recommended", "xvfb": 
                          "sculta": "recommended", "godot-templates": "optional",
                          # A network lane: nothing to install, so it may never make an install red. It
                          # is checked the same way everything else here is — by asking the endpoint.
-                         "asset-library": "optional"}
+                         "asset-library": "optional",
+                         # The model server is a *service*, not a binary: "installed" can only ever
+                         # mean "the endpoint answers with the model". Recommended, not required — it
+                         # is the brain the agent cannot think without, but a box with no DGX Spark /
+                         # no docker can never run it, and a required lane would make `make install`
+                         # fail on every machine that is not this one. A missing server is a warning
+                         # that names the door, never a silent green.
+                         "inference": "recommended"}
 
 #: What a capability audit counts as "the toolchain", i.e. what `init` can actually install here.
 #: It used to live beside `doctor`; with one command left, the set belongs to the lane that owns the
@@ -804,6 +811,27 @@ DEPS: dict[str, dict[str, Any]] = {
                  "pin (the sha256 must move with it or the fetch refuses); GB_SCULTA_URL=<url> "
                  "overrides with a build you trust."),
     },
+    "inference": {
+        # The brain. gamebuilder's reasoning, planning and review all run against a co-tenant
+        # inference server — Qwen4-35B-FP8 served by the MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark recipe
+        # (TensorFold in a Docker container on :8888). It is a service, so this lane has no binary
+        # to download and no apt package: "installed" is measured the only honest way there is —
+        # the endpoint answering with the model, the same GET the agent's client makes.
+        #
+        # The lifecycle (probe → boot → install) lives in `model_server.py`; this entry only marks
+        # the lane and its tier. The recipe repo, container name, image and weights are read from
+        # the environment there (GB_MODEL_REPO / GB_MODEL_CONTAINER / …), because they are
+        # deployment facts about one box, not per-project settings.
+        "purpose": "the local model server (Qwen4-35B-FP8 on TensorFold) — the brain gamebuilder "
+                   "thinks with; without it the agent cannot plan, build or review",
+        "service": True,
+        "verify": None,                       # the service step verifies by probing the endpoint
+        "size_mib": 0,
+        "note": ("a Docker service, not a binary: `make install` measures the endpoint and boots "
+                 "the container when it is down. A box that was never set up is cloned, built and "
+                 "downloaded here (~35 GiB) — GB_MODEL_AUTOSTART=0 stops a gamebuilder boot from "
+                 "ever trying; the endpoint and model name come from GB_LLM_BASE_URL / GB_LLM_MODEL."),
+    },
     "asset-library": {
         # The one lane here that installs nothing: the toolbox is a documented REST API plus
         # content-addressed CDN files, so "installed" can only ever mean *reachable and measured*.
@@ -893,6 +921,18 @@ def plan(names: list[str], *, have: dict[str, bool] | None = None, arch: str = "
             steps.append(Step(name, f"unknown dependency — known: {', '.join(DEPS)}"))
             continue
         base = _base(dep, name, arch)
+        if dep.get("service"):
+            # The model server is a service, so "installed" can only mean "the endpoint answers
+            # with the model" — which is exactly what `have` measured. Up ⇒ nothing to do; down ⇒
+            # a service step that boots it (and installs it first on a box never set up). The
+            # wording differs from the binary lanes on purpose: "already installed" would be a
+            # claim about a file, and there is no file here.
+            if have.get(name):
+                steps.append(Step(name, "skip (already running)", ok=True, **base))
+            else:
+                steps.append(Step(name, "boot the model server (install it first if never set up)",
+                                  kind="service", **base))
+            continue
         if have.get(name) and not reinstall:
             steps.append(Step(name, "skip (already installed)", ok=True, **base))
             continue
@@ -990,12 +1030,40 @@ def apply_plan(steps: list[Step], *, cwd: Path, arch: str = "", attempts: int = 
             elif step.kind == "net":
                 _apply_net(step, attempts=attempts, sleep=sleep, progress=progress,
                            opener=opener)
+            elif step.kind == "service":
+                _apply_service(step, cwd=cwd, progress=progress)
         except FaultError as exc:
             step.ok, step.fault, step.result = False, exc.fault, exc.fault.line()
         except Exception as exc:                              # noqa: BLE001 - the loop must survive
             step.fault = classify(exc)
             step.ok, step.result = False, step.fault.line()
     return steps
+
+
+def _apply_service(step: Step, *, cwd: Path, progress: Callable) -> None:
+    """The model-server lane: measure the endpoint, boot the container, install if never set up.
+
+    This is the one lane whose "install" is really "bring a service up". ``model_server.ensure``
+    owns the whole lifecycle and the one measurement that matters (the endpoint answering with
+    ``cfg.llm.model``); this only hands it the project config and turns its answer into a step
+    verdict. ``allow_install=True`` is right here and wrong everywhere else: ``make install`` is
+    the place a 35 GiB first-time setup belongs, and a gamebuilder boot (which passes
+    ``allow_install=False``) must never discover one mid-session.
+    """
+    from .config import load_config                            # noqa: PLC0415 - the door is one import
+    from .model_server import ensure                           # noqa: PLC0415
+
+    progress("  the model server: measuring the endpoint …")
+    try:
+        cfg = load_config(workspace=cwd)
+    except Exception as exc:                                  # noqa: BLE001 - a config we cannot read is a fact
+        step.ok, step.result = False, f"could not load the project config: {exc}"
+        step.fault = Fault(K_OTHER, step.result)
+        return
+    res = ensure(cfg, allow_install=True, say=progress)
+    step.ok, step.result = res.ok, res.detail
+    if not res.ok:
+        step.fault = Fault(K_OTHER, res.detail)
 
 
 def _apply_apt(step: Step, *, cwd: Path, attempts: int, runner: Callable, sleep: Callable,
