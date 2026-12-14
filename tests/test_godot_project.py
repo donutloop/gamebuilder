@@ -196,6 +196,28 @@ class SettingsWriteTests(unittest.TestCase):
         self.assertEqual(gp.key_constant("escape"), 4194305)
         self.assertIsNone(gp.key_constant("not-a-key"))
 
+    def test_the_arrow_keys_are_the_arrow_keys(self):
+        """The values are measured from the engine, and the first table was wrong on every one of
+        these: `up` was 4194306 — **TAB** — so every scaffolded project bound its arrow keys to
+        Tab/Backtab/Backspace/Enter and shipped a game the operator could not steer with them
+        (`snake_13122026_A`: 16 hours, 45 green tests, zero working arrow keys). The engine parity
+        test in `tests/test_godot_lane.py` pins the same numbers against the live binary; this one
+        is the offline regression guard so a hand-edit cannot silently re-break them.
+        """
+        self.assertEqual(gp.key_constant("up"), 4194320)
+        self.assertEqual(gp.key_constant("down"), 4194322)
+        self.assertEqual(gp.key_constant("left"), 4194319)
+        self.assertEqual(gp.key_constant("right"), 4194321)
+        self.assertEqual(gp.key_constant("tab"), 4194306)
+        self.assertEqual(gp.key_constant("backspace"), 4194308)
+        self.assertEqual(gp.key_constant("enter"), 4194309)
+        # the `key*` spellings resolve through the same one table, not a second copy of it
+        self.assertEqual(gp.key_constant("keyup"), gp.key_constant("up"))
+        self.assertEqual(gp.key_constant("key_left"), gp.key_constant("left"))
+        # and the WASD half that always worked stays worked
+        self.assertEqual(gp.key_constant("w"), 87)
+        self.assertEqual(gp.key_constant("a"), 65)
+
 
 class SceneParseTests(unittest.TestCase):
     def setUp(self):

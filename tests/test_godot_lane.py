@@ -1188,5 +1188,85 @@ class CrashSignatureTests(unittest.TestCase):
                       "a leak the project owns is a finding, not engine chatter")
 
 
+@need_godot
+class KeyConstantParityTests(unittest.TestCase):
+    """Rule 21: a name a producer emits is checked against the producer.
+
+    `godot_project.KEY_CONSTANTS` is a hand-maintained copy of the engine's own `Key` enum, and the
+    first version of it was wrong on nearly every special key — `up` was 4194306, which is **TAB**.
+    Every project the scaffold bootstrapped therefore bound its arrow keys to Tab/Backtab/
+    Backspace/Enter: `snake_13122026_A` ran 16 hours, 45 tests green, and the operator could not
+    steer the snake with the arrow keys at all. The table is now measured; this test re-measures it
+    against the live binary on every run that has one, so the copy cannot drift from the producer
+    again. One boot for the whole table — the enum is read once, compared name by name.
+    """
+
+    #: table name -> the engine global that owns it. Godot 4's enum has no left/right modifier
+    #: variants, so both spellings resolve to the one constant. A new special-key entry in
+    #: `KEY_CONSTANTS` without a row here fails the parity test rather than shipping unmeasured.
+    ENGINE_GLOBALS = {
+        "escape": "KEY_ESCAPE", "tab": "KEY_TAB", "backtab": "KEY_BACKTAB",
+        "backspace": "KEY_BACKSPACE", "enter": "KEY_ENTER", "kp_enter": "KEY_KP_ENTER",
+        "insert": "KEY_INSERT", "delete": "KEY_DELETE", "pause": "KEY_PAUSE",
+        "print": "KEY_PRINT", "sysreq": "KEY_SYSREQ", "clear": "KEY_CLEAR",
+        "home": "KEY_HOME", "end": "KEY_END", "left": "KEY_LEFT", "up": "KEY_UP",
+        "right": "KEY_RIGHT", "down": "KEY_DOWN", "pageup": "KEY_PAGEUP",
+        "pagedown": "KEY_PAGEDOWN", "shift": "KEY_SHIFT", "ctrl": "KEY_CTRL",
+        "meta": "KEY_META", "alt": "KEY_ALT", "capslock": "KEY_CAPSLOCK",
+        "numlock": "KEY_NUMLOCK", "f1": "KEY_F1", "f2": "KEY_F2", "f3": "KEY_F3",
+        "f4": "KEY_F4", "f5": "KEY_F5", "f6": "KEY_F6", "f7": "KEY_F7", "f8": "KEY_F8",
+        "f9": "KEY_F9", "f10": "KEY_F10", "f11": "KEY_F11", "f12": "KEY_F12",
+        "f13": "KEY_F13", "lshift": "KEY_SHIFT", "rshift": "KEY_SHIFT",
+        "lctrl": "KEY_CTRL", "rctrl": "KEY_CTRL", "lalt": "KEY_ALT", "ralt": "KEY_ALT",
+        "lmeta": "KEY_META", "rmeta": "KEY_META", "lsuper": "KEY_META",
+        "rsuper": "KEY_META",
+    }
+
+    def test_every_special_key_name_in_the_table_is_pinned_against_the_engine(self):
+        from gamebuilder.tools import godot_project as gp
+        special = {n for n, v in gp.KEY_CONSTANTS.items() if v >= 4194305}
+        unpinned = special - set(self.ENGINE_GLOBALS)
+        self.assertEqual(unpinned, set(),
+                         "a special-key entry with no engine global to compare it against is a "
+                         "hand-typed value waiting to be wrong again")
+        # and the ASCII half is ASCII, not enum drift
+        for n, v in gp.KEY_CONSTANTS.items():
+            if v < 4194305:
+                self.assertTrue(32 <= v <= 126, f"{n}={v} is neither a Key enum value nor ASCII")
+
+    def test_the_table_equals_the_builds_own_key_enum(self):
+        import subprocess
+        import tempfile
+        from gamebuilder.tools import godot_project as gp
+        globals_needed = sorted(set(self.ENGINE_GLOBALS.values()))
+        with tempfile.TemporaryDirectory(prefix="gb-keyparity-") as tmp:
+            proj = Path(tmp)
+            (proj / "project.godot").write_text(
+                "config_version=5\n[application]\nconfig/name=\"KeyParity\"\n", encoding="utf-8")
+            lines = ["extends SceneTree", "func _initialize() -> void:"]
+            for g in globals_needed:
+                lines.append(f"\tprint(\"{g}=\", {g})")
+            lines.append("\tquit(0)")
+            (proj / "gb_key_parity.gd").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            res = subprocess.run(
+                [GODOT, "--headless", "--path", str(proj), "--script", "res://gb_key_parity.gd"],
+                capture_output=True, text=True, timeout=120)
+        measured = {}
+        for line in res.stdout.splitlines():
+            if "=" in line and line.split("=", 1)[0].strip() in globals_needed:
+                name, _, val = line.partition("=")
+                try:
+                    measured[name.strip()] = int(val.strip())
+                except ValueError:
+                    pass
+        self.assertEqual(len(measured), len(globals_needed),
+                         f"the engine did not answer for every constant:\n{res.stdout[-400:]}\n"
+                         f"{res.stderr[-400:]}")
+        for name, global_name in self.ENGINE_GLOBALS.items():
+            self.assertEqual(gp.key_constant(name), measured[global_name],
+                             f"key_constant({name!r}) disagrees with the engine's {global_name} — "
+                             "the table is a copy of the producer's enum and the producer moved")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

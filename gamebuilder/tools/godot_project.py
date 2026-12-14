@@ -381,37 +381,56 @@ def autoload_name_ok(name: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z_][\w]*", name or ""))
 
 
+#: The Godot `Key` enum values this lane may bind, **measured from the engine** — every special-key
+#: constant below was read out of Godot 4.7.2's own `Key` enum on this box, and
+#: `tests/test_godot_lane.py::KeyConstantParityTests` boots the binary and pins every name against
+#: it on every run that has one. The values are not remembered on purpose: the first version of this
+#: table was hand-typed and wrong on nearly every entry — `up` was 4194306, which is **TAB** — so
+#: every scaffolded project bound its arrow keys to Tab/Backtab/Backspace/Enter. The game on
+#: `snake_13122026_A` shipped that way for 16 hours: functional, booting, 45 green tests — and the
+#: operator could not steer the snake with the arrow keys, because pressing Up pressed Tab. (WASD
+#: worked, which is why the unit tests passed: the ASCII codes were right, and the directional-input
+#: test resolved its events from the *bound* map, so it exercised Tab and called it a pass.)
+#: Godot 4's enum has no left/right variants for the modifiers; both spellings resolve to the one
+#: constant the engine actually has.
+KEY_CONSTANTS: dict[str, int] = {
+    "escape": 4194305, "tab": 4194306, "backtab": 4194307, "backspace": 4194308,
+    "enter": 4194309, "kp_enter": 4194310, "insert": 4194311, "delete": 4194312,
+    "pause": 4194313, "print": 4194314, "sysreq": 4194315, "clear": 4194316,
+    "home": 4194317, "end": 4194318, "left": 4194319, "up": 4194320,
+    "right": 4194321, "down": 4194322, "pageup": 4194323, "pagedown": 4194324,
+    "shift": 4194325, "ctrl": 4194326, "meta": 4194327, "alt": 4194328,
+    "capslock": 4194329, "numlock": 4194330,
+    "f1": 4194332, "f2": 4194333, "f3": 4194334, "f4": 4194335, "f5": 4194336,
+    "f6": 4194337, "f7": 4194338, "f8": 4194339, "f9": 4194340, "f10": 4194341,
+    "f11": 4194342, "f12": 4194343, "f13": 4194344,
+    "lshift": 4194325, "rshift": 4194325, "lctrl": 4194326, "rctrl": 4194326,
+    "lalt": 4194328, "ralt": 4194328, "lmeta": 4194327, "rmeta": 4194327,
+    "lsuper": 4194327, "rsuper": 4194327,
+    "space": 32, "comma": 44, "period": 46, "minus": 45, "plus": 43, "slash": 47,
+    "backslash": 92, "semicolon": 59, "quoteleft": 96,
+}
+
+
 def key_constant(name: str) -> int | None:
-    """Map a friendly key name to the Godot `Key` enum value (subset that agents reach for)."""
-    named = {
-        "escape": 4194305, "keyup": 4194306, "keydown": 4194307, "keyright": 4194308,
-        "keyleft": 4194309, "insert": 4194312, "delete": 4194310, "home": 4194313, "end": 4194311,
-        "pageup": 4194302, "pagedown": 4194303, "tab": 4194300, "backtab": 4194301,
-        "backspace": 4194304, "enter": 4194309 if False else 16777221, "kp_enter": 4194434,
-        "space": 32, "comma": 44, "period": 46, "minus": 45, "plus": 43, "slash": 47,
-        "backslash": 92, "semicolon": 59, "quoteleft": 96, "lshift": 4194327, "rshift": 4194328,
-        "lctrl": 4194325, "rctrl": 4194326, "lalt": 4194329, "ralt": 4194330,
-        "f1": 4194332, "f2": 4194333, "f3": 4194334, "f4": 4194335, "f5": 4194336,
-    }
+    """Map a friendly key name to the Godot `Key` enum value (see :data:`KEY_CONSTANTS`)."""
     s = (name or "").strip().lower()
     if not s:
         return None
     if s.isdigit():
         return int(s)
-    if s in named:
-        return named[s]
-    if s.startswith("key") and s[1:] in named:
-        return named[s[1:]]
+    if s in KEY_CONSTANTS:
+        return KEY_CONSTANTS[s]
+    if s.startswith("key") and s[1:] in KEY_CONSTANTS:
+        return KEY_CONSTANTS[s[1:]]
     if len(s) == 1:
         return ord(s.upper()) if s.isalpha() else ord(s)
     if len(s) == 2 and s[0] == "k" and s[1].isalpha():
         return ord(s[1].upper())
-    # The names people actually type. `keyup`/`keydown` are in the table above, but a design that
-    # says "up" must not come back as an unbound action — and `input_event_key_text(None)` used to
-    # write `"physical_keycode":None` into project.godot, an event nothing can ever press while the
-    # input map reports the action as bound. That is the exact defect the scanner now catches.
-    if s in ("up", "down", "left", "right"):
-        return {"up": 4194306, "down": 4194307, "right": 4194308, "left": 4194309}[s]
+    # The names people actually type are in the table above (`up`/`down`/`left`/`right` and their
+    # `key*` spellings), but the history matters: `input_event_key_text(None)` used to write
+    # `"physical_keycode":None` into project.godot, an event nothing can ever press while the input
+    # map reports the action as bound. That is the exact defect the scanner now catches.
     if s.startswith("key_"):
         return key_constant(s[4:])
     if s.startswith("key") and len(s) > 3 and s[3].isalpha():
