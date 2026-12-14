@@ -218,5 +218,50 @@ class BreakoutTests(unittest.TestCase):
         self.assertIn("no diagnosis recorded", mv.hint, "an unknown cause must read as unknown")
 
 
+class DecomposeInstrumentTests(unittest.TestCase):
+    """The decomposer's proposals go through the same instrument check as every other door.
+
+    On `snake_13122026_A` the model-driven split queued "Commit restart_test evidence to repo"
+    with `verify: git log --oneline -1` and siblings naming no shipped tool — work no role can do
+    (the commit is the factory's act) and no machine can decide — and the ladder spent attempts on
+    it until the feature burned out. A proposal that cannot be verified is not a smaller piece of
+    work; it is the same wish in a smaller box.
+    """
+
+    def _cab(self, proposals):
+        return StuckCabinet(reporter=lambda s: None,
+                            decomposer=lambda sig: list(proposals))
+
+    def test_a_proposal_naming_no_instrument_is_dropped_and_the_rest_survive(self):
+        cab = self._cab([
+            {"title": "Commit restart_test evidence to repo", "verify": "git log --oneline -1"},
+            {"title": "Run the restart test", "verify": "godot_cli_test"},
+        ])
+        out = cab._split(sig())
+        titles = [o["title"] for o in out]
+        self.assertIn("Run the restart test", titles)
+        self.assertNotIn("Commit restart_test evidence to repo", titles,
+                         "a verify no role's toolkit can run is not a piece of work")
+
+    def test_an_all_wish_split_falls_back_to_the_deterministic_pieces(self):
+        """The fallback names shipped instruments by construction — the split must still change
+        the question, it just may not invent one nobody can decide."""
+        cab = self._cab([{"title": "Think harder about it", "verify": ""},
+                         {"title": "Ask the operator", "verify": "git log"}])
+        out = cab._split(sig())
+        self.assertTrue(out, "the ladder must still change tack")
+        for o in out:
+            head = str(o.get("verify", "")).split()[0]
+            self.assertIn(head, ("godot_cli_lint", "godot_cli_validate", "godot_cli_test"),
+                          "every deterministic piece names a shipped door")
+
+    def test_a_raw_engine_command_is_carried_onto_the_audited_door(self):
+        cab = self._cab([{"title": "Validate the scene", "verify": "godot --path . --quit"}])
+        out = cab._split(sig())
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["verify"], "godot_cli_validate",
+                         "the registry pass is the audited door; the raw command is carried, not refused")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

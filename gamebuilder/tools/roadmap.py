@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..core.planner import is_carried, refuse_unverifiable
 from ..core.roadmap import ACTIVE, DONE
 from ..safety.guard import Tier
 from .base import ToolResult, ToolSpec, ToolError
@@ -55,7 +56,17 @@ class RoadmapTools:
     def add(self, title: str = "", detail: str = "", priority: int = 100,
             acceptance: str = "", verify: str = "",
             items: list[dict[str, Any]] | None = None) -> ToolResult:
-        """Add one feature, or a batch of them. Near-duplicates are collapsed, not appended."""
+        """Add one feature, or a batch of them. Near-duplicates are collapsed, not appended.
+
+        Every item passes the planner's instrument check (`refuse_unverifiable`) before it reaches
+        the ledger: a feature whose `verify` is empty or names no shipped tool is a wish, and a wish
+        buys a session that can only end unverified. On `snake_13122026_A` the loop queued
+        "Commit working tree so acceptance evidence becomes git_diff-visible" with an **empty**
+        verify — work no role can ever do (`git_commit` is withheld from every role; the commit is
+        the factory's act) — and the ladder spent sessions and attempts on it until the feature
+        burned out. The refusal is a receipt naming the door, so the agent can re-queue with a
+        verify that can actually decide the feature.
+        """
         payload: list[dict[str, Any]] = list(items or [])
         if title:
             payload.insert(0, {"title": title, "detail": detail, "priority": priority,
@@ -64,16 +75,20 @@ class RoadmapTools:
             raise ToolError("roadmap_add needs `title` or `items`",
                             hint='{"title": "...", "detail": "...", "priority": 30} '
                                  'or {"items": [{"title": "..."}]}')
+        payload = [it for it in payload if isinstance(it, dict) and str(it.get("title") or "").strip()]
+        if not payload:
+            raise ToolError("roadmap_add needs a title",
+                            hint="give the feature a one-line, testable title")
+        kept, notes = refuse_unverifiable(payload)
+        # A carried note (↻) is a repair receipt — the item was kept, its `verify` was carried onto
+        # the audited door. A refusal (⛌) is a drop. One list, two labels, printed differently.
+        carried = [n for n in notes if is_carried(n)]
+        refusals = [n for n in notes if not is_carried(n)]
         added, existing = [], []
-        for it in payload:
-            if not isinstance(it, dict):
-                continue
-            want = str(it.get("title") or "")
-            if not want.strip():
-                continue
+        for it in kept:
             try:
                 before = len(self.roadmap.features)
-                f = self.roadmap.add(want, detail=str(it.get("detail") or ""),
+                f = self.roadmap.add(str(it.get("title")), detail=str(it.get("detail") or ""),
                                      priority=int(it.get("priority") or 100),
                                      origin="agent",
                                      verify=str(it.get("verify") or ""),
@@ -84,9 +99,21 @@ class RoadmapTools:
             (added if len(self.roadmap.features) > before else existing).append(f)
         body = [f"added {len(added)}: " + ", ".join(f.id for f in added) if added else "",
                 f"already on the ledger: " + ", ".join(f.id for f in existing) if existing else ""]
+        body += list(carried)          # already prefixed "↻ carried: " by the planner
+        body += [f"⛌ refused: {r}" for r in refusals]
+        if refusals and not added and not existing:
+            return ToolResult(False,
+                              error=refusals[0],
+                              hint="name a shipped instrument in `verify` (godot_cli_test, "
+                                   "godot_cli_validate, godot_cli_smoke, assets_audit, …) or a "
+                                   "tests/test_*.gd file — a feature no machine can decide is "
+                                   "work the loop will spend sessions on and never close",
+                              data={"refused": refusals}, kind="bad-arguments")
         return ToolResult(True, content="\n".join(b for b in body if b) or "nothing added",
                           data={"added": [f.id for f in added],
-                                "existing": [f.id for f in existing]}, kind="ok")
+                                "existing": [f.id for f in existing],
+                                "refused": refusals, "carried": carried},
+                          kind="ok" if not (refusals or carried) else "partial")
 
     def skip(self, reason: str = "", feature_id: str = "", blocked: bool = True) -> ToolResult:
         """Decline the assigned feature honestly. Requires a reason that names the obstacle."""
