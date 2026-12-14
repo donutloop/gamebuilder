@@ -235,18 +235,42 @@ class GitManager:
 
     def diff(self, staged: bool = False, path: str = "", max_lines: int = 400,
              max_bytes: int = 20000, max_file_lines: int = 160) -> ToolResult:
-        args = ["diff", "--no-color"]
         if staged:
-            args.append("--cached")
-        if path:
-            args += ["--", path]
-        rc, out, err = self._git(args, check=False)
-        if rc not in (0, 1):
-            return ToolResult(False, error=err.strip()[:400] or f"git diff exit {rc}",
-                              kind="git-error")
-        lines = out.splitlines()
+            args = ["diff", "--cached", "--no-color"]
+            if path:
+                args += ["--", path]
+            rc, out, err = self._git(args, check=False)
+            if rc not in (0, 1):
+                return ToolResult(False, error=err.strip()[:400] or f"git diff exit {rc}",
+                                  kind="git-error")
+            lines = out.splitlines()
+            content = "\n".join(lines[:max_lines]) + (
+                f"\n… {len(lines) - max_lines} more lines" if len(lines) > max_lines else "")
+            return ToolResult(True, content=content or "(no changes)")
+
+        # The default view is **the whole change**, because that is the question the reviewer is
+        # asking. Plain `git diff` compares the worktree with the *index*, so a file the engineer
+        # has staged (`git_add` is in the toolkit) is invisible — it matches its own staged copy —
+        # and on `snake_13122026_A` that single blind spot cost the whole run: 16 hours, 59 reviewer
+        # sessions, every one answering "the diff contains only bookkeeping/log files, no actual
+        # implementation files are staged", zero commits, 39 failed features. So the tracked side
+        # diffs against **HEAD** (staged + unstaged together) when there is a HEAD, and every file
+        # git has never committed — staged *or* untracked — gets a synthesised content section.
+        rc_head, _, _ = self._git(["rev-parse", "--verify", "HEAD"], check=False)
+        unborn = rc_head != 0
+        if unborn:
+            lines = []                       # `git diff HEAD` is impossible; the worktree is the change
+        else:
+            args = ["diff", "--no-color", "HEAD"]
+            if path:
+                args += ["--", path]
+            rc, out, err = self._git(args, check=False)
+            if rc not in (0, 1):
+                return ToolResult(False, error=err.strip()[:400] or f"git diff exit {rc}",
+                                  kind="git-error")
+            lines = out.splitlines()
         hidden = 0
-        if not staged and not path:
+        if not path:
             # The harness's own bookkeeping and instruments are filtered out of the *tracked* diff
             # too, not just the untracked one below. Once the loop staged `tools/gb_eval_gen.gd`
             # (which every eval pass rewrites), the reviewer was handed the box's own scratch as the
@@ -254,22 +278,32 @@ class GitManager:
             # edit (rule 40's instrument gate) — on `snake_13122026` that single scratch file was the
             # whole of one reviewer's blocking defect. Same filter, both paths, one vocabulary.
             lines, hidden = self._filter_bookkeeping(lines)
-        if not lines and not staged and not path:
-            # An empty `git diff` does **not** mean nothing happened. On the first feature of a new
-            # project every file is untracked, so the tracked diff is legitimately empty — and the
-            # reviewer, handed "(no changes)", concluded "no code changes were made" and blocked a
-            # feature that had just created the whole game. The change *is* the file list; say so, and
-            # say what the loop's own bookkeeping is so it is not mistaken for the author's work.
+        if not path:
+            # A non-empty tracked diff is not the whole story either: new files git has never
+            # committed carry their own content section (staged ones on an unborn HEAD, untracked
+            # ones always), so the reviewer sees the implementation whether it is staged, unstaged,
+            # untracked, or all three. An empty tracked diff never meant "nothing happened" — on the
+            # first feature of a new project it is empty by construction, and the reviewer handed
+            # "(no changes)" concluded "no code changes were made" about a game that had just been
+            # written. The change *is* the files; say so, and say what the loop's own bookkeeping is
+            # so it is not mistaken for the author's work.
             rc2, status, _ = self._git(["status", "--porcelain", "--untracked-files=all"],
                                        check=False)
             # `-uall`, not the default: porcelain collapses a new directory to `GodotProject/`, and the
             # reviewer's first reaction to that was "insufficient to verify the implementation — I need
             # to inspect the actual files", i.e. back to ls-ing the tree itself.
-            new = [_porcelain_path(ln[3:]) for ln in status.splitlines() if ln.startswith("?? ")]
+            new = self._new_file_paths(status, unborn=unborn)
             work = [p for p in new if p and not is_bookkeeping(p)]
             hidden += len([p for p in new if p and is_bookkeeping(p)])
             if work:
-                return self._untracked_diff(work, hidden, max_bytes, max_file_lines)
+                body, data = self._untracked_body(work, hidden, max_bytes, max_file_lines,
+                                                  unborn=unborn, with_tracked=bool(lines))
+                if not lines:
+                    return ToolResult(True, content="\n".join(body), data=data)
+                tracked = "\n".join(lines[:max_lines]) + (
+                    f"\n… {len(lines) - max_lines} more lines" if len(lines) > max_lines else "")
+                return ToolResult(True, content=tracked + "\n\n" + "\n".join(body),
+                                  data=dict(data, tracked_lines=len(lines)))
         content = "\n".join(lines[:max_lines]) + (
             f"\n… {len(lines) - max_lines} more lines" if len(lines) > max_lines else "")
         # The note only accompanies a diff that is actually shown. `diff()`'s own `_git` logging
@@ -281,6 +315,26 @@ class GitManager:
                         f"instruments and cache) are excluded: they are the harness's receipts, "
                         f"never the author's change.")
         return ToolResult(True, content=content or "(no changes)")
+
+    @staticmethod
+    def _new_file_paths(status: str, unborn: bool) -> list[str]:
+        """The paths of files git has never committed, out of `status --porcelain -uall`.
+
+        Untracked (`??`) always. On an unborn HEAD, **staged** files too: they are `A ` in porcelain,
+        never `??`, and plain `git diff` shows nothing for a file whose worktree matches its staged
+        copy — which is exactly how a whole implementation became invisible to 59 reviewer sessions.
+        A staged-then-deleted path (`AD`) is not part of the change and is skipped.
+        """
+        out: list[str] = []
+        for ln in (status or "").splitlines():
+            if ln.startswith("?? "):
+                out.append(_porcelain_path(ln[3:]))
+            elif unborn and len(ln) > 3 and ln[0] in "AMR" and ln[1] != "D":
+                p = _porcelain_path(ln[3:])
+                if " -> " in p:                 # a rename names its destination
+                    p = p.split(" -> ")[-1]
+                out.append(p)
+        return out
 
     @staticmethod
     def _diff_block_path(block: list[str]) -> str:
@@ -332,8 +386,9 @@ class GitManager:
 
     #: The bytes a reviewer is handed for brand-new files. Every role session costs ~200k tokens, so
     #: 30 KB of the thing being reviewed is not the expensive part — a wrong verdict is.
-    def _untracked_diff(self, work: list[str], hidden: int,
-                        max_bytes: int = 30000, max_file_lines: int = 140) -> ToolResult:
+    def _untracked_body(self, work: list[str], hidden: int,
+                        max_bytes: int = 30000, max_file_lines: int = 140,
+                        unborn: bool = False, with_tracked: bool = False) -> tuple[list[str], dict]:
         """Show the *content* of new files as a real diff, because a file list cannot be judged.
 
         Listing names was the first fix and it was not enough: on a project whose very first commit
@@ -346,20 +401,28 @@ class GitManager:
         `git diff --no-index` would print, without one process spawn per file, and shaped so the
         quality bar's `+++ b/` and `+`-line parsers finally see brand-new code. Ranked by what each
         file *is*, so the code is never the part that gets truncated.
+
+        `with_tracked` marks the case where this section *joins* a non-empty tracked diff (the file
+        was staged or is untracked beside real changes): the header then says so, instead of
+        claiming there are no tracked changes.
         """
-        rc, _sha, _err = self._git(["rev-parse", "--verify", "HEAD"], check=False)
-        unborn = rc != 0
         order = sorted(work, key=lambda p: (evidence_rank(p), p.lower()))
         body: list[str] = []
         if unborn:
             body.append("no commits in this repository yet — `git diff` is empty by construction, so "
-                        "this is the whole change: every file below is new and shown with its content.")
+                        "this is the whole change: every file below is new (staged or not) and shown "
+                        "with its content.")
+        elif with_tracked:
+            body.append(f"{len(work)} new file(s) git has never committed join the tracked diff "
+                        "above — staged or untracked, shown with their content so nothing the "
+                        "reviewer must judge is a filename.")
         else:
             body.append(f"no tracked changes — the change is {len(work)} untracked file(s), which is "
                         "what a new project looks like before its first commit.")
-        body.append(f"(a new project, not an empty change: nothing has been committed yet on this "
-                    f"branch — read the files themselves with fs_read / godot_cli_inspect to judge "
-                    f"them, and never read an empty tracked diff as 'the author did nothing')")
+        if not with_tracked:
+            body.append(f"(a new project, not an empty change: nothing has been committed yet on this "
+                        f"branch — read the files themselves with fs_read / godot_cli_inspect to judge "
+                        f"them, and never read an empty tracked diff as 'the author did nothing')")
         shown: list[str] = []
         omitted: dict[str, list[str]] = {"binary": [], "too big": [], "over budget": [],
                                           "unreadable": []}
@@ -403,12 +466,11 @@ class GitManager:
         n_named = sum(len(v) for v in omitted.values())
         body.insert(1, f"showing {len(shown)} of {len(work)} new file(s) with content "
                       f"({n_code} of them code/scene files); {n_named} named only.")
-        return ToolResult(True, content="\n".join(body),
-                          data={"untracked_diff": len(work), "untracked_shown": len(shown),
-                                "untracked_code_shown": n_code,
-                                "untracked_bookkeeping_hidden": hidden,
-                                "unborn_head": unborn,
-                                "untracked_named_only": n_named})
+        return body, {"untracked_diff": len(work), "untracked_shown": len(shown),
+                      "untracked_code_shown": n_code,
+                      "untracked_bookkeeping_hidden": hidden,
+                      "unborn_head": unborn,
+                      "untracked_named_only": n_named}
 
     def _inside(self, rel: str) -> Path | None:
         """Resolve a repo-relative path, refusing anything that has escaped the worktree."""

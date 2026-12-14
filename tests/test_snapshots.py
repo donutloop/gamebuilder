@@ -376,6 +376,56 @@ class DiffEvidenceTests(unittest.TestCase):
         self.assertEqual(hidden2, 0)
         self.assertEqual(kept2, ["garbage", "not a diff"])
 
+    def test_a_staged_source_file_is_visible_to_the_reviewer(self):
+        """The engineer stages (`git_add` is in the toolkit); the reviewer must still see the code.
+
+        Plain `git diff` compares the worktree with the *index*, so a staged file whose worktree
+        matches its staged copy is invisible — and on `snake_13122026_A` that blind spot was the
+        whole run: 59 reviewer sessions each answered "no actual implementation files are staged",
+        zero commits, 39 failed features, while the implementation sat in the index the whole time.
+        The tracked side must diff against HEAD, which carries staged and unstaged together.
+        """
+        (self.tmp / "snake.gd").write_text("class_name Snake\nextends Node3D\nfunc turn(d):\n\tpass\n",
+                                           encoding="utf-8")
+        git(self.tmp, "add", "snake.gd")                 # staged, never committed
+        res = self.gm.diff()
+        self.assertTrue(res.ok)
+        self.assertIn("snake.gd", res.content)
+        self.assertIn("+class_name Snake", res.content,
+                      "a staged file is the change — its content must reach the reviewer")
+        self.assertNotIn("(no changes)", res.content)
+
+    def test_staged_source_plus_later_doc_edits_still_shows_the_source(self):
+        """The exact shape of the run: source staged, then the loop edits its own docs.
+
+        The doc edits make the worktree-vs-index diff *non-empty*, so the old empty-diff fallback
+        never fired and the reviewer's entire evidence was the docs — "the diff contains only
+        bookkeeping/log files" was a correct reading of what it was handed.
+        """
+        (self.tmp / "snake.gd").write_text("class_name Snake\nextends Node3D\n", encoding="utf-8")
+        git(self.tmp, "add", "snake.gd")
+        (self.tmp / "STATE.md").write_text("working on it\n", encoding="utf-8")
+        git(self.tmp, "add", "STATE.md")
+        (self.tmp / "STATE.md").write_text("working on it — staged the input handling\n",
+                                           encoding="utf-8")   # worktree edit after staging
+        res = self.gm.diff()
+        self.assertIn("snake.gd", res.content, "the staged implementation must not hide behind a doc edit")
+        self.assertIn("+class_name Snake", res.content)
+        self.assertIn("STATE.md", res.content, "the unstaged doc edit still comes through")
+
+    def test_untracked_files_join_a_nonempty_tracked_diff(self):
+        """A new file beside a real change is part of the change, not a footnote.
+
+        The old fallback fired only when the tracked diff was *completely* empty, so a feature that
+        modified one tracked file and added a new one showed the reviewer half of itself.
+        """
+        (self.tmp / "main.gd").write_text("extends Node3D\n# scored now\n", encoding="utf-8")
+        (self.tmp / "bonus.gd").write_text("extends Node3D\n# brand new\n", encoding="utf-8")
+        res = self.gm.diff()
+        self.assertIn("main.gd", res.content)
+        self.assertIn("bonus.gd", res.content, "the new file joins the tracked diff, it does not replace it")
+        self.assertIn("+extends Node3D", res.content)
+
 
 class UnbornDiffEvidenceTests(unittest.TestCase):
     """A project before its first commit: the reviewer must be shown the code, not a file listing.
@@ -496,6 +546,29 @@ class UnbornDiffEvidenceTests(unittest.TestCase):
         self.assertIn("over budget", res.content)
         self.assertIn("fs_read", res.content, "and tell it how to see the rest")
         self.assertGreater(res.data["untracked_named_only"], 0)
+
+    def test_staged_files_are_the_change_before_the_first_commit(self):
+        """On an unborn HEAD the engineer's `git_add` is the only thing that ever made progress
+        visible — and the old fallback listed only `?? ` paths, so a *staged* implementation was
+        invisible twice over: `git diff` showed nothing for it, and the synthesis never asked.
+        """
+        proj = self._godot_tree()
+        git(self.tmp, "add", "-A")
+        res = self.gm.diff()
+        self.assertTrue(res.ok)
+        self.assertTrue(res.data["unborn_head"])
+        self.assertIn("+++ b/GodotProject/scripts/snake.gd", res.content)
+        self.assertIn("+class_name Snake", res.content,
+                      "staged content is the change — show the bytes, not a filename")
+        self.assertNotIn("(no changes)", res.content)
+
+    def test_staged_and_untracked_are_both_shown_before_the_first_commit(self):
+        """Half-staged work is still work: the staged half and the untracked half are one change."""
+        proj = self._godot_tree()
+        git(self.tmp, "add", "GodotProject/scripts/snake.gd")     # one file staged
+        res = self.gm.diff()
+        self.assertIn("+++ b/GodotProject/scripts/snake.gd", res.content, "the staged file")
+        self.assertIn("+++ b/GodotProject/scripts/main.gd", res.content, "the untracked file beside it")
 
 
 if __name__ == "__main__":
