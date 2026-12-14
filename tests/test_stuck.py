@@ -132,6 +132,23 @@ class RepairRungTests(unittest.TestCase):
         plan = repair_plan(["missing-main-scene", "missing-main-scene", "no-project"])
         self.assertEqual(len(plan), 2)
 
+    def test_a_repair_never_names_another_generated_repair(self):
+        """The ladder hands the repair planner the failed feature's *id* (`feature=fid`), and a
+        generated repair's id is the slug of its own "Fix: …" title. When the guard only refused
+        the "Fix:"/"Fix " title forms, that slug slipped through and the next repair titled itself
+        `Fix: no captured verdict (blocking fix-no-captured-verdict-blocking-p)` — the exact
+        nesting this guard exists to prevent, one generation deeper than the 2026-12-06 run it was
+        written for (snake_14122026_A: three `Fix: no captured verdict` features, each naming the
+        previous one's id)."""
+        plan = repair_plan(["produced no machine-captured verdict"],
+                           title="Fix: no captured verdict (blocking Player snake head movement)",
+                           feature="fix-no-captured-verdict-blocking-p")
+        self.assertEqual(plan[0]["title"], "Fix: no captured verdict",
+                         "a repair titled itself after another generated repair's id-slug")
+        # The other direction: a real feature is still named, so the guard is not just "never name".
+        plan2 = repair_plan(["missing-main-scene"], feature="Player snake head movement")
+        self.assertIn("(blocking Player snake head movement)", plan2[0]["title"], plan2[0]["title"])
+
 
 class RotationTests(unittest.TestCase):
     def test_a_stuck_feature_is_never_the_very_next_thing(self):

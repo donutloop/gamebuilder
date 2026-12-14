@@ -1438,7 +1438,18 @@ class GodotCLI:
                                 "tests": None if t is None else {"total": t.total,
                                                                  "passed": t.passed,
                                                                  "failed": t.failed,
-                                                                 "failures": t.failures[:12]}},
+                                                                 "failures": t.failures[:12]},
+                                # The chip's tally fallback reads these *flat* keys — they are the
+                                # shape CHIP_KEYS declares, the shape objective.py and the agent's
+                                # own Record read, and the only shape that survives chip_data()'s
+                                # whitelist. The nested `tests` dict above is the verdict's own
+                                # shape and no chip reads it. Without these, a green pass whose
+                                # display cut dropped the mid-line tally rendered
+                                # `tests ?/0 (no tally — that is not green)` — the screen and the
+                                # verdict disagreeing on the one number that matters (snake_14122026_A:
+                                # `total=3 passed=3 failed=0 GREEN` printed `?/0`).
+                                "tests_passed": None if t is None else int(t.passed or 0),
+                                "tests_failed": None if t is None else int(t.failed or 0)},
                           kind="godot-tests" if not v.ok else "ok",
                           hint="" if v.ok else "Write the failing assertion out of the test and "
                                                "fix the system, not the assertion.",

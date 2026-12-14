@@ -130,6 +130,31 @@ class ChipTests(unittest.TestCase):
         self.assertIn("tests 9/9",
                       self.measure("godot_cli_test", {}, head="GB_RESULT passed=9 failed=0"))
 
+    def test_a_green_pass_whose_display_cut_dropped_the_tally_still_reads_the_data(self):
+        """snake_14122026_A: a green `total=3 passed=3 failed=0 GREEN` run rendered
+        `tests ?/0 (no tally — that is not green)`. The green-pass display cut (`diag.summarize`
+        at the narrower budget) dropped the mid-line tally, so the chip's text parse found nothing;
+        the flat `tests_passed`/`tests_failed` keys — the shape CHIP_KEYS declares and the test
+        tool now populates — are the fallback that must survive the cut."""
+        # The head exactly as the green-pass cut left it: `total=3` survives, `passed=`/`failed=`
+        # were in the dropped middle.
+        head = ("GODOT TEST: PASS exit=0 wall=0.3s log=12l tests: total=3 "
+                "· ogs/tests-1.out.log [+297 chars dropped]")
+        row = self.measure("godot_cli_test", {"tests_passed": 3, "tests_failed": 0}, head=head)
+        self.assertIn("tests 3/3", row)
+        self.assertIn("✓", row)
+
+    def test_the_test_tool_carries_the_flat_tally_keys_the_chip_reads(self):
+        """The other half of the same bug, pinned at the producer: `godot_cli_test` must put the
+        tally under the flat keys CHIP_KEYS whitelists, not only under a nested `tests` dict that
+        `chip_data()` filters away. Without this the chip's fallback is dead and a green pass whose
+        display cut dropped the tally reads `?/0` (snake_14122026_A)."""
+        import inspect
+        from gamebuilder.tools.godot_cli import GodotCLI
+        src = inspect.getsource(GodotCLI.run_tests)
+        self.assertIn("tests_passed", src, "the test tool must populate the flat tally key")
+        self.assertIn("tests_failed", src, "the test tool must populate the flat tally key")
+
     def test_no_measurement_is_a_question_mark_never_a_plausible_zero(self):
         row = self.measure("godot_cli_test", {})
         self.assertIn("tests ?/0", row)
