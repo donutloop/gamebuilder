@@ -243,7 +243,17 @@ def _blocks(title: str, feature: str) -> str:
     """
     for candidate in (title, feature):
         c = str(candidate or "").strip()
-        if c and not c.lower().startswith(("fix:", "fix ")):
+        # The slug form matters as much as the title form. The ladder hands this function the
+        # failed feature's *id* (`repair_plan(..., feature=fid)`), and a generated repair's id is
+        # the slug of its own "Fix: …" title — `fix-no-captured-verdict-blocking-…`. Checking only
+        # "fix:"/"fix " let that slug through, so the next repair titled itself
+        # `Fix: no captured verdict (blocking fix-no-captured-verdict-blocking-p)` — the exact
+        # nesting this function exists to prevent, one generation deeper than the 2026-12-06 run
+        # it was written for (snake_14122026_A: three `Fix: no captured verdict` features, each
+        # naming the previous one's id). A real feature's id only starts with "fix-" when its
+        # title starts with "Fix ", which the "fix " arm already refuses, so this adds no new
+        # false positive.
+        if c and not c.lower().startswith(("fix:", "fix ", "fix-")):
             return c[:80]
     return ""
 
