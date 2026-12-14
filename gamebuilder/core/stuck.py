@@ -41,6 +41,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
+# The decomposer's proposals go through the planner's instrument check — one vocabulary for
+# "what may be queued", shared with `roadmap_add` and the planner's own backlog. No import cycle:
+# planner → architecture → counterfactual → gaps, and none of them reaches back into this module.
+from .planner import refuse_unverifiable
+
 log = logging.getLogger("gamebuilder.stuck")
 
 # --------------------------------------------------------------------- the moves
@@ -496,6 +501,14 @@ class StuckCabinet:
         A model may propose them; without an endpoint the split is still real work, because the point
         of decomposing is that a smaller piece can be *verified*, and the pieces below are each one
         engine-checkable step.
+
+        The model's proposals pass the planner's instrument check before they reach the ledger — the
+        same door `roadmap_add` and the planner's own backlog go through. On `snake_13122026_A` the
+        decomposer queued "Commit restart_test evidence to repo" with `verify: git log --oneline -1`
+        and siblings whose verify named no shipped tool at all: work no role can do (the commit is
+        the factory's act) and no machine can decide, staffed until the attempts burned out. A
+        refused proposal is logged with its receipt and dropped; the deterministic split below is
+        the fallback, and it names shipped instruments by construction.
         """
         base = (sig.title or sig.feature_id or "the feature").strip()
         if self.decomposer is not None:
@@ -513,7 +526,11 @@ class StuckCabinet:
                                 "acceptance": str(g.get("acceptance") or ""),
                                 "priority": "60", "origin": "stuck-decompose"})
             if out:
-                return out
+                kept, notes = refuse_unverifiable(out)
+                for n in notes:
+                    log.info("decompose: %s", n)
+                if kept:
+                    return kept
         return [
             {"title": f"{base}: author the files", "priority": "60", "origin": "stuck-decompose",
              "detail": (f"Parent feature {sig.feature_id} could not be verified as one pass. Piece 1 "

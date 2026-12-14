@@ -1055,22 +1055,63 @@ class RoadmapToolTests(unittest.TestCase):
         self.tools = RoadmapTools(self.ledger)
 
     def test_the_agent_can_add_work_but_cannot_mark_it_done(self):
-        r = self.tools.add(title="Screen shake", detail="on hit", priority=20)
+        r = self.tools.add(title="Screen shake", detail="on hit", priority=20,
+                           verify="godot_cli_test")
         self.assertTrue(r.ok)
         self.assertEqual(self.ledger.get("screen-shake").origin, "agent")
         for name in ("mark_done", "complete", "done"):
             self.assertFalse(hasattr(self.tools, name), f"{name}: the agent must not self-certify")
 
     def test_adding_work_you_already_queued_reports_it_instead_of_duplicating(self):
-        self.tools.add(title="Screen shake")
-        r = self.tools.add(title="screen shake!")
+        self.tools.add(title="Screen shake", verify="godot_cli_test")
+        r = self.tools.add(title="screen shake!", verify="godot_cli_test")
         self.assertEqual(len(self.ledger.features), 1)
         self.assertIn("already on the ledger", r.content)
 
     def test_add_accepts_a_batch(self):
-        r = self.tools.add(items=[{"title": "A"}, {"title": "B"}, {"title": "C"}])
+        r = self.tools.add(items=[{"title": "A", "verify": "godot_cli_test"},
+                                  {"title": "B", "verify": "godot_cli_test"},
+                                  {"title": "C", "verify": "godot_cli_test"}])
         self.assertEqual(len(self.ledger.features), 3)
         self.assertEqual(len(r.data["added"]), 3)
+
+    def test_a_feature_with_no_verify_is_refused_and_the_door_is_named(self):
+        """The exact feature `snake_13122026_A` queued with an empty verify: "Commit working tree
+        so acceptance evidence becomes git_diff-visible" — work no role can do (the commit is the
+        factory's act) and no machine can decide. A wish buys sessions that can only end unverified,
+        so the ledger refuses it and the refusal names the door that would make it real.
+        """
+        r = self.tools.add(title="Commit working tree so acceptance evidence becomes visible",
+                           detail="the reviewer computes verdicts from git_diff")
+        self.assertFalse(r.ok)
+        self.assertIn("instrument", r.error + (r.hint or ""))
+        self.assertIn("godot_cli_test", r.hint or "", "the refusal must name a door that exists")
+        self.assertEqual(len(self.ledger.features), 0, "a wish never reaches the ledger")
+
+    def test_a_verify_naming_no_shipped_tool_is_refused(self):
+        r = self.tools.add(title="Commit restart_test evidence to repo",
+                           verify="git log --oneline -1")
+        self.assertFalse(r.ok)
+        self.assertEqual(len(self.ledger.features), 0)
+
+    def test_a_batch_keeps_the_verifiable_and_reports_the_wishes(self):
+        r = self.tools.add(items=[{"title": "Run the suite", "verify": "godot_cli_test"},
+                                  {"title": "Commit everything", "verify": ""}])
+        self.assertTrue(r.ok)
+        self.assertEqual(len(r.data["added"]), 1)
+        self.assertEqual(len(r.data["refused"]), 1)
+        self.assertIn("refused", r.content)
+
+    def test_a_raw_engine_command_is_carried_onto_the_audited_door(self):
+        """The planner's own repair, at the agent's door: `godot --path . --quit` is the right
+        thing in the engine's vocabulary, and the registry pass is the audited door for it —
+        carried with a receipt, not refused as a wish."""
+        r = self.tools.add(title="Scaffold the project", verify="godot --path . --quit")
+        self.assertTrue(r.ok)
+        self.assertEqual(len(r.data["added"]), 1)
+        f = self.ledger.get(r.data["added"][0])
+        self.assertEqual(f.verify, "godot_cli_validate")
+        self.assertTrue(any("carried" in c for c in r.data["carried"]))
 
     def test_declining_a_feature_without_a_reason_is_refused(self):
         f = self.ledger.add("Hard thing")
